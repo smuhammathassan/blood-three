@@ -2,24 +2,74 @@
 ///
 /// No Web Workers in Blood: the three.js class owns a pool of `Worker` objects created by a
 /// `workerCreator` callback, posts messages with transferables and resolves Promises from
-/// `message` events. Blood has no Worker API, no Promises and no stored closures, so
-/// `_initWorker`, `_onMessage` and `postMessage` cannot be ported. The bookkeeping surface
-/// that does not need workers is kept: the pool limit, the busy bitmask (`workerStatus`),
-/// the idle-worker search and `dispose` reset.
+/// `message` events. Blood has no Worker API, no Promises and no stored closures, so the
+/// actual `worker.postMessage` / `terminate` calls cannot happen. The complete bookkeeping
+/// surface is ported as pure state:
+/// - `pool` limit, `queue: Vec<WorkerPoolJob>`, `workers: Vec<WorkerPoolWorker>`,
+///   `workersResolve: Vec<u64>` (resolve ids, 0 = none) and the busy bitmask
+///   `workerStatus` (bit `i` set = worker `i` busy).
+/// - `getIdleWorker(pool)` (`_getIdleWorker`): first idle slot or -1.
+/// - `initWorker(mut pool, workerId)` (`_initWorker`): creates the slot when the creator
+///   flag was set with `setWorkerCreator`; returns true when a new slot was created.
+/// - `postMessage(mut pool, msg, transfer) -> u64`: three.js returns a Promise; here the
+///   returned `u64` is the job / resolve id (>= 1). When an idle worker exists it is
+///   initialised, marked busy, assigned the resolve id and the job; otherwise the job is
+///   queued (FIFO). `transfer` is a list of transferable names (the JS transfer list).
+/// - `onMessage(mut pool, workerId, reply) -> WorkerPoolDispatch` (`_onMessage`): reports
+///   the resolved promise id, and either hands the next queued job to the worker
+///   (`dispatched` + job fields) or frees the worker (`freedWorker`, busy bit cleared).
+/// - `queueLength`, `idleWorkerCount`, `busyWorkerCount`, `workerCount`, `hasQueued`.
+/// - `dispose(mut pool)`: clears workers, resolves, queue and busy bits (no `terminate`).
+/// - `postMessageSupported()` stays false (no real Worker API).
 namespace three.examples.utils
 
-@derive(Copy)
+/// A queued `postMessage` request (`{ resolve, msg, transfer }` in three.js).
+pub struct WorkerPoolJob {
+    pub id: u64 = 0u64
+    pub msg: str = ""
+    pub transfer: Vec<str> = Vec.new()
+}
+
+/// Bookkeeping record for one worker slot.
+pub struct WorkerPoolWorker {
+    pub id: u64 = 0u64
+    pub initialized: bool = false
+    pub currentJob: Option<u64> = .None
+    pub resolveId: u64 = 0u64
+}
+
+/// Result of `onMessage(workerId, reply)`.
+pub struct WorkerPoolDispatch {
+    /// True when the worker had a pending resolve (the first `postMessage` promise).
+    pub resolved: bool = false
+    pub resolveId: u64 = 0u64
+    /// The reply message received from the worker.
+    pub reply: str = ""
+    /// True when a queued job was handed to the worker (`msg` / `transfer` / `jobId`).
+    pub dispatched: bool = false
+    pub jobId: u64 = 0u64
+    pub msg: str = ""
+    pub transfer: Vec<str> = Vec.new()
+    /// True when the queue was empty and the worker became idle (`workerStatus ^= 1 << id`).
+    pub freedWorker: bool = false
+    pub workerId: u64 = 0u64
+}
+
 pub struct WorkerPool {
     pub pool: u64 = 4u64
-    pub queueLength: u64 = 0u64
-    pub workers: u64 = 0u64
+    pub queue: Vec<WorkerPoolJob> = Vec.new()
+    pub workers: Vec<WorkerPoolWorker> = Vec.new()
+    /// Resolve ids per worker slot (0 = none), three.js `workersResolve[workerId]`.
+    pub workersResolve: Vec<u64> = Vec.new()
     pub workerStatus: u64 = 0u64
+    pub nextJobId: u64 = 1u64
+    pub nextResolveId: u64 = 1u64
     pub hasWorkerCreator: bool = false
 }
 
 /// `new WorkerPool(pool = 4)`.
 pub fn WorkerPool.new(pool: u64) -> WorkerPool {
-    return WorkerPool { pool, queueLength: 0u64, workers: 0u64, workerStatus: 0u64, hasWorkerCreator: false }
+    return WorkerPool { pool, queue: Vec.new(), workers: Vec.new(), workersResolve: Vec.new(), workerStatus: 0u64, nextJobId: 1u64, nextResolveId: 1u64, hasWorkerCreator: false }
 }
 
 /// `new WorkerPool()` (pool = 4).
@@ -28,7 +78,7 @@ pub fn WorkerPool.new_default() -> WorkerPool {
 }
 
 /// `setWorkerCreator(workerCreator)`: Blood cannot store the factory closure; the flag only
-/// records that one was set.
+/// records that one was set (required for `initWorker` to create slots).
 pub fn WorkerPool.setWorkerCreator(mut pool: WorkerPool) {
     pool.hasWorkerCreator = true
 }
@@ -50,10 +100,151 @@ pub fn WorkerPool.getIdleWorker(pool: WorkerPool) -> i64 {
     return -1i64
 }
 
+fn workerpool_ensure_slot(mut pool: WorkerPool, workerId: u64) {
+    while pool.workers.len() <= workerId {
+        pool.workers.push(WorkerPoolWorker {})
+    }
+    while pool.workersResolve.len() <= workerId {
+        pool.workersResolve.push(0u64)
+    }
+}
+
+/// `_initWorker(workerId)`: creates the worker slot when it does not exist yet. Returns
+/// true when a new slot was created (three.js calls `workerCreator()`).
+pub fn WorkerPool.initWorker(mut pool: WorkerPool, workerId: u64) -> bool {
+    workerpool_ensure_slot(mut pool, workerId)
+    if !pool.workers[workerId].initialized {
+        if !pool.hasWorkerCreator {
+            return false
+        }
+        let w = pool.workers[workerId].clone()
+        w.initialized = true
+        w.id = workerId
+        pool.workers[workerId] = w.clone()
+        return true
+    }
+    return false
+}
+
+/// `postMessage(msg, transfer)`: returns the job / resolve id (>= 1). The worker is
+/// dispatched immediately when one is idle, otherwise the job is queued.
+pub fn WorkerPool.postMessage(mut pool: WorkerPool, msg: str, transfer: [str]) -> u64 {
+    let jobId = pool.nextJobId
+    pool.nextJobId += 1u64
+    let transferVec = Vec.new<str>()
+    let ti: u64 = 0u64
+    while ti < transfer.len() {
+        transferVec.push(transfer[ti].clone())
+        ti += 1u64
+    }
+    let workerId = WorkerPool.getIdleWorker(pool)
+    if workerId != -1i64 {
+        let wid = workerId.to_u64()
+        WorkerPool.initWorker(mut pool, wid)
+        workerpool_ensure_slot(mut pool, wid)
+        pool.workerStatus |= (1u64 << wid)
+        let resolveId = pool.nextResolveId
+        pool.nextResolveId += 1u64
+        pool.workersResolve[wid] = resolveId
+        let w = pool.workers[wid].clone()
+        w.currentJob = .Some(jobId)
+        w.resolveId = resolveId
+        pool.workers[wid] = w.clone()
+        return jobId
+    }
+    let job = WorkerPoolJob { id: jobId, msg: msg.clone(), transfer: transferVec }
+    pool.queue.push(job)
+    return jobId
+}
+
+/// `_onMessage(workerId, reply)`: resolves the worker's pending request and either starts
+/// the next queued job on that worker or marks the worker idle.
+pub fn WorkerPool.onMessage(mut pool: WorkerPool, workerId: u64, reply: str) -> WorkerPoolDispatch {
+    let dispatch = WorkerPoolDispatch { reply: reply.clone(), workerId: workerId }
+    if workerId < pool.workersResolve.len() {
+        let rid = pool.workersResolve[workerId]
+        if rid != 0u64 {
+            dispatch.resolved = true
+            dispatch.resolveId = rid
+        }
+    }
+    if pool.queue.len() > 0u64 {
+        let job = pool.queue.get_cloned(0u64) ?? WorkerPoolJob {}
+        pool.queue.remove(0u64)
+        workerpool_ensure_slot(mut pool, workerId)
+        let resolveId = pool.nextResolveId
+        pool.nextResolveId += 1u64
+        pool.workersResolve[workerId] = resolveId
+        let w = pool.workers[workerId].clone()
+        w.currentJob = .Some(job.id)
+        w.resolveId = resolveId
+        pool.workers[workerId] = w.clone()
+        dispatch.dispatched = true
+        dispatch.jobId = job.id
+        dispatch.msg = job.msg.clone()
+        dispatch.transfer = job.transfer.clone()
+        return dispatch
+    }
+    pool.workerStatus ^= (1u64 << workerId)
+    if workerId < pool.workersResolve.len() {
+        pool.workersResolve[workerId] = 0u64
+    }
+    if workerId < pool.workers.len() {
+        let w = pool.workers[workerId].clone()
+        w.currentJob = .None
+        w.resolveId = 0u64
+        pool.workers[workerId] = w.clone()
+    }
+    dispatch.freedWorker = true
+    return dispatch
+}
+
+/// Number of queued jobs (`queue.length`).
+pub fn WorkerPool.queueLength(pool: WorkerPool) -> u64 {
+    return pool.queue.len()
+}
+
+/// True when at least one job is waiting in the queue.
+pub fn WorkerPool.hasQueued(pool: WorkerPool) -> bool {
+    return pool.queue.len() > 0u64
+}
+
+/// Number of initialized worker slots.
+pub fn WorkerPool.workerCount(pool: WorkerPool) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pool.workers.len() {
+        if pool.workers[i].initialized {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    return n
+}
+
+/// Number of idle slots (`pool - popcount(workerStatus & mask)`).
+pub fn WorkerPool.idleWorkerCount(pool: WorkerPool) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pool.pool {
+        if (pool.workerStatus & (1u64 << i)) == 0u64 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    return n
+}
+
+/// Number of busy slots (set bits of `workerStatus` inside the pool limit).
+pub fn WorkerPool.busyWorkerCount(pool: WorkerPool) -> u64 {
+    return pool.pool - WorkerPool.idleWorkerCount(pool)
+}
+
 /// `dispose()`: resets the bookkeeping state (no workers to terminate).
 pub fn WorkerPool.dispose(mut pool: WorkerPool) {
-    pool.queueLength = 0u64
-    pool.workers = 0u64
+    pool.queue.clear()
+    pool.workers.clear()
+    pool.workersResolve.clear()
     pool.workerStatus = 0u64
 }
 

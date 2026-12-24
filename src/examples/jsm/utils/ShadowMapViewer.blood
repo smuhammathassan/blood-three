@@ -1,17 +1,30 @@
 /// Port of three/examples/jsm/utils/ShadowMapViewer.js (three.js r189dev).
-/// On-screen shadow-map preview overlay: frame layout, size/position state and the
-/// render/update hooks.
+/// On-screen shadow-map preview overlay: builds the overlay `Scene` / `OrthographicCamera` /
+/// `Mesh` (`PlaneGeometry` + `ShaderMaterial`) without DOM, keeps the frame layout state,
+/// and produces a draw descriptor for `render(renderer)`.
 ///
 /// Port notes:
-/// - three.js builds an OrthographicCamera, Scene, ShaderMaterial (tDiffuse/opacity),
-///   PlaneGeometry(256, 256) Mesh, optional CanvasTexture label (DOM canvas text) and calls
-///   `renderer.render(scene, camera)` in `render(renderer)`. Blood has no DOM canvas and no
-///   WebGL renderer here, so this port keeps the surface: the `enabled` flag, the frame
-///   constants, `size` / `position` state with the same layout math, and the update hooks.
-///   `render(renderer)` becomes `prepareRender()` which returns the state a renderer needs
-///   (autoClear should be disabled, clearDepth, then render the overlay scene).
-/// - The label canvas (light.name text) is DOM-only and omitted.
-/// - The shader sources are kept as constants.
+/// - three.js builds an OrthographicCamera(window.innerWidth / -2, ..., 1, 10) at
+///   (0, 0, 2), a Scene, a ShaderMaterial (uniforms `tDiffuse` / `opacity`, the shader
+///   sources below), a PlaneGeometry(256, 256) Mesh, and calls `renderer.render(scene,
+///   camera)` inside `render(renderer)` (saving autoClear, setting it false, clearDepth,
+///   then restoring). Blood has no DOM canvas and the WebGL renderer needs a GL context, so:
+///   - the scene, camera, plane, material and mesh are real values on the viewer
+///     (`camera`, `scene`, `material`, `mesh`, `plane`) kept in sync by `syncMesh()`;
+///   - the label canvas (`Bold 20px Arial` light.name text) is DOM-only: only the label
+///     geometry state (`hasLabel`, `labelWidth`, `labelHeight` = 25, `labelX`, `labelY`)
+///     is kept, with `setLabelMetrics(width, height)` to supply the measured text width;
+///   - `render(renderer)` becomes `prepareRender(autoClear, depthTexture, opacity)` which
+///     updates `tDiffuse` / `opacity` and returns a `ShadowMapOverlayDraw` descriptor
+///     (`autoClear = false`, `clearDepth = true`, restore the previous autoClear, the
+///     scene / camera / mesh ids and transforms, label position). The caller applies it:
+///     save renderer.autoClear, set it to descriptor.autoClear, renderer.clearDepth(),
+///     renderer.render(scene, camera), restore autoClear.
+///   - `three.core.UniformValue` has no texture variant, so `tDiffuse` is stored on the
+///     viewer as `Option<three.textures.Texture>` (the `tDiffuse` uniform keeps a `F64`
+///     placeholder).
+///   - `updateForWindowResize(windowWidth, windowHeight)` also updates the orthographic
+///     camera frustum (`left/right/top/bottom`, `updateProjectionMatrix`), like three.js.
 namespace three.examples.utils
 
 /// Shadow-map preview shader vertex source.
@@ -34,6 +47,33 @@ void main() {
 	#endif
 }"#
 
+/// Draw descriptor returned by `ShadowMapViewer.prepareRender` (the `render(renderer)`
+/// hook without a GL context).
+pub struct ShadowMapOverlayDraw {
+    pub shouldRender: bool = false
+    /// three.js `userAutoClearSetting` (renderer.autoClear before the overlay draw).
+    pub previousAutoClear: bool = false
+    /// Value to assign to `renderer.autoClear` for the overlay draw (false).
+    pub autoClear: bool = false
+    /// Call `renderer.clearDepth()` before drawing.
+    pub clearDepth: bool = true
+    /// Restore `previousAutoClear` after the draw.
+    pub restoreAutoClear: bool = true
+    pub sceneId: u64 = 0u64
+    pub cameraId: u64 = 0u64
+    pub meshId: u64 = 0u64
+    /// `light.shadow.map.texture` written to the `tDiffuse` uniform.
+    pub tDiffuse: Option<three.textures.Texture> = .None
+    pub opacity: f64 = 1.0
+    pub meshX: f64 = 0.0
+    pub meshY: f64 = 0.0
+    pub meshScaleX: f64 = 1.0
+    pub meshScaleY: f64 = 1.0
+    pub hasLabel: bool = false
+    pub labelX: f64 = 0.0
+    pub labelY: f64 = 0.0
+}
+
 pub struct ShadowMapViewer {
     pub enabled: bool = true
     pub frameX: f64 = 10.0
@@ -51,13 +91,82 @@ pub struct ShadowMapViewer {
     pub hasLabel: bool = false
     pub windowWidth: f64 = 1280.0
     pub windowHeight: f64 = 720.0
+    /// Label canvas metrics (`labelCanvas.width` / `height`, height = 25 in three.js).
+    pub labelWidth: f64 = 0.0
+    pub labelHeight: f64 = 25.0
+    pub labelX: f64 = 0.0
+    pub labelY: f64 = 0.0
+    /// Overlay scene objects (three.js closures over `scene`, `camera`, `mesh`, `material`).
+    pub camera: three.cameras.OrthographicCamera = three.cameras.OrthographicCamera.new(-640.0, 640.0, 360.0, -360.0, 1.0, 10.0)
+    pub scene: three.scenes.Scene = three.scenes.Scene.new_default()
+    pub plane: three.geometries.PlaneGeometry = three.geometries.PlaneGeometry.new(256.0, 256.0, 1.0, 1.0)
+    pub material: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new()
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    /// `material.uniforms.tDiffuse.value = light.shadow.map.texture`.
+    pub tDiffuse: Option<three.textures.Texture> = .None
+    pub opacity: f64 = 1.0
 }
 
-/// `new ShadowMapViewer(light)`: `lightName` decides whether a label would be rendered.
+fn smv_set_uniform_f64(mut m: three.materials.ShaderMaterial, name: str, value: f64) {
+    let u = m.uniforms.get(name) ?? three.core.Uniform.new("", .F64(0.0))
+    u.value = .F64(value)
+    m.uniforms.insert(name.clone(), u)
+}
+
+/// `new ShadowMapViewer(light)`: `lightName` decides whether a label is rendered.
 pub fn ShadowMapViewer.new(lightName: str) -> ShadowMapViewer {
-    let v = ShadowMapViewer { hasLabel: lightName != "" }
-    ShadowMapViewer.update(mut v)
-    return v
+    let viewer = ShadowMapViewer { hasLabel: lightName != "" }
+    viewer.camera.left = viewer.windowWidth / -2.0
+    viewer.camera.right = viewer.windowWidth / 2.0
+    viewer.camera.top = viewer.windowHeight / 2.0
+    viewer.camera.bottom = viewer.windowHeight / -2.0
+    viewer.camera.near = 1.0
+    viewer.camera.far = 10.0
+    viewer.camera.updateProjectionMatrix()
+    viewer.camera.object.position.set(0.0, 0.0, 2.0)
+
+    let material = three.materials.ShaderMaterial.new()
+    material.vertexShader = SHADOW_MAP_VIEWER_VERTEX_SHADER.clone()
+    material.fragmentShader = SHADOW_MAP_VIEWER_FRAGMENT_SHADER.clone()
+    material.uniforms.insert("tDiffuse", three.core.Uniform.new("tDiffuse", .F64(0.0)))
+    material.uniforms.insert("opacity", three.core.Uniform.new("opacity", .F64(1.0)))
+    viewer.material = material
+
+    let plane = three.geometries.PlaneGeometry.new(viewer.frameWidth, viewer.frameHeight, 1.0, 1.0)
+    viewer.plane = plane
+    let base = three.materials.Material.new()
+    base.to_copy(material.material)
+    base.type = "ShaderMaterial".clone()
+    let mesh = three.objects.Mesh.new(move plane.geometry.clone(), move base)
+    viewer.mesh = mesh
+    viewer.scene = three.scenes.Scene.new_default()
+    viewer.scene.object.add(viewer.mesh.object.clone())
+    viewer.syncMesh()
+    ShadowMapViewer.update(mut viewer)
+    return viewer
+}
+
+/// Keep the overlay mesh transform / scene child in sync with the layout state, and
+/// place the label mesh at `(mesh.x, mesh.y - size.height / 2 + labelHeight / 2, 0)`.
+pub fn ShadowMapViewer.syncMesh(mut viewer: ShadowMapViewer) {
+    viewer.mesh.object.position.set(viewer.meshX, viewer.meshY, 0.0)
+    viewer.mesh.object.scale.set(viewer.meshScaleX, viewer.meshScaleY, 1.0)
+    if viewer.scene.object.children.len() > 0u64 {
+        viewer.scene.object.children[0u64] = viewer.mesh.object.clone()
+    } else {
+        viewer.scene.object.add(viewer.mesh.object.clone())
+    }
+    if viewer.hasLabel {
+        viewer.labelX = viewer.meshX
+        viewer.labelY = viewer.meshY - viewer.sizeHeight / 2.0 + viewer.labelHeight / 2.0
+    }
+}
+
+/// `labelCanvas.width` / `labelCanvas.height` (measured DOM text width).
+pub fn ShadowMapViewer.setLabelMetrics(mut viewer: ShadowMapViewer, width: f64, height: f64) {
+    viewer.labelWidth = width
+    viewer.labelHeight = height
+    ShadowMapViewer.syncMesh(mut viewer)
 }
 
 /// `size.set(width, height)`.
@@ -77,6 +186,7 @@ pub fn ShadowMapViewer.setPosition(mut viewer: ShadowMapViewer, x: f64, y: f64) 
     let height = viewer.sizeHeight
     viewer.meshX = -viewer.windowWidth / 2.0 + width / 2.0 + viewer.positionX
     viewer.meshY = viewer.windowHeight / 2.0 - height / 2.0 - viewer.positionY
+    ShadowMapViewer.syncMesh(mut viewer)
 }
 
 /// `updateForWindowResize()`: updates the orthographic frustum to the new window size.
@@ -84,6 +194,11 @@ pub fn ShadowMapViewer.updateForWindowResize(mut viewer: ShadowMapViewer, window
     viewer.windowWidth = windowWidth
     viewer.windowHeight = windowHeight
     if viewer.enabled {
+        viewer.camera.left = windowWidth / -2.0
+        viewer.camera.right = windowWidth / 2.0
+        viewer.camera.top = windowHeight / 2.0
+        viewer.camera.bottom = windowHeight / -2.0
+        viewer.camera.updateProjectionMatrix()
         ShadowMapViewer.update(mut viewer)
     }
 }
@@ -94,8 +209,40 @@ pub fn ShadowMapViewer.update(mut viewer: ShadowMapViewer) {
     ShadowMapViewer.setSize(mut viewer, viewer.sizeWidth, viewer.sizeHeight)
 }
 
-/// `render(renderer)` hook: returns true when the overlay should be drawn (the renderer
-/// should save autoClear, set it false, clearDepth, render the overlay scene, restore it).
+/// `render(renderer)` hook: true when the overlay should be drawn.
 pub fn ShadowMapViewer.shouldRender(viewer: ShadowMapViewer) -> bool {
     return viewer.enabled
+}
+
+/// `render(renderer)` without a GL context: sets `tDiffuse` (`light.shadow.map.texture`)
+/// and the `opacity` uniform and returns the draw descriptor. When disabled the descriptor
+/// has `shouldRender == false` and nothing is changed.
+pub fn ShadowMapViewer.prepareRender(mut viewer: ShadowMapViewer, autoClear: bool, depthTexture: Option<three.textures.Texture>, opacity: f64) -> ShadowMapOverlayDraw {
+    let draw = ShadowMapOverlayDraw {}
+    if !viewer.enabled {
+        draw.shouldRender = false
+        draw.previousAutoClear = autoClear
+        return draw
+    }
+    viewer.tDiffuse = depthTexture.clone()
+    viewer.opacity = opacity
+    smv_set_uniform_f64(mut viewer.material, "opacity", opacity)
+    draw.shouldRender = true
+    draw.previousAutoClear = autoClear
+    draw.autoClear = false
+    draw.clearDepth = true
+    draw.restoreAutoClear = true
+    draw.sceneId = viewer.scene.object.id
+    draw.cameraId = viewer.camera.object.id
+    draw.meshId = viewer.mesh.object.id
+    draw.tDiffuse = viewer.tDiffuse.clone()
+    draw.opacity = opacity
+    draw.meshX = viewer.meshX
+    draw.meshY = viewer.meshY
+    draw.meshScaleX = viewer.meshScaleX
+    draw.meshScaleY = viewer.meshScaleY
+    draw.hasLabel = viewer.hasLabel
+    draw.labelX = viewer.labelX
+    draw.labelY = viewer.labelY
+    return draw
 }

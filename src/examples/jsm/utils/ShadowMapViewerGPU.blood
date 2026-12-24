@@ -2,12 +2,50 @@
 /// WebGPU/TSL variant of the shadow-map preview overlay.
 ///
 /// Port notes:
-/// - three.js builds a `NodeMaterial` with a TSL `textureLoad(DepthTexture, uv().flipY() *
-///   textureDimension)` fragment node (`shadowMapUniform.x.oneMinus()`), a DOM label canvas,
-///   and renders via `renderer.render(scene, camera)`. Blood has no TSL nodes, DepthTexture
-///   or WebGPU renderer; the overlay surface (enabled flag, frame, size/position layout
-///   math, resize/update hooks, render hook) matches ShadowMapViewer.
+/// - three.js builds a `NodeMaterial` whose `fragmentNode` is the TSL graph
+///   `textureLoad(new DepthTexture(), uv().flipY().mul(textureDimension)).x.oneMinus()`
+///   (with `textureDimension` a `uniform(new Vector2())`), a DOM label canvas, and renders
+///   via `renderer.render(scene, camera)`. Blood has no TSL node graph execution here and
+///   no DOM canvas, so the overlay surface is ported like `ShadowMapViewer`:
+///   - real `camera` / `scene` / `plane` / `material` (`three.materials.nodes.NodeMaterial`)
+///     / `mesh` values, kept in sync by `syncMesh()`;
+///   - the `DepthTexture` and `textureDimension` (`Vector2`) that `render(renderer)` copies
+///     from `light.shadow.map.depthTexture` are stored on the viewer (`depthTexture`,
+///     `textureDimension`) and reported in the draw descriptor;
+///   - `material.fragmentNode` is left `.None` (the TSL fragment graph is not built);
+///   - label canvas is DOM-only: geometry state only (`hasLabel`, `labelWidth`,
+///     `labelHeight` = 25, `labelX`, `labelY`, `setLabelMetrics`).
+/// - `render(renderer)` becomes `prepareRender(autoClear, depthTexture)` returning a
+///   `ShadowMapGPUOverlayDraw` descriptor (`autoClear = false`, `clearDepth = true`,
+///   restore the previous autoClear, scene / camera / mesh ids and transforms,
+///   `depthTexture` and its `textureDimension`).
+/// - `updateForWindowResize(windowWidth, windowHeight)` also updates the orthographic
+///   camera frustum and projection matrix.
 namespace three.examples.utils
+
+/// Draw descriptor returned by `ShadowMapViewerGPU.prepareRender`.
+pub struct ShadowMapGPUOverlayDraw {
+    pub shouldRender: bool = false
+    pub previousAutoClear: bool = false
+    pub autoClear: bool = false
+    pub clearDepth: bool = true
+    pub restoreAutoClear: bool = true
+    pub sceneId: u64 = 0u64
+    pub cameraId: u64 = 0u64
+    pub meshId: u64 = 0u64
+    /// `light.shadow.map.depthTexture` written to the `textureLoad` node.
+    pub depthTexture: Option<three.textures.DepthTexture> = .None
+    /// `textureDimension` uniform value (`depthTexture.width`, `depthTexture.height`).
+    pub textureDimensionX: f64 = 0.0
+    pub textureDimensionY: f64 = 0.0
+    pub meshX: f64 = 0.0
+    pub meshY: f64 = 0.0
+    pub meshScaleX: f64 = 1.0
+    pub meshScaleY: f64 = 1.0
+    pub hasLabel: bool = false
+    pub labelX: f64 = 0.0
+    pub labelY: f64 = 0.0
+}
 
 pub struct ShadowMapViewerGPU {
     pub enabled: bool = true
@@ -26,13 +64,72 @@ pub struct ShadowMapViewerGPU {
     pub hasLabel: bool = false
     pub windowWidth: f64 = 1280.0
     pub windowHeight: f64 = 720.0
+    pub labelWidth: f64 = 0.0
+    pub labelHeight: f64 = 25.0
+    pub labelX: f64 = 0.0
+    pub labelY: f64 = 0.0
+    pub camera: three.cameras.OrthographicCamera = three.cameras.OrthographicCamera.new(-640.0, 640.0, 360.0, -360.0, 1.0, 10.0)
+    pub scene: three.scenes.Scene = three.scenes.Scene.new_default()
+    pub plane: three.geometries.PlaneGeometry = three.geometries.PlaneGeometry.new(256.0, 256.0, 1.0, 1.0)
+    pub material: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    /// `light.shadow.map.depthTexture` (copied into the TSL `textureLoad` node).
+    pub depthTexture: Option<three.textures.DepthTexture> = .None
+    /// `textureDimension` uniform.
+    pub textureDimension: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
 }
 
 /// `new ShadowMapViewerGPU(light)`.
 pub fn ShadowMapViewerGPU.new(lightName: str) -> ShadowMapViewerGPU {
-    let v = ShadowMapViewerGPU { hasLabel: lightName != "" }
-    ShadowMapViewerGPU.update(mut v)
-    return v
+    let viewer = ShadowMapViewerGPU { hasLabel: lightName != "" }
+    viewer.camera.left = viewer.windowWidth / -2.0
+    viewer.camera.right = viewer.windowWidth / 2.0
+    viewer.camera.top = viewer.windowHeight / 2.0
+    viewer.camera.bottom = viewer.windowHeight / -2.0
+    viewer.camera.near = 1.0
+    viewer.camera.far = 10.0
+    viewer.camera.updateProjectionMatrix()
+    viewer.camera.object.position.set(0.0, 0.0, 2.0)
+
+    let material = three.materials.nodes.NodeMaterial.new()
+    material.material.type = "NodeMaterial".clone()
+    viewer.material = material
+
+    let plane = three.geometries.PlaneGeometry.new(viewer.frameWidth, viewer.frameHeight, 1.0, 1.0)
+    viewer.plane = plane
+    let base = three.materials.Material.new()
+    base.to_copy(material.material)
+    base.type = "NodeMaterial".clone()
+    let mesh = three.objects.Mesh.new(move plane.geometry.clone(), move base)
+    viewer.mesh = mesh
+    viewer.scene = three.scenes.Scene.new_default()
+    viewer.scene.object.add(viewer.mesh.object.clone())
+    viewer.syncMesh()
+    ShadowMapViewerGPU.update(mut viewer)
+    return viewer
+}
+
+/// Keep the overlay mesh transform / scene child in sync with the layout state, and
+/// place the label mesh at `(mesh.x, mesh.y - size.height / 2 + labelHeight / 2, 0)`.
+pub fn ShadowMapViewerGPU.syncMesh(mut viewer: ShadowMapViewerGPU) {
+    viewer.mesh.object.position.set(viewer.meshX, viewer.meshY, 0.0)
+    viewer.mesh.object.scale.set(viewer.meshScaleX, viewer.meshScaleY, 1.0)
+    if viewer.scene.object.children.len() > 0u64 {
+        viewer.scene.object.children[0u64] = viewer.mesh.object.clone()
+    } else {
+        viewer.scene.object.add(viewer.mesh.object.clone())
+    }
+    if viewer.hasLabel {
+        viewer.labelX = viewer.meshX
+        viewer.labelY = viewer.meshY - viewer.sizeHeight / 2.0 + viewer.labelHeight / 2.0
+    }
+}
+
+/// `labelCanvas.width` / `labelCanvas.height`.
+pub fn ShadowMapViewerGPU.setLabelMetrics(mut viewer: ShadowMapViewerGPU, width: f64, height: f64) {
+    viewer.labelWidth = width
+    viewer.labelHeight = height
+    ShadowMapViewerGPU.syncMesh(mut viewer)
 }
 
 /// `size.set(width, height)`.
@@ -52,6 +149,7 @@ pub fn ShadowMapViewerGPU.setPosition(mut viewer: ShadowMapViewerGPU, x: f64, y:
     let height = viewer.sizeHeight
     viewer.meshX = -viewer.windowWidth / 2.0 + width / 2.0 + viewer.positionX
     viewer.meshY = viewer.windowHeight / 2.0 - height / 2.0 - viewer.positionY
+    ShadowMapViewerGPU.syncMesh(mut viewer)
 }
 
 /// `updateForWindowResize()`.
@@ -59,6 +157,11 @@ pub fn ShadowMapViewerGPU.updateForWindowResize(mut viewer: ShadowMapViewerGPU, 
     viewer.windowWidth = windowWidth
     viewer.windowHeight = windowHeight
     if viewer.enabled {
+        viewer.camera.left = windowWidth / -2.0
+        viewer.camera.right = windowWidth / 2.0
+        viewer.camera.top = windowHeight / 2.0
+        viewer.camera.bottom = windowHeight / -2.0
+        viewer.camera.updateProjectionMatrix()
         ShadowMapViewerGPU.update(mut viewer)
     }
 }
@@ -72,4 +175,40 @@ pub fn ShadowMapViewerGPU.update(mut viewer: ShadowMapViewerGPU) {
 /// `render(renderer)` hook: true when the overlay should be drawn.
 pub fn ShadowMapViewerGPU.shouldRender(viewer: ShadowMapViewerGPU) -> bool {
     return viewer.enabled
+}
+
+/// `render(renderer)` without a GPU context: copies `depthTexture` and its dimensions into
+/// the `textureDimension` uniform and returns the draw descriptor. When disabled the
+/// descriptor has `shouldRender == false` and nothing is changed.
+pub fn ShadowMapViewerGPU.prepareRender(mut viewer: ShadowMapViewerGPU, autoClear: bool, depthTexture: Option<three.textures.DepthTexture>) -> ShadowMapGPUOverlayDraw {
+    let draw = ShadowMapGPUOverlayDraw {}
+    if !viewer.enabled {
+        draw.shouldRender = false
+        draw.previousAutoClear = autoClear
+        return draw
+    }
+    viewer.depthTexture = depthTexture.clone()
+    if depthTexture is .Some(_) {
+        let dt = depthTexture ?? three.textures.DepthTexture.new(1.0, 1.0, three.constants.UnsignedIntType, three.constants.UVMapping, three.constants.ClampToEdgeWrapping, three.constants.ClampToEdgeWrapping, three.constants.NearestFilter, three.constants.NearestFilter, 1.0, three.constants.DepthFormat, 1.0)
+        viewer.textureDimension.set(dt.texture.source.width, dt.texture.source.height)
+    }
+    draw.shouldRender = true
+    draw.previousAutoClear = autoClear
+    draw.autoClear = false
+    draw.clearDepth = true
+    draw.restoreAutoClear = true
+    draw.sceneId = viewer.scene.object.id
+    draw.cameraId = viewer.camera.object.id
+    draw.meshId = viewer.mesh.object.id
+    draw.depthTexture = viewer.depthTexture.clone()
+    draw.textureDimensionX = viewer.textureDimension.x
+    draw.textureDimensionY = viewer.textureDimension.y
+    draw.meshX = viewer.meshX
+    draw.meshY = viewer.meshY
+    draw.meshScaleX = viewer.meshScaleX
+    draw.meshScaleY = viewer.meshScaleY
+    draw.hasLabel = viewer.hasLabel
+    draw.labelX = viewer.labelX
+    draw.labelY = viewer.labelY
+    return draw
 }
