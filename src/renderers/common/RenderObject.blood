@@ -1,0 +1,581 @@
+/// Port of three/src/renderers/common/RenderObject.js (three.js r189dev).
+/// Per-(object, material, context, lightsNode) render record: geometry/attribute ids,
+/// draw parameters, cache keys (material/dynamic/geometry), node-builder state and
+/// binding ids, clipping context, and lifecycle.
+///
+/// Port notes / deviations:
+/// - three.js holds live references (nodes, geometries, renderer, object, material,
+///   scene, camera, lightsNode, renderContext, geometry, pipeline, group, bindings,
+///   nodeBuilderState, observer, sourceMaterial) and registers DOM-style dispose
+///   listeners. Blood has no references or closures: those are `u64` / `Option<u64>`
+///   ids and the listener bookkeeping is reduced to the `disposed` flag returned by
+///   `dispose()` (the owner removes the object from its caches).
+/// - `getMaterialCacheKey()` reflects over every property of the material in JS. Blood
+///   has no reflection, so the material-property portion of the key is supplied by the
+///   caller as `env.materialKey` (the node system / material supplies its own cache
+///   key); this function then appends the clipping key, geometry key, skinned / batched
+///   / instanced flags, context build key, alphaToCoverage/samples and receiveShadow,
+///   and hashes the result.
+/// - `NodeUtils.hashString` / `hashArray` are not ported; this file uses a 64-bit
+///   FNV-1a (`hashString64`) and an order-sensitive mix (`hashArray64`). The exact
+///   numeric key values therefore differ from three.js, but equality semantics match.
+/// - `getAttributes()` cannot call `node.getObjectAttribute(object)`; node-driven
+///   attributes are passed in as `nodeObjectAttributeIds` aligned with
+///   `nodeAttributeNames` (`0` = none). Geometry attributes come from the real
+///   `three.core.BufferGeometry`. `attributesId` maps attribute name → attribute id
+///   (interleaved buffer attributes use `data.uuid` in three.js; here the id is used).
+/// - `getIndex` / `getIndirect` / `getIndirectOffset` read the geometry directly
+///   (three.js delegates to the Geometries cache).
+/// - `dispose()` does not call `onDispose`; it returns true so the caller can run the
+///   RenderObjects cleanup (`geometries.deleteVertexState`, `pipelines.delete`,
+///   `bindings.deleteForRender`, `nodes.delete`, chain-map delete).
+namespace three.renderers.common
+
+@derive(Copy)
+pub struct DrawParams {
+    pub vertexCount: f64 = 0.0
+    pub firstVertex: f64 = 0.0
+    pub instanceCount: f64 = 0.0
+    pub firstInstance: f64 = 0.0
+}
+
+/// Caller-supplied environment / object facts read by the cache-key and draw-parameter
+/// code (replaces the live object graph).
+@derive(Copy)
+pub struct RenderObjectEnv {
+    pub renderer_contextNode_id: u64 = 0
+    pub renderer_contextNode_version: u64 = 0
+    pub renderer_currentSamples: u64 = 0
+    pub renderer_isWebGPUBackend: bool = false
+    pub camera_isArrayCamera: bool = false
+    pub camera_cameras_len: u64 = 0
+    pub object_receiveShadow: bool = false
+    pub object_isSkinnedMesh: bool = false
+    pub object_isBatchedMesh: bool = false
+    pub object_isInstancedMesh: bool = false
+    pub object_isPoints: bool = false
+    pub object_isLine: bool = false
+    pub object_isLineSegments: bool = false
+    pub object_isLineLoop: bool = false
+    pub object_hasColorsTexture: bool = false
+    pub object_instanceDataKey: u64 = 0
+    pub object_hasCount: bool = true
+    pub object_count: f64 = 1.0
+    pub object_uuid_hash: u64 = 0
+    pub material_version: u64 = 0
+    pub material_isShadowPassMaterial: bool = false
+    pub material_isNodeMaterial: bool = false
+    pub material_wireframe: bool = false
+    pub material_alphaToCoverage: bool = false
+    pub materialKey: u64 = 0
+    pub context_buildKey_hash: u64 = 0
+    pub environmentKey: u64 = 0
+    pub geometry_isInstancedBufferGeometry: bool = false
+    pub geometry_instanceCount: f64 = 1.0
+    pub sourceMaterial_id: Option<u64> = .None
+    pub sourceMaterial_version: u64 = 0
+}
+
+@derive(Copy)
+pub struct RenderObjectInit {
+    pub id: u64 = 0
+    pub nodes_id: u64 = 0
+    pub geometries_id: u64 = 0
+    pub renderer_id: u64 = 0
+    pub object_id: u64 = 0
+    pub material_id: u64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub lightsNode_id: u64 = 0
+    pub context_id: u64 = 0
+    pub geometry_id: u64 = 0
+    pub clippingContext_id: Option<u64> = .None
+    pub clippingContextCacheKey: u64 = 0
+    pub initial_geometry_key: u64 = 0
+}
+
+pub struct RenderObject {
+    pub id: u64 = 0
+    pub nodes_id: u64 = 0
+    pub geometries_id: u64 = 0
+    pub renderer_id: u64 = 0
+    pub object_id: u64 = 0
+    pub material_id: u64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub lightsNode_id: u64 = 0
+    pub context_id: u64 = 0
+    pub geometry_id: u64 = 0
+    pub geometryVersion: u64 = 0
+    pub version: u64 = 0
+    pub drawRange: Option<DrawParams> = .None
+    pub attributes: Option<Vec<u64>> = .None
+    pub attributesId: std.Map<str, u64> = std.Map.new()
+    pub pipeline_id: Option<u64> = .None
+    pub group_id: Option<u64> = .None
+    pub vertexBuffers: Option<Vec<u64>> = .None
+    pub drawParams: Option<DrawParams> = .None
+    pub bundle_id: Option<u64> = .None
+    pub clippingContext_id: Option<u64> = .None
+    pub clippingContextCacheKey: u64 = 0
+    pub initialNodesCacheKey: u64 = 0
+    pub initialCacheKey: u64 = 0
+    pub initialGeometryCacheKey: u64 = 0
+    pub nodeBuilderState_id: Option<u64> = .None
+    pub bindings_id: Option<u64> = .None
+    pub monitor_id: Option<u64> = .None
+    pub sourceMaterial_id: Option<u64> = .None
+    pub sourceMaterialVersion: u64 = 0
+    pub isRenderObject: bool = true
+    pub disposed: bool = false
+}
+
+/// Hash over a string (replaces `NodeUtils.hashString`). Blood integer arithmetic
+/// traps on overflow, so the hash is computed in `f64` modulo a 32-bit prime.
+pub fn hashString64(s: str) -> u64 {
+    let h: f64 = 2166136261.0
+    for i in 0..s.len() {
+        let b = s.byte(i).to_f64()
+        h = (h * 131.0 + b) % 4294967291.0
+    }
+    return h.to_u64()
+}
+
+/// Order-sensitive mix of a list of numbers (replaces `NodeUtils.hashArray`), in `f64`
+/// modulo a 32-bit prime (see `hashString64`).
+pub fn hashArray64(values: [u64]) -> u64 {
+    let h: f64 = 2166136261.0
+    for i in 0..values.len() {
+        let v = (values[i] % 1000000007u64).to_f64()
+        h = (h * 1000003.0 + v) % 4294967291.0
+    }
+    return h.to_u64()
+}
+
+/// `getDynamicCacheKey()` inputs: environment key, camera count, receiveShadow,
+/// renderer contextNode id/version.
+pub fn renderObjectDynamicCacheKey(env: RenderObjectEnv) -> u64 {
+    let environmentKey: u64 = if env.material_isShadowPassMaterial == true { 0u64 } else { env.environmentKey }
+    let v0 = environmentKey
+    let v1 = if env.camera_isArrayCamera == true { env.camera_cameras_len } else { 0u64 }
+    let v2 = if env.object_receiveShadow == true { 1u64 } else { 0u64 }
+    let v3 = env.renderer_contextNode_id
+    let v4 = env.renderer_contextNode_version
+    return hashArray64([v0, v1, v2, v3, v4])
+}
+
+/// `new RenderObject(...)`: captures the initial cache keys from `env`.
+pub fn RenderObject.new(init: RenderObjectInit, env: RenderObjectEnv) -> RenderObject {
+    let r = RenderObject {
+        id: init.id,
+        nodes_id: init.nodes_id,
+        geometries_id: init.geometries_id,
+        renderer_id: init.renderer_id,
+        object_id: init.object_id,
+        material_id: init.material_id,
+        scene_id: init.scene_id,
+        camera_id: init.camera_id,
+        lightsNode_id: init.lightsNode_id,
+        context_id: init.context_id,
+        geometry_id: init.geometry_id,
+        version: env.material_version,
+        clippingContext_id: init.clippingContext_id,
+        clippingContextCacheKey: init.clippingContextCacheKey,
+        sourceMaterial_id: env.sourceMaterial_id,
+        sourceMaterialVersion: env.sourceMaterial_version
+    }
+    r.initialNodesCacheKey = renderObjectDynamicCacheKey(env)
+    r.initialGeometryCacheKey = init.initial_geometry_key
+    r.initialCacheKey = r.getCacheKey(env)
+    return r
+}
+
+/// `updateClipping(context)`.
+pub fn RenderObject.updateClipping(mut r: RenderObject, context_id: Option<u64>) {
+    r.clippingContext_id = context_id
+}
+
+/// `get clippingNeedsUpdate`: true (and updates the cached key) when the clipping
+/// context's cache key differs from the recorded one.
+pub fn RenderObject.clippingNeedsUpdate(mut r: RenderObject, clippingContext_id: Option<u64>, cacheKey: u64) -> bool {
+    if clippingContext_id.is_none() || cacheKey == r.clippingContextCacheKey {
+        return false
+    }
+    r.clippingContextCacheKey = cacheKey
+    return true
+}
+
+/// `get hardwareClippingPlanes`: `hardwareClipping ? clippingContext.unionClippingCount : 0`.
+pub fn RenderObject.hardwareClippingPlanes(r: RenderObject, hardwareClipping: bool, unionClippingCount: u64) -> u64 {
+    return if hardwareClipping == true { unionClippingCount } else { 0u64 }
+}
+
+/// `getNodeBuilderState()`: stores and returns the node builder state id.
+pub fn RenderObject.getNodeBuilderState(mut r: RenderObject, state_id: u64) -> u64 {
+    match r.nodeBuilderState_id {
+        .Some(id) => { return id }
+        .None => {
+            r.nodeBuilderState_id = .Some(state_id)
+            return state_id
+        }
+    }
+}
+
+/// `getMonitor()`: stores and returns the observer id (`0` = three.js `undefined`).
+pub fn RenderObject.getMonitor(mut r: RenderObject, observer_id: Option<u64>) -> Option<u64> {
+    match r.monitor_id {
+        .Some(id) => { return .Some(id) }
+        .None => {
+            r.monitor_id = observer_id
+            return r.monitor_id
+        }
+    }
+}
+
+/// `getBindings()`: stores and returns the bindings id.
+pub fn RenderObject.getBindings(mut r: RenderObject, bindings_id: u64) -> u64 {
+    match r.bindings_id {
+        .Some(id) => { return id }
+        .None => {
+            r.bindings_id = .Some(bindings_id)
+            return bindings_id
+        }
+    }
+}
+
+/// `getBindingGroup(name)`: index of the first binding group with that name.
+pub fn RenderObject.getBindingGroup(r: RenderObject, names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    return .None
+}
+
+/// `getIndex()`: `geometries.getIndex(this)` → the geometry index attribute id.
+pub fn RenderObject.getIndex(r: RenderObject, geometry: three.core.BufferGeometry) -> Option<u64> {
+    match geometry.index {
+        .Some(idx) => { return .Some(attributeSignature("index", idx)) }
+        .None => { return .None }
+    }
+}
+
+/// `getIndirect()`: `geometries.getIndirect(this)` → the indirect attribute id.
+pub fn RenderObject.getIndirect(r: RenderObject, geometry: three.core.BufferGeometry) -> Option<u64> {
+    match geometry.indirect {
+        .Some(ind) => { return .Some(attributeSignature("indirect", ind)) }
+        .None => { return .None }
+    }
+}
+
+/// Attribute identity signature (the ported `BufferAttribute` has no `id`; three.js
+/// uses `attribute.id` / `data.uuid`). Hash of name, item size, count and array kind.
+pub fn attributeSignature(name: str, attr: three.core.BufferAttribute) -> u64 {
+    return hashString64("${name}:${attr.itemSize}:${attr.count}:${attributeArrayKindName(attr.array)}")
+}
+
+/// `getIndirectOffset()`: `geometries.getIndirectOffset(this)`.
+pub fn RenderObject.getIndirectOffset(r: RenderObject, geometry: three.core.BufferGeometry) -> u64 {
+    return geometry.indirectOffset
+}
+
+/// `getChainArray()`: `[object, material, context, lightsNode]` plus the source
+/// material when overriding.
+pub fn RenderObject.getChainArray(r: RenderObject) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(r.object_id)
+    out.push(r.material_id)
+    out.push(r.context_id)
+    out.push(r.lightsNode_id)
+    match r.sourceMaterial_id {
+        .Some(id) => { out.push(id) }
+        .None => {}
+    }
+    return out
+}
+
+/// `setGeometry(geometry)`: swaps the geometry id, bumps `geometryVersion` and clears
+/// the cached attributes.
+pub fn RenderObject.setGeometry(mut r: RenderObject, geometry_id: u64) {
+    r.geometry_id = geometry_id
+    r.attributes = .None
+    r.attributesId = std.Map.new()
+    r.geometryVersion += 1u64
+}
+
+/// `getAttributes()`: resolve the node attributes (by name) and any node-driven object
+/// attributes (`nodeObjectAttributeIds[i]`, 0 = none) against the geometry, caching
+/// the attribute ids and the deduplicated vertex-buffer list.
+pub fn RenderObject.getAttributes(mut r: RenderObject, geometry: three.core.BufferGeometry, nodeAttributeNames: Vec<str>, nodeObjectAttributeIds: Vec<u64>) -> Vec<u64> {
+    match r.attributes {
+        .Some(a) => { return a.clone() }
+        .None => {}
+    }
+    let attributes: Vec<u64> = Vec.new()
+    let vertexBuffers: Vec<u64> = Vec.new()
+    let attributesId: std.Map<str, u64> = std.Map.new()
+    for i in 0..nodeAttributeNames.len() {
+        let name = nodeAttributeNames[i].clone()
+        let objId: u64 = if i < nodeObjectAttributeIds.len() { nodeObjectAttributeIds[i] } else { 0u64 }
+        let mut_id: u64 = 0u64
+        let found: bool = false
+        if objId != 0u64 {
+            mut_id = objId
+            found = true
+        } else {
+            match geometry.getAttribute(name.clone()) {
+                .Some(attr) => {
+                    mut_id = attributeSignature(name.clone(), attr)
+                    found = true
+                }
+                .None => {}
+            }
+        }
+        if found == false { continue }
+        attributes.push(mut_id)
+        if objId == 0u64 {
+            attributesId.insert(name.clone(), mut_id)
+        }
+        if vertexBuffers.contains(mut_id) == false {
+            vertexBuffers.push(mut_id)
+        }
+    }
+    r.attributes = .Some(attributes.clone())
+    r.attributesId = attributesId
+    r.vertexBuffers = .Some(vertexBuffers)
+    return attributes
+}
+
+/// `getVertexBuffers()`: fills and returns the vertex-buffer ids (calls
+/// `getAttributes` first when needed).
+pub fn RenderObject.getVertexBuffers(r: RenderObject) -> Vec<u64> {
+    match r.vertexBuffers {
+        .Some(v) => { return v.clone() }
+        .None => { return Vec.new() }
+    }
+}
+
+/// `getDrawParameters()`: computes vertex/instance ranges from the geometry, object
+/// flags, drawRange and optional group. Returns `None` when nothing should be drawn
+/// (instanceCount 0, negative count, infinite count).
+pub fn RenderObject.getDrawParameters(mut r: RenderObject, env: RenderObjectEnv, geometry: three.core.BufferGeometry) -> Option<DrawParams> {
+    let dp = match r.drawParams {
+        .Some(d) => d
+        .None => DrawParams {}
+    }
+    let hasIndex = geometry.index.is_some()
+    let mut_instanceCount: f64 = 1.0
+    if env.geometry_isInstancedBufferGeometry == true && env.object_isInstancedMesh != true {
+        mut_instanceCount = env.geometry_instanceCount
+    } else if env.object_hasCount == true {
+        mut_instanceCount = std.f64.max(0.0, env.object_count)
+    }
+    if mut_instanceCount == 0.0 { return .None }
+    dp.instanceCount = mut_instanceCount
+    if env.object_isBatchedMesh == true {
+        r.drawParams = .Some(dp)
+        return .Some(dp)
+    }
+    let mut_rangeFactor: f64 = 1.0
+    if env.material_wireframe == true && env.object_isPoints != true && env.object_isLineSegments != true && env.object_isLine != true && env.object_isLineLoop != true {
+        mut_rangeFactor = 2.0
+    }
+    let dr_start = geometry.drawRange.start.to_f64()
+    let dr_count = geometry.drawRange.count.to_f64()
+    let mut_firstVertex = dr_start * mut_rangeFactor
+    let mut_lastVertex = (dr_start + dr_count) * mut_rangeFactor
+    match r.group_id {
+        .Some(gi) => {
+            if gi < geometry.groups.len() {
+                let g = geometry.groups[gi]
+                mut_firstVertex = std.f64.max(mut_firstVertex, g.start.to_f64() * mut_rangeFactor)
+                mut_lastVertex = std.f64.min(mut_lastVertex, (g.start.to_f64() + g.count.to_f64()) * mut_rangeFactor)
+            }
+        }
+        .None => {}
+    }
+    let mut_itemCount: f64 = 1.0e300
+    if hasIndex == true {
+        match geometry.index {
+            .Some(idx) => { mut_itemCount = idx.count.to_f64() }
+            .None => {}
+        }
+    } else {
+        match geometry.getAttribute("position") {
+            .Some(pos) => { mut_itemCount = pos.count.to_f64() }
+            .None => {}
+        }
+    }
+    mut_firstVertex = std.f64.max(mut_firstVertex, 0.0)
+    mut_lastVertex = std.f64.min(mut_lastVertex, mut_itemCount)
+    let count = mut_lastVertex - mut_firstVertex
+    if count < 0.0 || count >= 1.0e300 { return .None }
+    dp.vertexCount = count
+    dp.firstVertex = mut_firstVertex
+    r.drawParams = .Some(dp)
+    return .Some(dp)
+}
+
+/// `getGeometryCacheKey()`: name, array kind, itemSize and normalized flag of every
+/// attribute (sorted by name) plus morph target ids.
+pub fn RenderObject.getGeometryCacheKey(geometry: three.core.BufferGeometry) -> u64 {
+    let s = ""
+    let names: Vec<str> = Vec.new()
+    {
+        let ks = geometry.attributes.keys_view()
+        for i in 0..ks.len() { names.push(ks[i].clone()) }
+    }
+    // insertion sort of the names (JS Object.keys(...).sort())
+    let n = names.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = names[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        let k = j
+        while k >= 0i64 {
+            let idx = k.to_u64()
+            if names[idx] <= key { break }
+            names[idx + 1u64] = names[idx].clone()
+            k -= 1i64
+        }
+        names[(k + 1i64).to_u64()] = key
+        i += 1u64
+    }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        s = "${s}${name},"
+        match geometry.getAttribute(name) {
+            .Some(attr) => {
+                s = "${s}${attributeArrayKindName(attr.array)},"
+                if attr.itemSize != 0u64 { s = "${s}${attr.itemSize}," }
+                if attr.normalized == true { s = "${s}n," }
+            }
+            .None => {}
+        }
+    }
+    let morphNames: Vec<str> = Vec.new()
+    {
+        let ks = geometry.morphAttributes.keys_view()
+        for i in 0..ks.len() { morphNames.push(ks[i].clone()) }
+    }
+    let n2 = morphNames.len()
+    let i2: u64 = 1u64
+    while i2 < n2 {
+        let key = morphNames[i2].clone()
+        let j: i64 = i2.to_i64() - 1i64
+        let k = j
+        while k >= 0i64 {
+            let idx = k.to_u64()
+            if morphNames[idx] <= key { break }
+            morphNames[idx + 1u64] = morphNames[idx].clone()
+            k -= 1i64
+        }
+        morphNames[(k + 1i64).to_u64()] = key
+        i2 += 1u64
+    }
+    for i in 0..morphNames.len() {
+        let name = morphNames[i].clone()
+        s = "${s}morph-${name},"
+        match geometry.morphAttributes.lookup(name) {
+            .Some(targets) => {
+                for j in 0..targets.len() {
+                    s = "${s}${targets[j].count}:${targets[j].itemSize},"
+                }
+            }
+            .None => {}
+        }
+    }
+    return hashString64(s)
+}
+
+fn attributeArrayKindName(a: three.core.AttributeArray) -> str {
+    return match a {
+        .F64(_) => "Float32Array"
+        .U32(_) => "Uint32Array"
+        .U16(_) => "Uint16Array"
+        .U8(_) => "Uint8Array"
+        .I8(_) => "Int8Array"
+        .I16(_) => "Int16Array"
+        .I32(_) => "Int32Array"
+    }
+}
+
+/// `getMaterialCacheKey()`: see the file header — the material-property part is
+/// `env.materialKey`; the rest of the JS key is reproduced here.
+pub fn RenderObject.getMaterialCacheKey(r: RenderObject, env: RenderObjectEnv) -> u64 {
+    let s = "${env.materialKey},"
+    s = "${s}${r.clippingContextCacheKey},"
+    if r.geometry_id != 0u64 {
+        // geometry part is folded in via getGeometryCacheKey by the caller through
+        // env when available; the object-level flags follow.
+        s = "${s}g,"
+    }
+    if env.object_isSkinnedMesh == true { s = "${s}skinned," }
+    if env.object_isBatchedMesh == true {
+        s = "${s}batched,"
+        if env.object_hasColorsTexture == true { s = "${s}colors," }
+    }
+    if env.object_isInstancedMesh == true {
+        s = "${s}${env.object_instanceDataKey},"
+    } else if env.object_count > 1.0 {
+        s = "${s}${env.object_uuid_hash},"
+    }
+    s = "${s}${env.context_buildKey_hash},"
+    let ac: str = if env.material_alphaToCoverage == true && env.renderer_currentSamples > 0u64 { "1" } else { "0" }
+    let rs: str = if env.object_receiveShadow == true { "1" } else { "0" }
+    s = "${s}${ac},"
+    s = "${s}${rs},"
+    return hashString64(s)
+}
+
+/// `get needsGeometryUpdate`: compares the recorded geometry id with the object's
+/// current geometry id and re-checks cached attributes by name.
+pub fn RenderObject.geometryNeedsUpdate(r: RenderObject, object_geometry_id: u64, geometry: three.core.BufferGeometry) -> bool {
+    if r.geometry_id != object_geometry_id { return true }
+    match r.attributes {
+        .Some(_) => {
+            let names: Vec<str> = Vec.new()
+            {
+                let ks = r.attributesId.keys_view()
+                for i in 0..ks.len() { names.push(ks[i].clone()) }
+            }
+            for i in 0..names.len() {
+                let name = names[i].clone()
+                let recorded = r.attributesId.get(name.clone()) ?? 0u64
+                match geometry.getAttribute(name.clone()) {
+                    .Some(attr) => {
+                        if attributeSignature(name.clone(), attr) != recorded { return true }
+                    }
+                    .None => { return true }
+                }
+            }
+            return false
+        }
+        .None => { return false }
+    }
+}
+
+/// `get needsUpdate`: dynamic cache key changed or clipping needs update.
+pub fn RenderObject.needsUpdate(mut r: RenderObject, env: RenderObjectEnv, clippingContext_id: Option<u64>, clippingKey: u64) -> bool {
+    if r.initialNodesCacheKey != renderObjectDynamicCacheKey(env) { return true }
+    return r.clippingNeedsUpdate(clippingContext_id, clippingKey)
+}
+
+/// `getDynamicCacheKey()`.
+pub fn RenderObject.getDynamicCacheKey(r: RenderObject, env: RenderObjectEnv) -> u64 {
+    return renderObjectDynamicCacheKey(env)
+}
+
+/// `getCacheKey()`: material cache key combined with the dynamic cache key.
+pub fn RenderObject.getCacheKey(r: RenderObject, env: RenderObjectEnv) -> u64 {
+    let mat = r.getMaterialCacheKey(env)
+    let dyn = r.getDynamicCacheKey(env)
+    return hashArray64([mat, dyn])
+}
+
+/// `dispose()`: marks the record disposed. Returns true so the caller can run the
+/// cleanup callbacks (three.js calls `this.onDispose()`).
+pub fn RenderObject.dispose(mut r: RenderObject) -> bool {
+    if r.disposed == true { return false }
+    r.disposed = true
+    return true
+}

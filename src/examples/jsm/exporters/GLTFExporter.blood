@@ -1,0 +1,1487 @@
+/// Port of three/examples/jsm/exporters/GLTFExporter.js (three.js r189dev).
+/// glTF 2.0 JSON / binary GLB assembly from an explicit typed scene description.
+///
+/// Port notes (documented gaps):
+/// - Blood has no dynamic JS objects and `Object3D` carries no geometry/material, so the
+///   exporter takes a `GLTFScene` value: typed nodes (transform + optional mesh/camera +
+///   children), PBR-ish materials (`GLTFMaterial`), pre-encoded images (`GLTFImage`),
+///   typed animation channels, and optional `GLTFExporterOptions`.
+/// - `JsonWriter` (ExportCommon.blood) streams the JSON; the writer collects typed tables
+///   (bufferViews, accessors, meshes, materials, textures, samplers, images, cameras,
+///   nodes, animations) and emits them in glTF's canonical key order.
+/// - `parse(scene, options) -> GLTFResult { Json(str), Binary(Vec<u8>) }` replaces the
+///   callback-based `parse(input, onDone, onError, options)` / `parseAsync`.
+/// - Textures/images: three.js draws the image to a canvas to re-encode (flipY, max size)
+///   and reads blobs; Blood has no DOM, so `GLTFImage.data` is the already-encoded file
+///   bytes (PNG/JPEG/WebP). Non-binary output embeds a base64 data URI; binary output
+///   appends the bytes as a bufferView. `EXT_texture_webp` is emitted for `image/webp`.
+/// - Materials: baseColor / metallic / roughness / emissive / alphaMode / doubleSided /
+///   baseColorTexture / metallicRoughnessTexture / emissiveTexture / normalTexture /
+///   occlusionTexture and `KHR_texture_transform` (offset/rotation/repeat) are ported.
+///   A separate metalnessMap/roughnessMap pair cannot be merged without a canvas: when
+///   both are set only `roughnessMap` is used (documented deviation); normal-map pixel
+///   flipping is not performed (`scale` is still emitted).
+/// - Meshes: primitives support POSITION/NORMAL/TANGENT/TEXCOORD_0/COLOR_0 attributes and
+///   indices (any itemSize up to 4, min/max computed like `getMinMax`). Only a single
+///   material per primitive; morph targets, skins, multi-material groups, GPU instancing,
+///   and KHR extension plugins (lights, unlit, clearcoat, transmission, volume, ior,
+///   specular, sheen, anisotropy, dispersion, iridescence, emissive_strength, bump) are
+///   not ported.
+/// - Node `pivot` extras and `userData` serialization are not ported.
+namespace three.examples.exporters
+
+// glTF / WebGL constants
+pub const GLTF_POINTS: u64 = 0u64
+pub const GLTF_LINES: u64 = 1u64
+pub const GLTF_LINE_LOOP: u64 = 2u64
+pub const GLTF_LINE_STRIP: u64 = 3u64
+pub const GLTF_TRIANGLES: u64 = 4u64
+pub const GLTF_BYTE: u64 = 0x1400u64
+pub const GLTF_UNSIGNED_BYTE: u64 = 0x1401u64
+pub const GLTF_SHORT: u64 = 0x1402u64
+pub const GLTF_UNSIGNED_SHORT: u64 = 0x1403u64
+pub const GLTF_INT: u64 = 0x1404u64
+pub const GLTF_UNSIGNED_INT: u64 = 0x1405u64
+pub const GLTF_FLOAT: u64 = 0x1406u64
+pub const GLTF_ARRAY_BUFFER: u64 = 0x8892u64
+pub const GLTF_ELEMENT_ARRAY_BUFFER: u64 = 0x8893u64
+
+fn gltf_filter_to_webgl(filter: i64) -> u64 {
+    if filter == three.constants.NearestFilter { return 0x2600u64 }
+    if filter == three.constants.NearestMipmapNearestFilter { return 0x2700u64 }
+    if filter == three.constants.NearestMipmapLinearFilter { return 0x2702u64 }
+    if filter == three.constants.LinearFilter { return 0x2601u64 }
+    if filter == three.constants.LinearMipmapNearestFilter { return 0x2701u64 }
+    if filter == three.constants.LinearMipmapLinearFilter { return 0x2703u64 }
+    return 0x2601u64
+}
+
+fn gltf_wrap_to_webgl(wrap: i64) -> u64 {
+    if wrap == three.constants.ClampToEdgeWrapping { return 33071u64 }
+    if wrap == three.constants.MirroredRepeatWrapping { return 33648u64 }
+    return 10497u64
+}
+
+// ---------------------------------------------------------------------------
+// Input description
+// ---------------------------------------------------------------------------
+
+pub struct GLTFImage {
+    pub name: str = ""
+    pub mimeType: str = "image/png"
+    /// Encoded image file bytes (PNG / JPEG / WebP).
+    pub data: Vec<u8> = Vec.new()
+}
+
+pub struct GLTFTexture {
+    pub name: str = ""
+    pub magFilter: i64 = three.constants.LinearFilter
+    pub minFilter: i64 = three.constants.LinearMipmapLinearFilter
+    pub wrapS: i64 = three.constants.RepeatWrapping
+    pub wrapT: i64 = three.constants.RepeatWrapping
+    pub channel: u64 = 0u64
+    pub offset: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub repeat: three.math.Vector2 = three.math.Vector2 { x: 1.0, y: 1.0 }
+    pub rotation: f64 = 0.0
+    pub image: GLTFImage = GLTFImage {}
+}
+
+pub struct GLTFMaterial {
+    pub name: str = ""
+    pub color: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub opacity: f64 = 1.0
+    /// `isStandard = false` behaves like MeshBasicMaterial (metallicFactor 0, roughness 1).
+    pub isStandard: bool = true
+    pub metalness: f64 = 1.0
+    pub roughness: f64 = 1.0
+    pub emissive: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub transparent: bool = false
+    pub alphaTest: f64 = 0.0
+    pub doubleSided: bool = false
+    pub map: Option<GLTFTexture> = .None
+    pub metalnessMap: Option<GLTFTexture> = .None
+    pub roughnessMap: Option<GLTFTexture> = .None
+    pub emissiveMap: Option<GLTFTexture> = .None
+    pub normalMap: Option<GLTFTexture> = .None
+    pub normalScale: three.math.Vector2 = three.math.Vector2 { x: 1.0, y: 1.0 }
+    pub aoMap: Option<GLTFTexture> = .None
+    pub aoMapIntensity: f64 = 1.0
+}
+
+pub struct GLTFPrimitive {
+    pub positions: Option<three.core.BufferAttribute> = .None
+    pub normals: Option<three.core.BufferAttribute> = .None
+    pub tangents: Option<three.core.BufferAttribute> = .None
+    pub uvs: Option<three.core.BufferAttribute> = .None
+    pub colors: Option<three.core.BufferAttribute> = .None
+    pub indices: Option<three.core.BufferAttribute> = .None
+    pub material: Option<GLTFMaterial> = .None
+    /// WebGL primitive mode (0 POINTS, 1 LINES, 2 LINE_LOOP, 3 LINE_STRIP, 4 TRIANGLES).
+    pub mode: Option<u64> = .None
+}
+
+pub struct GLTFMesh {
+    pub name: str = ""
+    pub primitives: Vec<GLTFPrimitive> = Vec.new()
+    pub weights: Vec<f64> = Vec.new()
+    pub targetNames: Vec<str> = Vec.new()
+}
+
+pub struct GLTFCamera {
+    pub name: str = ""
+    pub orthographic: bool = false
+    pub xmag: f64 = 1.0
+    pub ymag: f64 = 1.0
+    pub aspectRatio: f64 = 1.0
+    pub yfov: f64 = 0.0
+    pub znear: f64 = 0.1
+    pub zfar: f64 = 2000.0
+}
+
+/// `processCamera`: perspective camera (`yfov` is in radians, like glTF).
+pub fn GLTFCamera.perspective(aspectRatio: f64, yfov: f64, znear: f64, zfar: f64) -> GLTFCamera {
+    return GLTFCamera { name: "", orthographic: false, xmag: 1.0, ymag: 1.0, aspectRatio: aspectRatio, yfov: yfov, znear: znear, zfar: zfar }
+}
+
+/// `processCamera`: orthographic camera.
+pub fn GLTFCamera.orthographic(xmag: f64, ymag: f64, znear: f64, zfar: f64) -> GLTFCamera {
+    return GLTFCamera { name: "", orthographic: true, xmag: xmag, ymag: ymag, aspectRatio: 1.0, yfov: 0.0, znear: znear, zfar: zfar }
+}
+
+pub struct GLTFNode {
+    pub name: str = ""
+    pub translation: Option<three.math.Vector3> = .None
+    pub rotation: Option<three.math.Quaternion> = .None
+    pub scale: Option<three.math.Vector3> = .None
+    pub matrix: Option<[f64; 16]> = .None
+    pub mesh: Option<GLTFMesh> = .None
+    pub camera: Option<GLTFCamera> = .None
+    pub children: Vec<GLTFNode> = Vec.new()
+}
+
+pub struct GLTFAnimationChannel {
+    /// Index of the target node in the order nodes are emitted (pre-order, scenes in order).
+    pub node: u64 = 0u64
+    /// `translation` | `rotation` | `scale` | `weights`.
+    pub path: str = "translation"
+    /// `LINEAR` | `STEP` | `CUBICSPLINE`.
+    pub interpolation: str = "LINEAR"
+    pub times: Vec<f64> = Vec.new()
+    pub values: Vec<f64> = Vec.new()
+}
+
+pub struct GLTFAnimation {
+    pub name: str = ""
+    pub channels: Vec<GLTFAnimationChannel> = Vec.new()
+}
+
+pub struct GLTFScene {
+    pub name: str = ""
+    pub nodes: Vec<GLTFNode> = Vec.new()
+    pub animations: Vec<GLTFAnimation> = Vec.new()
+}
+
+pub struct GLTFExporterOptions {
+    pub binary: bool = false
+    pub trs: bool = false
+    pub copyright: str = ""
+    pub animations: Vec<GLTFAnimation> = Vec.new()
+}
+
+pub fn GLTFExporterOptions.new() -> GLTFExporterOptions {
+    return GLTFExporterOptions {}
+}
+
+pub enum GLTFResult {
+    Json(str)
+    Binary(Vec<u8>)
+}
+
+// ---------------------------------------------------------------------------
+// Collected glTF tables
+// ---------------------------------------------------------------------------
+
+struct GltfBufView {
+    pub byteOffset: u64 = 0u64
+    pub byteLength: u64 = 0u64
+    pub byteStride: Option<u64> = .None
+    pub target: Option<u64> = .None
+}
+
+struct GltfAccessor {
+    pub bufferView: u64 = 0u64
+    pub componentType: u64 = 0u64
+    pub count: u64 = 0u64
+    pub type_: str = "SCALAR"
+    pub normalized: bool = false
+    pub min: Vec<f64> = Vec.new()
+    pub max: Vec<f64> = Vec.new()
+}
+
+struct GltfAttrPair {
+    pub name: str = ""
+    pub accessor: u64 = 0u64
+}
+
+struct GltfPrimDef {
+    pub attributes: Vec<GltfAttrPair> = Vec.new()
+    pub indices: Option<u64> = .None
+    pub material: Option<u64> = .None
+    pub mode: u64 = 4u64
+}
+
+struct GltfMeshDef {
+    pub name: str = ""
+    pub primitives: Vec<GltfPrimDef> = Vec.new()
+    pub weights: Vec<f64> = Vec.new()
+    pub targetNames: Vec<str> = Vec.new()
+}
+
+struct GltfTexRef {
+    pub index: u64 = 0u64
+    pub texCoord: u64 = 0u64
+    pub offset: Option<[f64; 2]> = .None
+    pub rotation: Option<f64> = .None
+    pub scale: Option<[f64; 2]> = .None
+    pub hasTransform: bool = false
+    pub scale1: Option<f64> = .None
+    pub strength: Option<f64> = .None
+}
+
+struct GltfMaterialDef {
+    pub name: str = ""
+    pub baseColorFactor: Option<[f64; 4]> = .None
+    pub metallicFactor: f64 = 1.0
+    pub roughnessFactor: f64 = 1.0
+    pub baseColorTexture: Option<GltfTexRef> = .None
+    pub metallicRoughnessTexture: Option<GltfTexRef> = .None
+    pub emissiveFactor: Option<[f64; 3]> = .None
+    pub emissiveTexture: Option<GltfTexRef> = .None
+    pub normalTexture: Option<GltfTexRef> = .None
+    pub occlusionTexture: Option<GltfTexRef> = .None
+    pub alphaMode: str = ""
+    pub alphaCutoff: Option<f64> = .None
+    pub doubleSided: bool = false
+}
+
+struct GltfSamplerDef {
+    pub magFilter: u64 = 0u64
+    pub minFilter: u64 = 0u64
+    pub wrapS: u64 = 0u64
+    pub wrapT: u64 = 0u64
+}
+
+struct GltfTextureDef {
+    pub name: str = ""
+    pub sampler: u64 = 0u64
+    pub source: u64 = 0u64
+    pub webp: bool = false
+}
+
+struct GltfImageDef {
+    pub name: str = ""
+    pub mimeType: str = "image/png"
+    pub bufferView: Option<u64> = .None
+    pub dataUri: str = ""
+}
+
+struct GltfNodeDef {
+    pub name: str = ""
+    pub matrix: Option<[f64; 16]> = .None
+    pub translation: Option<[f64; 3]> = .None
+    pub rotation: Option<[f64; 4]> = .None
+    pub scale: Option<[f64; 3]> = .None
+    pub mesh: Option<u64> = .None
+    pub camera: Option<u64> = .None
+    pub children: Vec<u64> = Vec.new()
+}
+
+struct GltfSceneDef {
+    pub name: str = ""
+    pub nodes: Vec<u64> = Vec.new()
+}
+
+struct GltfAnimSamplerDef {
+    pub input: u64 = 0u64
+    pub output: u64 = 0u64
+    pub interpolation: str = "LINEAR"
+}
+
+struct GltfAnimChannelDef {
+    pub sampler: u64 = 0u64
+    pub node: u64 = 0u64
+    pub path: str = "translation"
+}
+
+struct GltfAnimDef {
+    pub name: str = ""
+    pub samplers: Vec<GltfAnimSamplerDef> = Vec.new()
+    pub channels: Vec<GltfAnimChannelDef> = Vec.new()
+}
+
+struct GltfWriter {
+    pub binary: bool = false
+    pub copyright: str = ""
+    pub bin: Vec<u8> = Vec.new()
+    pub bufferViews: Vec<GltfBufView> = Vec.new()
+    pub accessors: Vec<GltfAccessor> = Vec.new()
+    pub meshes: Vec<GltfMeshDef> = Vec.new()
+    pub materials: Vec<GltfMaterialDef> = Vec.new()
+    pub materialKeys: Vec<str> = Vec.new()
+    pub textures: Vec<GltfTextureDef> = Vec.new()
+    pub textureKeys: Vec<str> = Vec.new()
+    pub samplers: Vec<GltfSamplerDef> = Vec.new()
+    pub images: Vec<GltfImageDef> = Vec.new()
+    pub imageKeys: Vec<str> = Vec.new()
+    pub cameras: Vec<GLTFCamera> = Vec.new()
+    pub nodes: Vec<GltfNodeDef> = Vec.new()
+    pub scenes: Vec<GltfSceneDef> = Vec.new()
+    pub animations: Vec<GltfAnimDef> = Vec.new()
+    pub extensionsUsed: Vec<str> = Vec.new()
+    pub extensionsRequired: Vec<str> = Vec.new()
+}
+
+fn gltf_use_extension(mut w: GltfWriter, name: str, required: bool) {
+    let i: u64 = 0u64
+    while i < w.extensionsUsed.len() {
+        if w.extensionsUsed[i] == name { break }
+        i += 1u64
+    }
+    if i == w.extensionsUsed.len() {
+        w.extensionsUsed.push(name.clone())
+    }
+    if required {
+        let j: u64 = 0u64
+        while j < w.extensionsRequired.len() {
+            if w.extensionsRequired[j] == name { break }
+            j += 1u64
+        }
+        if j == w.extensionsRequired.len() {
+            w.extensionsRequired.push(name.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Component encoding
+// ---------------------------------------------------------------------------
+
+fn gltf_component_size(componentType: u64) -> u64 {
+    if componentType == GLTF_BYTE || componentType == GLTF_UNSIGNED_BYTE { return 1u64 }
+    if componentType == GLTF_SHORT || componentType == GLTF_UNSIGNED_SHORT { return 2u64 }
+    return 4u64
+}
+
+fn gltf_write_component(mut out: Vec<u8>, componentType: u64, v: f64) {
+    if componentType == GLTF_FLOAT {
+        let bits = std.f32.to_bits(std.f64.to_f32(v))
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+    } else if componentType == GLTF_UNSIGNED_BYTE {
+        out.push((v.to_i64() & 255).to_u8())
+    } else if componentType == GLTF_BYTE {
+        out.push((v.to_i64() & 255).to_u8())
+    } else if componentType == GLTF_UNSIGNED_SHORT {
+        let x = (v.to_i64() & 65535).to_u32()
+        out.push((x & 255u32).to_u8())
+        out.push(((x >> 8u32) & 255u32).to_u8())
+    } else if componentType == GLTF_SHORT {
+        let x = (v.to_i64() & 65535).to_u32()
+        out.push((x & 255u32).to_u8())
+        out.push(((x >> 8u32) & 255u32).to_u8())
+    } else if componentType == GLTF_UNSIGNED_INT {
+        let x = (v.to_i64() & 4294967295).to_u32()
+        out.push((x & 255u32).to_u8())
+        out.push(((x >> 8u32) & 255u32).to_u8())
+        out.push(((x >> 16u32) & 255u32).to_u8())
+        out.push(((x >> 24u32) & 255u32).to_u8())
+    } else {
+        let x = (v.to_i64() & 4294967295).to_u32()
+        out.push((x & 255u32).to_u8())
+        out.push(((x >> 8u32) & 255u32).to_u8())
+        out.push(((x >> 16u32) & 255u32).to_u8())
+        out.push(((x >> 24u32) & 255u32).to_u8())
+    }
+}
+
+fn gltf_attr_component_type(attr: three.core.BufferAttribute) -> u64 {
+    match attr.array {
+        .F64(_) => return GLTF_FLOAT
+        .I32(_) => return GLTF_INT
+        .U32(_) => return GLTF_UNSIGNED_INT
+        .I16(_) => return GLTF_SHORT
+        .U16(_) => return GLTF_UNSIGNED_SHORT
+        .I8(_) => return GLTF_BYTE
+        .U8(_) => return GLTF_UNSIGNED_BYTE
+    }
+}
+
+fn gltf_accessor_type(itemSize: u64) -> str {
+    if itemSize == 1u64 { return "SCALAR" }
+    if itemSize == 2u64 { return "VEC2" }
+    if itemSize == 3u64 { return "VEC3" }
+    if itemSize == 4u64 { return "VEC4" }
+    if itemSize == 9u64 { return "MAT3" }
+    if itemSize == 16u64 { return "MAT4" }
+    return "SCALAR"
+}
+
+fn gltf_attr_value(attr: three.core.BufferAttribute, i: u64, a: u64) -> f64 {
+    let value: f64 = if attr.itemSize > 4u64 {
+        attr.array.get_f64(i * attr.itemSize + a)
+    } else {
+        attr_component(attr, i, a)
+    }
+    if attr.normalized && attr.itemSize <= 4u64 {
+        return attr_normalize(attr, value)
+    }
+    return value
+}
+
+/// `processAccessor( attribute, geometry?, start = 0, count = attribute.count )`.
+fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, isIndex: bool) -> Option<u64> {
+    let count = attr.count
+    if count == 0u64 {
+        return .None
+    }
+    let componentType = gltf_attr_component_type(attr)
+    let itemSize = attr.itemSize
+    // getMinMax
+    let minVals = Vec.new<f64>()
+    let maxVals = Vec.new<f64>()
+    let a0: u64 = 0u64
+    while a0 < itemSize {
+        minVals.push(std.f64.INFINITY)
+        maxVals.push(std.f64.NEG_INFINITY)
+        a0 += 1u64
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let a: u64 = 0u64
+        while a < itemSize {
+            let v = gltf_attr_value(attr, i, a)
+            if v < minVals[a] { minVals[a] = v }
+            if v > maxVals[a] { maxVals[a] = v }
+            a += 1u64
+        }
+        i += 1u64
+    }
+    let componentSize = gltf_component_size(componentType)
+    let mutStride = itemSize * componentSize
+    let target = if isIndex { GLTF_ELEMENT_ARRAY_BUFFER } else { GLTF_ARRAY_BUFFER }
+    let byteStride = if target == GLTF_ARRAY_BUFFER { ((mutStride + 3u64) / 4u64) * 4u64 } else { mutStride }
+    let byteLength = padded_buffer_size(count * byteStride)
+
+    let data = Vec.new<u8>()
+    let i2: u64 = 0u64
+    while i2 < count {
+        let before = data.len()
+        let a: u64 = 0u64
+        while a < itemSize {
+            let v = gltf_attr_value(attr, i2, a)
+            gltf_write_component(mut data, componentType, v)
+            a += 1u64
+        }
+        let written = data.len() - before
+        if written < byteStride {
+            let pad = byteStride - written
+            let p: u64 = 0u64
+            while p < pad {
+                data.push(0u8)
+                p += 1u64
+            }
+        }
+        i2 += 1u64
+    }
+    while data.len() < byteLength {
+        data.push(0u8)
+    }
+
+    let bufferViewIndex = w.bufferViews.len()
+    let byteOffset = w.bin.len()
+    w.bin.push_bytes(data)
+    w.bufferViews.push(GltfBufView {
+        byteOffset: byteOffset,
+        byteLength: byteLength,
+        byteStride: if target == GLTF_ARRAY_BUFFER { .Some(byteStride) } else { .None },
+        target: .Some(target),
+    })
+    let accessorIndex = w.accessors.len()
+    w.accessors.push(GltfAccessor {
+        bufferView: bufferViewIndex,
+        componentType: componentType,
+        count: count,
+        type_: gltf_accessor_type(itemSize),
+        normalized: attr.normalized,
+        min: minVals,
+        max: maxVals,
+    })
+    return .Some(accessorIndex)
+}
+
+// ---------------------------------------------------------------------------
+// Images / samplers / textures
+// ---------------------------------------------------------------------------
+
+fn gltf_base64_encode(data: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i + 2u64 < data.len() {
+        let n = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64) | data[i + 2u64].to_u64()
+        out.push_str(alphabet[(n >> 18u64) & 63u64..((n >> 18u64) & 63u64) + 1u64])
+        out.push_str(alphabet[(n >> 12u64) & 63u64..((n >> 12u64) & 63u64) + 1u64])
+        out.push_str(alphabet[(n >> 6u64) & 63u64..((n >> 6u64) & 63u64) + 1u64])
+        out.push_str(alphabet[n & 63u64..(n & 63u64) + 1u64])
+        i += 3u64
+    }
+    let rem = data.len() - i
+    if rem == 1u64 {
+        let n = data[i].to_u64() << 16u64
+        out.push_str(alphabet[(n >> 18u64) & 63u64..((n >> 18u64) & 63u64) + 1u64])
+        out.push_str(alphabet[(n >> 12u64) & 63u64..((n >> 12u64) & 63u64) + 1u64])
+        out.push_str("==")
+    } else if rem == 2u64 {
+        let n = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64)
+        out.push_str(alphabet[(n >> 18u64) & 63u64..((n >> 18u64) & 63u64) + 1u64])
+        out.push_str(alphabet[(n >> 12u64) & 63u64..((n >> 12u64) & 63u64) + 1u64])
+        out.push_str(alphabet[(n >> 6u64) & 63u64..((n >> 6u64) & 63u64) + 1u64])
+        out.push_str("=")
+    }
+    return out.to_str()
+}
+
+/// `processImage`: returns the image index.
+fn gltf_process_image(mut w: GltfWriter, image: GLTFImage) -> u64 {
+    let key = "${image.name}|${image.mimeType}|${image.data.len()}"
+    let k: u64 = 0u64
+    while k < w.imageKeys.len() {
+        if w.imageKeys[k] == key {
+            return k
+        }
+        k += 1u64
+    }
+    let def = GltfImageDef { name: image.name.clone(), mimeType: image.mimeType.clone(), bufferView: .None, dataUri: "" }
+    if w.binary {
+        let data = Vec.new<u8>()
+        data.push_bytes(image.data)
+        while data.len() % 4u64 != 0u64 {
+            data.push(0u8)
+        }
+        let byteOffset = w.bin.len()
+        let byteLength = data.len()
+        w.bin.push_bytes(data)
+        let bv = w.bufferViews.len()
+        w.bufferViews.push(GltfBufView { byteOffset: byteOffset, byteLength: byteLength, byteStride: .None, target: .None })
+        def.bufferView = .Some(bv)
+    } else {
+        def.dataUri = "data:${image.mimeType};base64,${gltf_base64_encode(image.data)}"
+    }
+    w.images.push(def)
+    w.imageKeys.push(key)
+    return w.images.len() - 1u64
+}
+
+fn gltf_process_sampler(mut w: GltfWriter, map: GLTFTexture) -> u64 {
+    w.samplers.push(GltfSamplerDef {
+        magFilter: gltf_filter_to_webgl(map.magFilter),
+        minFilter: gltf_filter_to_webgl(map.minFilter),
+        wrapS: gltf_wrap_to_webgl(map.wrapS),
+        wrapT: gltf_wrap_to_webgl(map.wrapT),
+    })
+    return w.samplers.len() - 1u64
+}
+
+/// `processTextureAsync`: returns the texture index.
+fn gltf_process_texture(mut w: GltfWriter, map: GLTFTexture) -> u64 {
+    let key = "${map.name}|${map.image.name}|${map.image.mimeType}|${map.image.data.len()}"
+    let k: u64 = 0u64
+    while k < w.textureKeys.len() {
+        if w.textureKeys[k] == key {
+            return k
+        }
+        k += 1u64
+    }
+    let imageIndex = gltf_process_image(mut w, map.image.clone())
+    let sampler = gltf_process_sampler(mut w, map)
+    let webp = map.image.mimeType == "image/webp"
+    if webp {
+        gltf_use_extension(mut w, "EXT_texture_webp", true)
+    }
+    w.textures.push(GltfTextureDef { name: map.name.clone(), sampler: sampler, source: imageIndex, webp: webp })
+    w.textureKeys.push(key)
+    return w.textures.len() - 1u64
+}
+
+fn gltf_tex_ref(mut w: GltfWriter, map: GLTFTexture) -> GltfTexRef {
+    let index = gltf_process_texture(mut w, map)
+    let ref = GltfTexRef { index: index, texCoord: map.channel }
+    let offX = map.offset.x != 0.0 || map.offset.y != 0.0
+    let rot = map.rotation != 0.0
+    let sc = map.repeat.x != 1.0 || map.repeat.y != 1.0
+    if offX || rot || sc {
+        ref.hasTransform = true
+        gltf_use_extension(mut w, "KHR_texture_transform", false)
+        if offX { ref.offset = .Some([map.offset.x, map.offset.y]) }
+        if rot { ref.rotation = .Some(map.rotation) }
+        if sc { ref.scale = .Some([map.repeat.x, map.repeat.y]) }
+    }
+    return ref
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+/// `processMaterialAsync`: returns the material index (`.None` when a material has no
+/// name and cannot be cached — always cached by content key here).
+fn gltf_process_material(mut w: GltfWriter, material: GLTFMaterial) -> u64 {
+    let key = "${material.name}|${material.color.r},${material.color.g},${material.color.b},${material.opacity}|${material.metalness}|${material.roughness}|${material.emissive.r},${material.emissive.g},${material.emissive.b}|${material.transparent}|${material.alphaTest}|${material.doubleSided}|${material.isStandard}"
+    if material.name != "" {
+        let k: u64 = 0u64
+        while k < w.materialKeys.len() {
+            if w.materialKeys[k] == key {
+                return k
+            }
+            k += 1u64
+        }
+    }
+    let def = GltfMaterialDef {}
+    // baseColorFactor = color.toArray().concat([opacity])
+    let c = material.color
+    if !(c.r == 1.0 && c.g == 1.0 && c.b == 1.0 && material.opacity == 1.0) {
+        def.baseColorFactor = .Some([c.r, c.g, c.b, material.opacity])
+    }
+    if material.isStandard {
+        def.metallicFactor = material.metalness
+        def.roughnessFactor = material.roughness
+    } else {
+        def.metallicFactor = 0.0
+        def.roughnessFactor = 1.0
+    }
+    if material.roughnessMap is .Some(_) {
+        let map = material.roughnessMap ?? GLTFTexture {}
+        def.metallicRoughnessTexture = .Some(gltf_tex_ref(mut w, map))
+    } else if material.metalnessMap is .Some(_) {
+        let map = material.metalnessMap ?? GLTFTexture {}
+        def.metallicRoughnessTexture = .Some(gltf_tex_ref(mut w, map))
+    }
+    if material.map is .Some(_) {
+        let map = material.map ?? GLTFTexture {}
+        def.baseColorTexture = .Some(gltf_tex_ref(mut w, map))
+    }
+    let e = material.emissive
+    let maxE = std.f64.max(e.r, std.f64.max(e.g, e.b))
+    if maxE > 0.0 {
+        def.emissiveFactor = .Some([e.r, e.g, e.b])
+    }
+    if material.emissiveMap is .Some(_) {
+        let map = material.emissiveMap ?? GLTFTexture {}
+        def.emissiveTexture = .Some(gltf_tex_ref(mut w, map))
+    }
+    if material.normalMap is .Some(_) {
+        let map = material.normalMap ?? GLTFTexture {}
+        let r = gltf_tex_ref(mut w, map)
+        if std.f64.abs(material.normalScale.x) != 1.0 {
+            r.scale1 = .Some(std.f64.abs(material.normalScale.x))
+        }
+        def.normalTexture = .Some(r)
+    }
+    if material.aoMap is .Some(_) {
+        let map = material.aoMap ?? GLTFTexture {}
+        let r = gltf_tex_ref(mut w, map)
+        if material.aoMapIntensity != 1.0 {
+            r.strength = .Some(material.aoMapIntensity)
+        }
+        def.occlusionTexture = .Some(r)
+    }
+    if material.transparent {
+        def.alphaMode = "BLEND"
+    } else if material.alphaTest > 0.0 {
+        def.alphaMode = "MASK"
+        def.alphaCutoff = .Some(material.alphaTest)
+    }
+    def.doubleSided = material.doubleSided
+    def.name = material.name.clone()
+    w.materials.push(def)
+    w.materialKeys.push(key)
+    return w.materials.len() - 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Meshes
+// ---------------------------------------------------------------------------
+
+/// `processMeshAsync`: returns the mesh index (`.None` when no vertex attributes).
+fn gltf_process_mesh(mut w: GltfWriter, mesh: GLTFMesh) -> Option<u64> {
+    if mesh.primitives.len() == 0u64 {
+        return .None
+    }
+    let meshDef = GltfMeshDef { name: mesh.name.clone(), weights: mesh.weights.clone(), targetNames: mesh.targetNames.clone() }
+    let pi: u64 = 0u64
+    while pi < mesh.primitives.len() {
+        let prim = mesh.primitives[pi].clone()
+        let primDef = GltfPrimDef {}
+        primDef.mode = prim.mode ?? GLTF_TRIANGLES
+        if prim.positions is .Some(_) {
+            let attr = prim.positions ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+            let acc = gltf_process_accessor(mut w, attr, false)
+            if acc is .Some(_) {
+                primDef.attributes.push(GltfAttrPair { name: "POSITION", accessor: acc ?? 0u64 })
+            }
+        }
+        if prim.normals is .Some(_) {
+            let attr = prim.normals ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+            let acc = gltf_process_accessor(mut w, attr, false)
+            if acc is .Some(_) {
+                primDef.attributes.push(GltfAttrPair { name: "NORMAL", accessor: acc ?? 0u64 })
+            }
+        }
+        if prim.tangents is .Some(_) {
+            let attr = prim.tangents ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 4u64)
+            let acc = gltf_process_accessor(mut w, attr, false)
+            if acc is .Some(_) {
+                primDef.attributes.push(GltfAttrPair { name: "TANGENT", accessor: acc ?? 0u64 })
+            }
+        }
+        if prim.uvs is .Some(_) {
+            let attr = prim.uvs ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 2u64)
+            let acc = gltf_process_accessor(mut w, attr, false)
+            if acc is .Some(_) {
+                primDef.attributes.push(GltfAttrPair { name: "TEXCOORD_0", accessor: acc ?? 0u64 })
+            }
+        }
+        if prim.colors is .Some(_) {
+            let attr = prim.colors ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+            let acc = gltf_process_accessor(mut w, attr, false)
+            if acc is .Some(_) {
+                primDef.attributes.push(GltfAttrPair { name: "COLOR_0", accessor: acc ?? 0u64 })
+            }
+        }
+        if prim.indices is .Some(_) {
+            let attr = prim.indices ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+            let acc = gltf_process_accessor(mut w, attr, true)
+            if acc is .Some(_) {
+                primDef.indices = acc
+            }
+        }
+        if primDef.attributes.len() == 0u64 {
+            pi += 1u64
+            continue
+        }
+        if prim.material is .Some(_) {
+            let mat = prim.material ?? GLTFMaterial {}
+            primDef.material = .Some(gltf_process_material(mut w, mat))
+        }
+        meshDef.primitives.push(primDef)
+        pi += 1u64
+    }
+    if meshDef.primitives.len() == 0u64 {
+        return .None
+    }
+    w.meshes.push(meshDef)
+    return .Some(w.meshes.len() - 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Cameras / animations / nodes / scenes
+// ---------------------------------------------------------------------------
+
+/// `processCamera`: returns the camera index.
+fn gltf_process_camera(mut w: GltfWriter, camera: GLTFCamera) -> u64 {
+    w.cameras.push(camera.clone())
+    return w.cameras.len() - 1u64
+}
+
+/// `processAnimation( clip, root )`: `node` indices are validated against the emitted nodes.
+fn gltf_process_animation(mut w: GltfWriter, anim: GLTFAnimation) {
+    let def = GltfAnimDef { name: anim.name.clone() }
+    if def.name == "" {
+        def.name = "clip_${w.animations.len()}"
+    }
+    let ci: u64 = 0u64
+    while ci < anim.channels.len() {
+        let ch = anim.channels[ci].clone()
+        let validPath = ch.path == "translation" || ch.path == "rotation" || ch.path == "scale" || ch.path == "weights"
+        if ch.node < w.nodes.len() && validPath && ch.times.len() > 0u64 {
+            let itemSize = ch.values.len() / ch.times.len()
+            if itemSize > 0u64 {
+                let timesAttr = three.core.BufferAttribute.new(.F64(ch.times.clone()), 1u64, false)
+                let valuesAttr = three.core.BufferAttribute.new(.F64(ch.values.clone()), itemSize, false)
+                let inputAcc = gltf_process_accessor(mut w, timesAttr, false)
+                let outputAcc = gltf_process_accessor(mut w, valuesAttr, false)
+                if inputAcc is .Some(_) && outputAcc is .Some(_) {
+                    def.samplers.push(GltfAnimSamplerDef {
+                        input: inputAcc ?? 0u64,
+                        output: outputAcc ?? 0u64,
+                        interpolation: ch.interpolation.clone(),
+                    })
+                    def.channels.push(GltfAnimChannelDef {
+                        sampler: def.samplers.len() - 1u64,
+                        node: ch.node,
+                        path: ch.path.clone(),
+                    })
+                }
+            }
+        }
+        ci += 1u64
+    }
+    w.animations.push(def)
+}
+
+/// `processNodeAsync`: returns the emitted node index.
+fn gltf_process_node(mut w: GltfWriter, node: GLTFNode, trs: bool) -> u64 {
+    let def = GltfNodeDef { name: node.name.clone() }
+    if trs {
+        if node.translation is .Some(_) {
+            let t = node.translation ?? three.math.Vector3.ZERO
+            if !(t.x == 0.0 && t.y == 0.0 && t.z == 0.0) {
+                def.translation = .Some([t.x, t.y, t.z])
+            }
+        }
+        if node.rotation is .Some(_) {
+            let q = node.rotation ?? three.math.Quaternion.IDENTITY
+            if !(q.x == 0.0 && q.y == 0.0 && q.z == 0.0 && q.w == 1.0) {
+                def.rotation = .Some([q.x, q.y, q.z, q.w])
+            }
+        }
+        if node.scale is .Some(_) {
+            let s = node.scale ?? three.math.Vector3.ONE
+            if !(s.x == 1.0 && s.y == 1.0 && s.z == 1.0) {
+                def.scale = .Some([s.x, s.y, s.z])
+            }
+        }
+    } else if node.matrix is .Some(_) {
+        let m = node.matrix ?? [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        if !gltf_is_identity_matrix(m) {
+            def.matrix = .Some(m)
+        }
+    }
+    if node.mesh is .Some(_) {
+        let mesh = node.mesh ?? GLTFMesh {}
+        def.mesh = gltf_process_mesh(mut w, mesh)
+    }
+    if node.camera is .Some(_) {
+        let cam = node.camera ?? GLTFCamera {}
+        def.camera = .Some(gltf_process_camera(mut w, cam))
+    }
+    let nodeIndex = w.nodes.len()
+    w.nodes.push(def)
+    let childCount = node.children.len()
+    if childCount > 0u64 {
+        let children = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < childCount {
+            let child = node.children[i].clone()
+            let ci = gltf_process_node(mut w, child, trs)
+            children.push(ci)
+            i += 1u64
+        }
+        w.nodes[nodeIndex].children = children
+    }
+    return nodeIndex
+}
+
+fn gltf_is_identity_matrix(m: [f64; 16]) -> bool {
+    let ident: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if m[i] != ident[i] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+/// `processSceneAsync`: appends a scene and returns its index.
+fn gltf_process_scene(mut w: GltfWriter, scene: GLTFScene, trs: bool) -> u64 {
+    let def = GltfSceneDef { name: scene.name.clone() }
+    let i: u64 = 0u64
+    while i < scene.nodes.len() {
+        let child = scene.nodes[i].clone()
+        let ni = gltf_process_node(mut w, child, trs)
+        def.nodes.push(ni)
+        i += 1u64
+    }
+    w.scenes.push(def)
+    return w.scenes.len() - 1u64
+}
+
+// ---------------------------------------------------------------------------
+// JSON emission
+// ---------------------------------------------------------------------------
+
+fn gltf_write_tex_ref(mut jw: JsonWriter, r: GltfTexRef) {
+    jw_begin_object(mut jw)
+    jw_key_u64(mut jw, "index", r.index)
+    if r.texCoord != 0u64 {
+        jw_key_u64(mut jw, "texCoord", r.texCoord)
+    }
+    if r.scale1 is .Some(_) {
+        jw_key_num(mut jw, "scale", r.scale1 ?? 1.0)
+    }
+    if r.strength is .Some(_) {
+        jw_key_num(mut jw, "strength", r.strength ?? 1.0)
+    }
+    if r.hasTransform {
+        jw_key(mut jw, "extensions")
+        jw_begin_object(mut jw)
+        jw_key(mut jw, "KHR_texture_transform")
+        jw_begin_object(mut jw)
+        if r.offset is .Some(_) {
+            let o = r.offset ?? [0.0, 0.0]
+            jw_key(mut jw, "offset")
+            jw_num_array(mut jw, [o[0], o[1]])
+        }
+        if r.rotation is .Some(_) {
+            jw_key_num(mut jw, "rotation", r.rotation ?? 0.0)
+        }
+        if r.scale is .Some(_) {
+            let s = r.scale ?? [1.0, 1.0]
+            jw_key(mut jw, "scale")
+            jw_num_array(mut jw, [s[0], s[1]])
+        }
+        jw_end_object(mut jw)
+        jw_end_object(mut jw)
+    }
+    jw_end_object(mut jw)
+}
+
+fn gltf_write_json(w: GltfWriter, sceneIndex: u64, binLength: u64) -> str {
+    let jw = JsonWriter.new()
+    jw_begin_object(mut jw)
+    jw_key(mut jw, "asset")
+    jw_begin_object(mut jw)
+    jw_key_str(mut jw, "version", "2.0")
+    jw_key_str(mut jw, "generator", "THREE.GLTFExporter r189")
+    if w.copyright != "" {
+        jw_key_str(mut jw, "copyright", w.copyright)
+    }
+    jw_end_object(mut jw)
+
+    if w.extensionsUsed.len() > 0u64 {
+        jw_key(mut jw, "extensionsUsed")
+        jw_begin_array(mut jw)
+        let i: u64 = 0u64
+        while i < w.extensionsUsed.len() {
+            jw_str(mut jw, w.extensionsUsed[i])
+            i += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+    if w.extensionsRequired.len() > 0u64 {
+        jw_key(mut jw, "extensionsRequired")
+        jw_begin_array(mut jw)
+        let i: u64 = 0u64
+        while i < w.extensionsRequired.len() {
+            jw_str(mut jw, w.extensionsRequired[i])
+            i += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    jw_key_u64(mut jw, "scene", sceneIndex)
+    jw_key(mut jw, "scenes")
+    jw_begin_array(mut jw)
+    let si: u64 = 0u64
+    while si < w.scenes.len() {
+        jw_begin_object(mut jw)
+        if w.scenes[si].name != "" {
+            jw_key_str(mut jw, "name", w.scenes[si].name)
+        }
+        if w.scenes[si].nodes.len() > 0u64 {
+            jw_key(mut jw, "nodes")
+            jw_begin_array(mut jw)
+            let k: u64 = 0u64
+            while k < w.scenes[si].nodes.len() {
+                jw_u64(mut jw, w.scenes[si].nodes[k])
+                k += 1u64
+            }
+            jw_end_array(mut jw)
+        }
+        jw_end_object(mut jw)
+        si += 1u64
+    }
+    jw_end_array(mut jw)
+
+    if w.nodes.len() > 0u64 {
+        jw_key(mut jw, "nodes")
+        jw_begin_array(mut jw)
+        let ni: u64 = 0u64
+        while ni < w.nodes.len() {
+            let n = w.nodes[ni].clone()
+            jw_begin_object(mut jw)
+            if n.name != "" {
+                jw_key_str(mut jw, "name", n.name)
+            }
+            if n.matrix is .Some(_) {
+                let m = n.matrix ?? [0.0; 16]
+                jw_key(mut jw, "matrix")
+                jw_num_array(mut jw, m)
+            }
+            if n.translation is .Some(_) {
+                let t = n.translation ?? [0.0, 0.0, 0.0]
+                jw_key(mut jw, "translation")
+                jw_num_array(mut jw, [t[0], t[1], t[2]])
+            }
+            if n.rotation is .Some(_) {
+                let r = n.rotation ?? [0.0, 0.0, 0.0, 1.0]
+                jw_key(mut jw, "rotation")
+                jw_num_array(mut jw, [r[0], r[1], r[2], r[3]])
+            }
+            if n.scale is .Some(_) {
+                let s = n.scale ?? [1.0, 1.0, 1.0]
+                jw_key(mut jw, "scale")
+                jw_num_array(mut jw, [s[0], s[1], s[2]])
+            }
+            if n.mesh is .Some(_) {
+                jw_key_u64(mut jw, "mesh", n.mesh ?? 0u64)
+            }
+            if n.camera is .Some(_) {
+                jw_key_u64(mut jw, "camera", n.camera ?? 0u64)
+            }
+            if n.children.len() > 0u64 {
+                jw_key(mut jw, "children")
+                jw_begin_array(mut jw)
+                let c: u64 = 0u64
+                while c < n.children.len() {
+                    jw_u64(mut jw, n.children[c])
+                    c += 1u64
+                }
+                jw_end_array(mut jw)
+            }
+            jw_end_object(mut jw)
+            ni += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.meshes.len() > 0u64 {
+        jw_key(mut jw, "meshes")
+        jw_begin_array(mut jw)
+        let mi: u64 = 0u64
+        while mi < w.meshes.len() {
+            let m = w.meshes[mi].clone()
+            jw_begin_object(mut jw)
+            if m.name != "" {
+                jw_key_str(mut jw, "name", m.name)
+            }
+            jw_key(mut jw, "primitives")
+            jw_begin_array(mut jw)
+            let pi: u64 = 0u64
+            while pi < m.primitives.len() {
+                let p = m.primitives[pi].clone()
+                jw_begin_object(mut jw)
+                jw_key(mut jw, "attributes")
+                jw_begin_object(mut jw)
+                let ai: u64 = 0u64
+                while ai < p.attributes.len() {
+                    jw_key_u64(mut jw, p.attributes[ai].name, p.attributes[ai].accessor)
+                    ai += 1u64
+                }
+                jw_end_object(mut jw)
+                if p.indices is .Some(_) {
+                    jw_key_u64(mut jw, "indices", p.indices ?? 0u64)
+                }
+                if p.material is .Some(_) {
+                    jw_key_u64(mut jw, "material", p.material ?? 0u64)
+                }
+                jw_key_u64(mut jw, "mode", p.mode)
+                jw_end_object(mut jw)
+                pi += 1u64
+            }
+            jw_end_array(mut jw)
+            if m.weights.len() > 0u64 {
+                jw_key(mut jw, "weights")
+                jw_begin_array(mut jw)
+                let wi: u64 = 0u64
+                while wi < m.weights.len() {
+                    jw_num(mut jw, m.weights[wi])
+                    wi += 1u64
+                }
+                jw_end_array(mut jw)
+            }
+            if m.targetNames.len() > 0u64 {
+                jw_key(mut jw, "extras")
+                jw_begin_object(mut jw)
+                jw_key(mut jw, "targetNames")
+                jw_begin_array(mut jw)
+                let ti: u64 = 0u64
+                while ti < m.targetNames.len() {
+                    jw_str(mut jw, m.targetNames[ti])
+                    ti += 1u64
+                }
+                jw_end_array(mut jw)
+                jw_end_object(mut jw)
+            }
+            jw_end_object(mut jw)
+            mi += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.accessors.len() > 0u64 {
+        jw_key(mut jw, "accessors")
+        jw_begin_array(mut jw)
+        let ai: u64 = 0u64
+        while ai < w.accessors.len() {
+            let a = w.accessors[ai].clone()
+            jw_begin_object(mut jw)
+            jw_key_u64(mut jw, "bufferView", a.bufferView)
+            jw_key_u64(mut jw, "componentType", a.componentType)
+            jw_key_u64(mut jw, "count", a.count)
+            jw_key_str(mut jw, "type", a.type_)
+            if a.normalized {
+                jw_key_bool(mut jw, "normalized", true)
+            }
+            jw_key(mut jw, "min")
+            jw_begin_array(mut jw)
+            let k: u64 = 0u64
+            while k < a.min.len() {
+                jw_num(mut jw, a.min[k])
+                k += 1u64
+            }
+            jw_end_array(mut jw)
+            jw_key(mut jw, "max")
+            jw_begin_array(mut jw)
+            k = 0u64
+            while k < a.max.len() {
+                jw_num(mut jw, a.max[k])
+                k += 1u64
+            }
+            jw_end_array(mut jw)
+            jw_end_object(mut jw)
+            ai += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.bufferViews.len() > 0u64 {
+        jw_key(mut jw, "bufferViews")
+        jw_begin_array(mut jw)
+        let bi: u64 = 0u64
+        while bi < w.bufferViews.len() {
+            let b = w.bufferViews[bi].clone()
+            jw_begin_object(mut jw)
+            jw_key_u64(mut jw, "buffer", 0u64)
+            jw_key_u64(mut jw, "byteOffset", b.byteOffset)
+            jw_key_u64(mut jw, "byteLength", b.byteLength)
+            if b.byteStride is .Some(_) {
+                jw_key_u64(mut jw, "byteStride", b.byteStride ?? 0u64)
+            }
+            if b.target is .Some(_) {
+                jw_key_u64(mut jw, "target", b.target ?? 0u64)
+            }
+            jw_end_object(mut jw)
+            bi += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.bufferViews.len() > 0u64 || w.binary {
+        jw_key(mut jw, "buffers")
+        jw_begin_array(mut jw)
+        jw_begin_object(mut jw)
+        jw_key_u64(mut jw, "byteLength", binLength)
+        if !w.binary {
+            jw_key_str(mut jw, "uri", "data:application/octet-stream;base64,${gltf_base64_encode(w.bin)}")
+        }
+        jw_end_object(mut jw)
+        jw_end_array(mut jw)
+    }
+
+    if w.materials.len() > 0u64 {
+        jw_key(mut jw, "materials")
+        jw_begin_array(mut jw)
+        let mi: u64 = 0u64
+        while mi < w.materials.len() {
+            let m = w.materials[mi].clone()
+            jw_begin_object(mut jw)
+            if m.name != "" {
+                jw_key_str(mut jw, "name", m.name)
+            }
+            jw_key(mut jw, "pbrMetallicRoughness")
+            jw_begin_object(mut jw)
+            if m.baseColorFactor is .Some(_) {
+                let c = m.baseColorFactor ?? [1.0, 1.0, 1.0, 1.0]
+                jw_key(mut jw, "baseColorFactor")
+                jw_num_array(mut jw, [c[0], c[1], c[2], c[3]])
+            }
+            jw_key_num(mut jw, "metallicFactor", m.metallicFactor)
+            jw_key_num(mut jw, "roughnessFactor", m.roughnessFactor)
+            if m.baseColorTexture is .Some(_) {
+                jw_key(mut jw, "baseColorTexture")
+                gltf_write_tex_ref(mut jw, m.baseColorTexture ?? GltfTexRef {})
+            }
+            if m.metallicRoughnessTexture is .Some(_) {
+                jw_key(mut jw, "metallicRoughnessTexture")
+                gltf_write_tex_ref(mut jw, m.metallicRoughnessTexture ?? GltfTexRef {})
+            }
+            jw_end_object(mut jw)
+            if m.emissiveFactor is .Some(_) {
+                let e = m.emissiveFactor ?? [0.0, 0.0, 0.0]
+                jw_key(mut jw, "emissiveFactor")
+                jw_num_array(mut jw, [e[0], e[1], e[2]])
+            }
+            if m.emissiveTexture is .Some(_) {
+                jw_key(mut jw, "emissiveTexture")
+                gltf_write_tex_ref(mut jw, m.emissiveTexture ?? GltfTexRef {})
+            }
+            if m.normalTexture is .Some(_) {
+                jw_key(mut jw, "normalTexture")
+                gltf_write_tex_ref(mut jw, m.normalTexture ?? GltfTexRef {})
+            }
+            if m.occlusionTexture is .Some(_) {
+                jw_key(mut jw, "occlusionTexture")
+                gltf_write_tex_ref(mut jw, m.occlusionTexture ?? GltfTexRef {})
+            }
+            if m.alphaMode != "" {
+                jw_key_str(mut jw, "alphaMode", m.alphaMode)
+            }
+            if m.alphaCutoff is .Some(_) {
+                jw_key_num(mut jw, "alphaCutoff", m.alphaCutoff ?? 0.5)
+            }
+            if m.doubleSided {
+                jw_key_bool(mut jw, "doubleSided", true)
+            }
+            jw_end_object(mut jw)
+            mi += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.textures.len() > 0u64 {
+        jw_key(mut jw, "textures")
+        jw_begin_array(mut jw)
+        let ti: u64 = 0u64
+        while ti < w.textures.len() {
+            let t = w.textures[ti].clone()
+            jw_begin_object(mut jw)
+            if t.name != "" {
+                jw_key_str(mut jw, "name", t.name)
+            }
+            jw_key_u64(mut jw, "sampler", t.sampler)
+            if t.webp {
+                jw_key(mut jw, "extensions")
+                jw_begin_object(mut jw)
+                jw_key(mut jw, "EXT_texture_webp")
+                jw_begin_object(mut jw)
+                jw_key_u64(mut jw, "source", t.source)
+                jw_end_object(mut jw)
+                jw_end_object(mut jw)
+            } else {
+                jw_key_u64(mut jw, "source", t.source)
+            }
+            jw_end_object(mut jw)
+            ti += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.images.len() > 0u64 {
+        jw_key(mut jw, "images")
+        jw_begin_array(mut jw)
+        let ii: u64 = 0u64
+        while ii < w.images.len() {
+            let im = w.images[ii].clone()
+            jw_begin_object(mut jw)
+            if im.name != "" {
+                jw_key_str(mut jw, "name", im.name)
+            }
+            jw_key_str(mut jw, "mimeType", im.mimeType)
+            if im.bufferView is .Some(_) {
+                jw_key_u64(mut jw, "bufferView", im.bufferView ?? 0u64)
+            } else if im.dataUri != "" {
+                jw_key_str(mut jw, "uri", im.dataUri)
+            }
+            jw_end_object(mut jw)
+            ii += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.samplers.len() > 0u64 {
+        jw_key(mut jw, "samplers")
+        jw_begin_array(mut jw)
+        let si2: u64 = 0u64
+        while si2 < w.samplers.len() {
+            let s = w.samplers[si2].clone()
+            jw_begin_object(mut jw)
+            jw_key_u64(mut jw, "magFilter", s.magFilter)
+            jw_key_u64(mut jw, "minFilter", s.minFilter)
+            jw_key_u64(mut jw, "wrapS", s.wrapS)
+            jw_key_u64(mut jw, "wrapT", s.wrapT)
+            jw_end_object(mut jw)
+            si2 += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.cameras.len() > 0u64 {
+        jw_key(mut jw, "cameras")
+        jw_begin_array(mut jw)
+        let ci: u64 = 0u64
+        while ci < w.cameras.len() {
+            let c = w.cameras[ci].clone()
+            jw_begin_object(mut jw)
+            if c.name != "" {
+                jw_key_str(mut jw, "name", c.name)
+            }
+            if c.orthographic {
+                jw_key_str(mut jw, "type", "orthographic")
+                jw_key(mut jw, "orthographic")
+                jw_begin_object(mut jw)
+                jw_key_num(mut jw, "xmag", c.xmag)
+                jw_key_num(mut jw, "ymag", c.ymag)
+                jw_key_num(mut jw, "zfar", if c.zfar <= 0.0 { 0.001 } else { c.zfar })
+                jw_key_num(mut jw, "znear", if c.znear < 0.0 { 0.0 } else { c.znear })
+                jw_end_object(mut jw)
+            } else {
+                jw_key_str(mut jw, "type", "perspective")
+                jw_key(mut jw, "perspective")
+                jw_begin_object(mut jw)
+                jw_key_num(mut jw, "aspectRatio", c.aspectRatio)
+                jw_key_num(mut jw, "yfov", c.yfov)
+                jw_key_num(mut jw, "zfar", if c.zfar <= 0.0 { 0.001 } else { c.zfar })
+                jw_key_num(mut jw, "znear", if c.znear < 0.0 { 0.0 } else { c.znear })
+                jw_end_object(mut jw)
+            }
+            jw_end_object(mut jw)
+            ci += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    if w.animations.len() > 0u64 {
+        jw_key(mut jw, "animations")
+        jw_begin_array(mut jw)
+        let ai2: u64 = 0u64
+        while ai2 < w.animations.len() {
+            let a = w.animations[ai2].clone()
+            jw_begin_object(mut jw)
+            jw_key_str(mut jw, "name", a.name)
+            jw_key(mut jw, "samplers")
+            jw_begin_array(mut jw)
+            let s: u64 = 0u64
+            while s < a.samplers.len() {
+                jw_begin_object(mut jw)
+                jw_key_u64(mut jw, "input", a.samplers[s].input)
+                jw_key_u64(mut jw, "output", a.samplers[s].output)
+                jw_key_str(mut jw, "interpolation", a.samplers[s].interpolation)
+                jw_end_object(mut jw)
+                s += 1u64
+            }
+            jw_end_array(mut jw)
+            jw_key(mut jw, "channels")
+            jw_begin_array(mut jw)
+            let c: u64 = 0u64
+            while c < a.channels.len() {
+                jw_begin_object(mut jw)
+                jw_key_u64(mut jw, "sampler", a.channels[c].sampler)
+                jw_key(mut jw, "target")
+                jw_begin_object(mut jw)
+                jw_key_u64(mut jw, "node", a.channels[c].node)
+                jw_key_str(mut jw, "path", a.channels[c].path)
+                jw_end_object(mut jw)
+                jw_end_object(mut jw)
+                c += 1u64
+            }
+            jw_end_array(mut jw)
+            jw_end_object(mut jw)
+            ai2 += 1u64
+        }
+        jw_end_array(mut jw)
+    }
+
+    jw_end_object(mut jw)
+    return jw_to_str(jw)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// three.js `new GLTFExporter().parse( scene, options )` (JSON or GLB bytes).
+pub fn GLTFExporter.parse(scene: GLTFScene, options: GLTFExporterOptions) -> GLTFResult {
+    let trs = options.trs || options.animations.len() > 0u64 || scene.animations.len() > 0u64
+    let w = GltfWriter { binary: options.binary, copyright: options.copyright.clone() }
+    let sceneIndex = gltf_process_scene(mut w, scene.clone(), trs)
+    let ai: u64 = 0u64
+    while ai < options.animations.len() {
+        let anim = options.animations[ai].clone()
+        gltf_process_animation(mut w, anim)
+        ai += 1u64
+    }
+    ai = 0u64
+    while ai < scene.animations.len() {
+        let anim = scene.animations[ai].clone()
+        gltf_process_animation(mut w, anim)
+        ai += 1u64
+    }
+    let binLength = w.bin.len()
+    if options.binary {
+        let jsonStr = gltf_write_json(w, sceneIndex, padded_buffer_size(binLength))
+        return .Binary(gltf_build_glb(jsonStr, w.bin))
+    }
+    let jsonStr = gltf_write_json(w, sceneIndex, binLength)
+    return .Json(jsonStr)
+}
+
+/// JSON-only convenience wrapper.
+pub fn GLTFExporter.parseJson(scene: GLTFScene, options: GLTFExporterOptions) -> str {
+    let o = options.clone()
+    o.binary = false
+    match GLTFExporter.parse(scene, o) {
+        .Json(s) => return s
+        _ => return ""
+    }
+}
+
+/// GLB-only convenience wrapper.
+pub fn GLTFExporter.parseBinary(scene: GLTFScene, options: GLTFExporterOptions) -> Vec<u8> {
+    let o = options.clone()
+    o.binary = true
+    match GLTFExporter.parse(scene, o) {
+        .Binary(b) => return b
+        _ => return Vec.new<u8>()
+    }
+}
+
+fn gltf_build_glb(jsonStr: str, bin: Vec<u8>) -> Vec<u8> {
+    // JSON chunk padded with spaces (0x20), BIN chunk padded with zeros.
+    let jsonBytes = Vec.new<u8>()
+    jsonBytes.push_bytes(std.bytes.of_str(jsonStr))
+    while jsonBytes.len() % 4u64 != 0u64 {
+        jsonBytes.push(32u8)
+    }
+    let binBytes = Vec.new<u8>()
+    binBytes.push_bytes(bin)
+    while binBytes.len() % 4u64 != 0u64 {
+        binBytes.push(0u8)
+    }
+    let total = 12u64 + 8u64 + jsonBytes.len() + 8u64 + binBytes.len()
+    let out = Vec.new<u8>()
+    // header: magic, version, length (little-endian)
+    gltf_push_u32_le(mut out, 0x46546c67u32)
+    gltf_push_u32_le(mut out, 2u32)
+    gltf_push_u32_le(mut out, total.to_u32())
+    // JSON chunk
+    gltf_push_u32_le(mut out, jsonBytes.len().to_u32())
+    gltf_push_u32_le(mut out, 0x4e4f534au32)
+    out.push_bytes(jsonBytes)
+    // BIN chunk
+    gltf_push_u32_le(mut out, binBytes.len().to_u32())
+    gltf_push_u32_le(mut out, 0x004e4942u32)
+    out.push_bytes(binBytes)
+    return out
+}
+
+fn gltf_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}

@@ -1,0 +1,969 @@
+/// Port of three/examples/jsm/loaders/EXRLoader.js (three.js r189dev).
+/// OpenEXR parser: part headers/attributes + scanline, tiled and multi-part scanline decoding.
+///
+/// Port notes / deviations:
+/// - `parse(buffer)` returns `EXRData` (header, width, height, data, format, colorSpace, type,
+///   minFilter, magFilter, generateMipmaps, flipY) with the constructor defaults
+///   (HalfFloatType + RGBAFormat). `parse_typed(buffer, output_type, output_format)` mirrors
+///   `setDataType` / `setOutputFormat`; `parse_typed_part(buffer, output_type, output_format, part)`
+///   mirrors `setPart`. Output is in `data_half: Vec<u16>` (HalfFloatType) or `data: Vec<f32>`
+///   (FloatType). Errors are `Result<_, str>`.
+/// - ZIPS/ZIP/PXR24 use `std.compress.deflate.inflate_zlib` (three.js uses fflate's `unzlibSync`).
+/// - NOT ported: PIZ_COMPRESSION (Huffman + wavelet), B44/B44A_COMPRESSION, DWAA/DWAB_COMPRESSION
+///   and deep scanline data. They return an `Err` with a message naming the compression /
+///   feature; all other compression modes and the scanline/tiled/multi-part layouts are ported.
+/// - Header attributes other than the ones three.js's decoder reads are parsed and skipped
+///   (their names are recorded in `EXRHeader.attributes`); the JS header object keeps them.
+/// - `console.warn` for unknown attribute types is omitted.
+namespace three.examples.loaders
+
+pub struct EXRChannel {
+    pub name: str = ""
+    pub pixelType: i64 = 0
+    pub pLinear: u64 = 0
+    pub xSampling: i64 = 1
+    pub ySampling: i64 = 1
+}
+
+pub struct EXRBox2i {
+    pub xMin: i64 = 0
+    pub yMin: i64 = 0
+    pub xMax: i64 = 0
+    pub yMax: i64 = 0
+}
+
+pub struct EXRTileDesc {
+    pub xSize: u64 = 0
+    pub ySize: u64 = 0
+    pub levelMode: str = "ONE_LEVEL"
+    pub roundingMode: str = "ROUND_DOWN"
+}
+
+@derive(Copy)
+pub struct EXRSpec {
+    pub singleTile: bool = false
+    pub longName: bool = false
+    pub deepFormat: bool = false
+    pub multiPart: bool = false
+}
+
+pub struct EXRHeader {
+    pub channels: Vec<EXRChannel> = Vec.new()
+    pub compression: str = ""
+    pub dataWindow: EXRBox2i = EXRBox2i {}
+    pub displayWindow: EXRBox2i = EXRBox2i {}
+    pub lineOrder: str = ""
+    pub pixelAspectRatio: f64 = 1.0
+    pub screenWindowCenterX: f64 = 0.0
+    pub screenWindowCenterY: f64 = 0.0
+    pub screenWindowWidth: f64 = 1.0
+    pub envmap: str = ""
+    pub tiles: EXRTileDesc = EXRTileDesc {}
+    pub chunkCount: u64 = 0u64
+    pub name: str = ""
+    pub type: str = ""
+    pub attributes: Vec<str> = Vec.new()
+    pub version: u64 = 0u64
+    pub spec: EXRSpec = EXRSpec {}
+    pub chunkOffsets: Vec<u64> = Vec.new()
+}
+
+pub struct EXRData {
+    pub header: EXRHeader = EXRHeader {}
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub data: Vec<f32> = Vec.new()
+    pub data_half: Vec<u16> = Vec.new()
+    pub output_type: i64 = three.constants.HalfFloatType
+    pub format: i64 = three.constants.RGBAFormat
+    pub colorSpace: str = three.constants.LinearSRGBColorSpace
+    pub minFilter: i64 = three.constants.LinearFilter
+    pub magFilter: i64 = three.constants.LinearFilter
+    pub generateMipmaps: bool = false
+    pub flipY: bool = false
+}
+
+// ---------------------------------------------------------------- byte readers
+
+fn exr_u8(b: [u8], p: u64) -> u8 {
+    if p >= b.len() { return 0u8 }
+    return b[p]
+}
+
+fn exr_u32(b: [u8], p: u64) -> u64 {
+    let v: u64 = 0u64
+    let k = 0u64
+    while k < 4u64 {
+        v = v | (exr_u8(b, p + k).to_u64() << (8u64 * k))
+        k += 1u64
+    }
+    return v
+}
+
+fn exr_i32(b: [u8], p: u64) -> i64 {
+    let v = exr_u32(b, p)
+    if v >= 0x80000000u64 { return v.to_i64() - 0x100000000i64 }
+    return v.to_i64()
+}
+
+fn exr_u64(b: [u8], p: u64) -> u64 {
+    let v: u64 = 0u64
+    let k = 0u64
+    while k < 8u64 {
+        v = v | (exr_u8(b, p + k).to_u64() << (8u64 * k))
+        k += 1u64
+    }
+    return v
+}
+
+fn exr_f32(b: [u8], p: u64) -> f64 {
+    return std.f32.from_bits(exr_u32(b, p).to_u32()).to_f64()
+}
+
+fn exr_u16(b: [u8], p: u64) -> u64 {
+    return exr_u8(b, p).to_u64() | (exr_u8(b, p + 1u64).to_u64() << 8u64)
+}
+
+/// `parseNullTerminatedString( buffer, offset )`.
+fn exr_cstr(b: [u8], mut p: u64) -> str {
+    let start = p
+    while p < b.len() && b[p] != 0u8 { p += 1u64 }
+    let s = std.text.from_utf8_slice(b[start..p]) ?? ""
+    p = p + 1u64
+    return s
+}
+
+fn exr_fixed_str(b: [u8], p: u64, size: u64) -> str {
+    let e = if p + size <= b.len() { p + size } else { b.len() }
+    if p >= e { return "" }
+    return std.text.from_utf8_slice(b[p..e]) ?? ""
+}
+
+fn exr_slice(b: [u8], p: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let k = 0u64
+    while k < size {
+        out.push(exr_u8(b, p + k))
+        k += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- header
+
+fn exr_parse_chlist(b: [u8], start: u64, size: u64, mut pos: u64) -> Vec<EXRChannel> {
+    let channels: Vec<EXRChannel> = Vec.new()
+    let end = start + size
+    while pos + 1u64 < end {
+        let name = exr_cstr(b, mut pos)
+        let ch = EXRChannel {}
+        ch.name = name
+        ch.pixelType = exr_i32(b, pos)
+        pos += 4u64
+        ch.pLinear = exr_u8(b, pos).to_u64()
+        pos += 4u64 // pLinear + 3 reserved bytes
+        ch.xSampling = exr_i32(b, pos)
+        pos += 4u64
+        ch.ySampling = exr_i32(b, pos)
+        pos += 4u64
+        channels.push(ch)
+    }
+    pos = end
+    return channels
+}
+
+fn exr_box2i(b: [u8], p: u64) -> EXRBox2i {
+    let box = EXRBox2i {}
+    box.xMin = exr_i32(b, p)
+    box.yMin = exr_i32(b, p + 4u64)
+    box.xMax = exr_i32(b, p + 8u64)
+    box.yMax = exr_i32(b, p + 12u64)
+    return box
+}
+
+fn exr_compression_name(code: u64) -> str {
+    if code == 0u64 { return "NO_COMPRESSION" }
+    if code == 1u64 { return "RLE_COMPRESSION" }
+    if code == 2u64 { return "ZIPS_COMPRESSION" }
+    if code == 3u64 { return "ZIP_COMPRESSION" }
+    if code == 4u64 { return "PIZ_COMPRESSION" }
+    if code == 5u64 { return "PXR24_COMPRESSION" }
+    if code == 6u64 { return "B44_COMPRESSION" }
+    if code == 7u64 { return "B44A_COMPRESSION" }
+    if code == 8u64 { return "DWAA_COMPRESSION" }
+    if code == 9u64 { return "DWAB_COMPRESSION" }
+    return ""
+}
+
+fn exr_parse_part_header(b: [u8], mut pos: u64) -> Option<EXRHeader> {
+    let header = EXRHeader {}
+    let mut_has = false
+    while true {
+        let attribute_name = exr_cstr(b, mut pos)
+        if attribute_name.len() == 0u64 { break }
+        mut_has = true
+        let attribute_type = exr_cstr(b, mut pos)
+        let attribute_size = exr_u32(b, pos)
+        pos += 4u64
+        let start = pos
+        header.attributes.push(attribute_name.clone())
+        if attribute_name == "channels" && attribute_type == "chlist" {
+            header.channels = exr_parse_chlist(b, start, attribute_size, mut pos)
+        } else if attribute_name == "compression" && attribute_type == "compression" {
+            header.compression = exr_compression_name(exr_u8(b, start).to_u64())
+        } else if attribute_name == "dataWindow" && attribute_type == "box2i" {
+            header.dataWindow = exr_box2i(b, start)
+        } else if attribute_name == "displayWindow" && attribute_type == "box2i" {
+            header.displayWindow = exr_box2i(b, start)
+        } else if attribute_name == "lineOrder" && attribute_type == "lineOrder" {
+            let c = exr_u8(b, start).to_u64()
+            if c == 0u64 { header.lineOrder = "INCREASING_Y" } else if c == 1u64 { header.lineOrder = "DECREASING_Y" } else { header.lineOrder = "RANDOM_Y" }
+        } else if attribute_name == "pixelAspectRatio" && attribute_type == "float" {
+            header.pixelAspectRatio = exr_f32(b, start)
+        } else if attribute_name == "screenWindowCenter" && attribute_type == "v2f" {
+            header.screenWindowCenterX = exr_f32(b, start)
+            header.screenWindowCenterY = exr_f32(b, start + 4u64)
+        } else if attribute_name == "screenWindowWidth" && attribute_type == "float" {
+            header.screenWindowWidth = exr_f32(b, start)
+        } else if attribute_name == "envmap" && attribute_type == "envmap" {
+            let c = exr_u8(b, start).to_u64()
+            if c == 0u64 { header.envmap = "ENVMAP_LATLONG" } else { header.envmap = "ENVMAP_CUBE" }
+        } else if attribute_name == "tiles" && attribute_type == "tiledesc" {
+            let t = EXRTileDesc {}
+            t.xSize = exr_u32(b, start)
+            t.ySize = exr_u32(b, start + 4u64)
+            let modes = exr_u8(b, start + 8u64).to_u64()
+            let lm = modes & 0xfu64
+            if lm == 0u64 { t.levelMode = "ONE_LEVEL" } else if lm == 1u64 { t.levelMode = "MIPMAP_LEVELS" } else { t.levelMode = "RIPMAP_LEVELS" }
+            if (modes >> 4u64) == 0u64 { t.roundingMode = "ROUND_DOWN" } else { t.roundingMode = "ROUND_UP" }
+            header.tiles = t
+        } else if attribute_name == "chunkCount" && attribute_type == "int" {
+            header.chunkCount = exr_i32(b, start).to_u64()
+        } else if attribute_name == "name" {
+            header.name = exr_fixed_str(b, start, attribute_size)
+        } else if attribute_name == "type" {
+            header.type = exr_fixed_str(b, start, attribute_size)
+        }
+        pos = start + attribute_size
+    }
+    if !mut_has { return .None }
+    return .Some(header)
+}
+
+/// `parseHeader( dataView, buffer, offset )` -> (headers, next offset).
+fn exr_parse_header(b: [u8]) -> Result<(Vec<EXRHeader>, u64), str> {
+    if exr_u32(b, 0u64) != 20000630u64 {
+        return .Err { error: "THREE.EXRLoader: Provided file doesn't appear to be in OpenEXR format." }
+    }
+    let version = exr_u8(b, 4u64).to_u64()
+    let spec_byte = exr_u8(b, 5u64).to_u64()
+    let flags = EXRSpec {}
+    flags.singleTile = (spec_byte & 2u64) != 0u64
+    flags.longName = (spec_byte & 4u64) != 0u64
+    flags.deepFormat = (spec_byte & 8u64) != 0u64
+    flags.multiPart = (spec_byte & 16u64) != 0u64
+    let pos: u64 = 8u64
+    let headers: Vec<EXRHeader> = Vec.new()
+    if flags.multiPart {
+        while true {
+            let h = exr_parse_part_header(b, mut pos)
+            if h is .None { break }
+            let hh = h ?? EXRHeader {}
+            hh.version = version
+            hh.spec = flags
+            headers.push(hh)
+        }
+        if headers.len() == 0u64 {
+            return .Err { error: "THREE.EXRLoader: No valid part headers found." }
+        }
+    } else {
+        let h = exr_parse_part_header(b, mut pos)
+        if h is .None {
+            return .Err { error: "THREE.EXRLoader: No valid part headers found." }
+        }
+        let hh = h ?? EXRHeader {}
+        hh.version = version
+        hh.spec = flags
+        headers.push(hh)
+    }
+    return .Ok { value: (headers, pos) }
+}
+
+// ---------------------------------------------------------------- decompression helpers
+
+fn exr_decode_run_length(source: [u8], start: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let p = start
+    let remaining = size
+    let end = start + size
+    while remaining > 0i64 && p < end {
+        let l = exr_u8(source, p).to_i64()
+        p += 1u64
+        if l < 0i64 {
+            let count = (0i64 - l).to_u64()
+            remaining = remaining - (count + 1u64).to_i64()
+            let i = 0u64
+            while i < count && p < end {
+                out.push(source[p])
+                p += 1u64
+                i += 1u64
+            }
+        } else {
+            let count = l.to_u64()
+            remaining = remaining - 2i64
+            let value = exr_u8(source, p)
+            p += 1u64
+            let i = 0u64
+            while i < count + 1u64 {
+                out.push(value)
+                i += 1u64
+            }
+        }
+    }
+    return out
+}
+
+fn exr_predictor(mut source: Vec<u8>) {
+    let t = 1u64
+    while t < source.len() {
+        let d = (source[t - 1u64].to_i64() + source[t].to_i64() - 128i64) & 0xffi64
+        source[t] = d.to_u8()
+        t += 1u64
+    }
+}
+
+fn exr_interleave_scalar(source: Vec<u8>) -> Vec<u8> {
+    let n = source.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let z = 0u64
+    while z < n { out.push(0u8); z += 1u64 }
+    let t1: u64 = 0u64
+    let t2: u64 = (n + 1u64) / 2u64
+    let s: u64 = 0u64
+    let stop = n
+    while true {
+        if s >= stop { break }
+        out[s] = source[t1]
+        s += 1u64
+        t1 += 1u64
+        if s >= stop { break }
+        out[s] = source[t2]
+        s += 1u64
+        t2 += 1u64
+    }
+    return out
+}
+
+fn exr_inflate(compressed: [u8], expected: u64) -> Result<Vec<u8>, str> {
+    let cap = if expected > 0u64 { expected } else { 1u64 }
+    let opts = std.compress.deflate.Options {
+        max_out: cap + 64u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: cap
+    }
+    let r = try std.compress.deflate.inflate_zlib(compressed, opts)
+    match r {
+        .Ok(v) => return .Ok { value: v },
+        .Err(_) => return .Err { error: "THREE.EXRLoader: zlib inflate failed." }
+    }
+}
+
+fn exr_zip_block(compressed: [u8], expected: u64) -> Result<Vec<u8>, str> {
+    let raw = exr_inflate(compressed, expected)?
+    exr_predictor(raw)
+    return .Ok { value: exr_interleave_scalar(raw) }
+}
+
+fn exr_uncompress_pxr(raw: [u8], columns: u64, lines: u64, channels: Vec<EXRChannel>, total_bytes: u64) -> Vec<u8> {
+    let byte_size = channels.len() * lines * columns * total_bytes
+    let out: Vec<u8> = Vec.with_capacity(byte_size)
+    let z = 0u64
+    while z < byte_size { out.push(0u8); z += 1u64 }
+    let write_ptr: u64 = 0u64
+    let tmp_end: u64 = 0u64
+    let y = 0u64
+    while y < lines {
+        let c = 0u64
+        while c < channels.len() {
+            let pixel_type = channels[c].pixelType
+            if pixel_type == 1i64 {
+                let p0 = tmp_end
+                let p1 = p0 + columns
+                tmp_end = p1 + columns
+                let mut_p0 = p0
+                let mut_p1 = p1
+                let mut_pixel: u64 = 0u64
+                let j = 0u64
+                while j < columns {
+                    let diff = (exr_u8(raw, mut_p0).to_u64() << 8u64) | exr_u8(raw, mut_p1).to_u64()
+                    mut_p0 += 1u64
+                    mut_p1 += 1u64
+                    mut_pixel = (mut_pixel + diff) & 0xffffu64
+                    out[write_ptr] = (mut_pixel & 0xffu64).to_u8()
+                    out[write_ptr + 1u64] = ((mut_pixel >> 8u64) & 0xffu64).to_u8()
+                    write_ptr += 2u64
+                    j += 1u64
+                }
+            } else if pixel_type == 2i64 {
+                let p0 = tmp_end
+                let p1 = p0 + columns
+                let p2 = p1 + columns
+                tmp_end = p2 + columns
+                let mut_p0 = p0
+                let mut_p1 = p1
+                let mut_p2 = p2
+                let mut_pixel: u64 = 0u64
+                let j = 0u64
+                while j < columns {
+                    let diff = (exr_u8(raw, mut_p0).to_u64() << 24u64) | (exr_u8(raw, mut_p1).to_u64() << 16u64) | (exr_u8(raw, mut_p2).to_u64() << 8u64)
+                    mut_p0 += 1u64
+                    mut_p1 += 1u64
+                    mut_p2 += 1u64
+                    mut_pixel = (mut_pixel + diff) & 0xffffffffu64
+                    out[write_ptr] = (mut_pixel & 0xffu64).to_u8()
+                    out[write_ptr + 1u64] = ((mut_pixel >> 8u64) & 0xffu64).to_u8()
+                    out[write_ptr + 2u64] = ((mut_pixel >> 16u64) & 0xffu64).to_u8()
+                    out[write_ptr + 3u64] = ((mut_pixel >> 24u64) & 0xffu64).to_u8()
+                    write_ptr += 4u64
+                    j += 1u64
+                }
+            }
+            c += 1u64
+        }
+        y += 1u64
+    }
+    return out
+}
+
+/// Uncompress one block into raw bytes (the `viewer` DataView of three.js).
+fn exr_uncompress(
+    array: [u8],
+    offset: u64,
+    size: u64,
+    compression: str,
+    columns: u64,
+    lines: u64,
+    channels: Vec<EXRChannel>,
+    total_bytes: u64
+) -> Result<Vec<u8>, str> {
+    if compression == "NO_COMPRESSION" {
+        return .Ok { value: exr_slice(array, offset, size) }
+    }
+    if compression == "RLE_COMPRESSION" {
+        let raw = exr_decode_run_length(array, offset, size)
+        exr_predictor(raw)
+        return .Ok { value: exr_interleave_scalar(raw) }
+    }
+    if compression == "ZIPS_COMPRESSION" || compression == "ZIP_COMPRESSION" {
+        let compressed = exr_slice(array, offset, size)
+        return exr_zip_block(compressed, 0u64)
+    }
+    if compression == "PXR24_COMPRESSION" {
+        let compressed = exr_slice(array, offset, size)
+        let raw = exr_inflate(compressed, 0u64)?
+        return .Ok { value: exr_uncompress_pxr(raw, columns, lines, channels, total_bytes) }
+    }
+    return .Err { error: "THREE.EXRLoader: ${compression} is unsupported in this port" }
+}
+
+// ---------------------------------------------------------------- decoder
+
+struct EXRDecoder {
+    width: u64 = 0u64
+    height: u64 = 0u64
+    columns: u64 = 0u64
+    lines: u64 = 0u64
+    blockHeight: u64 = 0u64
+    blockWidth: u64 = 0u64
+    outputChannels: u64 = 0u64
+    outLineWidth: u64 = 0u64
+    type_: i64 = 0i64
+    totalBytes: u64 = 0u64
+    shouldExpand: bool = false
+    yCbCr: bool = false
+    fillAlpha: bool = false
+    format: i64 = three.constants.RGBAFormat
+    compression: str = ""
+    channels: Vec<EXRChannel> = Vec.new()
+    channelByteOffsets: Vec<u64> = Vec.new()
+    decodeIndex: Vec<i64> = Vec.new()
+    out_f32: Vec<f32> = Vec.new()
+    out_u16: Vec<u16> = Vec.new()
+    output_type: i64 = three.constants.HalfFloatType
+}
+
+fn exr_channel_flag(channels: Vec<EXRChannel>, name: str) -> bool {
+    let i = 0u64
+    while i < channels.len() {
+        if channels[i].name == name { return true }
+        i += 1u64
+    }
+    return false
+}
+
+/// Read one pixel at `byte_off` from `viewer` and store it at `out_index`.
+fn exr_put_pixel(mut dec: EXRDecoder, viewer: [u8], byte_off: u64, out_index: u64) {
+    if dec.type_ == 1i64 {
+        let raw = exr_u16(viewer, byte_off)
+        if dec.output_type == three.constants.FloatType {
+            dec.out_f32[out_index] = three.extras.fromHalfFloat(raw.to_u32()).to_f32()
+        } else {
+            dec.out_u16[out_index] = raw.to_u16()
+        }
+    } else {
+        let v = exr_f32(viewer, byte_off)
+        if dec.output_type == three.constants.FloatType {
+            dec.out_f32[out_index] = v.to_f32()
+        } else {
+            dec.out_u16[out_index] = three.extras.toHalfFloat(v).to_u16()
+        }
+    }
+}
+
+fn exr_decode_scanline_block(
+    mut dec: EXRDecoder,
+    viewer: [u8],
+    line: u64,
+    lines: u64
+) {
+    let bytes_per_line = dec.columns * dec.totalBytes
+    let line_y = 0u64
+    while line_y < lines {
+        let true_y = line + line_y
+        let line_offset = line_y * bytes_per_line
+        let out_line_offset = (dec.height - 1u64 - true_y) * dec.outLineWidth
+        let ch = 0u64
+        while ch < dec.channels.len() {
+            let c_off = dec.decodeIndex[ch]
+            if c_off >= 0i64 {
+                let l_off = dec.channelByteOffsets[ch] * dec.columns
+                let mut_tmp = line_offset + l_off
+                let x = 0u64
+                while x < dec.columns {
+                    let out_index = out_line_offset + x * dec.outputChannels + c_off.to_u64()
+                    exr_put_pixel(mut dec, viewer, mut_tmp, out_index)
+                    mut_tmp += (dec.type_ * 2i64).to_u64()
+                    x += 1u64
+                }
+            }
+            ch += 1u64
+        }
+        line_y += 1u64
+    }
+}
+
+fn exr_parse_scanline(mut dec: EXRDecoder, array: [u8], mut pos: u64, y_min: i64) -> Result<(), str> {
+    let block_count = (dec.height + dec.blockHeight - 1u64) / dec.blockHeight
+    let idx = 0u64
+    while idx < block_count {
+        let line = (exr_i32(array, pos) - y_min).to_u64()
+        pos += 4u64
+        let size = exr_u32(array, pos)
+        pos += 4u64
+        let lines = if line + dec.blockHeight > dec.height { dec.height - line } else { dec.blockHeight }
+        let bytes_per_line = dec.columns * dec.totalBytes
+        let is_compressed = size < lines * bytes_per_line
+        let viewer: Vec<u8> = if is_compressed {
+            exr_uncompress(array, pos, size, dec.compression, dec.columns, lines, dec.channels, dec.totalBytes)?
+        } else {
+            exr_slice(array, pos, size)
+        }
+        pos += size
+        exr_decode_scanline_block(mut dec, viewer, line, lines)
+        idx += 1u64
+    }
+    return .Ok { value: () }
+}
+
+fn exr_parse_multipart_scanline(mut dec: EXRDecoder, array: [u8], chunk_offsets: Vec<u64>, y_min: i64) -> Result<(), str> {
+    let chunk_idx = 0u64
+    while chunk_idx < chunk_offsets.len() {
+        let mut_pos = chunk_offsets[chunk_idx] + 4u64 // skip part number
+        let line = (exr_i32(array, mut_pos) - y_min).to_u64()
+        mut_pos += 4u64
+        let size = exr_u32(array, mut_pos)
+        mut_pos += 4u64
+        let lines = if line + dec.blockHeight > dec.height { dec.height - line } else { dec.blockHeight }
+        let bytes_per_line = dec.columns * dec.totalBytes
+        let is_compressed = size < lines * bytes_per_line
+        let viewer: Vec<u8> = if is_compressed {
+            exr_uncompress(array, mut_pos, size, dec.compression, dec.columns, lines, dec.channels, dec.totalBytes)?
+        } else {
+            exr_slice(array, mut_pos, size)
+        }
+        exr_decode_scanline_block(mut dec, viewer, line, lines)
+        chunk_idx += 1u64
+    }
+    return .Ok { value: () }
+}
+
+fn exr_parse_tiles(mut dec: EXRDecoder, array: [u8], mut pos: u64, tile_count: u64) -> Result<(), str> {
+    let tile = 0u64
+    while tile < tile_count {
+        let tile_x = exr_i32(array, pos).to_u64()
+        pos += 4u64
+        let tile_y = exr_i32(array, pos).to_u64()
+        pos += 4u64
+        pos += 8u64 // skip levels
+        let size = exr_u32(array, pos)
+        pos += 4u64
+        let start_x = tile_x * dec.blockWidth
+        let start_y = tile_y * dec.blockHeight
+        let columns = if start_x + dec.blockWidth > dec.width { dec.width - start_x } else { dec.blockWidth }
+        let lines = if start_y + dec.blockHeight > dec.height { dec.height - start_y } else { dec.blockHeight }
+        let bytes_block_line = columns * dec.totalBytes
+        let is_compressed = size < lines * bytes_block_line
+        let viewer: Vec<u8> = if is_compressed {
+            exr_uncompress(array, pos, size, dec.compression, columns, lines, dec.channels, dec.totalBytes)?
+        } else {
+            exr_slice(array, pos, size)
+        }
+        pos += size
+        let line = 0u64
+        while line < lines {
+            let line_offset = line * columns * dec.totalBytes
+            let out_line_offset = (dec.height - (1u64 + start_y + line)) * dec.outLineWidth
+            let ch = 0u64
+            while ch < dec.channels.len() {
+                let c_off = dec.decodeIndex[ch]
+                if c_off >= 0i64 {
+                    let l_off = dec.channelByteOffsets[ch] * columns
+                    let mut_tmp = line_offset + l_off
+                    let x = 0u64
+                    while x < columns {
+                        let out_index = out_line_offset + (x + start_x) * dec.outputChannels + c_off.to_u64()
+                        exr_put_pixel(mut dec, viewer, mut_tmp, out_index)
+                        mut_tmp += (dec.type_ * 2i64).to_u64()
+                        x += 1u64
+                    }
+                }
+                ch += 1u64
+            }
+            line += 1u64
+        }
+        tile += 1u64
+    }
+    return .Ok { value: () }
+}
+
+/// `parse( buffer )` with constructor defaults (HalfFloatType, RGBAFormat, part 0).
+pub fn EXRLoader.parse(buffer: [u8]) -> Result<EXRData, str> {
+    return EXRLoader.parse_typed_part(buffer, three.constants.HalfFloatType, three.constants.RGBAFormat, 0u64)
+}
+
+/// `parse( buffer )` after `setDataType` / `setOutputFormat`.
+pub fn EXRLoader.parse_typed(buffer: [u8], output_type: i64, output_format: i64) -> Result<EXRData, str> {
+    return EXRLoader.parse_typed_part(buffer, output_type, output_format, 0u64)
+}
+
+/// `parse( buffer )` with an explicit `part` index (`setPart`).
+pub fn EXRLoader.parse_typed_part(buffer: [u8], output_type: i64, output_format: i64, part: u64) -> Result<EXRData, str> {
+    let parsed = exr_parse_header(buffer)?
+    let (headers, mut_pos) = parsed
+    let last = headers.len() - 1u64
+    let part_index = if part > last { last } else { part }
+    let mut_header = headers[part_index].clone()
+    if mut_header.spec.multiPart || mut_header.spec.deepFormat {
+        if mut_header.spec.deepFormat {
+            return .Err { error: "THREE.EXRLoader: deep scanline data is unsupported in this port" }
+        }
+        // read chunk offset tables for every part; keep only the selected part's
+        let p = 0u64
+        while p < headers.len() {
+            let chunk_count = headers[p].chunkCount
+            let i = 0u64
+            while i < chunk_count {
+                let off = exr_u64(buffer, mut_pos)
+                mut_pos += 8u64
+                if p == part_index {
+                    mut_header.chunkOffsets.push(off)
+                }
+                i += 1u64
+            }
+            p += 1u64
+        }
+    }
+    let dec = exr_setup_decoder(mut_header, buffer, output_type, output_format)?
+    let width = dec.width
+    let height = dec.height
+    let y_min = mut_header.dataWindow.yMin
+    let mut_d = dec
+    let block_pos = mut_pos
+    if mut_header.spec.multiPart {
+        exr_parse_multipart_scanline(mut mut_d, buffer, mut_header.chunkOffsets, y_min)?
+    } else if mut_header.spec.singleTile {
+        let num_x_levels = exr_calculate_tile_levels(mut_header.tiles, mut_d.width, mut_d.height)?
+        let num_x_tiles = exr_calculate_tiles(num_x_levels, mut_d.width, mut_header.tiles.xSize, mut_header.tiles.roundingMode)
+        let num_y_tiles = exr_calculate_tiles(num_x_levels, mut_d.height, mut_header.tiles.ySize, mut_header.tiles.roundingMode)
+        let tile_count = num_x_tiles[0] * num_y_tiles[0]
+        // skip the tile offset table (parseInt64 per tile in JS)
+        let k = 0u64
+        let l = 0u64
+        while l < num_x_levels {
+            let y = 0u64
+            while y < num_y_tiles[l] {
+                let x = 0u64
+                while x < num_x_tiles[l] {
+                    block_pos += 8u64
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            l += 1u64
+        }
+        exr_parse_tiles(mut mut_d, buffer, mut block_pos, tile_count)?
+    } else {
+        let block_count = (mut_d.height + mut_d.blockHeight - 1u64) / mut_d.blockHeight
+        block_pos += block_count * 8u64
+        exr_parse_scanline(mut mut_d, buffer, mut block_pos, y_min)?
+    }
+    // shouldExpand
+    if mut_d.shouldExpand {
+        if output_format == three.constants.RGBAFormat {
+            let i = 0u64
+            if output_type == three.constants.FloatType {
+                while i + 3u64 < mut_d.out_f32.len() {
+                    mut_d.out_f32[i + 1u64] = mut_d.out_f32[i]
+                    mut_d.out_f32[i + 2u64] = mut_d.out_f32[i]
+                    i += 4u64
+                }
+            } else {
+                while i + 3u64 < mut_d.out_u16.len() {
+                    mut_d.out_u16[i + 1u64] = mut_d.out_u16[i]
+                    mut_d.out_u16[i + 2u64] = mut_d.out_u16[i]
+                    i += 4u64
+                }
+            }
+        } else if output_format == three.constants.RGFormat {
+            let i = 0u64
+            if output_type == three.constants.FloatType {
+                while i + 1u64 < mut_d.out_f32.len() {
+                    mut_d.out_f32[i + 1u64] = mut_d.out_f32[i]
+                    i += 2u64
+                }
+            } else {
+                while i + 1u64 < mut_d.out_u16.len() {
+                    mut_d.out_u16[i + 1u64] = mut_d.out_u16[i]
+                    i += 2u64
+                }
+            }
+        }
+    }
+    // yCbCr
+    if mut_d.yCbCr {
+        let n_pixels = width * height
+        let i = 0u64
+        if output_type == three.constants.HalfFloatType {
+            while i < n_pixels {
+                let base = i * 4u64
+                let yv = three.extras.fromHalfFloat(mut_d.out_u16[base].to_u32())
+                let ry = three.extras.fromHalfFloat(mut_d.out_u16[base + 1u64].to_u32())
+                let by = three.extras.fromHalfFloat(mut_d.out_u16[base + 2u64].to_u32())
+                let r = (1.0 + ry) * yv
+                let b = (1.0 + by) * yv
+                let g = (yv - r * 0.2126 - b * 0.0722) / 0.7152
+                mut_d.out_u16[base] = three.extras.toHalfFloat(if r > 0.0 { r } else { 0.0 }).to_u16()
+                mut_d.out_u16[base + 1u64] = three.extras.toHalfFloat(if g > 0.0 { g } else { 0.0 }).to_u16()
+                mut_d.out_u16[base + 2u64] = three.extras.toHalfFloat(if b > 0.0 { b } else { 0.0 }).to_u16()
+                i += 1u64
+            }
+        } else {
+            while i < n_pixels {
+                let base = i * 4u64
+                let yv = mut_d.out_f32[base].to_f64()
+                let ry = mut_d.out_f32[base + 1u64].to_f64()
+                let by = mut_d.out_f32[base + 2u64].to_f64()
+                let r = (1.0 + ry) * yv
+                let b = (1.0 + by) * yv
+                let g = (yv - r * 0.2126 - b * 0.0722) / 0.7152
+                mut_d.out_f32[base] = (if r > 0.0 { r } else { 0.0 }).to_f32()
+                mut_d.out_f32[base + 1u64] = (if g > 0.0 { g } else { 0.0 }).to_f32()
+                mut_d.out_f32[base + 2u64] = (if b > 0.0 { b } else { 0.0 }).to_f32()
+                i += 1u64
+            }
+        }
+    }
+    let out = EXRData {}
+    out.header = mut_header
+    out.width = width
+    out.height = height
+    out.output_type = output_type
+    out.format = mut_d.format
+    out.colorSpace = three.constants.LinearSRGBColorSpace
+    out.data = mut_d.out_f32
+    out.data_half = mut_d.out_u16
+    return .Ok { value: out }
+}
+
+fn exr_round_log2(x: f64, mode: str) -> f64 {
+    let log2 = std.f64.log2(x)
+    return if mode == "ROUND_DOWN" { std.f64.floor(log2) } else { std.f64.ceil(log2) }
+}
+
+fn exr_calculate_tile_levels(tiledesc: EXRTileDesc, w: u64, h: u64) -> Result<u64, str> {
+    if tiledesc.levelMode == "ONE_LEVEL" { return .Ok { value: 1u64 } }
+    if tiledesc.levelMode == "MIPMAP_LEVELS" {
+        let m = if w > h { w } else { h }
+        return .Ok { value: exr_round_log2(m.to_f64(), tiledesc.roundingMode).to_u64() + 1u64 }
+    }
+    return .Err { error: "THREE.EXRLoader: RIPMAP_LEVELS tiles currently unsupported." }
+}
+
+fn exr_calculate_tiles(count: u64, data_size: u64, size: u64, rounding_mode: str) -> Vec<u64> {
+    let tiles: Vec<u64> = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        let b = 1u64 << i
+        let mut_s = data_size / b
+        if rounding_mode == "ROUND_UP" && mut_s * b < data_size { mut_s += 1u64 }
+        let l = if mut_s > 1u64 { mut_s } else { 1u64 }
+        tiles.push((l + size - 1u64) / size)
+        i += 1u64
+    }
+    return tiles
+}
+
+/// `setupDecoder( EXRHeader, dataView, uInt8Array, offset, outputType, outputFormat )`.
+fn exr_setup_decoder(header: EXRHeader, buffer: [u8], output_type: i64, output_format: i64) -> Result<EXRDecoder, str> {
+    let dec = EXRDecoder {}
+    dec.channels = header.channels.clone()
+    dec.compression = header.compression
+    dec.output_type = output_type
+    dec.width = (header.dataWindow.xMax - header.dataWindow.xMin + 1i64).to_u64()
+    dec.height = (header.dataWindow.yMax - header.dataWindow.yMin + 1i64).to_u64()
+    if header.compression == "NO_COMPRESSION" || header.compression == "RLE_COMPRESSION" || header.compression == "ZIPS_COMPRESSION" {
+        dec.blockHeight = 1u64
+    } else if header.compression == "ZIP_COMPRESSION" || header.compression == "PXR24_COMPRESSION" {
+        dec.blockHeight = 16u64
+    } else if header.compression == "PIZ_COMPRESSION" || header.compression == "B44_COMPRESSION" || header.compression == "B44A_COMPRESSION" || header.compression == "DWAA_COMPRESSION" {
+        dec.blockHeight = 32u64
+    } else if header.compression == "DWAB_COMPRESSION" {
+        dec.blockHeight = 256u64
+    } else {
+        return .Err { error: "THREE.EXRLoader: ${header.compression} is unsupported" }
+    }
+    let has_by = exr_channel_flag(dec.channels, "BY")
+    let has_ry = exr_channel_flag(dec.channels, "RY")
+    let has_y = exr_channel_flag(dec.channels, "Y")
+    let has_r = exr_channel_flag(dec.channels, "R")
+    let has_g = exr_channel_flag(dec.channels, "G")
+    let has_b = exr_channel_flag(dec.channels, "B")
+    let has_a = exr_channel_flag(dec.channels, "A")
+    let i = 0u64
+    while i < dec.channels.len() {
+        let nm = dec.channels[i].name.clone()
+        if nm == "BY" || nm == "RY" || nm == "Y" || nm == "R" || nm == "G" || nm == "B" || nm == "A" {
+            dec.type_ = dec.channels[i].pixelType
+        }
+        i += 1u64
+    }
+    let fill_alpha = false
+    let invalid_output = false
+    if has_y && has_ry && has_by {
+        dec.outputChannels = 4u64
+        dec.yCbCr = true
+    } else if has_r && has_g && has_b {
+        dec.outputChannels = 4u64
+    } else if has_y {
+        dec.outputChannels = 1u64
+    } else {
+        return .Err { error: "THREE.EXRLoader: file contains unsupported data channels." }
+    }
+    if dec.outputChannels == 4u64 {
+        if output_format == three.constants.RGBAFormat {
+            fill_alpha = !has_a
+            dec.format = three.constants.RGBAFormat
+            dec.outputChannels = 4u64
+            dec.decodeIndex = [0i64, 1i64, 2i64, 3i64] // R, G, B, A
+        } else if output_format == three.constants.RGFormat {
+            dec.format = three.constants.RGFormat
+            dec.outputChannels = 2u64
+            dec.decodeIndex = [0i64, 1i64, -1i64, -1i64] // R, G
+        } else if output_format == three.constants.RedFormat {
+            dec.format = three.constants.RedFormat
+            dec.outputChannels = 1u64
+            dec.decodeIndex = [0i64, -1i64, -1i64, -1i64] // R
+        } else {
+            invalid_output = true
+        }
+    } else {
+        if output_format == three.constants.RGBAFormat {
+            fill_alpha = true
+            dec.format = three.constants.RGBAFormat
+            dec.outputChannels = 4u64
+            dec.shouldExpand = true
+            dec.decodeIndex = [0i64, -1i64, -1i64, -1i64] // Y
+        } else if output_format == three.constants.RGFormat {
+            dec.format = three.constants.RGFormat
+            dec.outputChannels = 2u64
+            dec.shouldExpand = true
+            dec.decodeIndex = [0i64, -1i64, -1i64, -1i64] // Y
+        } else if output_format == three.constants.RedFormat {
+            dec.format = three.constants.RedFormat
+            dec.outputChannels = 1u64
+            dec.decodeIndex = [0i64, -1i64, -1i64, -1i64] // Y
+        } else {
+            invalid_output = true
+        }
+    }
+    if invalid_output { return .Err { error: "THREE.EXRLoader: invalid output format for specified file." } }
+    if dec.yCbCr {
+        dec.format = three.constants.RGBAFormat
+        dec.outputChannels = 4u64
+        dec.decodeIndex = [0i64, 1i64, 2i64, -1i64] // Y, RY, BY
+        fill_alpha = true
+    }
+    if dec.type_ != 1i64 && dec.type_ != 2i64 {
+        return .Err { error: "THREE.EXRLoader: unsupported pixelType ${dec.type_} for ${header.compression}." }
+    }
+    dec.fillAlpha = fill_alpha
+    dec.columns = dec.width
+    let size = dec.width * dec.height * dec.outputChannels
+    if output_type == three.constants.FloatType {
+        let k = 0u64
+        while k < size {
+            dec.out_f32.push(if fill_alpha { 1.0f32 } else { 0.0f32 })
+            k += 1u64
+        }
+    } else if output_type == three.constants.HalfFloatType {
+        let k = 0u64
+        while k < size {
+            dec.out_u16.push(if fill_alpha { 0x3C00u16 } else { 0u16 })
+            k += 1u64
+        }
+    } else {
+        return .Err { error: "THREE.EXRLoader: unsupported type: ${output_type}" }
+    }
+    // channel byte offsets + decode index per input channel
+    let byte_offset: u64 = 0u64
+    let ci = 0u64
+    while ci < dec.channels.len() {
+        let nm = dec.channels[ci].name.clone()
+        let mut_di: i64 = -1i64
+        if dec.yCbCr {
+            if nm == "Y" { mut_di = 0i64 } else if nm == "RY" { mut_di = 1i64 } else if nm == "BY" { mut_di = 2i64 }
+        } else if has_r && has_g && has_b {
+            if nm == "R" { mut_di = 0i64 } else if nm == "G" { mut_di = 1i64 } else if nm == "B" { mut_di = 2i64 } else if nm == "A" { mut_di = 3i64 }
+            if mut_di >= dec.outputChannels.to_i64() { mut_di = -1i64 }
+        } else if has_y && nm == "Y" {
+            mut_di = 0i64
+        }
+        dec.decodeIndex.push(mut_di)
+        if mut_di >= 0i64 {
+            dec.channelByteOffsets.push(byte_offset)
+        } else {
+            dec.channelByteOffsets.push(0u64)
+        }
+        byte_offset += (dec.channels[ci].pixelType * 2i64).to_u64()
+        ci += 1u64
+    }
+    dec.totalBytes = byte_offset
+    dec.outLineWidth = dec.width * dec.outputChannels
+    if header.spec.singleTile {
+        dec.blockHeight = header.tiles.ySize
+        dec.blockWidth = header.tiles.xSize
+    } else {
+        dec.blockWidth = dec.width
+    }
+    return .Ok { value: dec }
+}

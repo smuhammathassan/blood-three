@@ -1,0 +1,415 @@
+/// Port of three/examples/jsm/objects/Lensflare.js (three.js r189dev).
+/// Screen-space lens flare: a list of `LensflareElement`s drawn as additive textured
+/// quads placed on the line through the flare position and the screen centre, with an
+/// occlusion query of the framebuffer around the flare position.
+///
+/// Port notes / deviations:
+/// - Blood has no inheritance: embeds `pub mesh: three.objects.Mesh` whose material is
+///   a `MeshBasicMaterial` (`opacity: 0, transparent: true`) and whose geometry is
+///   `Lensflare.geometry()`. `mesh.object.type == "Lensflare"`,
+///   `frustumCulled = false`, `renderOrder = Infinity`.
+/// - The render hook (`onBeforeRender`) is WebGL-only (`renderer.getCurrentViewport`,
+///   `copyFramebufferToTexture`, `renderBufferDirect`): it is not executed here. The
+///   pure math it performs is ported as `compute_lensflare_state` (viewport / camera /
+///   matrixWorld -> screen position, scale, valid area, pixel position) and
+///   `compute_element_state` (per-element `screenPosition` + `scale`), so a renderer
+///   port can drive the same steps.
+/// - `FramebufferTexture` is `three.textures.FramebufferTexture`; its `type` lives on
+///   `.texture.type`.
+/// - Shader uniforms: `three.core.UniformValue` has no texture variant, so sampler
+///   uniforms (`map`, `occlusionMap`) are not placed in `RawShaderMaterial.shader.uniforms`
+///   (textures live in the `map` / `occlusionMap` fields of `Lensflare` and in
+///   `LensflareElement.texture`); vector/scalar uniforms (`scale`, `screenPosition`,
+///   `color`) are present in the map.
+/// - `LensflareElement.texture` is `Option<three.textures.Texture>` (JS passes any
+///   texture object; `null` is `.None`).
+/// - `dispose()` calls `Texture.dispose` on the framebuffer textures and on each
+///   element texture (three.js calls `texture.dispose()` on element textures only).
+/// - `LensflareElement.Shader` is `LensflareElementShader.new()` (name + verbatim
+///   vertex/fragment source) with `LensflareElementShader.uniforms()`.
+/// - `Lensflare.Geometry` is `Lensflare.geometry()` (a fresh `BufferGeometry` each call;
+///   Blood values are owned). The JS interleaved buffer (`InterleavedBufferAttribute`)
+///   cannot be stored in `BufferGeometry.attributes`, so position (3) and uv (2) are
+///   separate `BufferAttribute`s holding the same per-vertex data, index `[0,1,2,0,2,3]`.
+namespace three.examples.objects
+
+/// three.js `LensflareElement`.
+pub struct LensflareElement {
+    pub texture: Option<three.textures.Texture> = .None
+    pub size: f64 = 1.0
+    pub distance: f64 = 0.0
+    pub color: three.math.Color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+}
+
+/// `new LensflareElement(texture, size = 1, distance = 0, color = new Color(0xffffff))`.
+pub fn LensflareElement.new(move texture: Option<three.textures.Texture>, size: f64, distance: f64, color: three.math.Color) -> LensflareElement {
+    return LensflareElement { texture, size, distance, color }
+}
+
+/// `new LensflareElement(texture)`: size 1, distance 0, white.
+pub fn LensflareElement.new_default(move texture: Option<three.textures.Texture>) -> LensflareElement {
+    return LensflareElement.new(move texture, 1.0, 0.0, three.math.Color { r: 1.0, g: 1.0, b: 1.0 })
+}
+
+/// `LensflareElement.Shader` (name + verbatim GLSL source).
+pub struct LensflareElementShader {
+    pub name: str = "LensflareElementShader"
+    pub vertexShader: str = ""
+    pub fragmentShader: str = ""
+}
+
+/// `LensflareElement.Shader` with the three.js source strings.
+pub fn LensflareElementShader.new() -> LensflareElementShader {
+    return LensflareElementShader {
+        name: "LensflareElementShader".clone(),
+        vertexShader: LENSFLARE_ELEMENT_VERTEX.clone(),
+        fragmentShader: LENSFLARE_ELEMENT_FRAGMENT.clone()
+    }
+}
+
+/// `LensflareElement.Shader.uniforms` (all values `null` in three.js; sampler entries
+/// are omitted because `UniformValue` has no texture variant — see port notes).
+pub fn LensflareElementShader.uniforms() -> std.Map<str, three.core.Uniform> {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("scale".clone(), three.core.Uniform.new("scale".clone(), .F64(0.0)))
+    u.insert("screenPosition".clone(), three.core.Uniform.new("screenPosition".clone(), .F64(0.0)))
+    u.insert("color".clone(), three.core.Uniform.new("color".clone(), .F64(0.0)))
+    return u
+}
+
+/// Material 1a vertex shader (occlusion-marker pass, depth tested).
+pub const LENSFLARE_MATERIAL1A_VERTEX: str = r#"
+
+				precision highp float;
+
+				uniform vec3 screenPosition;
+				uniform vec2 scale;
+
+				attribute vec3 position;
+
+				void main() {
+
+					gl_Position = vec4( position.xy * scale + screenPosition.xy, screenPosition.z, 1.0 );
+
+				}"#
+
+/// Material 1a fragment shader (writes magenta).
+pub const LENSFLARE_MATERIAL1A_FRAGMENT: str = r#"
+
+				precision highp float;
+
+				void main() {
+
+					gl_FragColor = vec4( 1.0, 0.0, 1.0, 1.0 );
+
+				}"#
+
+/// Material 1b vertex shader (copies the framebuffer sample).
+pub const LENSFLARE_MATERIAL1B_VERTEX: str = r#"
+
+				precision highp float;
+
+				uniform vec3 screenPosition;
+				uniform vec2 scale;
+
+				attribute vec3 position;
+				attribute vec2 uv;
+
+				varying vec2 vUV;
+
+				void main() {
+
+					vUV = uv;
+
+					gl_Position = vec4( position.xy * scale + screenPosition.xy, screenPosition.z, 1.0 );
+
+				}"#
+
+/// Material 1b fragment shader.
+pub const LENSFLARE_MATERIAL1B_FRAGMENT: str = r#"
+
+				precision highp float;
+
+				uniform sampler2D map;
+
+				varying vec2 vUV;
+
+				void main() {
+
+					gl_FragColor = texture2D( map, vUV );
+
+				}"#
+
+/// `LensflareElement.Shader.vertexShader`.
+pub const LENSFLARE_ELEMENT_VERTEX: str = r#"
+
+		precision highp float;
+
+		uniform vec3 screenPosition;
+		uniform vec2 scale;
+
+		uniform sampler2D occlusionMap;
+
+		attribute vec3 position;
+		attribute vec2 uv;
+
+		varying vec2 vUV;
+		varying float vVisibility;
+
+		void main() {
+
+			vUV = uv;
+
+			vec2 pos = position.xy;
+
+			vec4 visibility = texture2D( occlusionMap, vec2( 0.1, 0.1 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.5, 0.1 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.9, 0.1 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.9, 0.5 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.9, 0.9 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.5, 0.9 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.1, 0.9 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.1, 0.5 ) );
+			visibility += texture2D( occlusionMap, vec2( 0.5, 0.5 ) );
+
+			vVisibility =        visibility.r / 9.0;
+			vVisibility *= 1.0 - visibility.g / 9.0;
+			vVisibility *=       visibility.b / 9.0;
+
+			gl_Position = vec4( ( pos * scale + screenPosition.xy ).xy, screenPosition.z, 1.0 );
+
+		}"#
+
+/// `LensflareElement.Shader.fragmentShader`.
+pub const LENSFLARE_ELEMENT_FRAGMENT: str = r#"
+
+		precision highp float;
+
+		uniform sampler2D map;
+		uniform vec3 color;
+
+		varying vec2 vUV;
+		varying float vVisibility;
+
+		void main() {
+
+			vec4 texture = texture2D( map, vUV );
+			texture.a *= vVisibility;
+			gl_FragColor = texture;
+			gl_FragColor.rgb *= color;
+
+		}"#
+
+/// `Lensflare.Geometry`: quad spanning [-1, 1]^2 with uv (0..1), index [0,1,2,0,2,3].
+pub fn lensflare_quad_geometry() -> three.core.BufferGeometry {
+    let geometry = three.core.BufferGeometry.new()
+    let position = Vec.new<f64>()
+    position.push(-1.0)
+    position.push(-1.0)
+    position.push(0.0)
+    position.push(1.0)
+    position.push(-1.0)
+    position.push(0.0)
+    position.push(1.0)
+    position.push(1.0)
+    position.push(0.0)
+    position.push(-1.0)
+    position.push(1.0)
+    position.push(0.0)
+    let uv = Vec.new<f64>()
+    uv.push(0.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    uv.push(1.0)
+    uv.push(0.0)
+    uv.push(1.0)
+    let index = Vec.new<u64>()
+    index.push(0u64)
+    index.push(1u64)
+    index.push(2u64)
+    index.push(0u64)
+    index.push(2u64)
+    index.push(3u64)
+    geometry.setIndexArray(index)
+    geometry.setAttribute("position", three.core.BufferAttribute.new(.F64(move position), 3u64, false))
+    geometry.setAttribute("uv", three.core.BufferAttribute.new(.F64(move uv), 2u64, false))
+    return geometry
+}
+
+/// `Lensflare.Geometry` (fresh geometry; see port notes).
+pub fn Lensflare.geometry() -> three.core.BufferGeometry {
+    return lensflare_quad_geometry()
+}
+
+/// Result of the per-frame screen-space math of `onBeforeRender`.
+@derive(Copy)
+pub struct LensflareScreenState {
+    pub positionView: three.math.Vector3 = three.math.Vector3.ZERO
+    pub positionScreen: three.math.Vector3 = three.math.Vector3.ZERO
+    pub scale: three.math.Vector2 = three.math.Vector2.ZERO
+    pub validArea: three.math.Box2 = three.math.Box2.empty()
+    pub screenPositionPixels: three.math.Vector2 = three.math.Vector2.ZERO
+    pub invAspect: f64 = 0.0
+    pub halfViewportWidth: f64 = 0.0
+    pub halfViewportHeight: f64 = 0.0
+    pub behindCamera: bool = false
+    pub visible: bool = false
+}
+
+/// Screen-space math of `Lensflare.onBeforeRender` (see port notes).
+/// `viewport` is `renderer.getCurrentViewport()` (x, y, z = width, w = height).
+/// `meshVariant = true` reproduces `LensflareMesh`'s y sign (`viewport.y - ...`).
+pub fn compute_lensflare_state(matrixWorld: three.math.Matrix4, camera: three.cameras.Camera, viewport: three.math.Vector4, meshVariant: bool) -> LensflareScreenState {
+    let invAspect = viewport.w / viewport.z
+    let halfViewportWidth = viewport.z / 2.0
+    let halfViewportHeight = viewport.w / 2.0
+    let size = 16.0 / viewport.w
+    let st = LensflareScreenState {
+        positionView: three.math.Vector3.ZERO,
+        positionScreen: three.math.Vector3.ZERO,
+        scale: three.math.Vector2.ZERO,
+        validArea: three.math.Box2.empty(),
+        screenPositionPixels: three.math.Vector2.ZERO,
+        invAspect,
+        halfViewportWidth,
+        halfViewportHeight,
+        behindCamera: false,
+        visible: false
+    }
+    st.scale.set(size * invAspect, size)
+    st.validArea.min.set(viewport.x, viewport.y)
+    st.validArea.max.set(viewport.x + (viewport.z - 16.0), viewport.y + (viewport.w - 16.0))
+    st.positionView.setFromMatrixPosition(matrixWorld)
+    st.positionView.applyMatrix4(camera.matrixWorldInverse)
+    if st.positionView.z > 0.0 {
+        st.behindCamera = true
+        return st
+    }
+    st.positionScreen.to_copy(st.positionView)
+    st.positionScreen.applyMatrix4(camera.projectionMatrix)
+    st.screenPositionPixels.x = viewport.x + (st.positionScreen.x * halfViewportWidth) + halfViewportWidth - 8.0
+    if meshVariant {
+        st.screenPositionPixels.y = viewport.y - (st.positionScreen.y * halfViewportHeight) + halfViewportHeight - 8.0
+    } else {
+        st.screenPositionPixels.y = viewport.y + (st.positionScreen.y * halfViewportHeight) + halfViewportHeight - 8.0
+    }
+    st.visible = st.validArea.containsPoint(st.screenPositionPixels)
+    return st
+}
+
+/// Per-element `material2.uniforms.screenPosition` and `scale` update from
+/// `onBeforeRender`. `screenPosition` is the out-param (x/y set; `LensflareMesh` also
+/// sets z = state.positionScreen.z, plain `Lensflare` leaves z untouched).
+pub fn compute_element_state(element: LensflareElement, state: LensflareScreenState, viewport: three.math.Vector4, meshVariant: bool, mut screenPosition: three.math.Vector3, mut scale: three.math.Vector2) {
+    let vecX = -state.positionScreen.x * 2.0
+    let vecY = -state.positionScreen.y * 2.0
+    if meshVariant {
+        screenPosition.x = state.positionScreen.x + vecX * element.distance
+        screenPosition.y = state.positionScreen.y - vecY * element.distance
+        screenPosition.z = state.positionScreen.z
+    } else {
+        screenPosition.x = state.positionScreen.x + vecX * element.distance
+        screenPosition.y = state.positionScreen.y + vecY * element.distance
+    }
+    let size = element.size / viewport.w
+    let invAspect = viewport.w / viewport.z
+    scale.set(size * invAspect, size)
+}
+
+pub struct Lensflare {
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub elements: Vec<LensflareElement> = Vec.new()
+    pub tempMap: three.textures.FramebufferTexture = three.textures.FramebufferTexture.default()
+    pub occlusionMap: three.textures.FramebufferTexture = three.textures.FramebufferTexture.default()
+    pub currentType: i64 = three.constants.UnsignedByteType
+    pub material1a: three.materials.RawShaderMaterial = three.materials.RawShaderMaterial.new()
+    pub material1b: three.materials.RawShaderMaterial = three.materials.RawShaderMaterial.new()
+    pub material2: three.materials.RawShaderMaterial = three.materials.RawShaderMaterial.new()
+}
+
+/// `new Lensflare()`.
+pub fn Lensflare.new() -> Lensflare {
+    let geometry = Lensflare.geometry()
+
+    let basic = three.materials.MeshBasicMaterial.new()
+    basic.material.opacity = 0.0
+    basic.material.transparent = true
+    let mesh = three.objects.Mesh.new(geometry.clone(), basic.material)
+    mesh.object.type = "Lensflare".clone()
+    mesh.object.frustumCulled = false
+    mesh.object.renderOrder = std.f64.INFINITY
+
+    let tempMap = three.textures.FramebufferTexture.new(16.0, 16.0)
+    let occlusionMap = three.textures.FramebufferTexture.new(16.0, 16.0)
+
+    let material1a = three.materials.RawShaderMaterial.new()
+    material1a.shader.vertexShader = LENSFLARE_MATERIAL1A_VERTEX.clone()
+    material1a.shader.fragmentShader = LENSFLARE_MATERIAL1A_FRAGMENT.clone()
+    material1a.shader.material.depthTest = true
+    material1a.shader.material.depthWrite = false
+    material1a.shader.material.transparent = false
+    material1a.shader.uniforms.insert("scale".clone(), three.core.Uniform.new("scale".clone(), .F64(0.0)))
+    material1a.shader.uniforms.insert("screenPosition".clone(), three.core.Uniform.new("screenPosition".clone(), .F64(0.0)))
+
+    let material1b = three.materials.RawShaderMaterial.new()
+    material1b.shader.vertexShader = LENSFLARE_MATERIAL1B_VERTEX.clone()
+    material1b.shader.fragmentShader = LENSFLARE_MATERIAL1B_FRAGMENT.clone()
+    material1b.shader.material.depthTest = false
+    material1b.shader.material.depthWrite = false
+    material1b.shader.material.transparent = false
+    material1b.shader.uniforms.insert("scale".clone(), three.core.Uniform.new("scale".clone(), .F64(0.0)))
+    material1b.shader.uniforms.insert("screenPosition".clone(), three.core.Uniform.new("screenPosition".clone(), .F64(0.0)))
+
+    let shader = LensflareElementShader.new()
+    let material2 = three.materials.RawShaderMaterial.new()
+    material2.shader.material.name = shader.name.clone()
+    material2.shader.vertexShader = shader.vertexShader.clone()
+    material2.shader.fragmentShader = shader.fragmentShader.clone()
+    material2.shader.material.blending = three.constants.AdditiveBlending
+    material2.shader.material.transparent = true
+    material2.shader.material.depthWrite = false
+    let colorVec = Vec.new<f64>()
+    colorVec.push(1.0)
+    colorVec.push(1.0)
+    colorVec.push(1.0)
+    material2.shader.uniforms.insert("color".clone(), three.core.Uniform.new("color".clone(), .F64Vec(colorVec)))
+    material2.shader.uniforms.insert("scale".clone(), three.core.Uniform.new("scale".clone(), .F64Vec(Vec.new<f64>())))
+    material2.shader.uniforms.insert("screenPosition".clone(), three.core.Uniform.new("screenPosition".clone(), .F64Vec(Vec.new<f64>())))
+
+    return Lensflare {
+        mesh,
+        geometry,
+        elements: Vec.new(),
+        tempMap,
+        occlusionMap,
+        currentType: three.constants.UnsignedByteType,
+        material1a,
+        material1b,
+        material2
+    }
+}
+
+/// `addElement(element)`.
+pub fn Lensflare.addElement(mut lf: Lensflare, move element: LensflareElement) {
+    lf.elements.push(element)
+}
+
+/// `dispose()`: disposes the three materials, the two framebuffer textures and each
+/// element's texture (see port notes).
+pub fn Lensflare.dispose(mut lf: Lensflare) {
+    lf.material1a.shader.material.dispose()
+    lf.material1b.shader.material.dispose()
+    lf.material2.shader.material.dispose()
+    lf.tempMap.dispose()
+    lf.occlusionMap.dispose()
+    let i: u64 = 0u64
+    while i < lf.elements.len() {
+        if lf.elements[i].texture is .Some(tex) {
+            tex.dispose()
+        }
+        i += 1u64
+    }
+}

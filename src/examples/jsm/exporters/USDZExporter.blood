@@ -1,0 +1,820 @@
+/// Port of three/examples/jsm/exporters/USDZExporter.js (three.js r189dev).
+/// USDA text generation (model.usda + per-geometry .usda) and a stored-ZIP USDZ packer.
+///
+/// Port notes (documented gaps):
+/// - Blood's `Object3D` has no geometry/material, so `parse` takes a typed `USDZScene`
+///   (meshes with a `BufferGeometry`, `USDZMaterial`, world `Matrix4`; optional camera).
+/// - `USDNode` is a value struct with `Vec` children and explicit `usd_add_*` helpers.
+/// - `toPrecision(7)` is approximated by `js_num` (shortest round-trip digits).
+/// - Geometry files are emitted as `geometries/Geometry_<id>.usda` files; material
+///   shader inputs ported: diffuseColor (+ diffuse texture), emissiveColor (+ intensity),
+///   roughness, metallic, opacity (+ alphaTest threshold), normalMap (connect only),
+///   occlusion/roughness/metalness map connections are not ported. Multi-material
+///   groups, morph targets, animation time-samples, pivots, clearcoat/physical inputs,
+///   compressed textures and canvas re-encoding (flipY / maxTextureSize) are not ported.
+///   `USDZTexture.image` holds already-encoded PNG/JPEG bytes, written as
+///   `textures/Texture_<id>.<ext>`.
+/// - The zip writer stores entries uncompressed (level 0, like three.js) with CRC-32
+///   and 64-byte alignment of file data; entry mtimes are fixed to 0.
+namespace three.examples.exporters
+
+pub const USDZ_PRECISION: u64 = 7u64
+
+pub struct USDZTexture {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub image: GLTFImage = GLTFImage {}
+    pub wrapS: i64 = three.constants.RepeatWrapping
+    pub wrapT: i64 = three.constants.RepeatWrapping
+    pub repeat: three.math.Vector2 = three.math.Vector2 { x: 1.0, y: 1.0 }
+    pub offset: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub rotation: f64 = 0.0
+    pub channel: u64 = 0u64
+    pub flipY: bool = true
+    pub srgb: bool = true
+    pub quickCompat: bool = false
+}
+
+pub struct USDZMaterial {
+    pub id: u64 = 0u64
+    pub color: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub roughness: f64 = 1.0
+    pub metalness: f64 = 0.0
+    pub emissive: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub emissiveIntensity: f64 = 1.0
+    pub opacity: f64 = 1.0
+    pub transparent: bool = false
+    pub alphaTest: f64 = 0.0
+    pub flatShading: bool = false
+    pub normalScaleX: f64 = 1.0
+    pub map: Option<USDZTexture> = .None
+    pub emissiveMap: Option<USDZTexture> = .None
+    pub normalMap: Option<USDZTexture> = .None
+}
+
+pub struct USDZMesh {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub material: USDZMaterial = USDZMaterial {}
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub position: three.math.Vector3 = three.math.Vector3.ZERO
+    pub quaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub scale: three.math.Vector3 = three.math.Vector3.ONE
+    pub hasTrs: bool = false
+}
+
+pub struct USDZCamera {
+    pub name: str = ""
+    pub id: u64 = 0u64
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub orthographic: bool = false
+    pub near: f64 = 0.1
+    pub far: f64 = 2000.0
+    pub left: f64 = -1.0
+    pub right: f64 = 1.0
+    pub top: f64 = 1.0
+    pub bottom: f64 = -1.0
+    pub zoom: f64 = 1.0
+    pub filmWidth: f64 = 35.0
+    pub filmHeight: f64 = 24.0
+    pub focalLength: f64 = 50.0
+    pub focus: f64 = 10.0
+}
+
+pub struct USDZScene {
+    pub name: str = "Scene"
+    pub meshes: Vec<USDZMesh> = Vec.new()
+    pub cameras: Vec<USDZCamera> = Vec.new()
+}
+
+pub struct USDZExporterOptions {
+    pub includeAnchoringProperties: bool = true
+    pub anchoringType: str = "plane"
+    pub planeAnchoringAlignment: str = "horizontal"
+    pub quickLookCompatible: bool = false
+    pub onlyVisible: bool = true
+    pub copyright: str = ""
+}
+
+pub fn USDZExporterOptions.new() -> USDZExporterOptions {
+    return USDZExporterOptions {}
+}
+
+pub struct USDZFile {
+    pub name: str = ""
+    pub data: Vec<u8> = Vec.new()
+}
+
+pub struct USDZFiles {
+    pub modelUsda: str = ""
+    pub geometries: Vec<USDZFile> = Vec.new()
+    pub textures: Vec<USDZFile> = Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// USDNode
+// ---------------------------------------------------------------------------
+
+pub struct UsdMeta {
+    pub key: str = ""
+    /// Single line: `key = line`. Multiple lines: `key = {` + indented lines + `}`.
+    pub lines: Vec<str> = Vec.new()
+}
+
+pub struct UsdProperty {
+    pub property: str = ""
+    pub metadata: Vec<str> = Vec.new()
+}
+
+pub struct USDNode {
+    pub name: str = ""
+    pub type_: str = ""
+    pub metadata: Vec<UsdMeta> = Vec.new()
+    pub properties: Vec<UsdProperty> = Vec.new()
+    pub children: Vec<USDNode> = Vec.new()
+}
+
+pub fn USDNode.new(name: str, type_: str) -> USDNode {
+    return USDNode { name: name.clone(), type_: type_.clone() }
+}
+
+pub fn USDNode.addMetadata(mut n: USDNode, key: str, value: str) {
+    let m = UsdMeta { key: key.clone() }
+    m.lines.push(value.clone())
+    n.metadata.push(m)
+}
+
+pub fn USDNode.addMetadataLines(mut n: USDNode, key: str, lines: [str]) {
+    let m = UsdMeta { key: key.clone() }
+    let i: u64 = 0u64
+    while i < lines.len() {
+        m.lines.push(lines[i].clone())
+        i += 1u64
+    }
+    n.metadata.push(m)
+}
+
+pub fn USDNode.addProperty(mut n: USDNode, property: str) {
+    let p = UsdProperty { property: property.clone() }
+    n.properties.push(p)
+}
+
+pub fn USDNode.addPropertyMeta(mut n: USDNode, property: str, meta: str) {
+    let p = UsdProperty { property: property.clone() }
+    p.metadata.push(meta.clone())
+    n.properties.push(p)
+}
+
+pub fn USDNode.addChild(mut n: USDNode, move child: USDNode) {
+    n.children.push(child)
+}
+
+fn usd_pad(mut out: std.text.Builder, indent: u64) {
+    let i: u64 = 0u64
+    while i < indent {
+        out.push_str("\t")
+        i += 1u64
+    }
+}
+
+fn usd_replace_newlines(mut out: std.text.Builder, s: str, pad: str) {
+    let lines = s.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push_str("\n${pad}\t")
+        }
+        out.push_str(lines[i])
+        i += 1u64
+    }
+}
+
+fn usd_node_to_string(mut out: std.text.Builder, n: USDNode, indent: u64) {
+    usd_pad(mut out, indent)
+    let padStr = usd_pad_str(indent)
+    if n.type_ != "" {
+        out.push_str("def ${n.type_} \"${n.name}\"")
+    } else {
+        out.push_str("def \"${n.name}\"")
+    }
+    if n.metadata.len() > 0u64 {
+        out.push_str(" (\n")
+        let i: u64 = 0u64
+        while i < n.metadata.len() {
+            let m = n.metadata[i]
+            if i > 0u64 { out.push_str("\n") }
+            usd_pad(mut out, indent + 1u64)
+            if m.lines.len() > 1u64 {
+                out.push_str("${m.key} = {\n")
+                let k: u64 = 0u64
+                while k < m.lines.len() {
+                    usd_pad(mut out, indent + 2u64)
+                    out.push_str("${m.lines[k]}\n")
+                    k += 1u64
+                }
+                usd_pad(mut out, indent + 1u64)
+                out.push_str("}")
+            } else {
+                out.push_str("${m.key} = ")
+                if m.lines.len() > 0u64 {
+                    out.push_str(m.lines[0])
+                }
+            }
+            i += 1u64
+        }
+        out.push_str("\n")
+        usd_pad(mut out, indent)
+        out.push_str(")")
+    }
+    out.push_str("\n")
+    usd_pad(mut out, indent)
+    out.push_str("{\n")
+    let hasProps = n.properties.len() > 0u64
+    let hasChildren = n.children.len() > 0u64
+    let p: u64 = 0u64
+    while p < n.properties.len() {
+        let prop = n.properties[p]
+        usd_pad(mut out, indent + 1u64)
+        usd_replace_newlines(mut out, prop.property, padStr)
+        if prop.metadata.len() > 0u64 {
+            out.push_str(" (\n")
+            let mi: u64 = 0u64
+            while mi < prop.metadata.len() {
+                usd_pad(mut out, indent + 2u64)
+                out.push_str("${prop.metadata[mi]}\n")
+                mi += 1u64
+            }
+            usd_pad(mut out, indent + 1u64)
+            out.push_str(")")
+        }
+        out.push_str("\n")
+        p += 1u64
+    }
+    if hasProps && hasChildren {
+        out.push_str("\n")
+    }
+    let c: u64 = 0u64
+    while c < n.children.len() {
+        usd_node_to_string(mut out, n.children[c].clone(), indent + 1u64)
+        if c + 1u64 < n.children.len() {
+            out.push_str("\n")
+        }
+        c += 1u64
+    }
+    out.push_str("\n")
+    usd_pad(mut out, indent)
+    out.push_str("}")
+}
+
+fn usd_pad_str(indent: u64) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < indent {
+        b.push_str("\t")
+        i += 1u64
+    }
+    return b.to_str()
+}
+
+pub fn USDNode.toString(n: USDNode) -> str {
+    let out = std.text.Builder.new()
+    usd_node_to_string(mut out, n, 0u64)
+    return out.to_str()
+}
+
+// ---------------------------------------------------------------------------
+// Header / names / helpers
+// ---------------------------------------------------------------------------
+
+pub fn usdz_build_header() -> str {
+    return "#usda 1.0\n(\n\tcustomLayerData = {\n\t\tstring creator = \"Three.js USDZExporter\"\n\t}\n\tdefaultPrim = \"Root\"\n\tmetersPerUnit = 1\n\tupAxis = \"Y\"\n)\n"
+}
+
+fn usdz_sanitize_name(objectName: str, fallback: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    let n = objectName.len()
+    while i < n {
+        let d = std.text.decode_char(objectName, i)
+        let c = d.c
+        let ok = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 95u32
+        if ok {
+            out.push_str(objectName[i..i + d.len])
+        }
+        i += d.len
+    }
+    let s = out.to_str()
+    if s == "" {
+        return fallback.clone()
+    }
+    let first = s.byte(0u64)
+    if first >= 48u8 && first <= 57u8 {
+        return "_${s}"
+    }
+    return s
+}
+
+/// `getName( object, namesSet )`.
+fn usdz_get_name(mut usedNames: Vec<str>, objectName: str, objectId: u64, isCamera: bool) -> str {
+    let name = usdz_sanitize_name(objectName, if isCamera { "Camera" } else { "Object" })
+    let i: u64 = 0u64
+    while i < usedNames.len() {
+        if usedNames[i] == name {
+            let unique = "${name}_${objectId}"
+            usedNames.push(unique.clone())
+            return unique
+        }
+        i += 1u64
+    }
+    usedNames.push(name.clone())
+    return name
+}
+
+fn usdz_build_matrix(matrix: three.math.Matrix4) -> str {
+    let e = matrix.elements
+    return "( (${js_num(e[0])}, ${js_num(e[1])}, ${js_num(e[2])}, ${js_num(e[3])}), (${js_num(e[4])}, ${js_num(e[5])}, ${js_num(e[6])}, ${js_num(e[7])}), (${js_num(e[8])}, ${js_num(e[9])}, ${js_num(e[10])}, ${js_num(e[11])}), (${js_num(e[12])}, ${js_num(e[13])}, ${js_num(e[14])}, ${js_num(e[15])}) )"
+}
+
+fn usdz_add_transform_properties(mut node: USDNode, mesh: USDZMesh) {
+    if !mesh.hasTrs {
+        node.addProperty("matrix4d xformOp:transform = ${usdz_build_matrix(mesh.matrix)}")
+        node.addProperty("uniform token[] xformOpOrder = [\"xformOp:transform\"]")
+        return
+    }
+    let p = mesh.position
+    let q = mesh.quaternion
+    let s = mesh.scale
+    node.addProperty("float3 xformOp:translate = (${js_num(p.x)}, ${js_num(p.y)}, ${js_num(p.z)})")
+    node.addProperty("quatf xformOp:orient = (${js_num(q.w)}, ${js_num(q.x)}, ${js_num(q.y)}, ${js_num(q.z)})")
+    node.addProperty("float3 xformOp:scale = (${js_num(s.x)}, ${js_num(s.y)}, ${js_num(s.z)})")
+    node.addProperty("uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\", \"xformOp:scale\"]")
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+fn usdz_vector3_array(attrOpt: Option<three.core.BufferAttribute>, count: u64) -> str {
+    let out = std.text.Builder.new()
+    if attrOpt is .Some(_) {
+        let attr = attrOpt ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+        let i: u64 = 0u64
+        while i < attr.count {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str("(${js_num(attr.getX(i))}, ${js_num(attr.getY(i))}, ${js_num(attr.getZ(i))})")
+            i += 1u64
+        }
+        return out.to_str()
+    }
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("(0, 0, 0)")
+        i += 1u64
+    }
+    return out.to_str()
+}
+
+fn usdz_vector2_array(attr: three.core.BufferAttribute) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < attr.count {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("(${js_num(attr.getX(i))}, ${js_num(1.0 - attr.getY(i))})")
+        i += 1u64
+    }
+    return out.to_str()
+}
+
+fn usdz_mesh_vertex_count(geometry: three.core.BufferGeometry) -> str {
+    let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let count: u64 = if geometry.getIndex() is .Some(_) {
+        (geometry.getIndex() ?? position).count
+    } else {
+        position.count
+    }
+    let out = std.text.Builder.new()
+    let faces = count / 3u64
+    let i: u64 = 0u64
+    while i < faces {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("3")
+        i += 1u64
+    }
+    return out.to_str()
+}
+
+fn usdz_mesh_vertex_indices(geometry: three.core.BufferGeometry) -> str {
+    let out = std.text.Builder.new()
+    if geometry.getIndex() is .Some(_) {
+        let index = geometry.getIndex() ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let i: u64 = 0u64
+        while i < index.count {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(js_num(index.getX(i)))
+            i += 1u64
+        }
+        return out.to_str()
+    }
+    let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let i: u64 = 0u64
+    while i < position.count {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("${i}")
+        i += 1u64
+    }
+    return out.to_str()
+}
+
+/// `buildMeshNode( geometry, flatShading )` (single material, no groups).
+fn usdz_build_mesh_node(geometry: three.core.BufferGeometry, flatShading: bool) -> USDNode {
+    let node = USDNode.new("Geometry", "Mesh")
+    let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let count = position.count
+    node.addProperty("int[] faceVertexCounts = [${usdz_mesh_vertex_count(geometry)}]")
+    node.addProperty("int[] faceVertexIndices = [${usdz_mesh_vertex_indices(geometry)}]")
+    if !flatShading {
+        node.addPropertyMeta("normal3f[] normals = [${usdz_vector3_array(geometry.getAttribute("normal"), count)}]", "interpolation = \"vertex\"")
+    }
+    node.addProperty("point3f[] points = [${usdz_vector3_array(.Some(position.clone()), count)}]")
+    let uv0 = geometry.getAttribute("uv")
+    if uv0 is .Some(_) {
+        node.addPropertyMeta("texCoord2f[] primvars:st = [${usdz_vector2_array(uv0 ?? position)}]", "interpolation = \"vertex\"")
+    }
+    let uv1 = geometry.getAttribute("uv1")
+    if uv1 is .Some(_) {
+        node.addPropertyMeta("texcoord2f[] primvars:st1 = [${usdz_vector2_array(uv1 ?? position)}]", "interpolation = \"vertex\"")
+    }
+    let colorOpt = geometry.getAttribute("color")
+    if colorOpt is .Some(_) {
+        node.addPropertyMeta("color3f[] primvars:displayColor = [${usdz_vector3_array(colorOpt, count)}]", "interpolation = \"vertex\"")
+    }
+    node.addProperty("uniform token subdivisionScheme = \"none\"")
+    return node
+}
+
+fn usdz_build_mesh_object(geometry: three.core.BufferGeometry, flatShading: bool) -> USDNode {
+    let node = USDNode.new("Geometry", "")
+    node.addChild(usdz_build_mesh_node(geometry, flatShading))
+    return node
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+fn usdz_wrapping(wrap: i64) -> str {
+    if wrap == three.constants.ClampToEdgeWrapping { return "clamp" }
+    if wrap == three.constants.MirroredRepeatWrapping { return "mirror" }
+    return "repeat"
+}
+
+fn usdz_build_texture_nodes(mut materialNode: USDNode, material: USDZMaterial, texture: USDZTexture, mapType: str, color: Option<three.math.Color>, mut textures: Vec<USDZTexture>) {
+    let id = "${texture.id}_${texture.flipY}"
+    textures.push(texture.clone())
+    let uv = if texture.channel > 0u64 { "st${texture.channel}" } else { "st" }
+    let repeat = texture.repeat
+    let offset = texture.offset.clone()
+    let rotation = texture.rotation
+    let xRotationOffset = std.f64.sin(rotation)
+    let yRotationOffset = std.f64.cos(rotation)
+    offset.y = 1.0 - offset.y - repeat.y
+    if texture.quickCompat {
+        offset.x = offset.x / repeat.x
+        offset.y = offset.y / repeat.y
+        offset.x += xRotationOffset / repeat.x
+        offset.y += yRotationOffset - 1.0
+    } else {
+        offset.x += xRotationOffset * repeat.x
+        offset.y += (1.0 - yRotationOffset) * repeat.y
+    }
+    let primvarReader = USDNode.new("PrimvarReader_${mapType}", "Shader")
+    primvarReader.addProperty("uniform token info:id = \"UsdPrimvarReader_float2\"")
+    primvarReader.addProperty("float2 inputs:fallback = (0.0, 0.0)")
+    primvarReader.addProperty("string inputs:varname = \"${uv}\"")
+    primvarReader.addProperty("float2 outputs:result")
+    let transform2d = USDNode.new("Transform2d_${mapType}", "Shader")
+    transform2d.addProperty("uniform token info:id = \"UsdTransform2d\"")
+    transform2d.addProperty("float2 inputs:in.connect = </Materials/Material_${material.id}/PrimvarReader_${mapType}.outputs:result>")
+    transform2d.addProperty("float inputs:rotation = ${js_num(rotation * (180.0 / std.f64.PI))}")
+    transform2d.addProperty("float2 inputs:scale = (${js_num(repeat.x)}, ${js_num(repeat.y)})")
+    transform2d.addProperty("float2 inputs:translation = (${js_num(offset.x)}, ${js_num(offset.y)})")
+    transform2d.addProperty("float2 outputs:result")
+    let textureNode = USDNode.new("Texture_${texture.id}_${mapType}", "Shader")
+    textureNode.addProperty("uniform token info:id = \"UsdUVTexture\"")
+    let ext = if texture.image.mimeType == "image/jpeg" { "jpg" } else { "png" }
+    textureNode.addProperty("asset inputs:file = @textures/Texture_${id}.${ext}@")
+    textureNode.addProperty("float2 inputs:st.connect = </Materials/Material_${material.id}/Transform2d_${mapType}.outputs:result>")
+    if color is .Some(_) {
+        let c = color ?? three.math.Color.new(1.0, 1.0, 1.0)
+        let alpha = if mapType == "diffuse" { material.opacity } else { 1.0 }
+        textureNode.addProperty("float4 inputs:scale = (${js_num(c.r)}, ${js_num(c.g)}, ${js_num(c.b)}, ${js_num(alpha)})")
+    }
+    if mapType == "normal" {
+        let scale = material.normalScaleX
+        textureNode.addProperty("float4 inputs:scale = (${js_num(2.0 * scale)}, ${js_num(2.0 * scale)}, 2, 1)")
+        textureNode.addProperty("float4 inputs:bias = (${js_num(-scale)}, ${js_num(-scale)}, -1, 0)")
+    }
+    let colorSpace = if texture.srgb { "sRGB" } else { "raw" }
+    textureNode.addProperty("token inputs:sourceColorSpace = \"${colorSpace}\"")
+    textureNode.addProperty("token inputs:wrapS = \"${usdz_wrapping(texture.wrapS)}\"")
+    textureNode.addProperty("token inputs:wrapT = \"${usdz_wrapping(texture.wrapT)}\"")
+    textureNode.addProperty("float outputs:r")
+    textureNode.addProperty("float outputs:g")
+    textureNode.addProperty("float outputs:b")
+    textureNode.addProperty("float3 outputs:rgb")
+    if material.transparent || material.alphaTest > 0.0 {
+        textureNode.addProperty("float outputs:a")
+    }
+    materialNode.addChild(move primvarReader)
+    materialNode.addChild(move transform2d)
+    materialNode.addChild(move textureNode)
+}
+
+fn usdz_build_material(material: USDZMaterial, mut textures: Vec<USDZTexture>, quickLookCompatible: bool) -> USDNode {
+    let materialNode = USDNode.new("Material_${material.id}", "Material")
+    let preview = USDNode.new("PreviewSurface", "Shader")
+    preview.addProperty("uniform token info:id = \"UsdPreviewSurface\"")
+    if material.map is .Some(_) {
+        let map = material.map ?? USDZTexture {}
+        preview.addProperty("color3f inputs:diffuseColor.connect = </Materials/Material_${material.id}/Texture_${map.id}_diffuse.outputs:rgb>")
+        if material.transparent || material.alphaTest > 0.0 {
+            preview.addProperty("float inputs:opacity.connect = </Materials/Material_${material.id}/Texture_${map.id}_diffuse.outputs:a>")
+            if !material.transparent && material.alphaTest > 0.0 {
+                preview.addProperty("float inputs:opacityThreshold = ${js_num(material.alphaTest)}")
+            }
+        }
+        let t = map.clone()
+        t.quickCompat = quickLookCompatible
+        usdz_build_texture_nodes(mut materialNode, material, t, "diffuse", .Some(material.color), mut textures)
+    } else {
+        preview.addProperty("color3f inputs:diffuseColor = (${js_num(material.color.r)}, ${js_num(material.color.g)}, ${js_num(material.color.b)})")
+    }
+    let e = material.emissive
+    let ei = material.emissiveIntensity
+    if material.emissiveMap is .Some(_) {
+        let emap = material.emissiveMap ?? USDZTexture {}
+        preview.addProperty("color3f inputs:emissiveColor.connect = </Materials/Material_${material.id}/Texture_${emap.id}_emissive.outputs:rgb>")
+        let t = emap.clone()
+        t.quickCompat = quickLookCompatible
+        usdz_build_texture_nodes(mut materialNode, material, t, "emissive", .Some(three.math.Color.new(e.r * ei, e.g * ei, e.b * ei)), mut textures)
+    } else if e.r > 0.0 || e.g > 0.0 || e.b > 0.0 {
+        preview.addProperty("color3f inputs:emissiveColor = (${js_num(e.r * ei)}, ${js_num(e.g * ei)}, ${js_num(e.b * ei)})")
+    }
+    if material.normalMap is .Some(_) {
+        let nmap = material.normalMap ?? USDZTexture {}
+        preview.addProperty("normal3f inputs:normal.connect = </Materials/Material_${material.id}/Texture_${nmap.id}_normal.outputs:rgb>")
+        let t = nmap.clone()
+        t.quickCompat = quickLookCompatible
+        usdz_build_texture_nodes(mut materialNode, material, t, "normal", .None, mut textures)
+    }
+    preview.addProperty("float inputs:roughness = ${js_num(material.roughness)}")
+    preview.addProperty("float inputs:metallic = ${js_num(material.metalness)}")
+    preview.addProperty("float inputs:opacity = ${js_num(material.opacity)}")
+    preview.addProperty("int inputs:useSpecularWorkflow = 0")
+    preview.addProperty("token outputs:surface")
+    materialNode.addChild(move preview)
+    materialNode.addProperty("token outputs:surface.connect = </Materials/Material_${material.id}/PreviewSurface.outputs:surface>")
+    return materialNode
+}
+
+// ---------------------------------------------------------------------------
+// Scene assembly
+// ---------------------------------------------------------------------------
+
+fn usdz_build_scene(scene: USDZScene, options: USDZExporterOptions) -> USDZFiles {
+    let files = USDZFiles {}
+    let usedNames = Vec.new<str>()
+    let materials = Vec.new<USDZMaterial>()
+    let textures = Vec.new<USDZTexture>()
+
+    let root = USDNode.new("Root", "Xform")
+    let scenesNode = USDNode.new("Scenes", "Scope")
+    scenesNode.addMetadata("kind", "\"sceneLibrary\"")
+    let sceneName = scene.name.clone()
+    let sceneNode = USDNode.new(sceneName, "Xform")
+    sceneNode.addMetadataLines("customData", ["bool preliminary_collidesWithEnvironment = 0", "string sceneName = \"${sceneName}\""])
+    sceneNode.addMetadata("sceneName", "\"${sceneName}\"")
+    if options.includeAnchoringProperties {
+        sceneNode.addProperty("token preliminary:anchoring:type = \"${options.anchoringType}\"")
+        sceneNode.addProperty("token preliminary:planeAnchoring:alignment = \"${options.planeAnchoringAlignment}\"")
+    }
+
+    // meshes
+    let mi: u64 = 0u64
+    while mi < scene.meshes.len() {
+        let mesh = scene.meshes[mi].clone()
+        let name = usdz_get_name(mut usedNames, mesh.name.clone(), mesh.id, false)
+        let node = USDNode.new(name, "Xform")
+        usdz_add_transform_properties(mut node, mesh)
+        let flat = mesh.material.flatShading
+        let geomFileName = "geometries/Geometry_${mesh.id}${if flat { "_flat" } else { "" }}.usda"
+        let meshObject = usdz_build_mesh_object(mesh.geometry, flat)
+        let gf = USDZFile { name: geomFileName.clone() }
+        gf.data.push_bytes(std.bytes.of_str("${usdz_build_header()}\n${meshObject.toString()}"))
+        files.geometries.push(gf)
+        node.addMetadata("prepend references", "@./${geomFileName}@</Geometry>")
+        node.addMetadata("prepend apiSchemas", "[\"MaterialBindingAPI\"]")
+        node.addProperty("rel material:binding = </Materials/Material_${mesh.material.id}>")
+        materials.push(mesh.material.clone())
+        // sceneNode children must be added after creation; rebuild sceneNode child list
+        sceneNode.addChild(move node)
+        mi += 1u64
+    }
+    // cameras
+    let ci: u64 = 0u64
+    while ci < scene.cameras.len() {
+        let cam = scene.cameras[ci].clone()
+        let name = usdz_get_name(mut usedNames, cam.name.clone(), cam.id, true)
+        let node = USDNode.new(name, "Camera")
+        let fake = USDZMesh {}
+        fake.matrix = cam.matrix
+        usdz_add_transform_properties(mut node, fake)
+        node.addProperty("token projection = \"${if cam.orthographic { "orthographic" } else { "perspective" }}\"")
+        node.addProperty("float2 clippingRange = (${js_num(cam.near)}, ${js_num(cam.far)})")
+        if cam.orthographic {
+            node.addProperty("float horizontalAperture = ${js_num((cam.right - cam.left) / cam.zoom * 10.0)}")
+            node.addProperty("float verticalAperture = ${js_num((cam.top - cam.bottom) / cam.zoom * 10.0)}")
+            if cam.left + cam.right != 0.0 {
+                node.addProperty("float horizontalApertureOffset = ${js_num((cam.right + cam.left) / 2.0 * 10.0)}")
+            }
+            if cam.top + cam.bottom != 0.0 {
+                node.addProperty("float verticalApertureOffset = ${js_num((cam.top + cam.bottom) / 2.0 * 10.0)}")
+            }
+        } else {
+            node.addProperty("float horizontalAperture = ${js_num(cam.filmWidth)}")
+            node.addProperty("float verticalAperture = ${js_num(cam.filmHeight)}")
+            node.addProperty("float focalLength = ${js_num(cam.focalLength * cam.zoom)}")
+            node.addProperty("float focusDistance = ${js_num(cam.focus)}")
+        }
+        sceneNode.addChild(move node)
+        ci += 1u64
+    }
+
+    scenesNode.addChild(move sceneNode)
+    root.addChild(move scenesNode)
+    let materialsNode = USDNode.new("Materials", "")
+    let i: u64 = 0u64
+    while i < materials.len() {
+        let m = usdz_build_material(materials[i], mut textures, options.quickLookCompatible)
+        materialsNode.addChild(move m)
+        i += 1u64
+    }
+
+    files.modelUsda = "${usdz_build_header()}\n${root.toString()}\n\n${materialsNode.toString()}\n"
+    let ti: u64 = 0u64
+    while ti < textures.len() {
+        let t = textures[ti]
+        let ext = if t.image.mimeType == "image/jpeg" { "jpg" } else { "png" }
+        // three.js names texture files `textures/Texture_<sourceId>_<flipY>.<ext>`.
+        let tf = USDZFile { name: "textures/Texture_${t.id}_${t.flipY}.${ext}" }
+        tf.data.push_bytes(t.image.data)
+        files.textures.push(tf)
+        ti += 1u64
+    }
+    return files
+}
+
+/// `parseAsync( scene, options )` text output (model.usda only; geometry files are
+/// returned in `USDZFiles.geometries` via `parseFiles`).
+pub fn USDZExporter.parseUsda(scene: USDZScene, options: USDZExporterOptions) -> str {
+    let files = usdz_build_scene(scene, options)
+    return files.modelUsda
+}
+
+/// Full file set (model.usda text + geometry files + texture files).
+pub fn USDZExporter.parseFiles(scene: USDZScene, options: USDZExporterOptions) -> USDZFiles {
+    return usdz_build_scene(scene, options)
+}
+
+/// `parseAsync( scene, options )` — returns a stored-ZIP USDZ archive.
+pub fn USDZExporter.parse(scene: USDZScene, options: USDZExporterOptions) -> Vec<u8> {
+    let files = usdz_build_scene(scene, options)
+    let entries = Vec.new<USDZFile>()
+    let model = USDZFile { name: "model.usda" }
+    model.data.push_bytes(std.bytes.of_str(files.modelUsda))
+    entries.push(model)
+    let i: u64 = 0u64
+    while i < files.geometries.len() {
+        entries.push(files.geometries[i].clone())
+        i += 1u64
+    }
+    i = 0u64
+    while i < files.textures.len() {
+        entries.push(files.textures[i].clone())
+        i += 1u64
+    }
+    return usdz_zip_store(entries)
+}
+
+// ---------------------------------------------------------------------------
+// Stored ZIP (level 0) with CRC-32 and 64-byte data alignment
+// ---------------------------------------------------------------------------
+
+fn usdz_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u64 = 0u64
+        while b < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u64
+        }
+        i += 1u64
+    }
+    return crc ^ 0xffffffffu32
+}
+
+fn usdz_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v.to_u64() & 255u64).to_u8())
+    out.push(((v.to_u64() >> 8u64) & 255u64).to_u8())
+}
+
+fn usdz_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+fn usdz_zip_store(entries: Vec<USDZFile>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let offsets = Vec.new<u64>()
+    let crcs = Vec.new<u32>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let e = entries[ei]
+        offsets.push(out.len())
+        let crc = usdz_crc32(e.data)
+        crcs.push(crc)
+        usdz_push_u32_le(mut out, 0x04034b50u32) // local file header signature
+        usdz_push_u16_le(mut out, 20u16) // version needed
+        usdz_push_u16_le(mut out, 0u16) // flags
+        usdz_push_u16_le(mut out, 0u16) // method: store
+        usdz_push_u16_le(mut out, 0u16) // mod time
+        usdz_push_u16_le(mut out, 0u16) // mod date
+        usdz_push_u32_le(mut out, crc)
+        usdz_push_u32_le(mut out, e.data.len().to_u32())
+        usdz_push_u32_le(mut out, e.data.len().to_u32())
+        usdz_push_u16_le(mut out, e.name.len().to_u16())
+        // extra field length chosen so data starts at a 64-byte boundary
+        let base = out.len() + 2u64 + e.name.len()
+        let rem = base % 64u64
+        let mutPad = (64u64 - rem) % 64u64
+        // extra field needs at least 4 bytes if present (id + size)
+        let extraLen = if mutPad == 0u64 { 0u64 } else if mutPad < 4u64 { mutPad + 64u64 } else { mutPad }
+        usdz_push_u16_le(mut out, extraLen.to_u16())
+        out.push_bytes(std.bytes.of_str(e.name))
+        if extraLen >= 4u64 {
+            usdz_push_u16_le(mut out, 0x1986u16)
+            usdz_push_u16_le(mut out, (extraLen - 4u64).to_u16())
+            let p: u64 = 4u64
+            while p < extraLen {
+                out.push(0u8)
+                p += 1u64
+            }
+        }
+        out.push_bytes(e.data)
+        ei += 1u64
+    }
+    let centralOffset = out.len()
+    ei = 0u64
+    while ei < entries.len() {
+        let e = entries[ei]
+        usdz_push_u32_le(mut out, 0x02014b50u32) // central directory signature
+        usdz_push_u16_le(mut out, 20u16) // version made by
+        usdz_push_u16_le(mut out, 20u16) // version needed
+        usdz_push_u16_le(mut out, 0u16) // flags
+        usdz_push_u16_le(mut out, 0u16) // method
+        usdz_push_u16_le(mut out, 0u16) // time
+        usdz_push_u16_le(mut out, 0u16) // date
+        usdz_push_u32_le(mut out, crcs[ei])
+        usdz_push_u32_le(mut out, e.data.len().to_u32())
+        usdz_push_u32_le(mut out, e.data.len().to_u32())
+        usdz_push_u16_le(mut out, e.name.len().to_u16())
+        usdz_push_u16_le(mut out, 0u16) // extra len
+        usdz_push_u16_le(mut out, 0u16) // comment len
+        usdz_push_u16_le(mut out, 0u16) // disk number start
+        usdz_push_u16_le(mut out, 0u16) // internal attrs
+        usdz_push_u32_le(mut out, 0u32) // external attrs
+        usdz_push_u32_le(mut out, offsets[ei].to_u32())
+        out.push_bytes(std.bytes.of_str(e.name))
+        ei += 1u64
+    }
+    let centralSize = out.len() - centralOffset
+    usdz_push_u32_le(mut out, 0x06054b50u32) // end of central directory
+    usdz_push_u16_le(mut out, 0u16) // disk number
+    usdz_push_u16_le(mut out, 0u16) // central dir disk
+    usdz_push_u16_le(mut out, entries.len().to_u16())
+    usdz_push_u16_le(mut out, entries.len().to_u16())
+    usdz_push_u32_le(mut out, centralSize.to_u32())
+    usdz_push_u32_le(mut out, centralOffset.to_u32())
+    usdz_push_u16_le(mut out, 0u16) // comment length
+    return out
+}

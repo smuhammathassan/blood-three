@@ -1,0 +1,596 @@
+/// Port of three/examples/jsm/objects/GaussianSplat.js (three.js r189dev).
+/// Gaussian splat renderer object: packs splat centers / covariances / colors (and
+/// packed spherical-harmonic bands) into storage buffers, computes bounds, raycasts
+/// ellipsoidal splats and keeps the view-dependent depth sort state.
+///
+/// Port notes / deviations:
+/// - The three.js class extends `Mesh` and builds a `NodeMaterial` from TSL node graphs
+///   (`createMaterialNodes`, `createSphericalHarmonicsComputeNode`, `storage()`,
+///   `uniform()`, `varyingProperty`, `textureLoad`, ...) and a GPU `CountingSort`
+///   (`../gpgpu/CountingSort.js`). The TSL / node-material / GPGPU layer is not part of
+///   this port, so `GaussianSplat` is a plain data struct (no embedded `Mesh`, no
+///   material, no `onBeforeRender`) that owns:
+///     `splatGeometry` (input BufferGeometry), `geometry` (instanced quad geometry from
+///     `create_geometry`), `buffers` (CPU mirror of the storage buffers), bounds, the
+///     sort uniforms/state and the per-splat CPU depth bins.
+///   The GPU work (vertex node projecting each splat's 2D covariance, fragment Gaussian
+///   `exp(-r2/2)`, SH compute pass, bin counting sort) is documented here and not
+///   executed:
+///     - vertex node: splatIndex = sort.order[instanceIndex]; center = centerData.xyz;
+///       cov0 = (covA.x, covA.y, covA.z), cov1 = (covA.y, covA.w, covB.x),
+///       cov2 = (covA.z, covB.x, covB.y); project through highpModelViewMatrix rows,
+///       z = min(viewCenter.z, -0.01); focal = cameraViewport.zw * 0.5 *
+///       (projectionMatrix[0].x, projectionMatrix[1].y); j00 = -focal.x / z,
+///       j11 = -focal.y / z, j02 = focal.x * viewCenter.x / z^2,
+///       j12 = focal.y * viewCenter.y / z^2; cov2d a = j00^2 c00 + 2 j00 j02 c02 +
+///       j02^2 c22, b = j00 j11 c01 + j00 j12 c02 + j02 j11 c12 + j02 j12 c22,
+///       c = j11^2 c11 + 2 j11 j12 c12 + j12^2 c22; a += filterSize, c += filterSize;
+///       antialiased alphaScale = sqrt(max(detBase / max(det, EPSILON), 0));
+///       eigen axes from halfTrace = (a+c)/2, radius = sqrt(max(((a-c)/2)^2 + b^2,
+///       EPSILON)), lambda1/2 = max(halfTrace +- radius, EPSILON), angle = atan(2b, a-c)/2;
+///       offsetPixels = axis1 * pos.x * min(sqrt(lambda1), 1024) + axis2 * pos.y *
+///       min(sqrt(lambda2), 1024); clip outside when viewCenter.z >= -0.01, centerClip.z
+///       outside [-w, w] or |centerClip.xy| > 1.4 w.
+///     - fragment node: r2 = dot(splatUv, splatUv); discard when r2 > 4;
+///       color = vec4(rgb, exp(-0.5 * r2) * alpha).
+/// - `getSphericalHarmonicsDegree` is `three.examples.utils.getSphericalHarmonicsDegree`
+///   (`Option<u64>`; `None` -> 0).
+/// - `createStorageBuffers` -> `create_storage_buffers` returns the CPU data
+///   (`centerData`, `covarianceAData`, `covarianceBData`, `colorData` packed unorm8x4,
+///   SH word arrays). `ensureSphericalHarmonicsContributionBuffer` allocates the
+///   `count * 4` float contribution buffer.
+/// - `applySphericalHarmonics` (a TSL node helper) is ported as the pure CPU function
+///   `apply_spherical_harmonics` returning the added RGB (same weights / constants).
+/// - `raycast` uses `three.core.Intersection` (`distance`, `point`, `object_id`, `uv`);
+///   three.js's extra `index`, `face: null`, ... fields are omitted. Splat hits push
+///   the splat `index` into `intersects` via `object_id`? No: `object_id` is the
+///   object id passed in; `compute_ray_intersection` returns the hit `Option<Intersection>`.
+/// - `updateSort` needs the GPU `CountingSort`; the CPU bin pass is ported as
+///   `compute_sort_bins` (the per-splat depth bin, 4095 = nearest) — the counting sort
+///   itself is not ported.
+/// - `updateSortUniforms` reads `camera.near` in three.js; `Camera` has no `near`, so
+///   the near plane is an explicit `near: f64` argument.
+/// - `dispose()` is not ported (no GPU resources here).
+namespace three.examples.objects
+
+pub const BIN_COUNT: u64 = 4096u64
+pub const WORKGROUP_SIZE: u64 = 256u64
+pub const SORT_DIRECTION_THRESHOLD: f64 = 0.9995
+pub const SPLAT_KERNEL_CUTOFF: f64 = 2.0
+pub const COVARIANCE_FLATNESS: f64 = 1e-4
+pub const MIN_RAYCAST_OPACITY: f64 = 0.2
+pub const MAX_SCREEN_SPACE_SPLAT_SIZE: f64 = 1024.0
+pub const CLIP_XY: f64 = 1.4
+
+/// CPU mirror of `createStorageBuffers(...)`.
+pub struct GaussianSplatBuffers {
+    pub count: u64 = 0
+    pub sphericalHarmonicsDegree: u64 = 0
+    pub centerData: Vec<f64> = Vec.new()
+    pub covarianceAData: Vec<f64> = Vec.new()
+    pub covarianceBData: Vec<f64> = Vec.new()
+    pub colorData: Vec<u32> = Vec.new()
+    pub sphericalHarmonics1: Vec<u32> = Vec.new()
+    pub sphericalHarmonics2: Vec<u32> = Vec.new()
+    pub sphericalHarmonics3: Vec<u32> = Vec.new()
+    pub sphericalHarmonics1Words: u64 = 0
+    pub sphericalHarmonics2Words: u64 = 0
+    pub sphericalHarmonics3Words: u64 = 0
+    pub sphericalHarmonicsContribution: Vec<f64> = Vec.new()
+    pub webGLBuffersEnabled: bool = false
+}
+
+/// `createGeometry(count)`: instanced quad (-2..2)^2 with index [0,1,2,0,2,3] and
+/// `instanceCount = count`.
+pub fn create_geometry(count: u64) -> three.core.InstancedBufferGeometry {
+    let ig = three.core.InstancedBufferGeometry.new()
+    let pos = Vec.new<f64>()
+    pos.push(-2.0)
+    pos.push(-2.0)
+    pos.push(0.0)
+    pos.push(2.0)
+    pos.push(-2.0)
+    pos.push(0.0)
+    pos.push(2.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    pos.push(-2.0)
+    pos.push(2.0)
+    pos.push(0.0)
+    ig.setAttribute("position", three.core.BufferAttribute.new(.F64(move pos), 3u64, false))
+    let index = Vec.new<u64>()
+    index.push(0u64)
+    index.push(1u64)
+    index.push(2u64)
+    index.push(0u64)
+    index.push(2u64)
+    index.push(3u64)
+    ig.setIndexArray(index)
+    ig.instanceCount = count
+    return ig
+}
+
+/// `createStorageBuffers(count, centers, covariances, colors, sphericalHarmonics)`.
+/// `centers` is count*3, `covariances` count*6, `colors` count*4 (normalized floats);
+/// `sh1`/`sh2`/`sh3` are the packed uint32 words (pass empty slices when absent).
+pub fn create_storage_buffers(count: u64, centers: [f64], covariances: [f64], colors: [f64], degree: u64, sh1: [u32], sh2: [u32], sh3: [u32]) -> GaussianSplatBuffers {
+    let centerData = Vec.with_capacity<f64>(count * 4u64)
+    let covarianceAData = Vec.with_capacity<f64>(count * 4u64)
+    let covarianceBData = Vec.with_capacity<f64>(count * 4u64)
+    let colorData = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let i3 = i * 3u64
+        let i4 = i * 4u64
+        let i6 = i * 6u64
+        centerData.push(centers[i3])
+        centerData.push(centers[i3 + 1u64])
+        centerData.push(centers[i3 + 2u64])
+        centerData.push(0.0)
+        covarianceAData.push(covariances[i6])
+        covarianceAData.push(covariances[i6 + 1u64])
+        covarianceAData.push(covariances[i6 + 2u64])
+        covarianceAData.push(covariances[i6 + 3u64])
+        covarianceBData.push(covariances[i6 + 4u64])
+        covarianceBData.push(covariances[i6 + 5u64])
+        covarianceBData.push(0.0)
+        covarianceBData.push(0.0)
+        let r = colors[i4].to_i64() & 255i64
+        let g = colors[i4 + 1u64].to_i64() & 255i64
+        let b = colors[i4 + 2u64].to_i64() & 255i64
+        let a = colors[i4 + 3u64].to_i64() & 255i64
+        let packed = (r | (g << 8i64) | (b << 16i64) | (a << 24i64)) & 4294967295i64
+        colorData.push(packed.to_u32())
+        i += 1u64
+    }
+    let buffers = GaussianSplatBuffers {
+        count,
+        sphericalHarmonicsDegree: degree,
+        centerData,
+        covarianceAData,
+        covarianceBData,
+        colorData,
+        sphericalHarmonics1: Vec.new(),
+        sphericalHarmonics2: Vec.new(),
+        sphericalHarmonics3: Vec.new(),
+        sphericalHarmonics1Words: 0u64,
+        sphericalHarmonics2Words: 0u64,
+        sphericalHarmonics3Words: 0u64,
+        sphericalHarmonicsContribution: Vec.new(),
+        webGLBuffersEnabled: false
+    }
+    let d: u64 = 1u64
+    while d <= degree && d <= 3u64 {
+        if d == 1u64 {
+            buffers.sphericalHarmonics1 = slice_u32_to_vec(sh1)
+            buffers.sphericalHarmonics1Words = three.examples.utils.SH_BAND_WORDS[1u64]
+        } else if d == 2u64 {
+            buffers.sphericalHarmonics2 = slice_u32_to_vec(sh2)
+            buffers.sphericalHarmonics2Words = three.examples.utils.SH_BAND_WORDS[2u64]
+        } else {
+            buffers.sphericalHarmonics3 = slice_u32_to_vec(sh3)
+            buffers.sphericalHarmonics3Words = three.examples.utils.SH_BAND_WORDS[3u64]
+        }
+        d += 1u64
+    }
+    return buffers
+}
+
+priv fn slice_u32_to_vec(s: [u32]) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        v.push(s[i])
+        i += 1u64
+    }
+    return v
+}
+
+/// `ensureSphericalHarmonicsContributionBuffer(buffers)`.
+pub fn ensure_spherical_harmonics_contribution_buffer(mut buffers: GaussianSplatBuffers) {
+    if buffers.sphericalHarmonicsContribution.len() > 0u64 {
+        return
+    }
+    let v = Vec.with_capacity<f64>(buffers.count * 4u64)
+    let i: u64 = 0u64
+    while i < buffers.count * 4u64 {
+        v.push(0.0)
+        i += 1u64
+    }
+    buffers.sphericalHarmonicsContribution = v
+}
+
+/// `unpackSphericalHarmonicsCoefficients`: each byte of the packed words becomes
+/// `(byte - 128) / 128`.
+pub fn unpack_spherical_harmonics_coefficients(buffer: [u32], splatIndex: u64, words: u64, componentCount: u64) -> Vec<f64> {
+    let coefficients = Vec.with_capacity<f64>(componentCount)
+    let remaining: u64 = componentCount
+    let word: u64 = 0u64
+    while word < words && remaining > 0u64 {
+        let packed = buffer[splatIndex * words + word]
+        let bytesInWord = std.f64.min(4.0, remaining.to_f64()).to_u64()
+        let byteIndex: u64 = 0u64
+        while byteIndex < bytesInWord {
+            let byte = (packed >> (byteIndex * 8u64).to_u32()) & 0xffu32
+            coefficients.push((byte.to_f64() - 128.0) / 128.0)
+            byteIndex += 1u64
+        }
+        remaining -= bytesInWord
+        word += 1u64
+    }
+    return coefficients
+}
+
+/// `assembleSphericalHarmonicsVectors` + `accumulateSphericalHarmonics`:
+/// groups the unpacked coefficients into vec3s and returns `sum(vector_i * weight_i)`.
+pub fn apply_spherical_harmonics_band(buffer: [u32], splatIndex: u64, words: u64, componentCount: u64, weights: [f64]) -> three.math.Vector3 {
+    let coefficients = unpack_spherical_harmonics_coefficients(buffer, splatIndex, words, componentCount)
+    let vectorCount = coefficients.len() / 3u64
+    let result = three.math.Vector3.ZERO
+    let i: u64 = 0u64
+    while i < vectorCount && i < weights.len() {
+        let offset = i * 3u64
+        result.x += coefficients[offset] * weights[i]
+        result.y += coefficients[offset + 1u64] * weights[i]
+        result.z += coefficients[offset + 2u64] * weights[i]
+        i += 1u64
+    }
+    return result
+}
+
+/// `applySphericalHarmonics(rgb, center, localCameraPosition, splatIndex, buffers)`:
+/// returns `rgb` plus the view-dependent SH contribution (degrees 1..3).
+pub fn apply_spherical_harmonics(rgb: three.math.Vector3, center: three.math.Vector3, localCameraPosition: three.math.Vector3, splatIndex: u64, buffers: GaussianSplatBuffers) -> three.math.Vector3 {
+    let viewDirection = center.clone()
+    viewDirection.sub(localCameraPosition)
+    viewDirection.normalize()
+    let x = viewDirection.x
+    let y = viewDirection.y
+    let z = viewDirection.z
+    let result = rgb
+    let w1: [f64; 3] = [y * -0.4886025, z * 0.4886025, x * -0.4886025]
+    let b1 = apply_spherical_harmonics_band(buffers.sphericalHarmonics1, splatIndex, buffers.sphericalHarmonics1Words, three.examples.utils.SH_BAND_COMPONENTS[1u64], w1)
+    result.add(b1)
+    if buffers.sphericalHarmonicsDegree >= 2u64 {
+        let xx = x * x
+        let yy = y * y
+        let zz = z * z
+        let w2: [f64; 5] = [
+            x * y * 1.0925484,
+            y * z * -1.0925484,
+            (zz * 2.0 - xx - yy) * 0.3153915,
+            x * z * -1.0925484,
+            (xx - yy) * 0.5462742
+        ]
+        let b2 = apply_spherical_harmonics_band(buffers.sphericalHarmonics2, splatIndex, buffers.sphericalHarmonics2Words, three.examples.utils.SH_BAND_COMPONENTS[2u64], w2)
+        result.add(b2)
+        if buffers.sphericalHarmonicsDegree >= 3u64 {
+            let xy = x * y
+            let w3: [f64; 7] = [
+                y * (xx * 3.0 - yy) * -0.5900436,
+                xy * z * 2.8906114,
+                y * (zz * 4.0 - xx - yy) * -0.4570458,
+                z * (zz * 2.0 - xx * 3.0 - yy * 3.0) * 0.3731763,
+                x * (zz * 4.0 - xx - yy) * -0.4570458,
+                z * (xx - yy) * 1.4453057,
+                x * (xx - yy * 3.0) * -0.5900436
+            ]
+            let b3 = apply_spherical_harmonics_band(buffers.sphericalHarmonics3, splatIndex, buffers.sphericalHarmonics3Words, three.examples.utils.SH_BAND_COMPONENTS[3u64], w3)
+            result.add(b3)
+        }
+    }
+    return result
+}
+
+pub struct GaussianSplat {
+    pub splatGeometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub geometry: three.core.InstancedBufferGeometry = three.core.InstancedBufferGeometry.new()
+    pub buffers: GaussianSplatBuffers = GaussianSplatBuffers {}
+    pub boundingBox: Option<three.math.Box3> = .None
+    pub boundingSphere: Option<three.math.Sphere> = .None
+    pub autoSort: bool = true
+    pub antialiased: bool = true
+    pub filterSize: f64 = 0.1
+    pub sortMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub sortDepthRange: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 1.0 }
+    pub sortInitialized: bool = false
+    pub lastSortDirection: three.math.Vector3 = three.math.Vector3.ZERO
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub positionAttribute: three.core.BufferAttribute = three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+}
+
+priv fn gs_attr_f64(g: three.core.BufferGeometry, name: str) -> Vec<f64> {
+    let a = g.getAttribute(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+    return match a.array.clone() {
+        .F64(v) => v
+        _ => Vec.new<f64>()
+    }
+}
+
+priv fn gs_attr_u32(g: three.core.BufferGeometry, name: str) -> Vec<u32> {
+    let a = g.getAttribute(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+    return match a.array.clone() {
+        .U32(v) => v
+        _ => Vec.new<u32>()
+    }
+}
+
+/// `new GaussianSplat(splatGeometry, { autoSort = true, antialiased, filterSize })`.
+/// Full-argument form: `antialiased` and `filterSize` are explicit.
+pub fn GaussianSplat.new(move splatGeometry: three.core.BufferGeometry, autoSort: bool, antialiased: bool, filterSize: f64) -> GaussianSplat {
+    let positionAttribute = splatGeometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let count = positionAttribute.count
+    let degree = three.examples.utils.getSphericalHarmonicsDegree(splatGeometry) ?? 0u64
+    if splatGeometry.boundingBox is .None {
+        splatGeometry.computeBoundingBox()
+    }
+    if splatGeometry.boundingSphere is .None {
+        splatGeometry.computeBoundingSphere()
+    }
+    let geometry = create_geometry(count)
+    let centers = gs_attr_f64(splatGeometry, "position")
+    let covariances = gs_attr_f64(splatGeometry, "covariance")
+    let colors = gs_attr_f64(splatGeometry, "color")
+    let emptyU32 = Vec.new<u32>()
+    let sh1 = if degree >= 1u64 { gs_attr_u32(splatGeometry, "sphericalHarmonics1") } else { emptyU32.clone() }
+    let sh2 = if degree >= 2u64 { gs_attr_u32(splatGeometry, "sphericalHarmonics2") } else { emptyU32.clone() }
+    let sh3 = if degree >= 3u64 { gs_attr_u32(splatGeometry, "sphericalHarmonics3") } else { emptyU32.clone() }
+    let buffers = create_storage_buffers(count, centers, covariances, colors, degree, sh1, sh2, sh3)
+    return GaussianSplat {
+        splatGeometry,
+        geometry,
+        buffers,
+        boundingBox: .None,
+        boundingSphere: .None,
+        autoSort,
+        antialiased: antialiased,
+        filterSize,
+        sortMatrix: three.math.Matrix4.IDENTITY.clone(),
+        sortDepthRange: three.math.Vector2 { x: 0.0, y: 1.0 },
+        sortInitialized: false,
+        lastSortDirection: three.math.Vector3.ZERO,
+        matrixWorld: three.math.Matrix4.IDENTITY.clone(),
+        positionAttribute
+    }
+}
+
+/// `new GaussianSplat(splatGeometry)` defaults: autoSort = true, antialiased = true,
+/// filterSize = antialiased ? 0.1 : 0.3.
+pub fn GaussianSplat.new_default(move splatGeometry: three.core.BufferGeometry) -> GaussianSplat {
+    return GaussianSplat.new(move splatGeometry, true, true, 0.1)
+}
+
+/// `new GaussianSplat(splatGeometry, { antialiased: false })`: filterSize 0.3.
+pub fn GaussianSplat.new_noaa(move splatGeometry: three.core.BufferGeometry, autoSort: bool) -> GaussianSplat {
+    return GaussianSplat.new(move splatGeometry, autoSort, false, 0.3)
+}
+
+/// `computeBoundingBox()`: box over each splat's `2 * sqrt(max variance)` radius.
+pub fn GaussianSplat.computeBoundingBox(mut gs: GaussianSplat) {
+    let b = three.math.Box3.empty()
+    b.makeEmpty()
+    let positionAttribute = gs.splatGeometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let covarianceAttribute = gs.splatGeometry.getAttribute("covariance") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 6u64)
+    let count = positionAttribute.count
+    let i: u64 = 0u64
+    while i < count {
+        let x = positionAttribute.getX(i)
+        let y = positionAttribute.getY(i)
+        let z = positionAttribute.getZ(i)
+        let c00 = covarianceAttribute.getComponent(i, 0u64)
+        let c11 = covarianceAttribute.getComponent(i, 3u64)
+        let c22 = covarianceAttribute.getComponent(i, 5u64)
+        let radius = SPLAT_KERNEL_CUTOFF * std.f64.sqrt(std.f64.max(c00, std.f64.max(c11, c22)))
+        b.expandByPoint(three.math.Vector3.new(x - radius, y - radius, z - radius))
+        b.expandByPoint(three.math.Vector3.new(x + radius, y + radius, z + radius))
+        i += 1u64
+    }
+    gs.boundingBox = .Some(b)
+}
+
+/// `computeBoundingSphere()`: bounding box's sphere expanded by every splat radius.
+pub fn GaussianSplat.computeBoundingSphere(mut gs: GaussianSplat) {
+    gs.computeBoundingBox()
+    let sphere = three.math.Sphere.empty()
+    let box = gs.boundingBox ?? three.math.Box3.empty()
+    box.getBoundingSphere(mut sphere)
+    let positionAttribute = gs.splatGeometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let covarianceAttribute = gs.splatGeometry.getAttribute("covariance") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 6u64)
+    let count = positionAttribute.count
+    let center = sphere.center
+    let maxRadius: f64 = 0.0
+    let i: u64 = 0u64
+    while i < count {
+        let x = positionAttribute.getX(i)
+        let y = positionAttribute.getY(i)
+        let z = positionAttribute.getZ(i)
+        let c00 = covarianceAttribute.getComponent(i, 0u64)
+        let c11 = covarianceAttribute.getComponent(i, 3u64)
+        let c22 = covarianceAttribute.getComponent(i, 5u64)
+        let radius = SPLAT_KERNEL_CUTOFF * std.f64.sqrt(std.f64.max(c00, std.f64.max(c11, c22)))
+        maxRadius = std.f64.max(maxRadius, center.distanceTo(three.math.Vector3.new(x, y, z)) + radius)
+        i += 1u64
+    }
+    sphere.radius = maxRadius
+    gs.boundingSphere = .Some(sphere)
+}
+
+/// `computeRayIntersection(...)`: tests one splat ellipsoid against the local-space ray.
+/// Returns the intersection (`object_id` = `object_id`) or `.None`.
+pub fn compute_ray_intersection(
+    positionAttribute: three.core.BufferAttribute,
+    covarianceAttribute: three.core.BufferAttribute,
+    colorAttribute: three.core.BufferAttribute,
+    index: u64,
+    matrixWorld: three.math.Matrix4,
+    ray: three.math.Ray,
+    raycaster: three.core.Raycaster,
+    object_id: u64
+) -> Option<three.core.Intersection> {
+    if colorAttribute.getW(index) < MIN_RAYCAST_OPACITY {
+        return .None
+    }
+    let c00 = covarianceAttribute.getComponent(index, 0u64)
+    let c11 = covarianceAttribute.getComponent(index, 3u64)
+    let c22 = covarianceAttribute.getComponent(index, 5u64)
+    let maxVariance = std.f64.max(c00, std.f64.max(c11, c22))
+    if maxVariance <= 0.0 {
+        return .None
+    }
+    let center = three.math.Vector3.new(positionAttribute.getX(index), positionAttribute.getY(index), positionAttribute.getZ(index))
+    let boundingRadius = SPLAT_KERNEL_CUTOFF * std.f64.sqrt(maxVariance)
+    if ray.distanceSqToPoint(center) > boundingRadius * boundingRadius {
+        return .None
+    }
+    let c01 = covarianceAttribute.getComponent(index, 1u64)
+    let c02 = covarianceAttribute.getComponent(index, 2u64)
+    let c12 = covarianceAttribute.getComponent(index, 4u64)
+    let minVariance = maxVariance * COVARIANCE_FLATNESS
+    let cov = three.math.Matrix3.IDENTITY.clone()
+    cov.set(
+        c00 + minVariance, c01, c02,
+        c01, c11 + minVariance, c12,
+        c02, c12, c22 + minVariance
+    )
+    let determinant = cov.determinant()
+    if determinant <= 0.0 {
+        return .None
+    }
+    cov.invert()
+    let mDirection = ray.direction.clone()
+    mDirection.applyMatrix3(cov)
+    let a = ray.direction.dot(mDirection)
+    if a <= 0.0 {
+        return .None
+    }
+    let originOffset = ray.origin.clone()
+    originOffset.sub(center)
+    let mOriginOffset = originOffset.clone()
+    mOriginOffset.applyMatrix3(cov)
+    let b = 2.0 * originOffset.dot(mDirection)
+    let c = originOffset.dot(mOriginOffset) - SPLAT_KERNEL_CUTOFF * SPLAT_KERNEL_CUTOFF
+    let discriminant = b * b - 4.0 * a * c
+    if discriminant < 0.0 {
+        return .None
+    }
+    let sqrtDiscriminant = std.f64.sqrt(discriminant)
+    let t: f64 = (-b - sqrtDiscriminant) / (2.0 * a)
+    if t < 0.0 {
+        t = (-b + sqrtDiscriminant) / (2.0 * a)
+    }
+    if t < 0.0 {
+        return .None
+    }
+    let intersectPoint = three.math.Vector3.ZERO
+    ray.at(t, mut intersectPoint)
+    intersectPoint.applyMatrix4(matrixWorld)
+    let distance = raycaster.ray.origin.distanceTo(intersectPoint)
+    if distance < raycaster.near || distance > raycaster.far {
+        return .None
+    }
+    return .Some(three.core.Intersection.new(distance, intersectPoint, object_id, .None))
+}
+
+/// `raycast(raycaster, intersects)`.
+pub fn GaussianSplat.raycast(mut gs: GaussianSplat, raycaster: three.core.Raycaster, mut intersects: Vec<three.core.Intersection>) {
+    if gs.boundingSphere is .None {
+        gs.computeBoundingSphere()
+    }
+    let sphere = (gs.boundingSphere ?? three.math.Sphere.empty()).clone()
+    sphere.applyMatrix4(gs.matrixWorld)
+    if raycaster.ray.intersectsSphere(sphere) == false {
+        return
+    }
+    let inverseMatrix = gs.matrixWorld.clone()
+    inverseMatrix.invert()
+    let localRay = raycaster.ray.clone()
+    localRay.applyMatrix4(inverseMatrix)
+    if gs.boundingBox is .Some(bb) {
+        if localRay.intersectsBox(bb) == false {
+            return
+        }
+    }
+    let positionAttribute = gs.splatGeometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let covarianceAttribute = gs.splatGeometry.getAttribute("covariance") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 6u64)
+    let colorAttribute = gs.splatGeometry.getAttribute("color") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 4u64)
+    let count = positionAttribute.count
+    let i: u64 = 0u64
+    while i < count {
+        if compute_ray_intersection(positionAttribute, covarianceAttribute, colorAttribute, i, gs.matrixWorld, localRay, raycaster, 0u64) is .Some(hit) {
+            intersects.push(hit)
+        }
+        i += 1u64
+    }
+}
+
+/// `_needsSort(camera)`: true when the view direction changed by more than the
+/// threshold (dot < 0.9995). Updates `gs.lastSortDirection` only when sorting runs.
+pub fn GaussianSplat.needsSort(gs: GaussianSplat, camera: three.cameras.Camera) -> bool {
+    let modelView = three.math.Matrix4.IDENTITY.clone()
+    modelView.multiplyMatrices(camera.matrixWorldInverse, gs.matrixWorld)
+    let e = modelView.elements
+    let sortDirection = three.math.Vector3.new(e[2], e[6], e[10])
+    sortDirection.normalize()
+    return sortDirection.dot(gs.lastSortDirection) < SORT_DIRECTION_THRESHOLD
+}
+
+/// The view direction computed by `_needsSort` (helper for callers that want to store
+/// it in `gs.lastSortDirection` after a sort).
+pub fn GaussianSplat.sort_direction(gs: GaussianSplat, camera: three.cameras.Camera) -> three.math.Vector3 {
+    let modelView = three.math.Matrix4.IDENTITY.clone()
+    modelView.multiplyMatrices(camera.matrixWorldInverse, gs.matrixWorld)
+    let e = modelView.elements
+    let sortDirection = three.math.Vector3.new(e[2], e[6], e[10])
+    sortDirection.normalize()
+    return sortDirection
+}
+
+/// `_updateSortUniforms(camera)`: fills `sortMatrix` (view-projection of model) and
+/// `sortDepthRange` (near/far depth around the bounding sphere). `near` is the camera
+/// near plane (three.js reads `camera.near`).
+pub fn GaussianSplat.updateSortUniforms(mut gs: GaussianSplat, camera: three.cameras.Camera, near: f64) {
+    gs.sortMatrix.multiplyMatrices(camera.matrixWorldInverse, gs.matrixWorld)
+    if gs.boundingSphere is .None {
+        gs.computeBoundingSphere()
+    }
+    let bs = gs.boundingSphere ?? three.math.Sphere.empty()
+    let worldCenter = bs.center.clone()
+    worldCenter.applyMatrix4(gs.matrixWorld)
+    let viewCenter = worldCenter.clone()
+    viewCenter.applyMatrix4(camera.matrixWorldInverse)
+    let worldScale = three.math.Vector3.ZERO
+    worldScale.setFromMatrixScale(gs.matrixWorld)
+    let radius = bs.radius * std.f64.max(worldScale.x, std.f64.max(worldScale.y, worldScale.z))
+    let depth = -viewCenter.z
+    let nearDepth = std.f64.max(near, depth - radius)
+    let farDepth = std.f64.max(nearDepth + 0.0001, depth + radius)
+    gs.sortDepthRange.set(nearDepth, farDepth)
+}
+
+/// `_sortCPU()` bin for splat `i`: 0..4095 with 4095 = nearest (same formula as the
+/// GPU bin node and the CPU sort callback).
+pub fn sort_bin(centers: [f64], i: u64, matrix: [f64; 16], nearDepth: f64, range: f64) -> u32 {
+    let i3 = i * 3u64
+    let depth = -(matrix[2] * centers[i3] + matrix[6] * centers[i3 + 1u64] + matrix[10] * centers[i3 + 2u64] + matrix[14])
+    let scale = 4095.0 / range
+    let depthBin = std.f64.min(4095.0, std.f64.max(0.0, std.f64.floor((depth - nearDepth) * scale)))
+    return (4095.0 - depthBin).to_u32()
+}
+
+/// `_sortCPU()`: depth bin for every splat from `sortMatrix` / `sortDepthRange` and the
+/// packed `centerData` (the counting sort itself is not ported).
+pub fn compute_sort_bins(gs: GaussianSplat) -> Vec<u32> {
+    let nearDepth = gs.sortDepthRange.x
+    let range = std.f64.max(gs.sortDepthRange.y - nearDepth, 0.0001)
+    let matrix = gs.sortMatrix.elements
+    let bins = Vec.with_capacity<u32>(gs.buffers.count)
+    let i: u64 = 0u64
+    while i < gs.buffers.count {
+        let i3 = i * 3u64
+        let depth = -(matrix[2] * gs.buffers.centerData[i3] + matrix[6] * gs.buffers.centerData[i3 + 1u64] + matrix[10] * gs.buffers.centerData[i3 + 2u64] + matrix[14])
+        let depthBin = std.f64.min(4095.0, std.f64.max(0.0, std.f64.floor((depth - nearDepth) * (4095.0 / range))))
+        bins.push((4095.0 - depthBin).to_u32())
+        i += 1u64
+    }
+    return bins
+}

@@ -1,0 +1,494 @@
+/// Port of three/examples/jsm/helpers/ViewHelper.js (three.js r189dev).
+/// Camera orientation widget: three colored axis meshes plus six clickable sprites, rendered
+/// in a small viewport and animating the camera to look along a clicked axis.
+///
+/// Port notes:
+/// - Blood has no inheritance: embeds `pub object: three.core.Object3D`
+///   (`object.type == "ViewHelper"`).
+/// - `camera` is the camera's embedded `Object3D` (`persp.object` / `ortho.object`): the
+///   helper only needs `position` and `quaternion`, which every camera exposes there.
+/// - DOM: there is no `domElement`. `render` takes `domWidth` / `domHeight` (the former
+///   `domElement.offsetWidth` / `offsetHeight`) and an `isWebGPU` flag; `computeViewport`
+///   is the pure position math. `handleClick` becomes `handleClickNdc(clientX, clientY,
+///   rectLeft, rectTop, domWidth, domHeight)` (clientX/Y and the bounding-rect origin are
+///   plain numbers).
+/// - Sprites: three.js draws colored circles / labels into a 2D canvas (`CanvasTexture`).
+///   Blood has no DOM canvas, so `getSpriteMaterial` returns a `SpriteMaterial` with
+///   `map = .None` and the material `color` set to the axis color as a fallback; the label
+///   text/font/labelColor/radius are stored in `options` but cannot be rasterized here.
+/// - `userData.type` tags on the sprites are replaced by the `interactive_ids` table
+///   (`interactiveTypeForId`). Interactive objects get ids 1..6 so raycast hits can be
+///   mapped back to their axis.
+/// - Click picking: the core `Raycaster` has no `setFromCamera` and `Sprite.raycast` needs
+///   a camera, so `handleClickNdc` builds the orthographic ray inline and tests it against
+///   a 0.5-radius sphere at each sprite position (approximation of the 1x1 sprite quad).
+/// - `render(renderer, domWidth, domHeight, isWebGPU)` is ported against
+///   `three.renderers.WebGLRenderer` (needs `three.gl.Gl`): it wraps `helper.object` in a
+///   `Scene`, converts `orthoCamera` to a `Camera`, and performs the clearDepth / viewport
+///   dance. The WebGPU variant (`renderer.isWebGPURenderer`) is only reflected in the Y
+///   coordinate math.
+/// - Module-level scratch objects (`_mouse`, `_viewport`, `_raycaster`, `_dummy`) are locals.
+namespace three.examples.helpers
+
+const VIEW_HELPER_DIM: f64 = 128.0
+const VIEW_HELPER_TURN_RATE: f64 = 2.0 * std.f64.PI
+
+@derive(Copy)
+pub struct ViewHelperLocation {
+    pub top: Option<f64> = .None
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub left: Option<f64> = .None
+}
+
+pub struct ViewHelperOptions {
+    pub labelX: Option<str> = .None
+    pub labelY: Option<str> = .None
+    pub labelZ: Option<str> = .None
+    pub font: str = "24px Arial"
+    pub color: str = "#000000"
+    pub radius: f64 = 14.0
+}
+
+@derive(Copy)
+pub struct ViewHelperViewport {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub struct ViewHelper {
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub camera: three.core.Object3D = three.core.Object3D.new_default()
+    pub animating: bool = false
+    pub center: three.math.Vector3 = three.math.Vector3.ZERO
+    pub location: ViewHelperLocation = ViewHelperLocation {}
+    pub options: ViewHelperOptions = ViewHelperOptions {}
+    pub orthoCamera: three.cameras.OrthographicCamera = three.cameras.OrthographicCamera.new(-2.0, 2.0, 2.0, -2.0, 0.0, 4.0)
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub xAxis: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub yAxis: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub zAxis: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub posXAxisHelper: three.objects.Sprite = three.objects.Sprite.new_default()
+    pub posYAxisHelper: three.objects.Sprite = three.objects.Sprite.new_default()
+    pub posZAxisHelper: three.objects.Sprite = three.objects.Sprite.new_default()
+    pub negXAxisHelper: three.objects.Sprite = three.objects.Sprite.new_default()
+    pub negYAxisHelper: three.objects.Sprite = three.objects.Sprite.new_default()
+    pub negZAxisHelper: three.objects.Sprite = three.objects.Sprite.new_default()
+    pub interactiveIds: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    pub targetPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub targetQuaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub q1: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub q2: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub radius: f64 = 0.0
+}
+
+fn view_helper_color(style: str) -> three.math.Color {
+    let c = three.math.Color.new(1.0, 1.0, 1.0)
+    c.setStyleSrgb(style)
+    return c
+}
+
+/// Module colors `_color1.._color4` (`#ff4466`, `#88ff44`, `#4488ff`, `#000000`).
+pub fn view_helper_color1() -> three.math.Color { return view_helper_color("#ff4466") }
+pub fn view_helper_color2() -> three.math.Color { return view_helper_color("#88ff44") }
+pub fn view_helper_color3() -> three.math.Color { return view_helper_color("#4488ff") }
+pub fn view_helper_color4() -> three.math.Color { return view_helper_color("#000000") }
+
+/// `getAxisMaterial(color)` — returns the typed material; its base `Material` is copied
+/// into the axis mesh by the constructor.
+fn view_helper_axis_material(color: three.math.Color) -> three.materials.MeshBasicMaterial {
+    let m = three.materials.MeshBasicMaterial.new()
+    m.color.copyFrom(color)
+    m.material.toneMapped = false
+    return m
+}
+
+/// `getSpriteMaterial(color, text, options)`. Without a DOM canvas the circle/label is not
+/// rasterized: `map` is `.None` and the material color is the axis color.
+fn view_helper_sprite_material(color: three.math.Color, text: Option<str>, options: ViewHelperOptions) -> three.materials.SpriteMaterial {
+    let m = three.materials.SpriteMaterial.new()
+    m.material.toneMapped = false
+    m.color.copyFrom(color)
+    m.map = .None
+    return m
+}
+
+fn view_helper_mesh_from_material(move geometry: three.core.BufferGeometry, mat: three.materials.MeshBasicMaterial) -> three.objects.Mesh {
+    let base = three.materials.Material.new()
+    base.to_copy(mat.material)
+    base.type = "MeshBasicMaterial"
+    return three.objects.Mesh.new(move geometry, move base)
+}
+
+fn view_helper_clone_geometry(source: three.core.BufferGeometry) -> three.core.BufferGeometry {
+    let g = three.core.BufferGeometry.new()
+    g.to_copy(source)
+    return g
+}
+
+fn view_helper_sync_children(mut helper: ViewHelper) {
+    // children order: xAxis, zAxis, yAxis, posX, posY, posZ, negX, negY, negZ
+    if helper.object.children.len() < 9u64 {
+        return
+    }
+    helper.object.children[0] = helper.xAxis.object.clone()
+    helper.object.children[1] = helper.zAxis.object.clone()
+    helper.object.children[2] = helper.yAxis.object.clone()
+    helper.object.children[3] = helper.posXAxisHelper.object.clone()
+    helper.object.children[4] = helper.posYAxisHelper.object.clone()
+    helper.object.children[5] = helper.posZAxisHelper.object.clone()
+    helper.object.children[6] = helper.negXAxisHelper.object.clone()
+    helper.object.children[7] = helper.negYAxisHelper.object.clone()
+    helper.object.children[8] = helper.negZAxisHelper.object.clone()
+}
+
+/// Maps an interactive object id (1..6) back to its `userData.type` tag.
+pub fn view_helper_interactiveTypeForId(id: u64) -> str {
+    if id == 1u64 { return "posX" }
+    if id == 2u64 { return "posY" }
+    if id == 3u64 { return "posZ" }
+    if id == 4u64 { return "negX" }
+    if id == 5u64 { return "negY" }
+    if id == 6u64 { return "negZ" }
+    return ""
+}
+
+/// `new ViewHelper(camera)` — `camera` is the camera's `Object3D`.
+pub fn ViewHelper.new(move camera: three.core.Object3D) -> ViewHelper {
+    let o = three.core.Object3D.new_default()
+    o.type = "ViewHelper"
+
+    let ortho = three.cameras.OrthographicCamera.new(-2.0, 2.0, 2.0, -2.0, 0.0, 4.0)
+    ortho.object.position.set(0.0, 0.0, 2.0)
+
+    let cyl = three.geometries.CylinderGeometry.new(0.04, 0.04, 0.8, 5.0, 1.0, false, 0.0, 2.0 * std.f64.PI)
+    let geometry = cyl.geometry
+    geometry.rotateZ(-std.f64.PI / 2.0)
+    geometry.translate(0.4, 0.0, 0.0)
+
+    let c1 = view_helper_color1()
+    let c2 = view_helper_color2()
+    let c3 = view_helper_color3()
+    let c4 = view_helper_color4()
+
+    let xMat = view_helper_axis_material(c1)
+    let yMat = view_helper_axis_material(c2)
+    let zMat = view_helper_axis_material(c3)
+    let xAxis = view_helper_mesh_from_material(view_helper_clone_geometry(geometry), xMat)
+    let yAxis = view_helper_mesh_from_material(view_helper_clone_geometry(geometry), yMat)
+    let zAxis = view_helper_mesh_from_material(view_helper_clone_geometry(geometry), zMat)
+
+    yAxis.object.rotation.z = std.f64.PI / 2.0
+    three.core.syncQuaternionFromEuler(mut yAxis.object)
+    zAxis.object.rotation.y = -std.f64.PI / 2.0
+    three.core.syncQuaternionFromEuler(mut zAxis.object)
+
+    o.add(xAxis.object.clone())
+    o.add(zAxis.object.clone())
+    o.add(yAxis.object.clone())
+
+    let options = ViewHelperOptions {}
+    let spriteMaterial1 = view_helper_sprite_material(c1, .None, options)
+    let spriteMaterial2 = view_helper_sprite_material(c2, .None, options)
+    let spriteMaterial3 = view_helper_sprite_material(c3, .None, options)
+    let spriteMaterial4 = view_helper_sprite_material(c4, .None, options)
+
+    let posXAxisHelper = three.objects.Sprite.new(spriteMaterial1)
+    let posYAxisHelper = three.objects.Sprite.new(spriteMaterial2)
+    let posZAxisHelper = three.objects.Sprite.new(spriteMaterial3)
+    let negXAxisHelper = three.objects.Sprite.new(view_helper_sprite_material(c4, .None, options))
+    let negYAxisHelper = three.objects.Sprite.new(view_helper_sprite_material(c4, .None, options))
+    let negZAxisHelper = three.objects.Sprite.new(view_helper_sprite_material(c4, .None, options))
+
+    posXAxisHelper.object.position.x = 1.0
+    posYAxisHelper.object.position.y = 1.0
+    posZAxisHelper.object.position.z = 1.0
+    negXAxisHelper.object.position.x = -1.0
+    negYAxisHelper.object.position.y = -1.0
+    negZAxisHelper.object.position.z = -1.0
+
+    negXAxisHelper.material.material.opacity = 0.2
+    negYAxisHelper.material.material.opacity = 0.2
+    negZAxisHelper.material.material.opacity = 0.2
+
+    negXAxisHelper.object.id = 4u64
+    posXAxisHelper.object.id = 1u64
+    posYAxisHelper.object.id = 2u64
+    posZAxisHelper.object.id = 3u64
+    negYAxisHelper.object.id = 5u64
+    negZAxisHelper.object.id = 6u64
+
+    o.add(posXAxisHelper.object.clone())
+    o.add(posYAxisHelper.object.clone())
+    o.add(posZAxisHelper.object.clone())
+    o.add(negXAxisHelper.object.clone())
+    o.add(negYAxisHelper.object.clone())
+    o.add(negZAxisHelper.object.clone())
+
+    ViewHelper {
+        object: o,
+        camera,
+        animating: false,
+        center: three.math.Vector3.ZERO,
+        location: ViewHelperLocation {},
+        options,
+        orthoCamera: ortho,
+        geometry,
+        xAxis,
+        yAxis,
+        zAxis,
+        posXAxisHelper,
+        posYAxisHelper,
+        posZAxisHelper,
+        negXAxisHelper,
+        negYAxisHelper,
+        negZAxisHelper,
+        targetPosition: three.math.Vector3.ZERO,
+        targetQuaternion: three.math.Quaternion.IDENTITY,
+        q1: three.math.Quaternion.IDENTITY,
+        q2: three.math.Quaternion.IDENTITY,
+        radius: 0.0
+    }
+}
+
+/// Pure viewport math of `render`: returns `(x, y)` for the 128x128 helper viewport.
+pub fn ViewHelper.computeViewport(location: ViewHelperLocation, domWidth: f64, domHeight: f64, isWebGPU: bool) -> ViewHelperViewport {
+    let x: f64 = if location.left is .Some(_) {
+        location.left ?? 0.0
+    } else {
+        domWidth - VIEW_HELPER_DIM - location.right
+    }
+    let y: f64 = if location.top is .Some(_) {
+        // Position from top
+        if isWebGPU { location.top ?? 0.0 } else { domHeight - VIEW_HELPER_DIM - (location.top ?? 0.0) }
+    } else {
+        // Position from bottom
+        if isWebGPU { domHeight - VIEW_HELPER_DIM - location.bottom } else { location.bottom }
+    }
+    return ViewHelperViewport { x, y, width: VIEW_HELPER_DIM, height: VIEW_HELPER_DIM }
+}
+
+/// `render(renderer)` against the WebGL renderer facade. `domWidth` / `domHeight` replace
+/// `domElement.offsetWidth` / `offsetHeight`; `isWebGPU` replaces `renderer.isWebGPURenderer`.
+pub fn ViewHelper.render(
+    mut helper: ViewHelper,
+    mut renderer: three.renderers.WebGLRenderer,
+    domWidth: f64,
+    domHeight: f64,
+    isWebGPU: bool
+) needs { three.gl.Gl } {
+    helper.object.quaternion.copyFrom(helper.camera.quaternion)
+    helper.object.quaternion.invert()
+    three.core.Object3D.updateMatrixWorld(mut helper.object, false)
+
+    let vp = helper.computeViewport(helper.location, domWidth, domHeight, isWebGPU)
+
+    three.renderers.WebGLRenderer.clearDepth(mut renderer)
+
+    let prev = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    three.renderers.WebGLRenderer.getViewport(renderer, mut prev)
+    three.renderers.WebGLRenderer.setViewport(mut renderer, vp.x, vp.y, vp.width, vp.height)
+
+    // renderer.render(this, this._orthoCamera)
+    let scene = three.scenes.Scene.new_default()
+    scene.object.add(helper.object.clone())
+    let cam = three.cameras.Camera.new()
+    cam.object = helper.orthoCamera.object.clone()
+    cam.projectionMatrix = helper.orthoCamera.projectionMatrix
+    cam.projectionMatrixInverse = helper.orthoCamera.projectionMatrixInverse
+    cam.matrixWorldInverse = helper.orthoCamera.matrixWorldInverse
+    cam.coordinateSystem = helper.orthoCamera.coordinateSystem
+    cam._reversedDepth = helper.orthoCamera._reversedDepth
+    three.renderers.WebGLRenderer.render(mut renderer, mut scene, mut cam)
+
+    three.renderers.WebGLRenderer.setViewport(mut renderer, prev.x, prev.y, prev.z, prev.w)
+}
+
+/// `handleClick(event)` with plain numbers: `clientX`/`clientY` are the pointer position and
+/// `rectLeft`/`rectTop` the bounding-rect origin of the DOM element.
+pub fn ViewHelper.handleClickNdc(
+    mut helper: ViewHelper,
+    clientX: f64,
+    clientY: f64,
+    rectLeft: f64,
+    rectTop: f64,
+    domWidth: f64,
+    domHeight: f64
+) -> bool {
+    if helper.animating == true {
+        return false
+    }
+
+    let location = helper.location
+    let offsetX: f64 = if location.left is .Some(_) {
+        rectLeft + (location.left ?? 0.0)
+    } else {
+        rectLeft + domWidth - VIEW_HELPER_DIM - location.right
+    }
+    let offsetY: f64 = if location.top is .Some(_) {
+        rectTop + (location.top ?? 0.0)
+    } else {
+        rectTop + domHeight - VIEW_HELPER_DIM - location.bottom
+    }
+
+    let mouseX = ((clientX - offsetX) / VIEW_HELPER_DIM) * 2.0 - 1.0
+    let mouseY = -((clientY - offsetY) / VIEW_HELPER_DIM) * 2.0 + 1.0
+
+    // setFromCamera(_mouse, this._orthoCamera) for an OrthographicCamera
+    helper.orthoCamera.updateProjectionMatrix()
+    three.core.Object3D.updateMatrixWorld(mut helper.orthoCamera.object, false)
+    let invProj = helper.orthoCamera.projectionMatrix
+    invProj.invert()
+    let origin = three.math.Vector3.new(mouseX, mouseY, -1.0)
+    origin.applyMatrix4(invProj)
+    origin.applyMatrix4(helper.orthoCamera.object.matrixWorld)
+    let direction = three.math.Vector3.new(0.0, 0.0, -1.0)
+    direction.transformDirection(helper.orthoCamera.object.matrixWorld)
+
+    // Test the 6 interactive sprites (0.5-radius spheres at their local +-1 axis positions).
+    let sprites: [three.math.Vector3; 6] = [
+        three.math.Vector3.new(1.0, 0.0, 0.0),
+        three.math.Vector3.new(0.0, 1.0, 0.0),
+        three.math.Vector3.new(0.0, 0.0, 1.0),
+        three.math.Vector3.new(-1.0, 0.0, 0.0),
+        three.math.Vector3.new(0.0, -1.0, 0.0),
+        three.math.Vector3.new(0.0, 0.0, -1.0)
+    ]
+    let ids: [u64; 6] = helper.interactiveIds
+    let helperWorld = helper.object.matrixWorld
+    let mut_bestIndex: Option<u64> = .None
+    let bestDist: f64 = std.f64.INFINITY
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let c = sprites[i].clone()
+        c.applyMatrix4(helperWorld)
+        let oc = c.clone()
+        oc.sub(origin)
+        let t = oc.dot(direction)
+        if t >= 0.0 {
+            let closest = direction.clone()
+            closest.multiplyScalar(t)
+            closest.add(origin)
+            if closest.distanceTo(c) <= 0.5 && t < bestDist {
+                bestDist = t
+                mut_bestIndex = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+
+    if mut_bestIndex is .Some(_) {
+        let idx = mut_bestIndex ?? 0u64
+        let kind = view_helper_interactiveTypeForId(ids[idx])
+        view_helper_prepareAnimationData(mut helper, kind, helper.center)
+        helper.animating = true
+        return true
+    }
+    return false
+}
+
+/// `_prepareAnimationData(object, focusPoint)` — `kind` is the sprite's type tag.
+pub fn view_helper_prepareAnimationData(mut helper: ViewHelper, kind: str, focusPoint: three.math.Vector3) {
+    let targetPosition = helper.targetPosition
+    let targetQuaternion = helper.targetQuaternion
+
+    if kind == "posX" {
+        targetPosition.set(1.0, 0.0, 0.0)
+        targetQuaternion.setFromEuler(three.math.Euler.new(0.0, std.f64.PI * 0.5, 0.0, "XYZ"))
+    } else if kind == "posY" {
+        targetPosition.set(0.0, 1.0, 0.0)
+        targetQuaternion.setFromEuler(three.math.Euler.new(-std.f64.PI * 0.5, 0.0, 0.0, "XYZ"))
+    } else if kind == "posZ" {
+        targetPosition.set(0.0, 0.0, 1.0)
+        targetQuaternion.setFromEuler(three.math.Euler.new(0.0, 0.0, 0.0, "XYZ"))
+    } else if kind == "negX" {
+        targetPosition.set(-1.0, 0.0, 0.0)
+        targetQuaternion.setFromEuler(three.math.Euler.new(0.0, -std.f64.PI * 0.5, 0.0, "XYZ"))
+    } else if kind == "negY" {
+        targetPosition.set(0.0, -1.0, 0.0)
+        targetQuaternion.setFromEuler(three.math.Euler.new(std.f64.PI * 0.5, 0.0, 0.0, "XYZ"))
+    } else if kind == "negZ" {
+        targetPosition.set(0.0, 0.0, -1.0)
+        targetQuaternion.setFromEuler(three.math.Euler.new(0.0, std.f64.PI, 0.0, "XYZ"))
+    } else {
+        // console.error('ViewHelper: Invalid axis.') is dropped
+    }
+    helper.targetPosition = targetPosition
+    helper.targetQuaternion = targetQuaternion
+
+    helper.radius = helper.camera.position.distanceTo(focusPoint)
+    targetPosition.multiplyScalar(helper.radius)
+    targetPosition.add(focusPoint)
+    helper.targetPosition = targetPosition
+
+    let dummy = three.core.Object3D.new_default()
+    dummy.position.to_copy(focusPoint)
+    dummy.lookAtVector3(helper.camera.position)
+    helper.q1 = dummy.quaternion.clone()
+
+    dummy.lookAtVector3(targetPosition)
+    helper.q2 = dummy.quaternion.clone()
+}
+
+/// `update(delta)`.
+pub fn ViewHelper.update(mut helper: ViewHelper, delta: f64) {
+    let step = delta * VIEW_HELPER_TURN_RATE
+
+    // animate position by doing a slerp and then scaling the position on the unit sphere
+    helper.q1.rotateTowards(helper.q2, step)
+    let camPos = three.math.Vector3.new(0.0, 0.0, 1.0)
+    camPos.applyQuaternion(helper.q1)
+    camPos.multiplyScalar(helper.radius)
+    camPos.add(helper.center)
+    helper.camera.position.to_copy(camPos)
+
+    // animate orientation
+    helper.camera.quaternion.rotateTowards(helper.targetQuaternion, step)
+
+    if helper.q1.angleTo(helper.q2) == 0.0 {
+        helper.animating = false
+    }
+}
+
+/// `setLabels(labelX, labelY, labelZ)`.
+pub fn ViewHelper.setLabels(mut helper: ViewHelper, move labelX: Option<str>, move labelY: Option<str>, move labelZ: Option<str>) {
+    helper.options.labelX = labelX
+    helper.options.labelY = labelY
+    helper.options.labelZ = labelZ
+    view_helper_updateLabels(mut helper)
+}
+
+/// `setLabelStyle(font, color, radius)`.
+pub fn ViewHelper.setLabelStyle(mut helper: ViewHelper, move font: str, move color: str, radius: f64) {
+    helper.options.font = font
+    helper.options.color = color
+    helper.options.radius = radius
+    view_helper_updateLabels(mut helper)
+}
+
+/// `_updateLabels()` — rebuilds the posX/posY/posZ sprite materials.
+pub fn view_helper_updateLabels(mut helper: ViewHelper) {
+    let options = helper.options
+    helper.posXAxisHelper.material = view_helper_sprite_material(view_helper_color1(), options.labelX, options)
+    helper.posYAxisHelper.material = view_helper_sprite_material(view_helper_color2(), options.labelY, options)
+    helper.posZAxisHelper.material = view_helper_sprite_material(view_helper_color3(), options.labelZ, options)
+    view_helper_sync_children(mut helper)
+}
+
+/// `dispose()`.
+pub fn ViewHelper.dispose(mut helper: ViewHelper) {
+    three.core.Object3D.dispose(mut helper.object)
+    helper.geometry.dispose()
+    helper.xAxis.material.dispose()
+    helper.yAxis.material.dispose()
+    helper.zAxis.material.dispose()
+    helper.posXAxisHelper.material.material.dispose()
+    helper.posYAxisHelper.material.material.dispose()
+    helper.posZAxisHelper.material.material.dispose()
+    helper.negXAxisHelper.material.material.dispose()
+    helper.negYAxisHelper.material.material.dispose()
+    helper.negZAxisHelper.material.material.dispose()
+}

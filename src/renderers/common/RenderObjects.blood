@@ -1,0 +1,227 @@
+/// Port of three/src/renderers/common/RenderObjects.js (three.js r189dev).
+/// Per-passId ChainMaps of RenderObjects keyed by (object, material, renderContext,
+/// lightsNode[, sourceMaterial]); creates/reuses/disposes render objects and tracks
+/// the live set.
+///
+/// Port notes / deviations:
+/// - three.js keeps live RenderObject references in the chain maps and in a `Set`.
+///   Blood has no references, so the chain maps store render-object ids
+///   (`std.Map<str, ChainMap<u64>>`, passId → chain → id) and the records live in
+///   `objects: std.Map<u64, RenderObject>`.
+/// - `get(...)` takes the `RenderObjectInit` template (its `id` is ignored; ids are
+///   allocated from `nextId` starting at 1), the `RenderObjectEnv`, and the per-call
+///   facts three.js reads from live objects: `camera_id`, `clippingContext_id`,
+///   `clippingKey`, `needsGeometryUpdate`, `object_geometry_id` + `geometry` (for the
+///   geometry-update path) and `sourceMaterial_id`/`sourceMaterialVersion` (from env).
+///   It returns a `RenderObjectsGetResult` with the render-object id, whether a new one
+///   was created, whether an old one was disposed (the caller runs its cleanup) and the
+///   chain key to delete.
+/// - `createRenderObject`'s `onDispose` callback is not stored (no closures); the
+///   caller performs `geometries.deleteVertexState`, `pipelines.delete`,
+///   `bindings.deleteForRender`, `nodes.delete`, chain-map delete and the set removal
+///   when `dispose` / `get` reports `disposedOld`.
+/// - `getChainMap(passId = 'default')` returns the map, creating it on first use.
+namespace three.renderers.common
+
+pub struct RenderObjectsGetResult {
+    pub id: u64 = 0
+    pub created: bool = false
+    pub disposedOld: bool = false
+    pub reused: bool = false
+    pub updatedVersion: bool = false
+    pub chain: Vec<u64> = Vec.new()
+}
+
+pub struct RenderObjects {
+    pub renderer_id: u64 = 0
+    pub nodes_id: u64 = 0
+    pub geometries_id: u64 = 0
+    pub pipelines_id: u64 = 0
+    pub bindings_id: u64 = 0
+    pub info_id: u64 = 0
+    pub chainMaps: std.Map<str, ChainMap<u64>> = std.Map.new()
+    pub objects: std.Map<u64, RenderObject> = std.Map.new()
+    pub renderObjects: std.Map<u64, bool> = std.Map.new()
+    pub nextId: u64 = 1
+}
+
+pub fn RenderObjects.new(renderer_id: u64, nodes_id: u64, geometries_id: u64, pipelines_id: u64, bindings_id: u64, info_id: u64) -> RenderObjects {
+    return RenderObjects {
+        renderer_id: renderer_id,
+        nodes_id: nodes_id,
+        geometries_id: geometries_id,
+        pipelines_id: pipelines_id,
+        bindings_id: bindings_id,
+        info_id: info_id
+    }
+}
+
+fn render_objects_chain(pass_id: str, object_id: u64, material_id: u64, context_id: u64, lightsNode_id: u64, sourceMaterial_id: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(object_id)
+    out.push(material_id)
+    out.push(context_id)
+    out.push(lightsNode_id)
+    match sourceMaterial_id {
+        .Some(id) => { out.push(id) }
+        .None => {}
+    }
+    return out
+}
+
+/// `getChainMap(passId = 'default')`: the chain map for a pass, created on first use.
+pub fn RenderObjects.getChainMap(mut ro: RenderObjects, pass_id: str) -> ChainMap<u64> {
+    match ro.chainMaps.lookup(pass_id.clone()) {
+        .Some(m) => { return m }
+        .None => {
+            let m = ChainMap.new<u64>()
+            ro.chainMaps.insert(pass_id.clone(), m.clone())
+            return m
+        }
+    }
+}
+
+/// Store a chain map back (Blood helper; three.js mutates the map in place).
+fn render_objects_put_chain_map(mut ro: RenderObjects, pass_id: str, m: ChainMap<u64>) {
+    ro.chainMaps.insert(pass_id.clone(), m.clone())
+}
+
+/// `get(object, material, scene, camera, lightsNode, renderContext, clippingContext,
+/// passId)`: returns the cached render object or creates one; reuses it unless its
+/// cache key changed (then the old record is disposed and a new one created).
+pub fn RenderObjects.get(
+    mut ro: RenderObjects,
+    pass_id: str,
+    init: RenderObjectInit,
+    env: RenderObjectEnv,
+    camera_id: u64,
+    clippingContext_id: Option<u64>,
+    clippingKey: u64,
+    needsGeometryUpdate: bool,
+    object_geometry_id: u64,
+    geometry: three.core.BufferGeometry
+) -> RenderObjectsGetResult {
+    let chainMap = ro.getChainMap(pass_id.clone())
+    let chain = render_objects_chain(pass_id, init.object_id, init.material_id, init.context_id, init.lightsNode_id, env.sourceMaterial_id)
+    let existing = chainMap.get(chain)
+    match existing {
+        .None => {
+            let res = ro.createRenderObject(pass_id.clone(), init, env, chain)
+            return res
+        }
+        .Some(id) => {
+            let obj = match ro.objects.lookup(id) {
+                .Some(o) => o.clone()
+                .None => RenderObject.new(init, env)
+            }
+            let mut_force: bool = false
+            obj.camera_id = camera_id
+            obj.updateClipping(clippingContext_id)
+            if needsGeometryUpdate == true {
+                obj.setGeometry(object_geometry_id)
+                if obj.initialGeometryCacheKey != RenderObject.getGeometryCacheKey(geometry) {
+                    mut_force = true
+                }
+            }
+            let srcVer: u64 = env.sourceMaterial_version
+            let outdated = obj.version != env.material_version || obj.sourceMaterialVersion != srcVer || obj.needsUpdate(env, clippingContext_id, clippingKey) == true || mut_force == true
+            if outdated == true {
+                if obj.initialCacheKey != obj.getCacheKey(env) {
+                    obj.dispose()
+                    ro.delete(id)
+                    let res = ro.createRenderObject(pass_id.clone(), init, env, chain)
+                    let out = res
+                    out.disposedOld = true
+                    out.chain = chain.clone()
+                    return out
+                } else {
+                    obj.version = env.material_version
+                    obj.sourceMaterialVersion = srcVer
+                    ro.objects.insert(id, obj)
+                    return RenderObjectsGetResult { id: id, created: false, disposedOld: false, reused: true, updatedVersion: true, chain: chain.clone() }
+                }
+            }
+            ro.objects.insert(id, obj)
+            return RenderObjectsGetResult { id: id, created: false, disposedOld: false, reused: true, updatedVersion: false, chain: chain.clone() }
+        }
+    }
+}
+
+/// `createRenderObject(...)`: allocates a new id, builds the RenderObject, registers it
+/// in the chain map, the object table and the live set.
+pub fn RenderObjects.createRenderObject(mut ro: RenderObjects, pass_id: str, init: RenderObjectInit, env: RenderObjectEnv, chain: Vec<u64>) -> RenderObjectsGetResult {
+    let chainMap = ro.getChainMap(pass_id.clone())
+    let id = ro.nextId
+    ro.nextId += 1u64
+    let i = init
+    i.id = id
+    i.nodes_id = ro.nodes_id
+    i.geometries_id = ro.geometries_id
+    i.renderer_id = ro.renderer_id
+    let obj = RenderObject.new(i, env)
+    ro.objects.insert(id, obj)
+    ro.renderObjects.insert(id, true)
+    chainMap.set(chain, id)
+    render_objects_put_chain_map(mut ro, pass_id.clone(), chainMap)
+    return RenderObjectsGetResult { id: id, created: true, disposedOld: false, reused: false, updatedVersion: false, chain: chain.clone() }
+}
+
+/// `dispose()`: disposes every live render object and clears the maps. Returns the
+/// ids that were disposed (so the caller can run their cleanup).
+pub fn RenderObjects.dispose(mut ro: RenderObjects) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    {
+        let ks = ro.renderObjects.keys_view()
+        for i in 0..ks.len() { ids.push(ks[i]) }
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        match ro.objects.lookup(id) {
+            .Some(o) => {
+                let obj = o.clone()
+                obj.dispose()
+                ro.objects.insert(id, obj)
+            }
+            .None => {}
+        }
+    }
+    ro.renderObjects = std.Map.new()
+    ro.chainMaps = std.Map.new()
+    ro.objects = std.Map.new()
+    return ids
+}
+
+/// `delete(renderObject)`: remove a render object from the tables and its chain entry
+/// (the cleanup three.js performs in `onDispose`). Returns true when it existed.
+pub fn RenderObjects.delete(mut ro: RenderObjects, render_object_id: u64) -> bool {
+    let existed = ro.renderObjects.contains(render_object_id)
+    match ro.objects.lookup(render_object_id) {
+        .Some(o) => {
+            let obj = o.clone()
+            let chain = obj.getChainArray()
+            // remove from every pass chain map that holds it
+            let passKeys: Vec<str> = Vec.new()
+            {
+                let ks = ro.chainMaps.keys_view()
+                for i in 0..ks.len() { passKeys.push(ks[i].clone()) }
+            }
+            for i in 0..passKeys.len() {
+                let pk = passKeys[i].clone()
+                match ro.chainMaps.lookup(pk.clone()) {
+                    .Some(m) => {
+                        let cm = m.clone()
+                        if cm.get(chain) == .Some(render_object_id) {
+                            cm.delete(chain)
+                            ro.chainMaps.insert(pk.clone(), cm)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            ro.objects.remove(render_object_id)
+        }
+        .None => {}
+    }
+    ro.renderObjects.remove(render_object_id)
+    return existed
+}

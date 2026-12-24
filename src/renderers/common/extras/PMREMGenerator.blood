@@ -1,0 +1,334 @@
+/// Port of three/src/renderers/common/extras/PMREMGenerator.js (three.js r189dev).
+/// Prefiltered environment map generator: allocates the PMREM cube target (with one
+/// mip level per roughness LOD), renders the GGX / integration / blur passes and
+/// exposes `lodToRoughness`.
+///
+/// Port notes / deviations:
+/// - The TSL fragment graphs (`sphericalGaussianBlur`, `ggxConvolution`,
+///   `ggxIntegration`) are not reconstructed; as in three.renderers.common.CubeMapGenerator the materials are
+///   `three.renderers.common.CubeMaterial` descriptors (".GGX", ".Integration", ".Blur") carrying their
+///   uniforms (`envMap`, `roughness`, `lodBias`, `sourceLod`, `sourceSize`, `sigma`).
+/// - `fromScene(scene, ...)` needs a live renderer/scene/CubeCamera; it is reduced to
+///   `fromSceneSize(size, sigma)` bookkeeping: sets the cube size, allocates the target,
+///   gets the source target and runs the blur (when sigma > 0) and `_applyPMREM`. The
+///   actual cube-camera render of the scene is the caller's.
+/// - `fromEquirectangular` / `fromCubemap` take the texture's mapping and detail size
+///   instead of a texture object (`fromTextureInfo`): cube maps use the face width
+///   (`detail`), equirectangular uses `image.width / 4` (pass `image_width`).
+/// - `_allocateTarget()` returns a `PMREMTarget` wrapper (`rt` cube render target,
+///   `mipmaps` sizes, `name = "PMREM"`, `isPMREMTexture = true`) because the ported
+///   `three.renderers.common.CubeRenderTarget` has no mipmap list on its texture.
+/// - The `async *Async` variants and `compile*Shader` only initialise/forward to the
+///   cube map generator (deprecated in three.js r181); kept as simple forwarding calls.
+/// - `_applyPMREM` records the render passes in `passes: Vec<PMREMPass>` (target id,
+///   lod, material kind, roughness, lodBias) instead of invoking the renderer.
+namespace three.renderers.common.extras
+
+const MIN_SIZE: f64 = 256.0
+const LOD_MIN: f64 = 3.0
+const BLUR_SAMPLES: u64 = 20u64
+const GGX_SAMPLES: f64 = 256.0
+const INTEGRATION_SIZE: f64 = 16.0
+const INTEGRATION_LEVELS: u64 = 3u64
+
+@derive(Copy)
+pub struct MipLevel {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub struct PMREMTarget {
+    pub rt: three.renderers.common.CubeRenderTarget = three.renderers.common.CubeRenderTarget {}
+    pub mipmaps: Vec<MipLevel> = Vec.new()
+    pub name: str = "PMREM"
+    pub isPMREMTexture: bool = true
+    pub mipmapsAutoUpdate: bool = false
+}
+
+@derive(Copy)
+pub struct PMREMPass {
+    pub target_id: u64 = 0
+    pub lod: u64 = 0
+    pub material: three.renderers.common.CubeMaterialKind = .GGX
+    pub roughness: f64 = 0.0
+    pub lodBias: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct PMREMResult {
+    pub target_id: u64 = 0
+    pub cubeSize: f64 = 0.0
+    pub mipLevels: u64 = 0
+    pub sourceTargetId: u64 = 0
+    pub passes: u64 = 0
+    pub blurred: bool = false
+}
+
+pub struct PMREMGenerator {
+    pub renderer_id: u64 = 0
+    pub cubeSize: f64 = 0.0
+    pub sourceTarget: Option<three.renderers.common.CubeRenderTarget> = .None
+    pub sourceTarget_size: f64 = 0.0
+    pub sourceTarget_depthBuffer: bool = false
+    pub cubeMapGenerator: three.renderers.common.CubeMapGenerator = three.renderers.common.CubeMapGenerator {}
+    pub blurMaterial: Option<three.renderers.common.CubeMaterial> = .None
+    pub ggxMaterial: Option<three.renderers.common.CubeMaterial> = .None
+    pub integrationMaterial: Option<three.renderers.common.CubeMaterial> = .None
+    pub passes: Vec<PMREMPass> = Vec.new()
+}
+
+pub fn PMREMGenerator.new(renderer_id: u64) -> PMREMGenerator {
+    return PMREMGenerator {
+        renderer_id: renderer_id,
+        cubeSize: 0.0,
+        cubeMapGenerator: three.renderers.common.CubeMapGenerator.new(renderer_id, "PMREM")
+    }
+}
+
+/// `static lodToRoughness(lod, maxLod)`.
+pub fn PMREMGenerator.lodToRoughness(lod: f64, maxLod: f64) -> f64 {
+    return if maxLod > 0.0 { 1.0 - std.f64.sqrt(1.0 - lod / maxLod) } else { 0.0 }
+}
+
+/// `_setSize(cubeSize)`: `max(MIN_SIZE, floorPowerOfTwo(cubeSize))`.
+pub fn PMREMGenerator._setSize(mut g: PMREMGenerator, cubeSize: f64) {
+    g.cubeSize = std.f64.max(MIN_SIZE, three.math.floorPowerOfTwo(cubeSize))
+}
+
+/// `fromScene(scene, sigma = 0, near = 0.1, far = 100, options = {})` — renderer-free
+/// reduction: sets the size, allocates the target, renders the source target, applies
+/// the blur when `sigma > 0` and the PMREM passes. `render_target_id` = an existing
+/// PMREM target id (None = allocate a new one).
+pub fn PMREMGenerator.fromSceneSize(mut g: PMREMGenerator, size: f64, sigma: f64, render_target_id: Option<u64>) -> PMREMResult {
+    g._setSize(size)
+    let pmremTarget = g._allocateTarget()
+    let pmrem_id = match render_target_id {
+        .Some(id) => id
+        .None => pmremTarget.rt.cubeTexture_id
+    }
+    let source_id = g._getSourceTarget(true)
+    let blurred: bool = false
+    if sigma > 0.0 {
+        g._blur(pmrem_id, sigma)
+        blurred = true
+    }
+    g._applyPMREM(pmrem_id, pmremTarget.mipmaps.len())
+    return PMREMResult {
+        target_id: pmrem_id,
+        cubeSize: g.cubeSize,
+        mipLevels: pmremTarget.mipmaps.len(),
+        sourceTargetId: source_id,
+        passes: g.passes.len(),
+        blurred: blurred
+    }
+}
+
+/// `fromEquirectangular` / `fromCubemap` reduced to texture info: `mapping` decides
+/// cube vs equirect; `detail` is the cube face width or equirect `image.width`
+/// (divided by 4 here); `image_length` is `texture.image.length` (0 for equirect).
+pub fn PMREMGenerator.fromTextureInfo(mut g: PMREMGenerator, texture_id: u64, mapping: i64, detail: f64, image_length: u64, render_target_id: Option<u64>) -> PMREMResult {
+    let isCube = mapping == three.constants.CubeReflectionMapping || mapping == three.constants.CubeRefractionMapping
+    if isCube == true {
+        g._setSize(if image_length == 0u64 { MIN_SIZE } else { detail })
+    } else {
+        g._setSize(detail / 4.0)
+    }
+    let pmremTarget = g._allocateTarget()
+    let pmrem_id = match render_target_id {
+        .Some(id) => id
+        .None => pmremTarget.rt.cubeTexture_id
+    }
+    let src_id = g._getSourceTarget(false)
+    g.cubeMapGenerator.fromTexture(texture_id, mapping, src_id)
+    g._applyPMREM(pmrem_id, pmremTarget.mipmaps.len())
+    return PMREMResult {
+        target_id: pmrem_id,
+        cubeSize: g.cubeSize,
+        mipLevels: pmremTarget.mipmaps.len(),
+        sourceTargetId: src_id,
+        passes: g.passes.len(),
+        blurred: false
+    }
+}
+
+/// `compileCubemapShader()` (async in three.js; forwards to the cube map generator).
+pub fn PMREMGenerator.compileCubemapShader(mut g: PMREMGenerator) -> three.renderers.common.CubeMaterial {
+    return g.cubeMapGenerator.compileCubemapShader()
+}
+
+/// `compileEquirectangularShader()` (async in three.js).
+pub fn PMREMGenerator.compileEquirectangularShader(mut g: PMREMGenerator) -> three.renderers.common.CubeMaterial {
+    return g.cubeMapGenerator.compileEquirectangularShader()
+}
+
+pub fn PMREMGenerator.dispose(mut g: PMREMGenerator) {
+    match g.blurMaterial {
+        .Some(m) => {
+            let mat = m.clone()
+            mat.disposed = true
+            g.blurMaterial = .Some(mat)
+        }
+        .None => {}
+    }
+    match g.ggxMaterial {
+        .Some(m) => {
+            let mat = m.clone()
+            mat.disposed = true
+            g.ggxMaterial = .Some(mat)
+        }
+        .None => {}
+    }
+    match g.integrationMaterial {
+        .Some(m) => {
+            let mat = m.clone()
+            mat.disposed = true
+            g.integrationMaterial = .Some(mat)
+        }
+        .None => {}
+    }
+    g.sourceTarget = .None
+    g.cubeMapGenerator.dispose()
+}
+
+/// `_allocateTarget()`: creates the cube render target, pushes `maxLod + 1` mip levels
+/// (`width >> lod`, `height >> lod`) and marks it as the PMREM texture.
+pub fn PMREMGenerator._allocateTarget(mut g: PMREMGenerator) -> PMREMTarget {
+    let size = g.cubeSize
+    let rt = createCubeRenderTarget(size, false, false)
+    let maxLod = std.f64.log2(size) - LOD_MIN
+    let mipmaps: Vec<MipLevel> = Vec.new()
+    let lod: u64 = 0u64
+    let max_lod_u = maxLod.to_u64()
+    while lod <= max_lod_u {
+        let shift = lod
+        mipmaps.push(MipLevel { width: (size.to_u64() >> shift).to_f64(), height: (size.to_u64() >> shift).to_f64() })
+        lod += 1u64
+    }
+    return PMREMTarget { rt: rt, mipmaps: mipmaps, name: "PMREM", isPMREMTexture: true, mipmapsAutoUpdate: false }
+}
+
+/// `_getSourceTarget(depthBuffer = false)`: (re)creates the source cube target when
+/// its size changed or a depth buffer is now required.
+pub fn PMREMGenerator._getSourceTarget(mut g: PMREMGenerator, depthBuffer: bool) -> u64 {
+    let size = g.cubeSize
+    let needs = g.sourceTarget.is_none() || g.sourceTarget_size != size || (depthBuffer == true && g.sourceTarget_depthBuffer == false)
+    if needs == true {
+        g.sourceTarget = .Some(createCubeRenderTarget(size, true, depthBuffer))
+        g.sourceTarget_size = size
+        g.sourceTarget_depthBuffer = depthBuffer
+    }
+    let out: u64 = 0u64
+    match g.sourceTarget {
+        .Some(rt) => { out = rt.cubeTexture_id }
+        .None => {}
+    }
+    return out
+}
+
+/// `_applyPMREM(pmremTarget)`: creates the GGX and integration materials on first use
+/// and records one pass per mip level (integration for the last INTEGRATION_LEVELS
+/// levels, GGX otherwise with its roughness and lodBias).
+pub fn PMREMGenerator._applyPMREM(mut g: PMREMGenerator, pmrem_target_id: u64, mip_count: u64) {
+    if g.ggxMaterial.is_none() {
+        g.ggxMaterial = .Some(_getGGXMaterial())
+        g.integrationMaterial = .Some(_getIntegrationMaterial())
+    }
+    let size = g.cubeSize
+    let maxLod: u64 = if mip_count > 0u64 { mip_count - 1u64 } else { 0u64 }
+    let source_texture_id = match g.sourceTarget {
+        .Some(rt) => rt.cubeTexture_id
+        .None => 0u64
+    }
+    let sourceLod = std.f64.log2(size / INTEGRATION_SIZE)
+    let lod: u64 = 0u64
+    while lod <= maxLod {
+        let roughness = PMREMGenerator.lodToRoughness(lod.to_f64(), maxLod.to_f64())
+        if lod + INTEGRATION_LEVELS > maxLod {
+            match g.integrationMaterial {
+                .Some(m) => {
+                    let mat = m.clone()
+                    mat.envMap_texture_id = .Some(source_texture_id)
+                    mat.roughness = roughness
+                    mat.sourceLod = sourceLod
+                    let kind = mat.kind
+                    g.integrationMaterial = .Some(mat)
+                    g.passes.push(PMREMPass { target_id: pmrem_target_id, lod: lod, material: kind, roughness: roughness, lodBias: 0.0 })
+                    g.cubeMapGenerator.render(pmrem_target_id, lod, kind)
+                }
+                .None => {}
+            }
+        } else {
+            let lodBias = if roughness > 0.0 {
+                std.f64.log2(size) + 0.5 * std.f64.log2(6.0 / (GGX_SAMPLES * std.f64.pow(roughness, 4.0))) + 0.5
+            } else {
+                0.0
+            }
+            match g.ggxMaterial {
+                .Some(m) => {
+                    let mat = m.clone()
+                    mat.envMap_texture_id = .Some(source_texture_id)
+                    mat.roughness = roughness
+                    mat.lodBias = lodBias
+                    let kind = mat.kind
+                    g.ggxMaterial = .Some(mat)
+                    g.passes.push(PMREMPass { target_id: pmrem_target_id, lod: lod, material: kind, roughness: roughness, lodBias: lodBias })
+                    g.cubeMapGenerator.render(pmrem_target_id, lod, kind)
+                }
+                .None => {}
+            }
+        }
+        lod += 1u64
+    }
+}
+
+/// `_blur(pmremTarget, sigma)`: two blur passes (source → pmrem, then pmrem → source)
+/// with `sigma = min(sigma, PI) / sqrt(2)`.
+pub fn PMREMGenerator._blur(mut g: PMREMGenerator, pmrem_target_id: u64, sigma: f64) {
+    if g.blurMaterial.is_none() {
+        g.blurMaterial = .Some(_getPmremBlurMaterial())
+    }
+    let source_texture_id = match g.sourceTarget {
+        .Some(rt) => rt.cubeTexture_id
+        .None => 0u64
+    }
+    let s = std.f64.min(sigma, std.f64.PI) / std.f64.sqrt(2.0)
+    match g.blurMaterial {
+        .Some(m) => {
+            let mat = m.clone()
+            mat.sigma = s
+            mat.envMap_texture_id = .Some(source_texture_id)
+            let kind = mat.kind
+            g.blurMaterial = .Some(mat)
+            g.passes.push(PMREMPass { target_id: pmrem_target_id, lod: 0u64, material: kind, roughness: 0.0, lodBias: 0.0 })
+            g.cubeMapGenerator.render(pmrem_target_id, 0u64, kind)
+            // second pass: pmrem texture -> source target
+            match g.blurMaterial {
+                .Some(m2) => {
+                    let mat2 = m2.clone()
+                    mat2.envMap_texture_id = .Some(pmrem_target_id)
+                    g.blurMaterial = .Some(mat2)
+                }
+                .None => {}
+            }
+            g.passes.push(PMREMPass { target_id: source_texture_id, lod: 0u64, material: kind, roughness: 0.0, lodBias: 0.0 })
+            g.cubeMapGenerator.render(source_texture_id, 0u64, kind)
+        }
+        .None => {}
+    }
+}
+
+fn _getPmremBlurMaterial() -> three.renderers.common.CubeMaterial {
+    let m = createCubeMaterial("PMREM / Blur", "sphericalGaussianBlur(envMap, sigma, SAMPLES=20)", .Blur)
+    return m
+}
+
+fn _getGGXMaterial() -> three.renderers.common.CubeMaterial {
+    let m = createCubeMaterial("PMREM / GGX", "ggxConvolution(envMap, roughness, lodBias, GGX_SAMPLES=256)", .GGX)
+    return m
+}
+
+fn _getIntegrationMaterial() -> three.renderers.common.CubeMaterial {
+    let m = createCubeMaterial("PMREM / Integration", "ggxIntegration(envMap, roughness, sourceLod, sourceSize=16)", .Integration)
+    m.sourceSize = INTEGRATION_SIZE
+    return m
+}

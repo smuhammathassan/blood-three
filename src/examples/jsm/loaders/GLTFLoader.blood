@@ -1,0 +1,1740 @@
+/// Port of three/examples/jsm/loaders/GLTFLoader.js (three.js r188).
+/// glTF 2.0 loader: JSON + GLB chunk parsing, buffers/bufferViews/accessors ->
+/// BufferAttribute, primitives -> BufferGeometry, materials (unlit / standard / physical
+/// with KHR/EXT material extensions), textures + KHR_texture_transform, nodes -> Object3D
+/// tree, scenes, cameras, KHR_lights_punctual lights and animations.
+///
+/// Port notes / deviations:
+/// - Namespace `three.examples.loaders`. Blood has no Promises and no DOM: the pipeline is
+///   synchronous. `parse(json: three.loaders.JsonValue, path)` / `parse_text(str, path)` /
+///   `parse_binary([u8], path)` return `Option<GLTFResult>` instead of calling `onLoad`.
+/// - Resource IO goes through the optional `host: fn(str) -> Option<Vec<u8>>` hook (url ->
+///   bytes), replacing FileLoader/ImageBitmapLoader fetches. Images are not decoded: a
+///   texture whose image URI/bufferView is fetched gets a `TextureSource` with raw bytes
+///   and width/height 0; without a host the texture still carries name, sampler filters,
+///   wrapping, flipY=false and channel.
+/// - No inheritance / value scene graph: `GLTFResult.scene` / `scenes` are `Object3D` trees
+///   carrying names, transforms, hierarchy, camera/light object data; meshes are parallel
+///   `GLTFMesh` records (`primitives: Vec<GLTFPrimitive>` each owning a `BufferGeometry`
+///   and its base `Material`), materials are a typed `GLTFMaterial` enum
+///   (`Basic`/`Standard`/`Physical`/`Line`/`Points`), cameras `GLTFCamera`
+///   (`Perspective`/`Orthographic`) and lights `GLTFLight`
+///   (`Directional`/`Point`/`Spot`). `GLTFNode` maps node index -> mesh/camera/light/skin
+///   indices and children indices.
+/// - Materials: `KHR_materials_unlit` -> MeshBasicMaterial; otherwise MeshStandardMaterial,
+///   upgraded to MeshPhysicalMaterial by clearcoat / diffuse_roughness / dispersion /
+///   iridescence / sheen / transmission / volume / ior / specular / anisotropy / bump.
+///   `assignFinalMaterial` (Points/Line material conversion, derivative-tangent normal
+///   flip, vertex-colour/flat-shading clones) is simplified: line/points primitives get
+///   LineBasicMaterial / PointsMaterial built from the resolved material; meshes keep the
+///   resolved material (base Material `vertexColors` is not toggled).
+/// - Skinning: skins are parsed as joint node indices + inverse bind matrices
+///   (`GLTFSkin`), but SkinnedMesh binding, Bone flags and node skinning are not applied.
+/// - Morph targets (`primitive.targets`), `EXT_mesh_gpu_instancing`, `EXT_meshopt_compression`,
+///   `KHR_meshopt_compression`, `KHR_texture_basisu`, `EXT_texture_avif` (source fallback
+///   only), `KHR_draco_mesh_compression` (not decoded; error recorded), texture image
+///   decoding, KTX2, plugins / `register`, `setDRACOLoader` (opaque ids), `parseAsync`,
+///   `load` and `userData`/`extras` are not ported (documented gaps).
+/// - `KHR_mesh_quantization` is a no-op (quantized integer accessors are read as their raw
+///   component values, like three.js without the normalized shader path).
+/// - CUBICSPLINE animation samplers are converted to LINEAR tracks by keeping the value
+///   samples (in/out tangents dropped); LINEAR -> InterpolateLinear, STEP -> InterpolateDiscrete.
+/// - TRIANGLE_STRIP / TRIANGLE_FAN primitives are kept as-is (draw-mode conversion not
+///   applied); the primitive's `mode` is recorded.
+/// - Interleaved bufferViews (byteStride != itemBytes) are de-interleaved into packed
+///   BufferAttributes instead of InterleavedBufferAttribute.
+/// - `createUniqueName` sanitizes like `PropertyBinding.sanitizeNodeName` (reserved chars
+///   replaced by `_`) and appends `_N` for duplicates.
+namespace three.examples.loaders
+
+// ---------------------------------------------------------------------------
+// Extension / constant tables
+// ---------------------------------------------------------------------------
+
+pub const GLTF_EXT_KHR_BINARY: str = "KHR_binary_glTF"
+pub const GLTF_EXT_KHR_DRACO: str = "KHR_draco_mesh_compression"
+pub const GLTF_EXT_KHR_LIGHTS: str = "KHR_lights_punctual"
+pub const GLTF_EXT_KHR_MATERIALS_UNLIT: str = "KHR_materials_unlit"
+pub const GLTF_EXT_KHR_MATERIALS_EMISSIVE_STRENGTH: str = "KHR_materials_emissive_strength"
+pub const GLTF_EXT_KHR_MATERIALS_CLEARCOAT: str = "KHR_materials_clearcoat"
+pub const GLTF_EXT_KHR_MATERIALS_DIFFUSE_ROUGHNESS: str = "KHR_materials_diffuse_roughness"
+pub const GLTF_EXT_KHR_MATERIALS_DISPERSION: str = "KHR_materials_dispersion"
+pub const GLTF_EXT_KHR_MATERIALS_IOR: str = "KHR_materials_ior"
+pub const GLTF_EXT_KHR_MATERIALS_SHEEN: str = "KHR_materials_sheen"
+pub const GLTF_EXT_KHR_MATERIALS_SPECULAR: str = "KHR_materials_specular"
+pub const GLTF_EXT_KHR_MATERIALS_TRANSMISSION: str = "KHR_materials_transmission"
+pub const GLTF_EXT_KHR_MATERIALS_IRIDESCENCE: str = "KHR_materials_iridescence"
+pub const GLTF_EXT_KHR_MATERIALS_ANISOTROPY: str = "KHR_materials_anisotropy"
+pub const GLTF_EXT_KHR_MATERIALS_VOLUME: str = "KHR_materials_volume"
+pub const GLTF_EXT_KHR_TEXTURE_TRANSFORM: str = "KHR_texture_transform"
+pub const GLTF_EXT_KHR_MESH_QUANTIZATION: str = "KHR_mesh_quantization"
+pub const GLTF_EXT_EXT_TEXTURE_WEBP: str = "EXT_texture_webp"
+pub const GLTF_EXT_KHR_TEXTURE_BASISU: str = "KHR_texture_basisu"
+pub const GLTF_EXT_EXT_MATERIALS_BUMP: str = "EXT_materials_bump"
+pub const GLTF_EXT_KHR_MATERIALS_IRIDESCENCE_T: str = "KHR_materials_iridescence"
+
+pub const GLTF_MODE_POINTS: u64 = 0u64
+pub const GLTF_MODE_LINES: u64 = 1u64
+pub const GLTF_MODE_LINE_LOOP: u64 = 2u64
+pub const GLTF_MODE_LINE_STRIP: u64 = 3u64
+pub const GLTF_MODE_TRIANGLES: u64 = 4u64
+pub const GLTF_MODE_TRIANGLE_STRIP: u64 = 5u64
+pub const GLTF_MODE_TRIANGLE_FAN: u64 = 6u64
+
+// ---------------------------------------------------------------------------
+// Result types
+// ---------------------------------------------------------------------------
+
+pub struct GLTFNode {
+    pub node_index: u64 = 0
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub mesh: Option<u64> = .None
+    pub camera: Option<u64> = .None
+    pub light: Option<u64> = .None
+    pub skin: Option<u64> = .None
+    pub children: Vec<u64> = Vec.new()
+    pub is_bone: bool = false
+}
+
+/// Typed glTF material table entry.
+pub enum GLTFMaterial {
+    Basic(three.materials.MeshBasicMaterial)
+    Standard(three.materials.MeshStandardMaterial)
+    Physical(three.materials.MeshPhysicalMaterial)
+    Line(three.materials.LineBasicMaterial)
+    Points(three.materials.PointsMaterial)
+}
+
+/// three.js material type string of a `GLTFMaterial` variant.
+pub fn GLTFMaterial.type_name(m: GLTFMaterial) -> str {
+    match m {
+        .Basic(x) => return x.material.type.clone(),
+        .Standard(x) => return x.material.type.clone(),
+        .Physical(x) => return x.standard.material.type.clone(),
+        .Line(x) => return x.material.type.clone(),
+        .Points(x) => return x.material.type.clone()
+    }
+}
+
+/// Snapshot copy of the base `three.materials.Material` of a `GLTFMaterial` variant.
+fn gl_material_base_copy(mat: GLTFMaterial) -> three.materials.Material {
+    let out = three.materials.Material.new()
+    match mat {
+        .Basic(x) => {
+            out.to_copy(x.material)
+            out.type = "MeshBasicMaterial".clone()
+        }
+        .Standard(x) => {
+            out.to_copy(x.material)
+            out.type = "MeshStandardMaterial".clone()
+        }
+        .Physical(x) => {
+            out.to_copy(x.standard.material)
+            out.type = "MeshPhysicalMaterial".clone()
+        }
+        .Line(x) => {
+            out.to_copy(x.material)
+            out.type = "LineBasicMaterial".clone()
+        }
+        .Points(x) => {
+            out.to_copy(x.material)
+            out.type = "PointsMaterial".clone()
+        }
+    }
+    return out
+}
+
+/// One primitive of a glTF mesh: geometry + object payload + material reference.
+pub struct GLTFPrimitive {
+    pub mesh_index: u64 = 0
+    pub primitive_index: u64 = 0
+    pub mode: u64 = GLTF_MODE_TRIANGLES
+    pub object_type: str = "Mesh"
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub material_index: Option<u64> = .None
+    pub material: three.materials.Material = three.materials.Material.new()
+}
+
+/// One glTF mesh (one primitive -> `primitives.len() == 1`; several -> a group in three.js).
+pub struct GLTFMesh {
+    pub mesh_index: u64 = 0
+    pub name: str = ""
+    pub primitives: Vec<GLTFPrimitive> = Vec.new()
+    pub weights: Vec<f64> = Vec.new()
+    pub is_group: bool = false
+}
+
+pub enum GLTFCamera {
+    Perspective(three.cameras.PerspectiveCamera)
+    Orthographic(three.cameras.OrthographicCamera)
+}
+
+pub enum GLTFLight {
+    Directional(three.lights.DirectionalLight)
+    Point(three.lights.PointLight)
+    Spot(three.lights.SpotLight)
+}
+
+/// Skin data: joint node indices + inverse bind matrices (flat, 16 per joint).
+pub struct GLTFSkin {
+    pub joints: Vec<u64> = Vec.new()
+    pub inverseBindMatrices: Vec<f64> = Vec.new()
+}
+
+/// Result of parsing a glTF document.
+pub struct GLTFResult {
+    pub scene_index: u64 = 0
+    pub scene: three.core.Object3D = three.core.Object3D.new_default()
+    pub scenes: Vec<three.core.Object3D> = Vec.new()
+    pub nodes: Vec<GLTFNode> = Vec.new()
+    pub meshes: Vec<GLTFMesh> = Vec.new()
+    pub materials: Vec<GLTFMaterial> = Vec.new()
+    pub textures: Vec<three.textures.Texture> = Vec.new()
+    pub cameras: Vec<GLTFCamera> = Vec.new()
+    pub lights: Vec<GLTFLight> = Vec.new()
+    pub skins: Vec<GLTFSkin> = Vec.new()
+    pub animations: Vec<three.animation.AnimationClip> = Vec.new()
+    pub asset_version: str = ""
+    pub extensionsUsed: Vec<str> = Vec.new()
+    pub json: three.loaders.JsonValue = three.loaders.JsonValue.Null
+    pub bin: Vec<u8> = Vec.new()
+    pub errors: Vec<str> = Vec.new()
+}
+
+/// GLB container parse result.
+pub struct GLBData {
+    pub version: u64 = 2u64
+    pub length: u64 = 0u64
+    pub json_text: str = ""
+    pub bin: Vec<u8> = Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// Binary helpers
+// ---------------------------------------------------------------------------
+
+fn gl_u32(buf: Vec<u8>, off: u64) -> u32 {
+    if off + 4u64 > buf.len() { return 0u32 }
+    return buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32) | (buf[off + 2u64].to_u32() << 16u32) | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+fn gl_i32(buf: Vec<u8>, off: u64) -> i32 {
+    return gl_u32(buf, off).to_i32()
+}
+
+fn gl_u16(buf: Vec<u8>, off: u64) -> u16 {
+    if off + 2u64 > buf.len() { return 0u16 }
+    return buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+fn gl_i16(buf: Vec<u8>, off: u64) -> i16 {
+    return gl_u16(buf, off).to_i16()
+}
+
+/// Reads an IEEE-754 float32 (little-endian) and widens to f64.
+fn gl_f32(buf: Vec<u8>, off: u64) -> f64 {
+    let bits = gl_u32(buf, off)
+    // f32 -> f64 bit conversion (sign, exponent, mantissa).
+    let sign = (bits >> 31u32) & 1u32
+    let exp = (bits >> 23u32) & 0xffu32
+    let frac = bits & 0x7fffffu32
+    if exp == 255u32 {
+        if frac == 0u32 {
+            if sign == 1u32 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return std.f64.NAN
+    }
+    if exp == 0u32 {
+        if frac == 0u32 {
+            if sign == 1u32 { return -0.0 }
+            return 0.0
+        }
+        // subnormal
+        let v = frac.to_f64() * std.f64.pow(2.0, -149.0)
+        if sign == 1u32 { return -v }
+        return v
+    }
+    let v = (1.0 + frac.to_f64() / 8388608.0) * std.f64.pow(2.0, exp.to_f64() - 127.0)
+    if sign == 1u32 { return -v }
+    return v
+}
+
+/// Parses a GLB container (magic "glTF", version >= 2, JSON + BIN chunks).
+pub fn parse_glb(data: [u8]) -> Option<GLBData> {
+    if data.len() < 20u64 { return .None }
+    if data[0] != 103u8 || data[1] != 108u8 || data[2] != 84u8 || data[3] != 70u8 { return .None }
+    let buf = data.to_vec()
+    let version = gl_u32(buf, 4u64).to_u64()
+    if version < 2u64 { return .None }
+    let length = gl_u32(buf, 8u64).to_u64()
+    let out = GLBData { version: version, length: length }
+    let chunk_contents_length = if length > 12u64 { length - 12u64 } else { 0u64 }
+    let chunk_start = 12u64
+    let chunk_index = 0u64
+    let found_json = false
+    while chunk_index < chunk_contents_length {
+        let chunk_length = gl_u32(buf, chunk_start + chunk_index).to_u64()
+        let chunk_type = gl_u32(buf, chunk_start + chunk_index + 4u64)
+        chunk_index += 8u64
+        let data_start = chunk_start + chunk_index
+        if chunk_type == 0x4E4F534Au32 {
+            // "JSON"
+            if data_start + chunk_length <= buf.len() {
+                let slice = buf[data_start..data_start + chunk_length].clone()
+                let text = std.text.from_utf8(slice) catch { _ => return .None }
+                out.json_text = text
+                found_json = true
+            } else {
+                return .None
+            }
+        } else if chunk_type == 0x004E4942u32 {
+            // "BIN\0"
+            if data_start + chunk_length <= buf.len() {
+                let copied = Vec.new<u8>()
+                for k in data_start..data_start + chunk_length { copied.push(buf[k]) }
+                out.bin = copied
+            }
+        }
+        chunk_index += chunk_length
+    }
+    if !found_json { return .None }
+    return .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+fn gl_f64_array(v: Option<three.loaders.JsonValue>) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if v is .Some(jv) {
+        if jv.as_arr() is .Some(a) {
+            for i in 0..a.len() {
+                out.push(a[i].as_f64() ?? 0.0)
+            }
+        }
+    }
+    return out
+}
+
+fn gl_arr_at(json: three.loaders.JsonValue, key: str) -> three.loaders.JsonValue {
+    return json.get(key) ?? three.loaders.JsonValue.Null
+}
+
+fn gl_arr_len(json: three.loaders.JsonValue, key: str) -> u64 {
+    return gl_arr_at(json, key).len()
+}
+
+fn gl_at(json: three.loaders.JsonValue, key: str, index: u64) -> Option<three.loaders.JsonValue> {
+    return gl_arr_at(json, key).at(index)
+}
+
+fn gl_opt_u64(obj: three.loaders.JsonValue, key: str) -> Option<u64> {
+    if obj.get(key) is .Some(v) {
+        if v.is_null() { return .None }
+        return v.as_u64()
+    }
+    return .None
+}
+
+fn gl_has_ext(obj: three.loaders.JsonValue, name: str) -> bool {
+    let exts = obj.get("extensions") ?? return false
+    return exts.has(name)
+}
+
+fn gl_ext(obj: three.loaders.JsonValue, name: str) -> three.loaders.JsonValue {
+    let exts = obj.get("extensions") ?? return three.loaders.JsonValue.Null
+    return exts.get(name) ?? three.loaders.JsonValue.Null
+}
+
+fn gl_vec3_from_arr(a: Vec<f64>, def: f64) -> three.math.Vector3 {
+    if a.len() >= 3u64 { return three.math.Vector3.new(a[0], a[1], a[2]) }
+    return three.math.Vector3.splat(def)
+}
+
+fn gl_attr_name(gltf_name: str) -> str {
+    if gltf_name == "POSITION" { return "position" }
+    if gltf_name == "NORMAL" { return "normal" }
+    if gltf_name == "TANGENT" { return "tangent" }
+    if gltf_name == "TEXCOORD_0" { return "uv" }
+    if gltf_name == "TEXCOORD_1" { return "uv1" }
+    if gltf_name == "TEXCOORD_2" { return "uv2" }
+    if gltf_name == "TEXCOORD_3" { return "uv3" }
+    if gltf_name == "COLOR_0" { return "color" }
+    if gltf_name == "WEIGHTS_0" { return "skinWeight" }
+    if gltf_name == "JOINTS_0" { return "skinIndex" }
+    return gl_lower(gltf_name)
+}
+
+fn gl_type_size(type_name: str) -> u64 {
+    if type_name == "SCALAR" { return 1u64 }
+    if type_name == "VEC2" { return 2u64 }
+    if type_name == "VEC3" { return 3u64 }
+    if type_name == "VEC4" { return 4u64 }
+    if type_name == "MAT2" { return 4u64 }
+    if type_name == "MAT3" { return 9u64 }
+    if type_name == "MAT4" { return 16u64 }
+    return 1u64
+}
+
+fn gl_component_bytes(component_type: u64) -> u64 {
+    if component_type == 5120u64 { return 1u64 } // BYTE
+    if component_type == 5121u64 { return 1u64 } // UNSIGNED_BYTE
+    if component_type == 5122u64 { return 2u64 } // SHORT
+    if component_type == 5123u64 { return 2u64 } // UNSIGNED_SHORT
+    if component_type == 5125u64 { return 4u64 } // UNSIGNED_INT
+    return 4u64 // 5126 FLOAT
+}
+
+/// Reads one component (as f64) of `component_type` from `buf` at `off`.
+fn gl_read_component(buf: Vec<u8>, component_type: u64, off: u64) -> f64 {
+    if component_type == 5120u64 { return gl_i32(buf, off).to_i8().to_f64() }
+    if component_type == 5121u64 { return buf[off].to_f64() }
+    if component_type == 5122u64 { return gl_i16(buf, off).to_f64() }
+    if component_type == 5123u64 { return gl_u16(buf, off).to_f64() }
+    if component_type == 5125u64 { return gl_u32(buf, off).to_f64() }
+    return gl_f32(buf, off)
+}
+
+fn gl_component_array(component_type: u64, move vals: Vec<f64>) -> three.core.AttributeArray {
+    if component_type == 5120u64 {
+        let out = Vec.new<i8>()
+        for i in 0..vals.len() { out.push(vals[i].to_i8()) }
+        return .I8(out)
+    }
+    if component_type == 5121u64 {
+        let out = Vec.new<u8>()
+        for i in 0..vals.len() { out.push(vals[i].to_u8()) }
+        return .U8(out)
+    }
+    if component_type == 5122u64 {
+        let out = Vec.new<i16>()
+        for i in 0..vals.len() { out.push(vals[i].to_i16()) }
+        return .I16(out)
+    }
+    if component_type == 5123u64 {
+        let out = Vec.new<u16>()
+        for i in 0..vals.len() { out.push(vals[i].to_u16()) }
+        return .U16(out)
+    }
+    if component_type == 5125u64 {
+        let out = Vec.new<u32>()
+        for i in 0..vals.len() { out.push(vals[i].to_u32()) }
+        return .U32(out)
+    }
+    return .F64(vals)
+}
+
+/// Raw float array of an accessor's values (used for animations / inverse bind matrices).
+fn gl_accessor_values(json: three.loaders.JsonValue, buffers: Vec<Vec<u8>>, accessor_index: u64) -> Option<Vec<f64>> {
+    let accessorDef = gl_at(json, "accessors", accessor_index) ?? return .None
+    let itemSize = gl_type_size(accessorDef.get_str("type", "SCALAR"))
+    let count = accessorDef.get_u64("count", 0u64)
+    let componentType = accessorDef.get_u64("componentType", 5126u64)
+    let vals = Vec.new<f64>()
+    for _ in 0..count * itemSize { vals.push(0.0) }
+    let bv = gl_opt_u64(accessorDef, "bufferView")
+    if bv is .Some(bufferViewIndex) {
+        let bvDef = gl_at(json, "bufferViews", bufferViewIndex) ?? return .None
+        let bufIdx = bvDef.get_u64("buffer", 0u64)
+        if bufIdx >= buffers.len() { return .None }
+        let buf = buffers[bufIdx].clone()
+        let base = bvDef.get_u64("byteOffset", 0u64) + accessorDef.get_u64("byteOffset", 0u64)
+        let elemBytes = gl_component_bytes(componentType)
+        let itemBytes = elemBytes * itemSize
+        let byteStride = bvDef.get_u64("byteStride", 0u64)
+        let stride = if byteStride > 0u64 { byteStride } else { itemBytes }
+        for i in 0..count {
+            for j in 0..itemSize {
+                let off = base + i * stride + j * elemBytes
+                if off + elemBytes <= buf.len() {
+                    vals[i * itemSize + j] = gl_read_component(buf, componentType, off)
+                }
+            }
+        }
+    }
+    // sparse
+    if accessorDef.get("sparse") is .Some(sparseDef) {
+        if sparseDef.is_null() == false {
+            let sparseCount = sparseDef.get_u64("count", 0u64)
+            let indicesDef = sparseDef.get("indices") ?? three.loaders.JsonValue.Null
+            let valuesDef = sparseDef.get("values") ?? three.loaders.JsonValue.Null
+            let idxBv = gl_opt_u64(indicesDef, "bufferView")
+            let valBv = gl_opt_u64(valuesDef, "bufferView")
+            if idxBv is .Some(ib) && valBv is .Some(vb) {
+                let idxBvDef = gl_at(json, "bufferViews", ib) ?? three.loaders.JsonValue.Null
+                let valBvDef = gl_at(json, "bufferViews", vb) ?? three.loaders.JsonValue.Null
+                let ibufIdx = idxBvDef.get_u64("buffer", 0u64)
+                let vbufIdx = valBvDef.get_u64("buffer", 0u64)
+                if ibufIdx < buffers.len() && vbufIdx < buffers.len() {
+                    let ibuf = buffers[ibufIdx].clone()
+                    let vbuf = buffers[vbufIdx].clone()
+                    let idxType = indicesDef.get_u64("componentType", 5125u64)
+                    let idxBase = idxBvDef.get_u64("byteOffset", 0u64) + indicesDef.get_u64("byteOffset", 0u64)
+                    let valBase = valBvDef.get_u64("byteOffset", 0u64) + valuesDef.get_u64("byteOffset", 0u64)
+                    let idxBytes = gl_component_bytes(idxType)
+                    let elemBytes = gl_component_bytes(componentType)
+                    for k in 0..sparseCount {
+                        let idxOff = idxBase + k * idxBytes
+                        if idxOff + idxBytes > ibuf.len() { continue }
+                        let target = gl_read_component(ibuf, idxType, idxOff).to_u64()
+                        if target >= count { continue }
+                        for j in 0..itemSize {
+                            let off = valBase + (k * itemSize + j) * elemBytes
+                            if off + elemBytes <= vbuf.len() {
+                                vals[target * itemSize + j] = gl_read_component(vbuf, componentType, off)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return .Some(vals)
+}
+
+/// `loadAccessor(accessorIndex)` -> BufferAttribute (packed; interleaved views de-interleaved).
+fn gl_load_accessor(json: three.loaders.JsonValue, buffers: Vec<Vec<u8>>, accessor_index: u64) -> Option<three.core.BufferAttribute> {
+    let accessorDef = gl_at(json, "accessors", accessor_index) ?? return .None
+    let itemSize = gl_type_size(accessorDef.get_str("type", "SCALAR"))
+    let componentType = accessorDef.get_u64("componentType", 5126u64)
+    let normalized = accessorDef.get_bool("normalized", false)
+    let vals = gl_accessor_values(json, buffers, accessor_index) ?? return .None
+    let arr = gl_component_array(componentType, move vals)
+    return .Some(three.core.BufferAttribute.new(move arr, itemSize, normalized))
+}
+
+/// Buffer view bytes: `buffers[buffer].slice(byteOffset, byteOffset + byteLength)`.
+fn gl_buffer_view_bytes(json: three.loaders.JsonValue, buffers: Vec<Vec<u8>>, buffer_view_index: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let bvDef = gl_at(json, "bufferViews", buffer_view_index) ?? return out
+    let bufIdx = bvDef.get_u64("buffer", 0u64)
+    if bufIdx >= buffers.len() { return out }
+    let src = buffers[bufIdx]
+    let byteOffset = bvDef.get_u64("byteOffset", 0u64)
+    let byteLength = bvDef.get_u64("byteLength", 0u64)
+    let end = if byteOffset + byteLength > src.len() { src.len() } else { byteOffset + byteLength }
+    for i in byteOffset..end {
+        out.push(src[i])
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Parser state
+// ---------------------------------------------------------------------------
+
+pub struct GLTFParser {
+    pub json: three.loaders.JsonValue = three.loaders.JsonValue.Null
+    pub path: str = ""
+    pub bin: Vec<u8> = Vec.new()
+    pub host: Option<fn(str) -> Option<Vec<u8>>> = .None
+    pub buffers: Vec<Vec<u8>> = Vec.new()
+    pub names: std.Map<str, u64> = std.Map.new()
+    pub errors: Vec<str> = Vec.new()
+    pub extensionsUsed: Vec<str> = Vec.new()
+    pub default_material: three.materials.Material = three.materials.Material.new()
+}
+
+fn gl_sanitize_node_name(original: str) -> str {
+    // PropertyBinding.sanitizeNodeName: whitespace -> '_', reserved [ ] . : / removed.
+    let out: str = ""
+    let n = original.len()
+    for i in 0..n {
+        let c = original.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8 {
+            out.push_byte(95u8)
+        } else if !(c == 91u8 || c == 93u8 || c == 46u8 || c == 58u8 || c == 47u8) {
+            out.push_byte(c)
+        }
+    }
+    return out
+}
+
+fn gl_lower(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    return out
+}
+
+/// three.js `createUniqueName(originalName)`.
+fn gl_create_unique_name(mut p: GLTFParser, original_name: str) -> str {
+    let sanitized = gl_sanitize_node_name(original_name)
+    if p.names.contains(sanitized) {
+        let count = (p.names.get(sanitized) ?? 0u64) + 1u64
+        p.names.insert(sanitized.clone(), count)
+        let b = std.text.Builder.new()
+        b.push_str(sanitized)
+        b.push_str("_")
+        b.push_u64(count)
+        return b.to_str()
+    }
+    p.names.insert(sanitized.clone(), 0u64)
+    return sanitized
+}
+
+fn gl_resolve_url(url: str, path: str) -> str {
+    if url == "" { return "" }
+    if url.starts_with("data:") { return url.clone() }
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("//") || url.starts_with("blob:") {
+        return url.clone()
+    }
+    return "$path$url"
+}
+
+/// Loads all `buffers[]` (GLB BIN chunk for buffer 0 without uri, else host fetch).
+fn gl_load_buffers(mut p: GLTFParser) {
+    let buffersDef = gl_arr_at(p.json, "buffers")
+    let n = buffersDef.len()
+    for i in 0..n {
+        let def = buffersDef.at(i) ?? three.loaders.JsonValue.Null
+        let bufType = def.get_str("type", "arraybuffer")
+        if bufType != "arraybuffer" {
+            p.errors.push("GLTFLoader: $bufType buffer type is not supported.".clone())
+            p.buffers.push(Vec.new<u8>())
+            continue
+        }
+        let uri = def.get("uri")
+        if uri is .None {
+            if i == 0u64 {
+                p.buffers.push(p.bin.clone())
+            } else {
+                p.errors.push("GLTFLoader: buffer $i has no uri.".clone())
+                p.buffers.push(Vec.new<u8>())
+            }
+            continue
+        }
+        let uriStr = (uri ?? three.loaders.JsonValue.Null).as_str() ?? ""
+        if uriStr.starts_with("data:") {
+            p.buffers.push(gl_decode_data_uri(uriStr))
+            continue
+        }
+        let pathCopy = p.path.clone()
+        let resolved = gl_resolve_url(uriStr, pathCopy)
+        let hostOpt = p.host
+        if hostOpt is .Some(fetch) {
+            let got = fetch(resolved)
+            if got is .Some(_) {
+                let b = got ?? Vec.new<u8>()
+                let copy = Vec.new<u8>()
+                for k in 0..b.len() { copy.push(b[k]) }
+                p.buffers.push(copy)
+            } else {
+                p.errors.push("GLTFLoader: Failed to load buffer \"$uriStr\".".clone())
+                p.buffers.push(Vec.new<u8>())
+            }
+        } else {
+            p.errors.push("GLTFLoader: Failed to load buffer \"$uriStr\" (no host).".clone())
+            p.buffers.push(Vec.new<u8>())
+        }
+    }
+}
+
+/// Decodes a `data:...;base64,....` URI into bytes.
+fn gl_decode_data_uri(uri: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let comma = gl_find_char(uri, 44u8)
+    if comma < 0i64 { return out }
+    let start = comma.to_u64() + 1u64
+    let payload = uri[start..uri.len()].clone()
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..payload.len() {
+        let c = payload.byte(i)
+        if c == 61u8 { break }
+        let v: i32 = -1i32
+        for k in 0..64u64 {
+            if alphabet.byte(k) == c {
+                v = k.to_i32()
+                break
+            }
+        }
+        if v < 0i32 { continue }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 0xffu32).to_u8())
+        }
+    }
+    return out
+}
+
+fn gl_find_char(s: str, ch: u8) -> i64 {
+    for i in 0..s.len() {
+        if s.byte(i) == ch { return i.to_i64() }
+    }
+    return -1i64
+}
+
+// ---------------------------------------------------------------------------
+// Textures
+// ---------------------------------------------------------------------------
+
+fn gl_filter_from_webgl(v: Option<u64>, fallback: i64) -> i64 {
+    if v is .Some(f) {
+        if f == 9728u64 { return three.constants.NearestFilter }
+        if f == 9729u64 { return three.constants.LinearFilter }
+        if f == 9984u64 { return three.constants.NearestMipmapNearestFilter }
+        if f == 9985u64 { return three.constants.LinearMipmapNearestFilter }
+        if f == 9986u64 { return three.constants.NearestMipmapLinearFilter }
+        if f == 9987u64 { return three.constants.LinearMipmapLinearFilter }
+    }
+    return fallback
+}
+
+fn gl_wrap_from_webgl(v: Option<u64>, fallback: i64) -> i64 {
+    if v is .Some(w) {
+        if w == 33071u64 { return three.constants.ClampToEdgeWrapping }
+        if w == 33648u64 { return three.constants.MirroredRepeatWrapping }
+        if w == 10497u64 { return three.constants.RepeatWrapping }
+    }
+    return fallback
+}
+
+fn gl_texture_source_bytes(p: GLTFParser, sourceDef: three.loaders.JsonValue) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let bv = gl_opt_u64(sourceDef, "bufferView")
+    if bv is .Some(bvi) {
+        let b = gl_buffer_view_bytes(p.json, p.buffers, bvi)
+        for i in 0..b.len() { out.push(b[i]) }
+        return out
+    }
+    let uri = sourceDef.get_str("uri", "")
+    if uri == "" { return out }
+    if uri.starts_with("data:") {
+        let b = gl_decode_data_uri(uri)
+        for i in 0..b.len() { out.push(b[i]) }
+        return out
+    }
+    if p.host is .Some(fetch) {
+        let pathCopy = p.path.clone()
+        let resolved = gl_resolve_url(uri, pathCopy)
+        let got = fetch(resolved)
+        if got is .Some(_) {
+            let b = got ?? Vec.new<u8>()
+            for i in 0..b.len() { out.push(b[i]) }
+        }
+    }
+    return out
+}
+
+/// Builds `textures[i]` (source bytes via host/bufferView, sampler filters/wrapping).
+fn gl_load_texture(p: GLTFParser, texture_index: u64) -> Option<three.textures.Texture> {
+    let textureDef = gl_at(p.json, "textures", texture_index) ?? return .None
+    let sourceIndex = gl_opt_u64(textureDef, "source")
+    if sourceIndex is .None {
+        // EXT_texture_webp / KHR_texture_basisu / EXT_texture_avif fallbacks
+        let webp = gl_ext(textureDef, GLTF_EXT_EXT_TEXTURE_WEBP)
+        if gl_opt_u64(webp, "source") is .Some(s) { sourceIndex = .Some(s) }
+        let basisu = gl_ext(textureDef, GLTF_EXT_KHR_TEXTURE_BASISU)
+        if gl_opt_u64(basisu, "source") is .Some(s) { sourceIndex = .Some(s) }
+    }
+    let srcIdx = sourceIndex ?? return .None
+    let sourceDef = gl_at(p.json, "images", srcIdx) ?? return .None
+    let tex = three.textures.Texture.default()
+    tex.flipY = false
+    let name = textureDef.get_str("name", "")
+    if name == "" { name = sourceDef.get_str("name", "") }
+    if name == "" {
+        let uri = sourceDef.get_str("uri", "")
+        if uri != "" && !uri.starts_with("data:image/") { name = uri.clone() }
+    }
+    tex.name = name
+    // sampler
+    let samplers = gl_arr_at(p.json, "samplers")
+    let sampler = three.loaders.JsonValue.Null
+    if gl_opt_u64(textureDef, "sampler") is .Some(si) {
+        sampler = samplers.at(si) ?? three.loaders.JsonValue.Null
+    }
+    tex.magFilter = gl_filter_from_webgl(gl_opt_u64(sampler, "magFilter"), three.constants.LinearFilter)
+    tex.minFilter = gl_filter_from_webgl(gl_opt_u64(sampler, "minFilter"), three.constants.LinearMipmapLinearFilter)
+    tex.wrapS = gl_wrap_from_webgl(gl_opt_u64(sampler, "wrapS"), three.constants.RepeatWrapping)
+    tex.wrapT = gl_wrap_from_webgl(gl_opt_u64(sampler, "wrapT"), three.constants.RepeatWrapping)
+    tex.generateMipmaps = tex.minFilter != three.constants.NearestFilter && tex.minFilter != three.constants.LinearFilter
+    // image bytes
+    let bytes = gl_texture_source_bytes(p, sourceDef)
+    if bytes.len() > 0u64 {
+        tex.source = three.textures.TextureSource.new(bytes, 0.0, 0.0)
+    }
+    return .Some(tex)
+}
+
+/// `assignTexture(materialParams, mapName, mapDef, colorSpace)`: resolves the texture and
+/// applies `texCoord` + `KHR_texture_transform`.
+pub fn gltf_resolve_texture(p: GLTFParser, mapDef: three.loaders.JsonValue, color_space: str) -> Option<three.textures.Texture> {
+    let idx = gl_opt_u64(mapDef, "index") ?? return .None
+    if idx >= gl_arr_len(p.json, "textures") { return .None }
+    let tex = gl_load_texture(p, idx) ?? return .None
+    if gl_opt_u64(mapDef, "texCoord") is .Some(tc) {
+        if tc > 0u64 { tex.channel = tc }
+    }
+    let transform = gl_ext(mapDef, GLTF_EXT_KHR_TEXTURE_TRANSFORM)
+    if transform.is_null() == false {
+        tex = gltf_apply_texture_transform(tex, transform)
+    }
+    if color_space != "" {
+        tex.colorSpace = color_space.clone()
+    }
+    return .Some(tex)
+}
+
+/// `KHR_texture_transform`: offset / rotation / scale / texCoord + explicit UV matrix.
+pub fn gltf_apply_texture_transform(tex_in: three.textures.Texture, transform: three.loaders.JsonValue) -> three.textures.Texture {
+    let tex = three.textures.Texture.default()
+    tex.to_copy(tex_in)
+    if gl_opt_u64(transform, "texCoord") is .Some(tc) {
+        tex.channel = tc
+    }
+    if transform.get("offset") is .Some(off) {
+        let a = gl_f64_array(.Some(off))
+        if a.len() >= 2u64 { tex.offset.set(a[0], a[1]) }
+    }
+    let has_rotation = transform.get("rotation") is .Some(_)
+    if has_rotation {
+        tex.rotation = transform.get_f64("rotation", 0.0)
+    }
+    if transform.get("scale") is .Some(sc) {
+        let a = gl_f64_array(.Some(sc))
+        if a.len() >= 2u64 { tex.repeat.set(a[0], a[1]) }
+    }
+    if has_rotation {
+        let c = std.f64.cos(tex.rotation)
+        let s = std.f64.sin(tex.rotation)
+        tex.matrix.set(
+            tex.repeat.x * c, tex.repeat.y * s, tex.offset.x,
+            -tex.repeat.x * s, tex.repeat.y * c, tex.offset.y,
+            0.0, 0.0, 1.0
+        )
+        tex.matrixAutoUpdate = false
+    }
+    tex.needsUpdate()
+    return tex
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+fn gl_apply_material_extensions(p: GLTFParser, materialDef: three.loaders.JsonValue, mut phys: three.materials.MeshPhysicalMaterial) -> bool {
+    let physical = false
+    // clearcoat
+    let cc = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_CLEARCOAT)
+    if cc.is_null() == false {
+        physical = true
+        if cc.get("clearcoatFactor") is .Some(v) { phys.clearcoat = v.as_f64() ?? 0.0 }
+        if cc.get("clearcoatTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.clearcoatMap = .Some(t) }
+        }
+        if cc.get("clearcoatRoughnessFactor") is .Some(v) { phys.clearcoatRoughness = v.as_f64() ?? 0.0 }
+        if cc.get("clearcoatRoughnessTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.clearcoatRoughnessMap = .Some(t) }
+        }
+        if cc.get("clearcoatNormalTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.clearcoatNormalMap = .Some(t) }
+            if v.get("scale") is .Some(sc) {
+                let s = sc.as_f64() ?? 1.0
+                phys.clearcoatNormalScale.set(s, s)
+            }
+        }
+    }
+    // diffuse roughness
+    let dr = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_DIFFUSE_ROUGHNESS)
+    if dr.is_null() == false {
+        physical = true
+        phys.diffuseRoughness = dr.get_f64("diffuseRoughnessFactor", dr.get_f64("diffuseRoughnessFactor", 0.0))
+        if dr.get("diffuseRoughnessTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.diffuseRoughnessMap = .Some(t) }
+        }
+    }
+    // dispersion
+    let disp = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_DISPERSION)
+    if disp.is_null() == false {
+        physical = true
+        phys.dispersion = disp.get_f64("dispersion", 0.0)
+    }
+    // iridescence
+    let irid = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_IRIDESCENCE)
+    if irid.is_null() == false {
+        physical = true
+        if irid.get("iridescenceFactor") is .Some(v) { phys.iridescence = v.as_f64() ?? 0.0 }
+        if irid.get("iridescenceTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.iridescenceMap = .Some(t) }
+        }
+        if irid.get("iridescenceIor") is .Some(v) { phys.iridescenceIOR = v.as_f64() ?? 1.3 }
+        if irid.get("iridescenceThicknessMinimum") is .Some(v) { phys.iridescenceThicknessMinimum = v.as_f64() ?? 100.0 }
+        if irid.get("iridescenceThicknessMaximum") is .Some(v) { phys.iridescenceThicknessMaximum = v.as_f64() ?? 400.0 }
+        if irid.get("iridescenceThicknessTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.iridescenceThicknessMap = .Some(t) }
+        }
+        phys.iridescenceThicknessRange = [phys.iridescenceThicknessMinimum, phys.iridescenceThicknessMaximum]
+    }
+    // sheen
+    let sheen = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_SHEEN)
+    if sheen.is_null() == false {
+        physical = true
+        phys.sheen = 1.0
+        phys.sheenRoughness = 0.0
+        phys.sheenColor.setRGB(0.0, 0.0, 0.0, .LinearSrgb)
+        if sheen.get("sheenColorFactor") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 3u64 { phys.sheenColor.setRGB(a[0], a[1], a[2], .LinearSrgb) }
+        }
+        if sheen.get("sheenRoughnessFactor") is .Some(v) { phys.sheenRoughness = v.as_f64() ?? 0.0 }
+        if sheen.get("sheenColorTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, three.constants.SRGBColorSpace) is .Some(t) { phys.sheenColorMap = .Some(t) }
+        }
+        if sheen.get("sheenRoughnessTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.sheenRoughnessMap = .Some(t) }
+        }
+    }
+    // transmission
+    let tr = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_TRANSMISSION)
+    if tr.is_null() == false {
+        physical = true
+        if tr.get("transmissionFactor") is .Some(v) { phys.transmission = v.as_f64() ?? 0.0 }
+        if tr.get("transmissionTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.transmissionMap = .Some(t) }
+        }
+    }
+    // volume
+    let vol = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_VOLUME)
+    if vol.is_null() == false {
+        physical = true
+        phys.thickness = vol.get_f64("thicknessFactor", 0.0)
+        if vol.get("thicknessTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.thicknessMap = .Some(t) }
+        }
+        let ad = vol.get_f64("attenuationDistance", 0.0)
+        phys.attenuationDistance = if ad == 0.0 { std.f64.INFINITY } else { ad }
+        if vol.get("attenuationColor") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 3u64 { phys.attenuationColor.setRGB(a[0], a[1], a[2], .LinearSrgb) }
+        }
+    }
+    // ior
+    let ior = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_IOR)
+    if ior.is_null() == false {
+        physical = true
+        phys.ior = ior.get_f64("ior", 1.5)
+        if phys.ior == 0.0 { phys.ior = 1000.0 }
+    }
+    // specular
+    let spec = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_SPECULAR)
+    if spec.is_null() == false {
+        physical = true
+        phys.specularIntensity = spec.get_f64("specularFactor", 1.0)
+        if spec.get("specularTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.specularIntensityMap = .Some(t) }
+        }
+        phys.specularColor.setRGB(1.0, 1.0, 1.0, .LinearSrgb)
+        if spec.get("specularColorFactor") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 3u64 { phys.specularColor.setRGB(a[0], a[1], a[2], .LinearSrgb) }
+        }
+        if spec.get("specularColorTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, three.constants.SRGBColorSpace) is .Some(t) { phys.specularColorMap = .Some(t) }
+        }
+    }
+    // anisotropy
+    let aniso = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_ANISOTROPY)
+    if aniso.is_null() == false {
+        physical = true
+        phys.anisotropy = aniso.get_f64("anisotropyStrength", 0.0)
+        phys.anisotropyRotation = aniso.get_f64("anisotropyRotation", 0.0)
+        if aniso.get("anisotropyTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.anisotropyMap = .Some(t) }
+        }
+    }
+    // bump (EXT_materials_bump)
+    let bump = gl_ext(materialDef, GLTF_EXT_EXT_MATERIALS_BUMP)
+    if bump.is_null() == false {
+        physical = true
+        phys.standard.bumpScale = bump.get_f64("bumpFactor", 1.0)
+        if bump.get("bumpTexture") is .Some(v) {
+            if gltf_resolve_texture(p, v, "") is .Some(t) { phys.standard.bumpMap = .Some(t) }
+        }
+    }
+    return physical
+}
+
+/// `loadMaterial(materialIndex)` -> typed material.
+fn gl_load_material(p: GLTFParser, material_index: u64) -> Option<GLTFMaterial> {
+    let materialDef = gl_at(p.json, "materials", material_index) ?? return .None
+    let unlit = gl_has_ext(materialDef, GLTF_EXT_KHR_MATERIALS_UNLIT)
+    let pbr = materialDef.get("pbrMetallicRoughness") ?? three.loaders.JsonValue.Null
+
+    // base color / opacity
+    let color = three.math.Color.new(1.0, 1.0, 1.0)
+    let opacity = 1.0
+    if pbr.get("baseColorFactor") is .Some(v) {
+        let a = gl_f64_array(.Some(v))
+        if a.len() >= 4u64 {
+            color.setRGB(a[0], a[1], a[2], .LinearSrgb)
+            opacity = a[3]
+        }
+    }
+    let baseColorTex = pbr.get("baseColorTexture")
+    let map = Option<three.textures.Texture>.None
+    if baseColorTex is .Some(v) {
+        if v.is_null() == false {
+            map = gltf_resolve_texture(p, v, three.constants.SRGBColorSpace)
+        }
+    }
+
+    if unlit {
+        let mb = three.materials.MeshBasicMaterial.new()
+        mb.color = color
+        mb.material.opacity = opacity
+        mb.map = map
+        gl_apply_common_material_fields(p, materialDef, mut mb.material, material_index)
+        return .Some(.Basic(mb))
+    }
+
+    let metalness = pbr.get_f64("metallicFactor", 1.0)
+    let roughness = pbr.get_f64("roughnessFactor", 1.0)
+    let metalnessMap = Option<three.textures.Texture>.None
+    let roughnessMap = Option<three.textures.Texture>.None
+    if pbr.get("metallicRoughnessTexture") is .Some(v) {
+        if v.is_null() == false {
+            metalnessMap = gltf_resolve_texture(p, v, "")
+            roughnessMap = gltf_resolve_texture(p, v, "")
+        }
+    }
+
+    // normal / occlusion / emissive
+    let normalMap = Option<three.textures.Texture>.None
+    let normalScale = three.math.Vector2.new(1.0, 1.0)
+    if materialDef.get("normalTexture") is .Some(v) {
+        if v.is_null() == false {
+            normalMap = gltf_resolve_texture(p, v, "")
+            if v.get("scale") is .Some(sc) {
+                let s = sc.as_f64() ?? 1.0
+                normalScale.set(s, s)
+            }
+        }
+    }
+    let aoMap = Option<three.textures.Texture>.None
+    let aoMapIntensity = 1.0
+    if materialDef.get("occlusionTexture") is .Some(v) {
+        if v.is_null() == false {
+            aoMap = gltf_resolve_texture(p, v, "")
+            if v.get("strength") is .Some(st) { aoMapIntensity = st.as_f64() ?? 1.0 }
+        }
+    }
+    let emissive = three.math.Color.new(0.0, 0.0, 0.0)
+    if materialDef.get("emissiveFactor") is .Some(v) {
+        let a = gl_f64_array(.Some(v))
+        if a.len() >= 3u64 { emissive.setRGB(a[0], a[1], a[2], .LinearSrgb) }
+    }
+    let emissiveMap = Option<three.textures.Texture>.None
+    if materialDef.get("emissiveTexture") is .Some(v) {
+        if v.is_null() == false {
+            emissiveMap = gltf_resolve_texture(p, v, three.constants.SRGBColorSpace)
+        }
+    }
+    let emissiveIntensity = 1.0
+    let es = gl_ext(materialDef, GLTF_EXT_KHR_MATERIALS_EMISSIVE_STRENGTH)
+    if es.is_null() == false {
+        emissiveIntensity = es.get_f64("emissiveStrength", 1.0)
+    }
+
+    let phys = three.materials.MeshPhysicalMaterial.new()
+    phys.standard.color = color
+    phys.standard.roughness = roughness
+    phys.standard.metalness = metalness
+    phys.standard.map = map
+    phys.standard.metalnessMap = metalnessMap
+    phys.standard.roughnessMap = roughnessMap
+    phys.standard.normalMap = normalMap
+    phys.standard.normalScale = normalScale
+    phys.standard.aoMap = aoMap
+    phys.standard.aoMapIntensity = aoMapIntensity
+    phys.standard.emissive = emissive
+    phys.standard.emissiveIntensity = emissiveIntensity
+    phys.standard.emissiveMap = emissiveMap
+    phys.standard.material.opacity = opacity
+    let is_physical = gl_apply_material_extensions(p, materialDef, mut phys)
+    gl_apply_common_material_fields(p, materialDef, mut phys.standard.material, material_index)
+    if is_physical {
+        return .Some(.Physical(phys))
+    }
+    let ms = three.materials.MeshStandardMaterial.new()
+    ms.to_copy(phys.standard)
+    return .Some(.Standard(ms))
+}
+
+fn gl_apply_common_material_fields(p: GLTFParser, materialDef: three.loaders.JsonValue, mut m: three.materials.Material, material_index: u64) {
+    let _p = p
+    let _idx = material_index
+    if materialDef.get_bool("doubleSided", false) {
+        m.side = three.constants.DoubleSide
+    }
+    let alphaMode = materialDef.get_str("alphaMode", "OPAQUE")
+    if alphaMode == "BLEND" {
+        m.transparent = true
+        m.depthWrite = false
+    } else {
+        m.transparent = false
+        if alphaMode == "MASK" {
+            m.alphaTest = materialDef.get_f64("alphaCutoff", 0.5)
+        }
+    }
+    let name = materialDef.get_str("name", "")
+    if name != "" { m.name = name }
+}
+
+// ---------------------------------------------------------------------------
+// Geometries / meshes
+// ---------------------------------------------------------------------------
+
+fn gl_compute_bounds(mut geom: three.core.BufferGeometry, p: GLTFParser, primDef: three.loaders.JsonValue) {
+    let attrs = primDef.get("attributes") ?? return
+    let posAccessor = gl_opt_u64(attrs, "POSITION") ?? return
+    let accessor = gl_at(p.json, "accessors", posAccessor) ?? return
+    let hasMin = accessor.get("min") is .Some(_)
+    let hasMax = accessor.get("max") is .Some(_)
+    if !hasMin || !hasMax { return }
+    let mn = gl_f64_array(accessor.get("min"))
+    let mx = gl_f64_array(accessor.get("max"))
+    if mn.len() < 3u64 || mx.len() < 3u64 { return }
+    let minV = three.math.Vector3.new(mn[0], mn[1], mn[2])
+    let maxV = three.math.Vector3.new(mx[0], mx[1], mx[2])
+    if accessor.get_bool("normalized", false) {
+        let scale = gl_normalized_component_scale(accessor.get_u64("componentType", 5126u64))
+        minV.multiplyScalar(scale)
+        maxV.multiplyScalar(scale)
+    }
+    let box = three.math.Box3.new(minV, maxV)
+    geom.boundingBox = .Some(box)
+    let center = three.math.Vector3.ZERO
+    box.getCenter(mut center)
+    let radius = box.min.distanceTo(box.max) / 2.0
+    geom.boundingSphere = .Some(three.math.Sphere.new(center, radius))
+}
+
+fn gl_normalized_component_scale(component_type: u64) -> f64 {
+    if component_type == 5120u64 { return 1.0 / 127.0 }
+    if component_type == 5121u64 { return 1.0 / 255.0 }
+    if component_type == 5122u64 { return 1.0 / 32767.0 }
+    if component_type == 5123u64 { return 1.0 / 65535.0 }
+    return 1.0
+}
+
+/// `addPrimitiveAttributes(new BufferGeometry(), primitiveDef, parser)` + `computeBounds`.
+fn gl_build_primitive_geometry(p: GLTFParser, primDef: three.loaders.JsonValue) -> three.core.BufferGeometry {
+    let geom = three.core.BufferGeometry.new()
+    let attrs = primDef.get("attributes") ?? three.loaders.JsonValue.Null
+    if attrs.as_obj() is .Some(m) {
+        let keys = m.keys_view()
+        for k in 0..keys.len() {
+            let gltfName = keys[k].clone()
+            let threeName = gl_attr_name(gltfName)
+            if geom.hasAttribute(threeName) { continue }
+            if gl_opt_u64(attrs, gltfName) is .Some(accessorIndex) {
+                if gl_load_accessor(p.json, p.buffers, accessorIndex) is .Some(attr) {
+                    geom.setAttribute(threeName, move attr)
+                }
+            }
+        }
+    }
+    if gl_opt_u64(primDef, "indices") is .Some(idxAccessor) {
+        if gl_load_accessor(p.json, p.buffers, idxAccessor) is .Some(idxAttr) {
+            geom.setIndex(move idxAttr)
+        }
+    }
+    gl_compute_bounds(mut geom, p, primDef)
+    return geom
+}
+
+fn gl_default_material() -> GLTFMaterial {
+    let ms = three.materials.MeshStandardMaterial.new()
+    ms.color.setHexSrgb(16777215.0)
+    ms.emissive.setHexSrgb(0.0)
+    ms.metalness = 1.0
+    ms.roughness = 1.0
+    ms.material.transparent = false
+    ms.material.depthTest = true
+    ms.material.side = three.constants.FrontSide
+    return .Standard(ms)
+}
+
+/// Converts a resolved glTF material to a Line / Points material (JS `assignFinalMaterial`).
+fn gl_finalize_primitive_material(mat: GLTFMaterial, mode: u64) -> three.materials.Material {
+    let base = gl_material_base_copy(mat)
+    if mode == GLTF_MODE_POINTS {
+        let pm = three.materials.PointsMaterial.new()
+        pm.material.to_copy(base)
+        pm.material.type = "PointsMaterial".clone()
+        pm.color = gl_material_color(mat)
+        pm.map = gl_material_map(mat)
+        pm.sizeAttenuation = false
+        return pm.material
+    }
+    if mode == GLTF_MODE_LINES || mode == GLTF_MODE_LINE_LOOP || mode == GLTF_MODE_LINE_STRIP {
+        let lm = three.materials.LineBasicMaterial.new()
+        lm.material.to_copy(base)
+        lm.material.type = "LineBasicMaterial".clone()
+        lm.color = gl_material_color(mat)
+        lm.map = gl_material_map(mat)
+        return lm.material
+    }
+    return base
+}
+
+fn gl_material_color(mat: GLTFMaterial) -> three.math.Color {
+    match mat {
+        .Basic(x) => return x.color,
+        .Standard(x) => return x.color,
+        .Physical(x) => return x.standard.color,
+        .Line(x) => return x.color,
+        .Points(x) => return x.color
+    }
+}
+
+fn gl_material_map(mat: GLTFMaterial) -> Option<three.textures.Texture> {
+    let out = three.textures.Texture.default()
+    let has = false
+    match mat {
+        .Basic(x) => {
+            if x.map is .Some(t) {
+                out.to_copy(t)
+                has = true
+            }
+        }
+        .Standard(x) => {
+            if x.map is .Some(t) {
+                out.to_copy(t)
+                has = true
+            }
+        }
+        .Physical(x) => {
+            if x.standard.map is .Some(t) {
+                out.to_copy(t)
+                has = true
+            }
+        }
+        .Line(x) => {
+            if x.map is .Some(t) {
+                out.to_copy(t)
+                has = true
+            }
+        }
+        .Points(x) => {
+            if x.map is .Some(t) {
+                out.to_copy(t)
+                has = true
+            }
+        }
+    }
+    if has { return .Some(out) }
+    return .None
+}
+
+fn gl_object_type_for_mode(mode: u64) -> str {
+    if mode == GLTF_MODE_LINES { return "LineSegments" }
+    if mode == GLTF_MODE_LINE_STRIP { return "Line" }
+    if mode == GLTF_MODE_LINE_LOOP { return "LineLoop" }
+    if mode == GLTF_MODE_POINTS { return "Points" }
+    return "Mesh"
+}
+
+/// `loadMesh(meshIndex)`.
+fn gl_load_mesh(mut p: GLTFParser, mesh_index: u64) -> Option<GLTFMesh> {
+    let meshDef = gl_at(p.json, "meshes", mesh_index) ?? return .None
+    let primitivesDef = meshDef.get("primitives") ?? three.loaders.JsonValue.Null
+    let primCount = primitivesDef.len()
+    let defaultName = if meshDef.get_str("name", "") != "" {
+        meshDef.get_str("name", "")
+    } else {
+        let b = std.text.Builder.new()
+        b.push_str("mesh_")
+        b.push_u64(mesh_index)
+        b.to_str()
+    }
+    let meshName = gl_create_unique_name(mut p, defaultName)
+    let out = GLTFMesh { mesh_index: mesh_index, name: meshName, is_group: primCount > 1u64 }
+    let weights = gl_f64_array(meshDef.get("weights"))
+    out.weights = weights
+    for i in 0..primCount {
+        let primDef = primitivesDef.at(i) ?? three.loaders.JsonValue.Null
+        let mode = gl_opt_u64(primDef, "mode") ?? GLTF_MODE_TRIANGLES
+        let materialIndex = gl_opt_u64(primDef, "material")
+        let mat: GLTFMaterial = if materialIndex is .Some(mi) {
+            gl_load_material(p, mi) ?? gl_default_material()
+        } else {
+            gl_default_material()
+        }
+        let geometry = gl_build_primitive_geometry(p, primDef)
+        let baseMat = gl_finalize_primitive_material(mat, mode)
+        let prim = GLTFPrimitive {
+            mesh_index: mesh_index,
+            primitive_index: i,
+            mode: mode,
+            object_type: gl_object_type_for_mode(mode).clone(),
+            geometry: geometry,
+            material_index: materialIndex,
+            material: baseMat
+        }
+        out.primitives.push(prim)
+        // record Draco-compressed primitives as an unsupported gap
+        if gl_has_ext(primDef, GLTF_EXT_KHR_DRACO) {
+            p.errors.push("GLTFLoader: KHR_draco_mesh_compression is not supported (primitive $i of mesh $mesh_index).".clone())
+        }
+    }
+    return .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Cameras / lights / skins
+// ---------------------------------------------------------------------------
+
+fn gl_load_camera(p: GLTFParser, camera_index: u64) -> Option<GLTFCamera> {
+    let cameraDef = gl_at(p.json, "cameras", camera_index) ?? return .None
+    let camType = cameraDef.get_str("type", "")
+    let params = cameraDef.get(camType.clone()) ?? three.loaders.JsonValue.Null
+    if params.is_null() { return .None }
+    if camType == "perspective" {
+        let yfov = params.get_f64("yfov", 0.7853981633974483)
+        let fov = yfov * 180.0 / std.f64.PI
+        let aspect = params.get_f64("aspectRatio", 1.0)
+        let znear = params.get_f64("znear", 1.0)
+        let zfar = params.get_f64("zfar", 2e6)
+        let cam = three.cameras.PerspectiveCamera.new(fov, aspect, znear, zfar)
+        let name = cameraDef.get_str("name", "")
+        if name != "" { cam.object.name = name }
+        return .Some(.Perspective(cam))
+    }
+    if camType == "orthographic" {
+        let xmag = params.get_f64("xmag", 1.0)
+        let ymag = params.get_f64("ymag", 1.0)
+        let znear = params.get_f64("znear", 0.1)
+        let zfar = params.get_f64("zfar", 2000.0)
+        let cam = three.cameras.OrthographicCamera.new(-xmag, xmag, ymag, -ymag, znear, zfar)
+        let name = cameraDef.get_str("name", "")
+        if name != "" { cam.object.name = name }
+        return .Some(.Orthographic(cam))
+    }
+    return .None
+}
+
+/// `KHR_lights_punctual` light definitions -> typed lights.
+fn gl_load_lights(mut p: GLTFParser) -> Vec<GLTFLight> {
+    let out = Vec.new<GLTFLight>()
+    let rootExt = gl_ext(p.json, GLTF_EXT_KHR_LIGHTS)
+    let lightDefs = rootExt.get("lights") ?? return out
+    let n = lightDefs.len()
+    for i in 0..n {
+        let lightDef = lightDefs.at(i) ?? three.loaders.JsonValue.Null
+        let color = three.math.Color.new(1.0, 1.0, 1.0)
+        if lightDef.get("color") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 3u64 { color.setRGB(a[0], a[1], a[2], .LinearSrgb) }
+        }
+        let range = lightDef.get_f64("range", 0.0)
+        let intensity = lightDef.get_f64("intensity", 1.0)
+        let ltype = lightDef.get_str("type", "")
+        let name = lightDef.get_str("name", "")
+        if ltype == "directional" {
+            let dl = three.lights.DirectionalLight.new(color, intensity)
+            dl.light.object.name = name
+            dl.target.position.set(0.0, 0.0, -1.0)
+            out.push(.Directional(dl))
+        } else if ltype == "point" {
+            let pl = three.lights.PointLight.new(color, intensity, range, 2.0)
+            pl.light.object.name = name
+            pl.light.object.position.set(0.0, 0.0, 0.0)
+            out.push(.Point(pl))
+        } else if ltype == "spot" {
+            let spotDef = lightDef.get("spot") ?? three.loaders.JsonValue.Null
+            let inner = spotDef.get_f64("innerConeAngle", 0.0)
+            let outer = spotDef.get_f64("outerConeAngle", std.f64.PI / 4.0)
+            let penumbra = 1.0 - inner / outer
+            let sl = three.lights.SpotLight.new(color, intensity, range, outer, penumbra, 2.0)
+            sl.light.object.name = name
+            sl.target.position.set(0.0, 0.0, -1.0)
+            out.push(.Spot(sl))
+        } else {
+            p.errors.push("GLTFLoader: Unexpected light type: $ltype".clone())
+        }
+    }
+    return out
+}
+
+fn gl_load_skin(p: GLTFParser, skin_index: u64) -> Option<GLTFSkin> {
+    let skinDef = gl_at(p.json, "skins", skin_index) ?? return .None
+    let s = GLTFSkin {}
+    let joints = gl_arr_at(skinDef, "joints")
+    for i in 0..joints.len() {
+        if joints.at(i) is .Some(jv) {
+            s.joints.push(jv.as_u64() ?? 0u64)
+        }
+    }
+    if gl_opt_u64(skinDef, "inverseBindMatrices") is .Some(accIdx) {
+        if gl_accessor_values(p.json, p.buffers, accIdx) is .Some(vals) {
+            s.inverseBindMatrices = vals
+        }
+    }
+    return .Some(s)
+}
+
+// ---------------------------------------------------------------------------
+// Nodes / scenes
+// ---------------------------------------------------------------------------
+
+fn gl_apply_node_transform(mut node: three.core.Object3D, nodeDef: three.loaders.JsonValue) {
+    if nodeDef.get("matrix") is .Some(v) {
+        let a = gl_f64_array(.Some(v))
+        if a.len() >= 16u64 {
+            let m = three.math.Matrix4.IDENTITY
+            m.fromArray(a, 0u64)
+            node.applyMatrix4(m)
+        }
+    } else {
+        if nodeDef.get("translation") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 3u64 { node.position.set(a[0], a[1], a[2]) }
+        }
+        if nodeDef.get("rotation") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 4u64 { node.quaternion.set(a[0], a[1], a[2], a[3]) }
+        }
+        if nodeDef.get("scale") is .Some(v) {
+            let a = gl_f64_array(.Some(v))
+            if a.len() >= 3u64 { node.scale.set(a[0], a[1], a[2]) }
+        }
+    }
+}
+
+/// Builds the `Object3D` subtree for `nodeIndex` (children attached recursively).
+fn gl_build_node_object(mut p: GLTFParser, node_index: u64) -> three.core.Object3D {
+    let nodeDef = gl_at(p.json, "nodes", node_index) ?? return three.core.Object3D.new_default()
+    let o = three.core.Object3D.new_default()
+    let rawName = nodeDef.get_str("name", "")
+    if rawName != "" {
+        o.name = gl_create_unique_name(mut p, rawName)
+    }
+    gl_apply_node_transform(mut o, nodeDef)
+    let childrenDef = gl_arr_at(nodeDef, "children")
+    for i in 0..childrenDef.len() {
+        if childrenDef.at(i) is .Some(cv) {
+            let childIndex = cv.as_u64() ?? 0u64
+            let child = gl_build_node_object(mut p, childIndex)
+            o.add(child)
+        }
+    }
+    return o
+}
+
+fn gl_load_nodes(mut p: GLTFParser) -> Vec<GLTFNode> {
+    let out = Vec.new<GLTFNode>()
+    let nodeDefs = gl_arr_at(p.json, "nodes")
+    let n = nodeDefs.len()
+    for i in 0..n {
+        let nodeDef = nodeDefs.at(i) ?? three.loaders.JsonValue.Null
+        let node = GLTFNode { node_index: i }
+        node.mesh = gl_opt_u64(nodeDef, "mesh")
+        node.camera = gl_opt_u64(nodeDef, "camera")
+        node.skin = gl_opt_u64(nodeDef, "skin")
+        let lightExt = gl_ext(nodeDef, GLTF_EXT_KHR_LIGHTS)
+        node.light = gl_opt_u64(lightExt, "light")
+        let childrenDef = gl_arr_at(nodeDef, "children")
+        for k in 0..childrenDef.len() {
+            if childrenDef.at(k) is .Some(cv) {
+                node.children.push(cv.as_u64() ?? 0u64)
+            }
+        }
+        out.push(node)
+    }
+    // mark bones (skin joints)
+    let skinDefs = gl_arr_at(p.json, "skins")
+    for s in 0..skinDefs.len() {
+        let skinDef = skinDefs.at(s) ?? three.loaders.JsonValue.Null
+        let joints = gl_arr_at(skinDef, "joints")
+        for k in 0..joints.len() {
+            if joints.at(k) is .Some(jv) {
+                let ji = jv.as_u64() ?? 0u64
+                if ji < out.len() { out[ji].is_bone = true }
+            }
+        }
+    }
+    return out
+}
+
+fn gl_load_scene(mut p: GLTFParser, scene_index: u64) -> three.core.Object3D {
+    let sceneDef = gl_at(p.json, "scenes", scene_index) ?? three.loaders.JsonValue.Null
+    let o = three.core.Object3D.new_default()
+    o.type = "Group".clone()
+    let rawName = sceneDef.get_str("name", "")
+    if rawName != "" {
+        o.name = gl_create_unique_name(mut p, rawName)
+    }
+    let nodeIds = gl_arr_at(sceneDef, "nodes")
+    for i in 0..nodeIds.len() {
+        if nodeIds.at(i) is .Some(nv) {
+            let ni = nv.as_u64() ?? 0u64
+            let child = gl_build_node_object(mut p, ni)
+            o.add(child)
+        }
+    }
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Animations
+// ---------------------------------------------------------------------------
+
+fn gl_path_property(path: str) -> str {
+    if path == "translation" { return "position" }
+    if path == "rotation" { return "quaternion" }
+    if path == "scale" { return "scale" }
+    if path == "weights" { return "morphTargetInfluences" }
+    return path.clone()
+}
+
+/// `loadAnimation(animationIndex)`.
+fn gl_load_animation(p: GLTFParser, animation_index: u64) -> Option<three.animation.AnimationClip> {
+    let animationDef = gl_at(p.json, "animations", animation_index) ?? return .None
+    let name = if animationDef.get_str("name", "") != "" {
+        animationDef.get_str("name", "")
+    } else {
+        let b = std.text.Builder.new()
+        b.push_str("animation_")
+        b.push_u64(animation_index)
+        b.to_str()
+    }
+    let tracks = Vec.new<three.animation.KeyframeTrack>()
+    let channels = gl_arr_at(animationDef, "channels")
+    let samplers = gl_arr_at(animationDef, "samplers")
+    for i in 0..channels.len() {
+        let channel = channels.at(i) ?? three.loaders.JsonValue.Null
+        let samplerIdxOpt = gl_opt_u64(channel, "sampler")
+        if samplerIdxOpt is .None { continue }
+        let samplerIdx = samplerIdxOpt ?? 0u64
+        let sampler = samplers.at(samplerIdx) ?? three.loaders.JsonValue.Null
+        let target = channel.get("target") ?? three.loaders.JsonValue.Null
+        let targetNodeOpt = gl_opt_u64(target, "node")
+        if targetNodeOpt is .None { continue }
+        let targetNode = targetNodeOpt ?? 0u64
+        let path = target.get_str("path", "")
+        let inputOpt = gl_opt_u64(sampler, "input")
+        let outputOpt = gl_opt_u64(sampler, "output")
+        if inputOpt is .None || outputOpt is .None { continue }
+        let input = inputOpt ?? 0u64
+        let output = outputOpt ?? 0u64
+        let nodeDef = gl_at(p.json, "nodes", targetNode) ?? three.loaders.JsonValue.Null
+        let nodeName = nodeDef.get_str("name", "")
+        if nodeName == "" {
+            let b = std.text.Builder.new()
+            b.push_str("node_")
+            b.push_u64(targetNode)
+            nodeName = b.to_str()
+        }
+        let timesOpt = gl_accessor_values(p.json, p.buffers, input)
+        let valuesOpt = gl_accessor_values(p.json, p.buffers, output)
+        if timesOpt is .None || valuesOpt is .None { continue }
+        let times = timesOpt ?? Vec.new<f64>()
+        let values = valuesOpt ?? Vec.new<f64>()
+        let outAccessor = gl_at(p.json, "accessors", output) ?? three.loaders.JsonValue.Null
+        let itemSize = gl_type_size(outAccessor.get_str("type", "SCALAR"))
+        let interpName = sampler.get_str("interpolation", "LINEAR")
+        let interpolation = three.constants.InterpolateLinear
+        let valuesOut = values.clone()
+        if interpName == "STEP" {
+            interpolation = three.constants.InterpolateDiscrete
+        } else if interpName == "CUBICSPLINE" {
+            // keep value samples: layout is (inTangent, value, outTangent) per key
+            valuesOut = Vec.new<f64>()
+            let keyCount = times.len()
+            let stride = itemSize * 3u64
+            for k in 0..keyCount {
+                for j in 0..itemSize {
+                    let idx = k * stride + itemSize + j
+                    if idx < values.len() { valuesOut.push(values[idx]) }
+                }
+            }
+        }
+        let prop = gl_path_property(path)
+        let trackName = "$nodeName.$prop"
+        let kind = if path == "rotation" {
+            three.animation.TrackKind.Quaternion
+        } else if path == "weights" {
+            three.animation.TrackKind.Number
+        } else if path == "translation" || path == "scale" {
+            three.animation.TrackKind.Vector
+        } else if itemSize == 1u64 {
+            three.animation.TrackKind.Number
+        } else {
+            three.animation.TrackKind.Vector
+        }
+        let track = three.animation.KeyframeTrack.create(trackName, times.clone(), valuesOut, interpolation, kind)
+        tracks.push(track)
+    }
+    let clip = three.animation.AnimationClip.new(name, -1.0, move tracks, three.constants.NormalAnimationBlendMode)
+    return .Some(clip)
+}
+
+// ---------------------------------------------------------------------------
+// GLTFLoader
+// ---------------------------------------------------------------------------
+
+/// glTF 2.0 loader (synchronous, host-callback IO).
+pub struct GLTFLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub dracoLoader: Option<str> = .None
+    pub ktx2Loader: Option<str> = .None
+    pub meshoptDecoder: Option<str> = .None
+    pub host: Option<fn(str) -> Option<Vec<u8>>> = .None
+}
+
+pub fn GLTFLoader.new(manager: three.loaders.LoadingManager) -> GLTFLoader {
+    return GLTFLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn GLTFLoader.default() -> GLTFLoader {
+    return GLTFLoader {}
+}
+
+/// `setDRACOLoader` (opaque id; Draco decoding is not ported).
+pub fn GLTFLoader.setDRACOLoader(mut l: GLTFLoader, dracoLoader: str) {
+    l.dracoLoader = .Some(dracoLoader.clone())
+}
+
+/// `setKTX2Loader` (opaque id; KTX2 decoding is not ported).
+pub fn GLTFLoader.setKTX2Loader(mut l: GLTFLoader, ktx2Loader: str) {
+    l.ktx2Loader = .Some(ktx2Loader.clone())
+}
+
+/// `setMeshoptDecoder` (opaque id; meshopt decoding is not ported).
+pub fn GLTFLoader.setMeshoptDecoder(mut l: GLTFLoader, meshoptDecoder: str) {
+    l.meshoptDecoder = .Some(meshoptDecoder.clone())
+}
+
+/// Resource hook `url -> Option<bytes>` (replaces FileLoader / TextureLoader fetches).
+pub fn GLTFLoader.setHost(mut l: GLTFLoader, host: fn(str) -> Option<Vec<u8>>) {
+    l.host = .Some(host)
+}
+
+/// Main pipeline: parses an already-decoded `three.loaders.JsonValue` glTF document (with optional GLB
+/// BIN chunk bytes). Equivalent to `parse(data, path, onLoad, onError)` without callbacks.
+pub fn GLTFLoader.parse_with_bin(l: GLTFLoader, move json: three.loaders.JsonValue, path: str, move bin: Vec<u8>) -> Option<GLTFResult> {
+    if json.is_null() { return .None }
+    let asset = json.get("asset") ?? return .None
+    let version = asset.get_str("version", "")
+    if version == "" { return .None }
+    if version.byte(0) < 50u8 { return .None } // '2'
+    let p = GLTFParser { json: json.clone(), path: path.clone(), bin: bin.clone(), host: l.host }
+    let extUsed = gl_arr_at(json, "extensionsUsed")
+    for i in 0..extUsed.len() {
+        if extUsed.at(i) is .Some(ev) {
+            p.extensionsUsed.push(ev.as_str() ?? "")
+        }
+    }
+    gl_load_buffers(mut p)
+    let result = GLTFResult {
+        asset_version: version.clone(),
+        extensionsUsed: p.extensionsUsed.clone(),
+        json: json.clone(),
+        bin: bin.clone(),
+        errors: p.errors.clone()
+    }
+    // textures (eager)
+    let texCount = gl_arr_len(json, "textures")
+    for i in 0..texCount {
+        if gl_load_texture(p, i) is .Some(t) {
+            result.textures.push(t)
+        } else {
+            result.textures.push(three.textures.Texture.default())
+        }
+    }
+    // materials
+    let matCount = gl_arr_len(json, "materials")
+    for i in 0..matCount {
+        if gl_load_material(p, i) is .Some(m) {
+            result.materials.push(m)
+        } else {
+            result.materials.push(gl_default_material())
+        }
+    }
+    // meshes
+    let meshCount = gl_arr_len(json, "meshes")
+    for i in 0..meshCount {
+        if gl_load_mesh(mut p, i) is .Some(m) {
+            result.meshes.push(m)
+        }
+    }
+    // nodes
+    let nodes = gl_load_nodes(mut p)
+    for i in 0..nodes.len() {
+        result.nodes.push(nodes[i].clone())
+    }
+    // cameras
+    let camCount = gl_arr_len(json, "cameras")
+    for i in 0..camCount {
+        if gl_load_camera(p, i) is .Some(c) {
+            result.cameras.push(c)
+        }
+    }
+    // lights (KHR_lights_punctual)
+    let lights = gl_load_lights(mut p)
+    for i in 0..lights.len() {
+        result.lights.push(lights[i].clone())
+    }
+    // skins
+    let skinCount = gl_arr_len(json, "skins")
+    for i in 0..skinCount {
+        if gl_load_skin(p, i) is .Some(s) {
+            result.skins.push(s)
+        }
+    }
+    // scenes
+    let sceneCount = gl_arr_len(json, "scenes")
+    for i in 0..sceneCount {
+        let scene = gl_load_scene(mut p, i)
+        result.scenes.push(scene)
+    }
+    let sceneIndex = gl_opt_u64(json, "scene") ?? 0u64
+    result.scene_index = sceneIndex
+    if sceneIndex < result.scenes.len() {
+        result.scene = result.scenes[sceneIndex].clone()
+    } else if result.scenes.len() > 0u64 {
+        result.scene = result.scenes[0].clone()
+    }
+    // animations
+    let animCount = gl_arr_len(json, "animations")
+    for i in 0..animCount {
+        if gl_load_animation(p, i) is .Some(clip) {
+            result.animations.push(clip)
+        }
+    }
+    result.errors = p.errors.clone()
+    return .Some(result)
+}
+
+/// `parse(json, path)`: glTF JSON text (not GLB).
+pub fn GLTFLoader.parse_text(l: GLTFLoader, text: str, path: str) -> Option<GLTFResult> {
+    let json = three.loaders.parse_json(text) ?? return .None
+    return l.parse_with_bin(move json, path, Vec.new<u8>())
+}
+
+/// `parse(json, path)`: accepts a parsed `three.loaders.JsonValue`.
+pub fn GLTFLoader.parse(l: GLTFLoader, move json: three.loaders.JsonValue, path: str) -> Option<GLTFResult> {
+    return l.parse_with_bin(move json, path, Vec.new<u8>())
+}
+
+/// Parses binary glTF: GLB container (magic "glTF") or UTF-8 JSON bytes.
+pub fn GLTFLoader.parse_binary(l: GLTFLoader, data: [u8], path: str) -> Option<GLTFResult> {
+    let bytes = data.to_vec()
+    if bytes.len() >= 4u64 && bytes[0] == 103u8 && bytes[1] == 108u8 && bytes[2] == 84u8 && bytes[3] == 70u8 {
+        let glb = parse_glb(data) ?? return .None
+        let json = three.loaders.parse_json(glb.json_text) ?? return .None
+        return l.parse_with_bin(move json, path, move glb.bin)
+    }
+    let text = std.text.from_utf8(bytes) catch { _ => return .None }
+    return l.parse_text(text, path)
+}

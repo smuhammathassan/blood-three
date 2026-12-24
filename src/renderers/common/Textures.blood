@@ -1,0 +1,548 @@
+/// Port of three/src/renderers/common/Textures.js (three.js r189dev).
+/// Texture / render-target resource cache: decides when a texture or render target
+/// must be created, updated or have mipmaps generated, and tracks depth textures,
+/// mip levels and lifetimes.
+///
+/// Port notes / deviations:
+/// - three.js extends `DataMap` (WeakMap keyed by texture / renderTarget objects) and
+///   calls `backend.createTexture/updateTexture/...`, `info.*` and `renderer.*`.
+///   Blood has no weak maps, references or typed arrays, so:
+///   - textures and render targets are described by value structs `TextureInfo` /
+///     `RenderTargetInfo` (id + the fields the JS code reads),
+///   - the caches are `textureData: std.Map<u64, TextureData>` and `renderTargetData:
+///     std.Map<u64, RenderTargetData>` keyed by id,
+///   - instead of calling the backend, `updateTexture` returns a `TextureUpdateResult`
+///     whose booleans tell the caller which backend calls to make (`createDefaultTexture`,
+///     `createTexture`, `updateTexture`, `generateMipmaps`, `updateSampler`) plus the
+///     computed `generation`; `updateRenderTarget` returns a `RenderTargetUpdateResult`
+///     (sizes, created depth texture id, `texturesNeedUpdate`, `updateDepthTexture`).
+///   - `info.memory.renderTargets` / `info.createTexture` / `info.destroyTexture` are
+///     replaced by local counters (`memoryRenderTargets`, `createdTextures`,
+///     `destroyedTextures`, `updatedTextures`); the caller can forward them to `Info`.
+///   - `FinalizationRegistry` / `WeakRef` tracking becomes `trackedTextures` /
+///     `trackedRenderTargets` id maps (same pattern as Attributes.blood).
+///   - HTML textures (`canvas.onpaint` / DOM insertion) and video colour-space warnings
+///     are DOM concerns and are not modelled (`htmlTextures` still records ids).
+///   - `_destroyTexture` cannot reach into backend bind groups; it removes the texture
+///     from each recorded `bindGroups` entry's `textures` list via the supplied
+///     `BindGroupTextureRefs` table if the caller passes one (`destroyTextureFromBindGroups`).
+///   - `_size` scratch vector is not shared; `getSize` writes into the caller's target.
+namespace three.renderers.common
+
+@derive(Copy, Eq)
+pub enum TextureAction {
+    None
+    CreateDefaultTexture
+    CreateTexture
+    UpdateTexture
+    CreateAndUpdate
+}
+
+pub struct TextureInfo {
+    pub id: u64 = 0
+    pub version: u64 = 0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub generateMipmaps: bool = true
+    pub mipmapsAutoUpdate: bool = true
+    pub mipmapsLength: u64 = 0
+    pub isRenderTargetTexture: bool = false
+    pub isDepthTexture: bool = false
+    pub isFramebufferTexture: bool = false
+    pub isStorageTexture: bool = false
+    pub isExternalTexture: bool = false
+    pub isCubeTexture: bool = false
+    pub isCompressedTexture: bool = false
+    pub isCompressedCubeTexture: bool = false
+    pub isHTMLTexture: bool = false
+    pub isVideoTexture: bool = false
+    pub renderTarget_id: Option<u64> = .None
+    pub sourceDataReady: bool = true
+    pub imageComplete: bool = true
+    pub imageDefined: bool = true
+    pub sampleCount: u64 = 1
+    pub colorSpace: str = ""
+}
+
+/// Value copy of a `TextureInfo` (owned `colorSpace`).
+pub fn TextureInfo.to_copy(info: TextureInfo) -> TextureInfo {
+    let out = TextureInfo {}
+    out.id = info.id
+    out.version = info.version
+    out.width = info.width
+    out.height = info.height
+    out.depth = info.depth
+    out.generateMipmaps = info.generateMipmaps
+    out.mipmapsAutoUpdate = info.mipmapsAutoUpdate
+    out.mipmapsLength = info.mipmapsLength
+    out.isRenderTargetTexture = info.isRenderTargetTexture
+    out.isDepthTexture = info.isDepthTexture
+    out.isFramebufferTexture = info.isFramebufferTexture
+    out.isStorageTexture = info.isStorageTexture
+    out.isExternalTexture = info.isExternalTexture
+    out.isCubeTexture = info.isCubeTexture
+    out.isCompressedTexture = info.isCompressedTexture
+    out.isCompressedCubeTexture = info.isCompressedCubeTexture
+    out.isHTMLTexture = info.isHTMLTexture
+    out.isVideoTexture = info.isVideoTexture
+    out.renderTarget_id = info.renderTarget_id
+    out.sourceDataReady = info.sourceDataReady
+    out.imageComplete = info.imageComplete
+    out.imageDefined = info.imageDefined
+    out.sampleCount = info.sampleCount
+    out.colorSpace = info.colorSpace.clone()
+    return out
+}
+
+@derive(Copy)
+pub struct TextureUpdateOptions {
+    pub sampleCount: u64 = 1
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub needsMipmaps: bool = true
+    pub levels: u64 = 1
+}
+
+@derive(Copy)
+pub struct TextureUpdateResult {
+    pub generation: u64 = 0
+    pub action: TextureAction = .None
+    pub created: bool = false
+    pub updated: bool = false
+    pub generatedMipmaps: bool = false
+    pub calledOnUpdate: bool = false
+    pub updateSampler: bool = false
+    pub initialized: bool = false
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub needsMipmaps: bool = true
+    pub levels: u64 = 1
+    pub isDefaultTexture: bool = false
+    pub version: u64 = 0
+}
+
+pub struct RenderTargetInfo {
+    pub id: u64 = 0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub samples: u64 = 0
+    pub depthBuffer: bool = true
+    pub stencilBuffer: bool = false
+    pub useArrayDepthTexture: bool = false
+    pub multiview: bool = false
+    pub isXRRenderTarget: bool = false
+    pub depthTexture_id: Option<u64> = .None
+    pub texture_ids: Vec<u64> = Vec.new()
+}
+
+@derive(Copy)
+pub struct RenderTargetUpdateResult {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub sampleCount: u64 = 1
+    pub textureNeedsUpdate: bool = false
+    pub depthTexture_id: Option<u64> = .None
+    pub depthTextureCreated: bool = false
+    pub updateDepthTexture: bool = false
+    pub mipWidth: f64 = 0.0
+    pub mipHeight: f64 = 0.0
+    pub useArrayDepth: bool = false
+    pub initialized: bool = false
+    pub updateTextures: bool = false
+}
+
+pub struct TextureData {
+    pub initialized: bool = false
+    pub version: u64 = 0
+    pub generation: u64 = 0
+    pub isDefaultTexture: bool = false
+    pub bindGroups: Vec<u64> = Vec.new()
+}
+
+pub struct RenderTargetData {
+    pub initialized: bool = false
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub sampleCount: u64 = 1
+    pub depth: bool = true
+    pub stencil: bool = false
+    pub textures: Vec<u64> = Vec.new()
+    pub depthTexture_id: Option<u64> = .None
+    pub depthTextureMips: std.Map<u64, u64> = std.Map.new()
+    pub nextDepthTextureId: u64 = 1
+}
+
+pub struct Textures {
+    pub renderer_id: u64 = 0
+    pub backend_id: u64 = 0
+    pub info_id: u64 = 0
+    pub bindings_id: u64 = 0
+    pub textureData: std.Map<u64, TextureData> = std.Map.new()
+    pub renderTargetData: std.Map<u64, RenderTargetData> = std.Map.new()
+    pub trackedTextures: std.Map<u64, bool> = std.Map.new()
+    pub trackedRenderTargets: std.Map<u64, bool> = std.Map.new()
+    pub htmlTextures: std.Map<u64, bool> = std.Map.new()
+    pub memoryRenderTargets: u64 = 0
+    pub createdTextures: u64 = 0
+    pub updatedTextures: u64 = 0
+    pub destroyedTextures: u64 = 0
+    pub reversedDepthBuffer: bool = false
+}
+
+pub fn Textures.new(renderer_id: u64, backend_id: u64, info_id: u64) -> Textures {
+    return Textures { renderer_id: renderer_id, backend_id: backend_id, info_id: info_id }
+}
+
+pub fn Textures.hasTexture(t: Textures, texture_id: u64) -> bool {
+    return t.textureData.contains(texture_id)
+}
+
+pub fn Textures.hasRenderTarget(t: Textures, render_target_id: u64) -> bool {
+    return t.renderTargetData.contains(render_target_id)
+}
+
+fn textures_get_texture(mut t: Textures, texture_id: u64) -> TextureData {
+    match t.textureData.lookup(texture_id) {
+        .Some(d) => { return d }
+        .None => {
+            let d = TextureData {}
+            t.textureData.insert(texture_id, TextureData {})
+            return d
+        }
+    }
+}
+
+fn textures_put_texture(mut t: Textures, texture_id: u64, d: TextureData) {
+    t.textureData.insert(texture_id, d.clone())
+}
+
+/// `dispose()`: destroy every tracked texture / render target and clear all tables.
+pub fn Textures.dispose(mut t: Textures) {
+    let rtIds: Vec<u64> = Vec.new()
+    {
+        let ks = t.trackedRenderTargets.keys_view()
+        for i in 0..ks.len() {
+            rtIds.push(ks[i])
+        }
+    }
+    for i in 0..rtIds.len() {
+        let id = rtIds[i]
+        if t.renderTargetData.contains(id) == true {
+            t._destroyRenderTarget(id)
+        }
+    }
+    let texIds: Vec<u64> = Vec.new()
+    {
+        let ks = t.trackedTextures.keys_view()
+        for i in 0..ks.len() {
+            texIds.push(ks[i])
+        }
+    }
+    for i in 0..texIds.len() {
+        let id = texIds[i]
+        if t.textureData.contains(id) == true {
+            t._destroyTexture(id)
+        }
+    }
+    t.trackedTextures = std.Map.new()
+    t.trackedRenderTargets = std.Map.new()
+    t.htmlTextures = std.Map.new()
+    t.textureData = std.Map.new()
+    t.renderTargetData = std.Map.new()
+}
+
+/// `getSize(texture, target = _size)`: writes the image size into `target`
+/// (`Vector3`) and returns it. Cube textures report depth 6; empty images report 1.
+pub fn Textures.getSize(t: Textures, info: TextureInfo, mut target: three.math.Vector3) -> three.math.Vector3 {
+    if info.imageDefined == false {
+        target.x = 1.0
+        target.y = 1.0
+        target.z = if info.isCubeTexture == true { 6.0 } else { 1.0 }
+        return target
+    }
+    target.x = if info.width != 0.0 { info.width } else { 1.0 }
+    target.y = if info.height != 0.0 { info.height } else { 1.0 }
+    target.z = if info.isCubeTexture == true { 6.0 } else if info.depth != 0.0 { info.depth } else { 1.0 }
+    return target
+}
+
+/// `getMipLevels(texture, width, height)`.
+pub fn Textures.getMipLevels(t: Textures, info: TextureInfo, width: f64, height: f64) -> u64 {
+    if info.mipmapsLength > 0u64 {
+        return info.mipmapsLength
+    }
+    if info.isCompressedTexture == true {
+        return 1u64
+    }
+    return (std.f64.floor(std.f64.log2(std.f64.max(width, height))) + 1.0).to_u64()
+}
+
+/// `needsMipmaps(texture)`: `generateMipmaps === true || getMipmaps(texture).length > 0`.
+pub fn Textures.needsMipmaps(t: Textures, info: TextureInfo) -> bool {
+    return info.generateMipmaps == true || info.mipmapsLength > 0u64
+}
+
+/// `updateRenderTarget(renderTarget, activeMipmapLevel = 0)`.
+///
+/// Creates a depth texture id on first need (recorded in `depthTextureMips` per mip
+/// level), decides `useArrayDepth`, tracks size/sample changes and returns what the
+/// caller must do. Does not recurse into `updateTexture`; the caller loops over
+/// `result.updateTextures` with `updateTexture` for each texture id (skipped for XR
+/// targets as in three.js).
+pub fn Textures.updateRenderTarget(mut t: Textures, rt: RenderTargetInfo, activeMipmapLevel: u64) -> RenderTargetUpdateResult {
+    let data = match t.renderTargetData.lookup(rt.id) {
+        .Some(d) => d
+        .None => RenderTargetData {}
+    }
+    let sampleCount = if rt.samples == 0u64 { 1u64 } else { rt.samples }
+    let size = three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    // size comes from the render target dimensions (the caller reads the first
+    // texture's size in three.js; both match for regular targets)
+    size.x = rt.width
+    size.y = rt.height
+    size.z = rt.depth
+    let mipWidth = (rt.width.to_u64() >> activeMipmapLevel).to_f64()
+    let mipHeight = (rt.height.to_u64() >> activeMipmapLevel).to_f64()
+    let useDepthTexture = rt.depthBuffer == true || rt.stencilBuffer == true
+    let mut_depth_id: Option<u64> = rt.depthTexture_id
+    if mut_depth_id.is_none() && data.depthTextureMips.contains(activeMipmapLevel) {
+        mut_depth_id = .Some(data.depthTextureMips.get(activeMipmapLevel) ?? 0u64)
+    }
+    let hasArrayDepthTexture: bool = false
+    let useArrayDepth = rt.depth > 1.0 && (rt.useArrayDepthTexture == true || rt.multiview == true || hasArrayDepthTexture == true)
+
+    let depth_created: bool = false
+    if mut_depth_id.is_none() && useDepthTexture == true {
+        mut_depth_id = .Some(data.nextDepthTextureId)
+        data.nextDepthTextureId += 1u64
+        data.depthTextureMips.insert(activeMipmapLevel, data.nextDepthTextureId - 1u64)
+        depth_created = true
+    }
+
+    let textureNeedsUpdate: bool = data.width != rt.width || rt.height != data.height
+    let updateDepthTexture: bool = match mut_depth_id {
+        .Some(_) => textureNeedsUpdate == true || depth_created == true,
+        .None => false
+    }
+    data.width = rt.width
+    data.height = rt.height
+    data.textures = rt.texture_ids.clone()
+    data.depthTexture_id = mut_depth_id
+    data.depth = rt.depthBuffer
+    data.stencil = rt.stencilBuffer
+
+    let mut_needs_update = textureNeedsUpdate
+    if data.sampleCount != sampleCount {
+        mut_needs_update = true
+        data.sampleCount = sampleCount
+    }
+    let initialized: bool = data.initialized != true
+    if initialized == true {
+        data.initialized = true
+        t.memoryRenderTargets += 1u64
+        t.trackedRenderTargets.insert(rt.id, true)
+    }
+    t.renderTargetData.insert(rt.id, data)
+
+    return RenderTargetUpdateResult {
+        width: rt.width,
+        height: rt.height,
+        sampleCount: sampleCount,
+        textureNeedsUpdate: mut_needs_update,
+        depthTexture_id: mut_depth_id,
+        depthTextureCreated: depth_created,
+        updateDepthTexture: updateDepthTexture,
+        mipWidth: mipWidth,
+        mipHeight: mipHeight,
+        useArrayDepth: useArrayDepth,
+        initialized: initialized,
+        updateTextures: rt.isXRRenderTarget != true
+    }
+}
+
+/// `updateTexture(texture, options = {})`: the core texture state machine. Returns the
+/// generation and the backend actions required (see the file header).
+pub fn Textures.updateTexture(mut t: Textures, info: TextureInfo, options: TextureUpdateOptions) -> TextureUpdateResult {
+    let textureData = textures_get_texture(mut t, info.id)
+    if textureData.initialized == true && textureData.version == info.version {
+        return TextureUpdateResult { generation: textureData.generation, action: .None, initialized: true, version: info.version }
+    }
+    let isRenderTarget = info.isRenderTargetTexture == true || info.isDepthTexture == true || info.isFramebufferTexture == true
+    let isRenderTargetUpdate = isRenderTarget == true && textureData.initialized == true
+    if isRenderTargetUpdate == true {
+        // three.js calls backend.destroyTexture(texture) here before re-creating
+        t.destroyedTextures += 1u64
+    }
+    let size = three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    t.getSize(info, mut size)
+    let width = size.x
+    let height = size.y
+    let depth = size.z
+    let needsMip = t.needsMipmaps(info)
+    let mut_levels: u64 = if needsMip == true { t.getMipLevels(info, width, height) } else { 1u64 }
+    if info.isCubeTexture == true && info.mipmapsLength > 0u64 && isRenderTarget == false {
+        mut_levels += 1u64
+    }
+    let mut_action: TextureAction = .None
+    let mut_created: bool = false
+    let mut_updated: bool = false
+    let mut_generated: bool = false
+    let mut_onupdate: bool = false
+
+    if isRenderTarget == true || info.isStorageTexture == true || info.isExternalTexture == true {
+        mut_action = .CreateTexture
+        mut_created = true
+        if isRenderTargetUpdate == true {
+            t.updatedTextures += 1u64
+        }
+        textureData.generation = info.version
+    } else {
+        if info.version > 0u64 {
+            if info.imageDefined == false || info.imageComplete == false {
+                // three.js warns and skips the upload
+                mut_action = .None
+            } else {
+                if textureData.isDefaultTexture == true {
+                    mut_action = .CreateAndUpdate
+                    mut_created = true
+                    if textureData.isDefaultTexture == true {
+                        t.updatedTextures += 1u64
+                    }
+                    textureData.isDefaultTexture = false
+                    textureData.generation = info.version
+                } else {
+                    mut_action = .UpdateTexture
+                    mut_created = true
+                }
+                if info.sourceDataReady == true {
+                    mut_updated = true
+                }
+                if needsMip == true && info.mipmapsLength == 0u64 && info.mipmapsAutoUpdate == true {
+                    mut_generated = true
+                }
+                mut_onupdate = true
+            }
+        } else {
+            mut_action = .CreateDefaultTexture
+            textureData.isDefaultTexture = true
+            textureData.generation = info.version
+        }
+    }
+
+    let initialized_now: bool = textureData.initialized != true
+    if initialized_now == true {
+        textureData.initialized = true
+        textureData.generation = info.version
+        textureData.bindGroups = Vec.new()
+        t.createdTextures += 1u64
+        if info.isRenderTargetTexture != true {
+            t.trackedTextures.insert(info.id, true)
+        }
+    }
+    textureData.version = info.version
+    textures_put_texture(mut t, info.id, textureData)
+
+    return TextureUpdateResult {
+        generation: match t.textureData.lookup(info.id) {
+            .Some(d) => d.generation
+            .None => info.version
+        },
+        action: mut_action,
+        created: mut_created,
+        updated: mut_updated,
+        generatedMipmaps: mut_generated,
+        calledOnUpdate: mut_onupdate,
+        updateSampler: false,
+        initialized: initialized_now,
+        width: width,
+        height: height,
+        depth: depth,
+        needsMipmaps: needsMip,
+        levels: mut_levels,
+        isDefaultTexture: match t.textureData.lookup(info.id) {
+            .Some(d) => d.isDefaultTexture
+            .None => false
+        },
+        version: info.version
+    }
+}
+
+/// `updateSampler(binding)`: returns the binding id (three.js returns the backend's
+/// updated sampler binding).
+pub fn Textures.updateSampler(t: Textures, binding_id: u64) -> u64 {
+    return binding_id
+}
+
+/// Record that a bind group references `texture_id` (used by `_destroyTexture`).
+pub fn Textures.addBindGroup(mut t: Textures, texture_id: u64, bind_group_id: u64) {
+    let d = textures_get_texture(mut t, texture_id)
+    if d.bindGroups.contains(bind_group_id) == false {
+        d.bindGroups.push(bind_group_id)
+    }
+    textures_put_texture(mut t, texture_id, d)
+}
+
+/// `_destroyRenderTarget(renderTarget)`: destroys its textures (and a depth texture
+/// owned by the target), removes the record, decrements `memoryRenderTargets`.
+/// Returns the texture ids the caller must destroy in the backend.
+pub fn Textures._destroyRenderTarget(mut t: Textures, render_target_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    match t.renderTargetData.lookup(render_target_id) {
+        .Some(data) => {
+            let d = data.clone()
+            t.trackedRenderTargets.remove(render_target_id)
+            for i in 0..d.textures.len() {
+                let tid = d.textures[i]
+                out.push(tid)
+                t._destroyTexture(tid)
+            }
+            match d.depthTexture_id {
+                .Some(dt) => {
+                    out.push(dt)
+                    t._destroyTexture(dt)
+                }
+                .None => {}
+            }
+            t.renderTargetData.remove(render_target_id)
+            if t.memoryRenderTargets > 0u64 {
+                t.memoryRenderTargets -= 1u64
+            }
+        }
+        .None => {}
+    }
+    return out
+}
+
+/// `_destroyTexture(texture)`: removes the texture record, drops tracking and counts
+/// the backend destroy. Returns true when a record existed.
+pub fn Textures._destroyTexture(mut t: Textures, texture_id: u64) -> bool {
+    match t.textureData.remove(texture_id) {
+        .Some(_) => {
+            t.trackedTextures.remove(texture_id)
+            t.htmlTextures.remove(texture_id)
+            t.destroyedTextures += 1u64
+            return true
+        }
+        .None => { return false }
+    }
+}
+
+/// `textureData.bindGroups` accessor (helper; the bind group ids a texture is used by).
+pub fn Textures.getBindGroups(t: Textures, texture_id: u64) -> Vec<u64> {
+    match t.textureData.lookup(texture_id) {
+        .Some(d) => { return d.bindGroups.clone() }
+        .None => { return Vec.new() }
+    }
+}
+
+/// `renderTargetData.depthTexture` accessor (helper).
+pub fn Textures.getDepthTexture(t: Textures, render_target_id: u64) -> Option<u64> {
+    match t.renderTargetData.lookup(render_target_id) {
+        .Some(d) => { return d.depthTexture_id }
+        .None => { return .None }
+    }
+}

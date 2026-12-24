@@ -1,0 +1,3043 @@
+/// Port of three/examples/jsm/loaders/FBXLoader.js (three.js r189dev).
+/// FBX scene-graph builder: connections, images, textures, materials, deformers
+/// (skin / blend-shape), geometry buffers, model nodes (group / bone / mesh / line /
+/// camera / light), skin binding data and animation clips.
+///
+/// Port notes / deviations:
+/// - Binary FBX parsing lives in `FBXTree.blood` (`parse_binary_fbx`). ASCII FBX
+///   (`TextParser`) is not ported; `FBXLoader.parse` returns an error for ASCII input.
+/// - Blood has no inheritance and Object3D children are owned values, so the scene graph
+///   is a tree of `FBXSceneNode` values: `object: three.core.Object3D` carries the
+///   transform/name/type, `children: Vec<FBXSceneNode>` carries the hierarchy, and
+///   `kind: FBXKind` carries the three.js subtype payload (mesh geometry + materials,
+///   line, perspective camera, light data, bone, group). `FBXSceneNode.object.children`
+///   is left empty; walk `FBXSceneNode.children`.
+/// - Materials are `FBXMaterial` (Phong / Lambert) wrapping the real
+///   `three.materials.MeshPhongMaterial` / `MeshLambertMaterial`; texture slots hold
+///   `Option<three.textures.Texture>`. `material.setValues(parameters)` is applied field
+///   by field in `apply_material_params`.
+/// - Texture loading has no Image/Blob/URL in Blood: `parse` takes an optional host
+///   callback `texture_host(url) -> Option<three.textures.TextureSource>` (the same
+///   contract as `three.loaders.TextureLoader.load`). Embedded image blobs are kept as
+///   raw bytes on `FBXImage` (no `blob:` URL is created); base64 string content keeps
+///   its `data:` URL string.
+/// - `SkinnedMesh` / `Skeleton` are not constructed: a skinned mesh is a
+///   `FBXKind.Mesh` with `skinned: true` and `skin: Some(FBXSkinBinding { bone_ids,
+///   bone_inverses })` (the data `bindSkeleton` would hand to `new Skeleton`).
+/// - `NURBSCurve` geometry is not ported (the curve lives in examples/jsm/curves):
+///   `parseNurbsGeometry` returns an empty `BufferGeometry`.
+/// - Morph target dictionary lookup for animation (`morphTargetInfluences[n]`) uses
+///   index 0 because the dictionary lives on Mesh in three.js.
+/// - `userData.originalName` / `userData.unitScaleFactor` become fields
+///   (`original_name`, `unit_scale_factor`) since userData is skipped in Blood.
+/// - `loader.load` has no fetch: use `FBXLoader.parse(buffer, path, host)`.
+namespace three.examples.loaders
+
+// ---------------------------------------------------------------------------
+// Result types
+// ---------------------------------------------------------------------------
+
+pub struct FBXRel {
+    pub id: f64 = 0.0
+    pub relationship: Option<str> = .None
+}
+
+pub struct FBXConnections {
+    pub links: Vec<FBXConnection> = Vec.new()
+}
+
+pub fn FBXConnections.parents(c: FBXConnections, id: f64) -> Vec<FBXRel> {
+    let out = Vec.new<FBXRel>()
+    let i: u64 = 0u64
+    while i < c.links.len() {
+        if c.links[i].from_id == id {
+            out.push(FBXRel { id: c.links[i].to_id, relationship: c.links[i].relationship.clone() })
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn FBXConnections.children(c: FBXConnections, id: f64) -> Vec<FBXRel> {
+    let out = Vec.new<FBXRel>()
+    let i: u64 = 0u64
+    while i < c.links.len() {
+        if c.links[i].to_id == id {
+            out.push(FBXRel { id: c.links[i].from_id, relationship: c.links[i].relationship.clone() })
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn FBXConnections.has(c: FBXConnections, id: f64) -> bool {
+    let i: u64 = 0u64
+    while i < c.links.len() {
+        if c.links[i].from_id == id || c.links[i].to_id == id { return true }
+        i += 1u64
+    }
+    return false
+}
+
+pub struct FBXImage {
+    pub id: f64 = 0.0
+    pub filename: str = ""
+    pub embedded: bool = false
+    pub mime: str = ""
+    pub data_url: str = ""
+    pub bytes: Vec<u8> = Vec.new()
+}
+
+pub struct FBXTexture {
+    pub id: f64 = 0.0
+    pub name: str = ""
+    pub file_name: str = ""
+    pub texture: three.textures.Texture = three.textures.Texture.default()
+}
+
+pub struct FBXMaterial {
+    /// "Phong" or "Lambert" (three.js `ShadingModel`).
+    pub kind: str = "Phong"
+    pub phong: three.materials.MeshPhongMaterial = three.materials.MeshPhongMaterial {}
+    pub lambert: three.materials.MeshLambertMaterial = three.materials.MeshLambertMaterial {}
+}
+
+pub fn FBXMaterial.new_phong() -> FBXMaterial {
+    return FBXMaterial { kind: "Phong" }
+}
+
+pub fn FBXMaterial.new_lambert() -> FBXMaterial {
+    return FBXMaterial { kind: "Lambert" }
+}
+
+pub fn FBXMaterial.base(m: FBXMaterial) -> three.materials.Material {
+    if m.kind == "Lambert" { return m.lambert.material.clone() }
+    return m.phong.material.clone()
+}
+
+pub fn FBXMaterial.name(m: FBXMaterial) -> str {
+    if m.kind == "Lambert" { return m.lambert.material.name.clone() }
+    return m.phong.material.name.clone()
+}
+
+pub fn FBXMaterial.set_name(mut m: FBXMaterial, name: str) {
+    if m.kind == "Lambert" {
+        m.lambert.material.name = name.clone()
+    } else {
+        m.phong.material.name = name.clone()
+    }
+}
+
+pub fn FBXMaterial.set_vertex_colors(mut m: FBXMaterial, v: bool) {
+    if m.kind == "Lambert" {
+        m.lambert.material.vertexColors = v
+    } else {
+        m.phong.material.vertexColors = v
+    }
+}
+
+pub fn FBXMaterial.vertex_colors(m: FBXMaterial) -> bool {
+    if m.kind == "Lambert" { return m.lambert.material.vertexColors }
+    return m.phong.material.vertexColors
+}
+
+pub fn FBXMaterial.color(m: FBXMaterial) -> three.math.Color {
+    if m.kind == "Lambert" { return m.lambert.color }
+    return m.phong.color
+}
+
+/// The `parameters` object of `parseParameters` (`has_*` flags stand in for
+/// `undefined` in JS).
+pub struct FBXMaterialParams {
+    pub has_bumpScale: bool = false
+    pub bumpScale: f64 = 1.0
+    pub has_color: bool = false
+    pub color: three.math.Color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    pub has_displacementScale: bool = false
+    pub displacementScale: f64 = 1.0
+    pub has_emissive: bool = false
+    pub emissive: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+    pub has_emissiveIntensity: bool = false
+    pub emissiveIntensity: f64 = 1.0
+    pub opacity: f64 = 1.0
+    pub transparent: bool = false
+    pub has_reflectivity: bool = false
+    pub reflectivity: f64 = 1.0
+    pub has_shininess: bool = false
+    pub shininess: f64 = 30.0
+    pub has_specular: bool = false
+    pub specular: three.math.Color = three.math.Color { r: 0.005605391624202723, g: 0.005605391624202723, b: 0.005605391624202723 }
+    pub bumpMap: Option<three.textures.Texture> = .None
+    pub aoMap: Option<three.textures.Texture> = .None
+    pub map: Option<three.textures.Texture> = .None
+    pub displacementMap: Option<three.textures.Texture> = .None
+    pub emissiveMap: Option<three.textures.Texture> = .None
+    pub normalMap: Option<three.textures.Texture> = .None
+    pub envMap: Option<three.textures.Texture> = .None
+    pub specularMap: Option<three.textures.Texture> = .None
+    pub alphaMap: Option<three.textures.Texture> = .None
+}
+
+pub struct FBXRawBone {
+    pub id: f64 = 0.0
+    pub indices: Vec<f64> = Vec.new()
+    pub weights: Vec<f64> = Vec.new()
+    pub transformLink: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+}
+
+pub struct FBXSkeleton {
+    pub id: f64 = 0.0
+    pub geometryID: f64 = 0.0
+    pub rawBones: Vec<FBXRawBone> = Vec.new()
+    /// Model node id of the Bone built for each raw bone (`None` until built).
+    pub bone_ids: Vec<Option<f64>> = Vec.new()
+}
+
+pub struct FBXRawMorphTarget {
+    pub name: str = ""
+    pub initialWeight: Option<f64> = .None
+    pub id: f64 = 0.0
+    pub fullWeights: Vec<f64> = Vec.new()
+    pub geoID: f64 = 0.0
+}
+
+pub struct FBXMorphTarget {
+    pub id: f64 = 0.0
+    pub rawTargets: Vec<FBXRawMorphTarget> = Vec.new()
+}
+
+pub struct FBXDeformers {
+    pub skeletons: Vec<FBXSkeleton> = Vec.new()
+    pub morphTargets: Vec<FBXMorphTarget> = Vec.new()
+}
+
+pub struct FBXAttrInfo {
+    pub dataSize: u64 = 0u64
+    pub buffer: Vec<f64> = Vec.new()
+    pub indices: Vec<f64> = Vec.new()
+    pub mappingType: str = ""
+    pub referenceType: str = ""
+}
+
+pub struct FBXWeightEntry {
+    pub id: f64 = 0.0
+    pub weight: f64 = 0.0
+}
+
+pub struct FBXWeightBucket {
+    pub vertex: f64 = 0.0
+    pub entries: Vec<FBXWeightEntry> = Vec.new()
+}
+
+pub struct FBXGeoInfo {
+    pub vertexPositions: Vec<f64> = Vec.new()
+    pub vertexIndices: Vec<f64> = Vec.new()
+    pub baseVertexPositions: Option<Vec<f64>> = .None
+    pub color: Option<FBXAttrInfo> = .None
+    pub material: Option<FBXAttrInfo> = .None
+    pub normal: Option<FBXAttrInfo> = .None
+    pub uv: Option<Vec<FBXAttrInfo>> = .None
+    pub skeleton: Option<FBXSkeleton> = .None
+    pub weightTable: Vec<FBXWeightBucket> = Vec.new()
+}
+
+pub struct FBXBuffers {
+    pub vertex: Vec<f64> = Vec.new()
+    pub normal: Vec<f64> = Vec.new()
+    pub colors: Vec<f64> = Vec.new()
+    pub uvs: Vec<Vec<f64>> = Vec.new()
+    pub materialIndex: Vec<f64> = Vec.new()
+    pub vertexWeights: Vec<f64> = Vec.new()
+    pub weightsIndices: Vec<f64> = Vec.new()
+}
+
+pub struct FBXGeometry {
+    pub id: f64 = 0.0
+    pub name: str = ""
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    /// `geometry.FBX_Deformer` — skeleton id when the geometry is skinned.
+    pub deformer: Option<f64> = .None
+    pub morph_names: Vec<str> = Vec.new()
+}
+
+pub struct FBXSkinBinding {
+    pub bone_ids: Vec<Option<f64>> = Vec.new()
+    pub bone_inverses: Vec<three.math.Matrix4> = Vec.new()
+}
+
+pub enum FBXKind {
+    Group
+    Bone
+    Mesh {
+        geometry: three.core.BufferGeometry,
+        materials: Vec<FBXMaterial>,
+        skinned: bool,
+        skin: Option<FBXSkinBinding>
+    }
+    Line {
+        geometry: three.core.BufferGeometry,
+        material: three.materials.LineBasicMaterial
+    }
+    Camera {
+        camera: Option<three.cameras.PerspectiveCamera>
+    }
+    Light {
+        light_type: str,
+        color: three.math.Color,
+        intensity: f64,
+        distance: f64,
+        decay: f64,
+        angle: f64,
+        penumbra: f64,
+        cast_shadow: bool
+    }
+    AmbientLight {
+        color: three.math.Color,
+        intensity: f64
+    }
+}
+
+pub struct FBXSceneNode {
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub kind: FBXKind = .Group
+    pub id: Option<f64> = .None
+    pub original_name: str = ""
+    pub children: Vec<FBXSceneNode> = Vec.new()
+    pub transform_data: Option<FBXTransformData> = .None
+    pub unit_scale_factor: f64 = 1.0
+    pub animations: Vec<three.animation.AnimationClip> = Vec.new()
+}
+
+pub struct FBXScene {
+    pub root: FBXSceneNode = FBXSceneNode {}
+    pub animations: Vec<three.animation.AnimationClip> = Vec.new()
+}
+
+pub struct FBXParseOptions {
+    pub path: str = ""
+    pub texture_host: Option<fn(str) -> Option<three.textures.TextureSource>> = .None
+    pub trimAnimationClips: bool = false
+}
+
+/// `new FBXLoader()` state (`trimAnimationClips`).
+pub struct FBXLoader {
+    pub trimAnimationClips: bool = false
+}
+
+pub fn FBXLoader.new() -> FBXLoader {
+    return FBXLoader {}
+}
+
+// ---------------------------------------------------------------------------
+// FBXTreeParser
+// ---------------------------------------------------------------------------
+
+fn fbx_parse_connections(tree: FBXTree) -> FBXConnections {
+    let conns = FBXConnections {}
+    match tree.root("Connections") {
+        .Some(cnode) => {
+            let i: u64 = 0u64
+            while i < cnode.connections.len() {
+                conns.links.push(cnode.connections[i].clone())
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    return conns
+}
+
+fn fbx_image_type(ext: str) -> str {
+    if ext == "bmp" { return "image/bmp" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "png" { return "image/png" }
+    if ext == "tif" { return "image/tiff" }
+    if ext == "tga" { return "image/tga" }
+    if ext == "webp" { return "image/webp" }
+    return ""
+}
+
+fn fbx_parse_images(tree: FBXTree) -> Vec<FBXImage> {
+    let images = Vec.new<FBXImage>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return images
+    }
+    let videoNodes = objs.children_named("Video")
+    let blobs = Vec.new<FBXImage>()
+    let i: u64 = 0u64
+    while i < videoNodes.len() {
+        let videoNode = videoNodes[i].clone()
+        let id = videoNode.id ?? 0.0
+        let mut_name = match videoNode.string("RelativeFilename") {
+            .Some(s) => s,
+            .None => videoNode.string("Filename") ?? ""
+        }
+        let mut_embedded = false
+        let mut_mime = ""
+        let mut_data_url = ""
+        let mut_bytes = Vec.new<u8>()
+        let content = videoNode.value("Content")
+        if content is .Some(cv) {
+            let nonempty = match cv {
+                .Bytes(b) => b.len() > 0u64
+                .Str(s) => s.len() > 0u64
+                _ => false
+            }
+            if nonempty {
+                let ext0 = mut_name.clone()
+                let ext = fbx_extension_of(ext0)
+                let typ = fbx_image_type(ext)
+                if typ.len() > 0u64 {
+                    mut_embedded = true
+                    mut_mime = typ.clone()
+                    match cv {
+                        .Str(s) => {
+                            let b = std.text.Builder.new()
+                            b.push_str("data:")
+                            b.push_str(typ)
+                            b.push_str(";base64,")
+                            b.push_str(s)
+                            mut_data_url = b.to_str()
+                        }
+                        .Bytes(bs) => { mut_bytes = bs.clone() }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut_filename = mut_name.clone()
+        if mut_embedded {
+            // blobs keyed by the raw relative filename
+            blobs.push(FBXImage {
+                id,
+                filename: mut_name.clone(),
+                embedded: true,
+                mime: mut_mime,
+                data_url: mut_data_url,
+                bytes: mut_bytes
+            })
+        }
+        let mut_final = mut_filename
+        let mut_found = false
+        let j: u64 = 0u64
+        while j < blobs.len() {
+            if blobs[j].filename == mut_final { mut_found = true }
+            j += 1u64
+        }
+        if !mut_found {
+            // images[id] = images[id].split('\\').pop()
+            let parts = split_char(mut_final.clone(), 92u8)
+            if parts.len() > 0u64 {
+                let last = parts[parts.len() - 1u64]
+                let b = std.text.Builder.new()
+                b.push_str(last)
+                mut_final = b.to_str()
+            }
+        }
+        images.push(FBXImage { id, filename: mut_final, embedded: false, mime: "", data_url: "", bytes: Vec.new<u8>() })
+        i += 1u64
+    }
+    // resolve blobs
+    let k: u64 = 0u64
+    while k < images.len() {
+        let j: u64 = 0u64
+        while j < blobs.len() {
+            if blobs[j].filename == images[k].filename {
+                images[k] = blobs[j].clone()
+            }
+            j += 1u64
+        }
+        k += 1u64
+    }
+    return images
+}
+
+fn fbx_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+        i += 1u64
+    }
+    return b.to_str() ?? ""
+}
+
+fn fbx_extension_of(file_name: str) -> str {
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < file_name.len() {
+        if file_name.byte(i) == 46u8 { dot = i.to_i64() }
+        i += 1u64
+    }
+    if dot < 0i64 { return "" }
+    return fbx_to_lower(file_name[(dot + 1i64).to_u64()..file_name.len()])
+}
+
+fn fbx_find_image(images: Vec<FBXImage>, id: f64) -> Option<FBXImage> {
+    let i: u64 = 0u64
+    while i < images.len() {
+        if images[i].id == id { return .Some(images[i].clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_parse_textures(
+    tree: FBXTree,
+    conns: FBXConnections,
+    images: Vec<FBXImage>,
+    host: Option<fn(str) -> Option<three.textures.TextureSource>>
+) -> Vec<FBXTexture> {
+    let textureMap = Vec.new<FBXTexture>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return textureMap
+    }
+    let textureNodes = objs.children_named("Texture")
+    let i: u64 = 0u64
+    while i < textureNodes.len() {
+        let tn = textureNodes[i].clone()
+        let tex = fbx_parse_texture(tn.clone(), conns, images, host)
+        textureMap.push(tex)
+        i += 1u64
+    }
+    return textureMap
+}
+
+fn fbx_parse_texture(
+    textureNode: FBXNode,
+    conns: FBXConnections,
+    images: Vec<FBXImage>,
+    host: Option<fn(str) -> Option<three.textures.TextureSource>>
+) -> FBXTexture {
+    let texture = three.textures.Texture.default()
+    let t = fbx_load_texture(textureNode.clone(), conns, images, host)
+    t.id = (textureNode.id ?? 0.0).to_u64()
+    t.name = textureNode.attrName.clone()
+    let valueU = textureNode.num("WrapModeU", 0.0)
+    let valueV = textureNode.num("WrapModeV", 0.0)
+    t.wrapS = if valueU == 0.0 { three.constants.RepeatWrapping } else { three.constants.ClampToEdgeWrapping }
+    t.wrapT = if valueV == 0.0 { three.constants.RepeatWrapping } else { three.constants.ClampToEdgeWrapping }
+    match textureNode.array("Scaling") {
+        .Some(values) => {
+            if values.len() >= 2u64 {
+                t.repeat.x = values[0]
+                t.repeat.y = values[1]
+            }
+        }
+        .None => {}
+    }
+    match textureNode.array("Translation") {
+        .Some(values) => {
+            if values.len() >= 2u64 {
+                t.offset.x = values[0]
+                t.offset.y = values[1]
+            }
+        }
+        .None => {}
+    }
+    let fileName = textureNode.string("FileName") ?? ""
+    return FBXTexture { id: textureNode.id ?? 0.0, name: textureNode.attrName.clone(), file_name: fileName, texture: t }
+}
+
+fn fbx_load_texture(
+    textureNode: FBXNode,
+    conns: FBXConnections,
+    images: Vec<FBXImage>,
+    host: Option<fn(str) -> Option<three.textures.TextureSource>>
+) -> three.textures.Texture {
+    let fileNameNode = textureNode.string("FileName") ?? ""
+    let children = conns.children(textureNode.id ?? 0.0)
+    let mut_file: Option<str> = .None
+    if children.len() > 0u64 {
+        match fbx_find_image(images, children[0].id) {
+            .Some(img) => {
+                if img.embedded {
+                    if img.data_url.len() > 0u64 {
+                        mut_file = .Some(img.data_url.clone())
+                    } else {
+                        // embedded binary image: the host gets a stable key
+                        mut_file = .Some("fbx-embedded://${img.mime}/${img.bytes.len()}")
+                    }
+                } else {
+                    mut_file = .Some(img.filename.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    if mut_file is .None {
+        return three.textures.Texture.default()
+    }
+    let file = mut_file ?? ""
+    let tex = three.textures.Texture.default()
+    if host is .Some(h) {
+        let got = h(file.clone())
+        if got is .Some(src) {
+            tex.source = src.clone()
+            tex.needsUpdate()
+        }
+    }
+    return tex
+}
+
+fn fbx_get_texture(
+    tree: FBXTree,
+    conns: FBXConnections,
+    textureMap: Vec<FBXTexture>,
+    id0: f64
+) -> Option<three.textures.Texture> {
+    let mut_id = id0
+    match tree.root("Objects") {
+        .Some(objs) => {
+            let layered = objs.children_named("LayeredTexture")
+            let i: u64 = 0u64
+            while i < layered.len() {
+                if layered[i].id is .Some(lid) {
+                    if lid == mut_id {
+                        let ch = conns.children(mut_id)
+                        if ch.len() > 0u64 { mut_id = ch[0].id }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    let j: u64 = 0u64
+    while j < textureMap.len() {
+        if textureMap[j].id == mut_id {
+            return .Some(textureMap[j].texture.clone())
+        }
+        j += 1u64
+    }
+    return .None
+}
+
+fn fbx_color_from_array(arr: [f64], offset: u64) -> three.math.Color {
+    let c = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    c.fromArray(arr, offset)
+    three.math.colorSpaceToWorking(mut c, .Srgb)
+    return c
+}
+
+fn fbx_parse_materials(
+    tree: FBXTree,
+    conns: FBXConnections,
+    textureMap: Vec<FBXTexture>
+) -> Vec<(f64, FBXMaterial)> {
+    let materialMap = Vec.new<(f64, FBXMaterial)>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return materialMap
+    }
+    let materialNodes = objs.children_named("Material")
+    let i: u64 = 0u64
+    while i < materialNodes.len() {
+        let mn = materialNodes[i].clone()
+        let id = mn.id ?? 0.0
+        if conns.has(id) {
+            let mat = fbx_parse_material(tree, conns, textureMap.clone(), mn)
+            materialMap.push((id, mat))
+        }
+        i += 1u64
+    }
+    return materialMap
+}
+
+fn fbx_material_type(materialNode: FBXNode) -> str {
+    match materialNode.value("ShadingModel") {
+        .Some(.Str(s)) => return s.clone()
+        .Some(.F64(x)) => return "${x}"
+        _ => return ""
+    }
+}
+
+fn fbx_parse_material(
+    tree: FBXTree,
+    conns: FBXConnections,
+    textureMap: Vec<FBXTexture>,
+    materialNode: FBXNode
+) -> FBXMaterial {
+    let ID = materialNode.id ?? 0.0
+    let name = materialNode.attrName.clone()
+    let typ = fbx_to_lower(fbx_material_type(materialNode.clone()))
+    let params = fbx_parse_parameters(tree, conns, textureMap, materialNode.clone(), ID)
+    let mut_mat: FBXMaterial = if typ == "lambert" { FBXMaterial.new_lambert() } else { FBXMaterial.new_phong() }
+    fbx_apply_material_params(mut mut_mat, params)
+    mut_mat.set_name(name)
+    return mut_mat
+}
+
+fn fbx_apply_material_params(mut m: FBXMaterial, p: FBXMaterialParams) {
+    if m.kind == "Lambert" {
+        if p.has_bumpScale { m.lambert.bumpScale = p.bumpScale }
+        if p.has_color { m.lambert.color = p.color }
+        if p.has_displacementScale { m.lambert.displacementScale = p.displacementScale }
+        if p.has_emissive { m.lambert.emissive = p.emissive }
+        if p.has_emissiveIntensity { m.lambert.emissiveIntensity = p.emissiveIntensity }
+        m.lambert.material.opacity = p.opacity
+        m.lambert.material.transparent = p.transparent
+        if p.has_reflectivity { m.lambert.reflectivity = p.reflectivity }
+        m.lambert.bumpMap = p.bumpMap.clone()
+        m.lambert.aoMap = p.aoMap.clone()
+        m.lambert.map = p.map.clone()
+        m.lambert.displacementMap = p.displacementMap.clone()
+        m.lambert.emissiveMap = p.emissiveMap.clone()
+        m.lambert.normalMap = p.normalMap.clone()
+        m.lambert.envMap = p.envMap.clone()
+        m.lambert.specularMap = p.specularMap.clone()
+        m.lambert.alphaMap = p.alphaMap.clone()
+    } else {
+        if p.has_bumpScale { m.phong.bumpScale = p.bumpScale }
+        if p.has_color { m.phong.color = p.color }
+        if p.has_displacementScale { m.phong.displacementScale = p.displacementScale }
+        if p.has_emissive { m.phong.emissive = p.emissive }
+        if p.has_emissiveIntensity { m.phong.emissiveIntensity = p.emissiveIntensity }
+        m.phong.material.opacity = p.opacity
+        m.phong.material.transparent = p.transparent
+        if p.has_reflectivity { m.phong.reflectivity = p.reflectivity }
+        if p.has_shininess { m.phong.shininess = p.shininess }
+        if p.has_specular { m.phong.specular = p.specular }
+        m.phong.bumpMap = p.bumpMap.clone()
+        m.phong.aoMap = p.aoMap.clone()
+        m.phong.map = p.map.clone()
+        m.phong.displacementMap = p.displacementMap.clone()
+        m.phong.emissiveMap = p.emissiveMap.clone()
+        m.phong.normalMap = p.normalMap.clone()
+        m.phong.envMap = p.envMap.clone()
+        m.phong.specularMap = p.specularMap.clone()
+        m.phong.alphaMap = p.alphaMap.clone()
+    }
+}
+
+fn fbx_parse_parameters(
+    tree: FBXTree,
+    conns: FBXConnections,
+    textureMap: Vec<FBXTexture>,
+    materialNode: FBXNode,
+    ID: f64
+) -> FBXMaterialParams {
+    let p = FBXMaterialParams {}
+    if materialNode.prop("BumpFactor") is .Some(_) {
+        p.has_bumpScale = true
+        p.bumpScale = materialNode.num("BumpFactor", 0.0)
+    }
+    if materialNode.prop("Diffuse") is .Some(_) {
+        let arr = materialNode.array("Diffuse") ?? Vec.new<f64>()
+        if arr.len() >= 3u64 {
+            p.has_color = true
+            p.color = fbx_color_from_array(arr, 0u64)
+        }
+    } else if materialNode.prop("DiffuseColor") is .Some(_) {
+        let t = materialNode.prop_type("DiffuseColor")
+        if t == "Color" || t == "ColorRGB" {
+            let arr = materialNode.array("DiffuseColor") ?? Vec.new<f64>()
+            if arr.len() >= 3u64 {
+                p.has_color = true
+                p.color = fbx_color_from_array(arr, 0u64)
+            }
+        }
+    }
+    if materialNode.prop("DisplacementFactor") is .Some(_) {
+        p.has_displacementScale = true
+        p.displacementScale = materialNode.num("DisplacementFactor", 0.0)
+    }
+    if materialNode.prop("Emissive") is .Some(_) {
+        let arr = materialNode.array("Emissive") ?? Vec.new<f64>()
+        if arr.len() >= 3u64 {
+            p.has_emissive = true
+            p.emissive = fbx_color_from_array(arr, 0u64)
+        }
+    } else if materialNode.prop("EmissiveColor") is .Some(_) {
+        let t = materialNode.prop_type("EmissiveColor")
+        if t == "Color" || t == "ColorRGB" {
+            let arr = materialNode.array("EmissiveColor") ?? Vec.new<f64>()
+            if arr.len() >= 3u64 {
+                p.has_emissive = true
+                p.emissive = fbx_color_from_array(arr, 0u64)
+            }
+        }
+    }
+    if materialNode.prop("EmissiveFactor") is .Some(_) {
+        p.has_emissiveIntensity = true
+        p.emissiveIntensity = materialNode.num("EmissiveFactor", 1.0)
+    }
+    p.opacity = 1.0 - materialNode.num("TransparencyFactor", 0.0)
+    if p.opacity == 1.0 || p.opacity == 0.0 {
+        if materialNode.prop("Opacity") is .Some(_) {
+            p.opacity = materialNode.num("Opacity", 1.0)
+        } else {
+            p.opacity = 1.0
+        }
+    }
+    if p.opacity < 1.0 {
+        p.transparent = true
+    }
+    if materialNode.prop("ReflectionFactor") is .Some(_) {
+        p.has_reflectivity = true
+        p.reflectivity = materialNode.num("ReflectionFactor", 1.0)
+    }
+    if materialNode.prop("Shininess") is .Some(_) {
+        p.has_shininess = true
+        p.shininess = materialNode.num("Shininess", 30.0)
+    }
+    if materialNode.prop("Specular") is .Some(_) {
+        let arr = materialNode.array("Specular") ?? Vec.new<f64>()
+        if arr.len() >= 3u64 {
+            p.has_specular = true
+            p.specular = fbx_color_from_array(arr, 0u64)
+        }
+    } else if materialNode.prop("SpecularColor") is .Some(_) {
+        if materialNode.prop_type("SpecularColor") == "Color" {
+            let arr = materialNode.array("SpecularColor") ?? Vec.new<f64>()
+            if arr.len() >= 3u64 {
+                p.has_specular = true
+                p.specular = fbx_color_from_array(arr, 0u64)
+            }
+        }
+    }
+    let children = conns.children(ID)
+    let i: u64 = 0u64
+    while i < children.len() {
+        let child = children[i].clone()
+        let typ = child.relationship ?? ""
+        if typ == "Bump" {
+            p.bumpMap = fbx_get_texture(tree, conns, textureMap.clone(), child.id)
+        } else if typ == "Maya|TEX_ao_map" || typ == "Maya|TEX_ao_map" {
+            p.aoMap = fbx_get_texture(tree, conns, textureMap.clone(), child.id)
+        } else if typ == "DiffuseColor" || typ == "Maya|TEX_color_map" {
+            match fbx_get_texture(tree, conns, textureMap.clone(), child.id) {
+                .Some(t) => {
+                    t.colorSpace = three.constants.SRGBColorSpace
+                    p.map = .Some(t)
+                }
+                .None => {}
+            }
+        } else if typ == "DisplacementColor" {
+            p.displacementMap = fbx_get_texture(tree, conns, textureMap.clone(), child.id)
+        } else if typ == "EmissiveColor" {
+            match fbx_get_texture(tree, conns, textureMap.clone(), child.id) {
+                .Some(t) => {
+                    t.colorSpace = three.constants.SRGBColorSpace
+                    p.emissiveMap = .Some(t)
+                }
+                .None => {}
+            }
+        } else if typ == "NormalMap" || typ == "Maya|TEX_normal_map" {
+            p.normalMap = fbx_get_texture(tree, conns, textureMap.clone(), child.id)
+        } else if typ == "ReflectionColor" {
+            match fbx_get_texture(tree, conns, textureMap.clone(), child.id) {
+                .Some(t) => {
+                    t.mapping = three.constants.EquirectangularReflectionMapping
+                    t.colorSpace = three.constants.SRGBColorSpace
+                    p.envMap = .Some(t)
+                }
+                .None => {}
+            }
+        } else if typ == "SpecularColor" {
+            match fbx_get_texture(tree, conns, textureMap.clone(), child.id) {
+                .Some(t) => {
+                    t.colorSpace = three.constants.SRGBColorSpace
+                    p.specularMap = .Some(t)
+                }
+                .None => {}
+            }
+        } else if typ == "TransparentColor" || typ == "TransparencyFactor" {
+            p.alphaMap = fbx_get_texture(tree, conns, textureMap.clone(), child.id)
+            p.transparent = true
+        }
+        i += 1u64
+    }
+    return p
+}
+
+fn fbx_parse_deformers(tree: FBXTree, conns: FBXConnections) -> FBXDeformers {
+    let defs = FBXDeformers {}
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return defs
+    }
+    let DeformerNodes = objs.children_named("Deformer")
+    let i: u64 = 0u64
+    while i < DeformerNodes.len() {
+        let dn = DeformerNodes[i].clone()
+        let id = dn.id ?? 0.0
+        if dn.attrType == "Skin" {
+            let mut_sk = fbx_parse_skeleton(conns, DeformerNodes, id)
+            mut_sk.id = id
+            let parents = conns.parents(id)
+            if parents.len() > 0u64 { mut_sk.geometryID = parents[0].id }
+            defs.skeletons.push(mut_sk)
+        } else if dn.attrType == "BlendShape" {
+            let mt = FBXMorphTarget { id, rawTargets: fbx_parse_morph_targets(conns, DeformerNodes, id) }
+            defs.morphTargets.push(mt)
+        }
+        i += 1u64
+    }
+    return defs
+}
+
+fn fbx_find_deformer_node(nodes: Vec<FBXNode>, id: f64) -> Option<FBXNode> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].id is .Some(v) {
+            if v == id { return .Some(nodes[i].clone()) }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_parse_skeleton(conns: FBXConnections, deformerNodes: Vec<FBXNode>, id: f64) -> FBXSkeleton {
+    let sk = FBXSkeleton { id, geometryID: 0.0 }
+    let children = conns.children(id)
+    let i: u64 = 0u64
+    while i < children.len() {
+        let child = children[i].clone()
+        let boneNode = match fbx_find_deformer_node(deformerNodes.clone(), child.id) {
+            .Some(b) => b,
+            .None => { i += 1u64; continue }
+        }
+        if boneNode.attrType != "Cluster" { i += 1u64; continue }
+        let rb = FBXRawBone { id: child.id }
+        match boneNode.array("TransformLink") {
+            .Some(arr) => {
+                if arr.len() >= 16u64 { rb.transformLink.fromArray(arr, 0u64) }
+            }
+            .None => {}
+        }
+        if boneNode.has("Indexes") {
+            rb.indices = boneNode.array("Indexes") ?? Vec.new<f64>()
+            rb.weights = boneNode.array("Weights") ?? Vec.new<f64>()
+        }
+        sk.rawBones.push(rb)
+        sk.bone_ids.push(.None)
+        i += 1u64
+    }
+    return sk
+}
+
+fn fbx_parse_morph_targets(conns: FBXConnections, deformerNodes: Vec<FBXNode>, id: f64) -> Vec<FBXRawMorphTarget> {
+    let out = Vec.new<FBXRawMorphTarget>()
+    let children = conns.children(id)
+    let i: u64 = 0u64
+    while i < children.len() {
+        let child = children[i].clone()
+        let mtNode = match fbx_find_deformer_node(deformerNodes.clone(), child.id) {
+            .Some(m) => m,
+            .None => { i += 1u64; continue }
+        }
+        if mtNode.attrType != "BlendShapeChannel" { return out }
+        let dw: Option<f64> = match mtNode.prop_value("DeformPercent") {
+            .Some(v) => v.as_f64(),
+            .None => .None
+        }
+        let rt = FBXRawMorphTarget {
+            name: mtNode.attrName.clone(),
+            initialWeight: dw,
+            id: mtNode.id ?? 0.0,
+            fullWeights: mtNode.array("FullWeights") ?? Vec.new<f64>()
+        }
+        let cc = conns.children(child.id)
+        let j: u64 = 0u64
+        while j < cc.len() {
+            if cc[j].relationship is .None {
+                rt.geoID = cc[j].id
+                break
+            }
+            j += 1u64
+        }
+        out.push(rt)
+        i += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// GeometryParser
+// ---------------------------------------------------------------------------
+
+fn fbx_get_data(polygonVertexIndex: f64, polygonIndex: f64, vertexIndex: f64, info: FBXAttrInfo) -> [f64; 4] {
+    let mut_index: f64 = 0.0
+    if info.mappingType == "ByPolygonVertex" {
+        mut_index = polygonVertexIndex
+    } else if info.mappingType == "ByPolygon" {
+        mut_index = polygonIndex
+    } else if info.mappingType == "ByVertice" {
+        mut_index = vertexIndex
+    } else if info.mappingType == "AllSame" {
+        mut_index = if info.indices.len() > 0u64 { info.indices[0] } else { 0.0 }
+    }
+    if info.referenceType == "IndexToDirect" {
+        let idx = mut_index.to_i64()
+        if idx >= 0i64 && idx.to_u64() < info.indices.len() {
+            mut_index = info.indices[idx.to_u64()]
+        } else {
+            mut_index = 0.0
+        }
+    }
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let from = (mut_index * info.dataSize.to_f64()).to_i64()
+    let mut_i: u64 = 0u64
+    while mut_i < info.dataSize && mut_i < 4u64 {
+        let at = from + mut_i.to_i64()
+        if at >= 0i64 && at.to_u64() < info.buffer.len() {
+            out[mut_i] = info.buffer[at.to_u64()]
+        }
+        mut_i += 1u64
+    }
+    return out
+}
+
+fn fbx_parse_normals(NormalNode: FBXNode) -> FBXAttrInfo {
+    let info = FBXAttrInfo {
+        dataSize: 3u64,
+        buffer: NormalNode.array("Normals") ?? Vec.new<f64>(),
+        mappingType: NormalNode.string("MappingInformationType") ?? "",
+        referenceType: NormalNode.string("ReferenceInformationType") ?? ""
+    }
+    if info.referenceType == "IndexToDirect" {
+        if NormalNode.has("NormalIndex") {
+            info.indices = NormalNode.array("NormalIndex") ?? Vec.new<f64>()
+        } else if NormalNode.has("NormalsIndex") {
+            info.indices = NormalNode.array("NormalsIndex") ?? Vec.new<f64>()
+        }
+    }
+    return info
+}
+
+fn fbx_parse_uvs(UVNode: FBXNode) -> FBXAttrInfo {
+    let info = FBXAttrInfo {
+        dataSize: 2u64,
+        buffer: UVNode.array("UV") ?? Vec.new<f64>(),
+        mappingType: UVNode.string("MappingInformationType") ?? "",
+        referenceType: UVNode.string("ReferenceInformationType") ?? ""
+    }
+    if info.referenceType == "IndexToDirect" {
+        info.indices = UVNode.array("UVIndex") ?? Vec.new<f64>()
+    }
+    return info
+}
+
+fn fbx_parse_vertex_colors(ColorNode: FBXNode) -> FBXAttrInfo {
+    let info = FBXAttrInfo {
+        dataSize: 4u64,
+        buffer: ColorNode.array("Colors") ?? Vec.new<f64>(),
+        mappingType: ColorNode.string("MappingInformationType") ?? "",
+        referenceType: ColorNode.string("ReferenceInformationType") ?? ""
+    }
+    if info.referenceType == "IndexToDirect" {
+        info.indices = ColorNode.array("ColorIndex") ?? Vec.new<f64>()
+    }
+    let c = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    let i: u64 = 0u64
+    while i < info.buffer.len() {
+        c.fromArray(info.buffer, i)
+        three.math.colorSpaceToWorking(mut c, .Srgb)
+        c.toArray(mut info.buffer, i)
+        i += 4u64
+    }
+    return info
+}
+
+fn fbx_parse_material_indices(MaterialNode: FBXNode) -> FBXAttrInfo {
+    let mappingType = MaterialNode.string("MappingInformationType") ?? ""
+    let referenceType = MaterialNode.string("ReferenceInformationType") ?? ""
+    if mappingType == "NoMappingInformation" {
+        return FBXAttrInfo {
+            dataSize: 1u64,
+            buffer: [0.0],
+            indices: [0.0],
+            mappingType: "AllSame",
+            referenceType: referenceType
+        }
+    }
+    let materialIndexBuffer = MaterialNode.array("Materials") ?? Vec.new<f64>()
+    let materialIndices = Vec.with_capacity<f64>(materialIndexBuffer.len())
+    let i: u64 = 0u64
+    while i < materialIndexBuffer.len() {
+        materialIndices.push(i.to_f64())
+        i += 1u64
+    }
+    return FBXAttrInfo {
+        dataSize: 1u64,
+        buffer: materialIndexBuffer,
+        indices: materialIndices,
+        mappingType: mappingType,
+        referenceType: referenceType
+    }
+}
+
+fn fbx_weight_bucket_find(table: Vec<FBXWeightBucket>, vertex: f64) -> Option<Vec<FBXWeightEntry>> {
+    let i: u64 = 0u64
+    while i < table.len() {
+        if table[i].vertex == vertex { return .Some(table[i].entries.clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_parse_geo_node(geoNode: FBXNode, skeleton: Option<FBXSkeleton>) -> FBXGeoInfo {
+    let gi = FBXGeoInfo {
+        vertexPositions: geoNode.array("Vertices") ?? Vec.new<f64>(),
+        vertexIndices: geoNode.array("PolygonVertexIndex") ?? Vec.new<f64>()
+    }
+    let colors = geoNode.children_named("LayerElementColor")
+    if colors.len() > 0u64 && colors[0].has("Colors") {
+        gi.color = .Some(fbx_parse_vertex_colors(colors[0].clone()))
+    }
+    let mats = geoNode.children_named("LayerElementMaterial")
+    if mats.len() > 0u64 {
+        gi.material = .Some(fbx_parse_material_indices(mats[0].clone()))
+    }
+    let normals = geoNode.children_named("LayerElementNormal")
+    if normals.len() > 0u64 {
+        gi.normal = .Some(fbx_parse_normals(normals[0].clone()))
+    }
+    let uvs = geoNode.children_named("LayerElementUV")
+    if uvs.len() > 0u64 {
+        let list = Vec.new<FBXAttrInfo>()
+        let i: u64 = 0u64
+        while i < uvs.len() {
+            if uvs[i].has("UV") {
+                list.push(fbx_parse_uvs(uvs[i].clone()))
+            }
+            i += 1u64
+        }
+        gi.uv = .Some(list)
+    }
+    if skeleton is .Some(sk) {
+        gi.skeleton = .Some(sk.clone())
+        let rbi: u64 = 0u64
+        while rbi < sk.rawBones.len() {
+            let rb = sk.rawBones[rbi]
+            let j: u64 = 0u64
+            while j < rb.indices.len() {
+                let index = rb.indices[j]
+                let weight = if j < rb.weights.len() { rb.weights[j] } else { 0.0 }
+                let mut_found = false
+                let k: u64 = 0u64
+                while k < gi.weightTable.len() {
+                    if gi.weightTable[k].vertex == index {
+                        gi.weightTable[k].entries.push(FBXWeightEntry { id: rbi.to_f64(), weight: weight })
+                        mut_found = true
+                        break
+                    }
+                    k += 1u64
+                }
+                if !mut_found {
+                    let b = FBXWeightBucket { vertex: index }
+                    b.entries.push(FBXWeightEntry { id: rbi.to_f64(), weight: weight })
+                    gi.weightTable.push(b)
+                }
+                j += 1u64
+            }
+            rbi += 1u64
+        }
+    }
+    return gi
+}
+
+fn fbx_float_array_to_attr(v: Vec<f64>, item_size: u64) -> three.core.BufferAttribute {
+    return three.core.BufferAttribute.new(.F64(v.clone()), item_size, false)
+}
+
+fn fbx_flat_index(arr: [f64], i: i64) -> f64 {
+    if i < 0i64 { return 0.0 }
+    let u = i.to_u64()
+    if u >= arr.len() { return 0.0 }
+    return arr[u]
+}
+
+fn fbx_append_tri_index(mut buffers: FBXBuffers, geoInfo: FBXGeoInfo, facePositionIndexes: Vec<f64>, idx: u64, materialIndex: f64, faceNormals: Vec<f64>, faceColors: Vec<f64>, faceUVs: Vec<Vec<f64>>, faceWeights: Vec<f64>, faceWeightIndices: Vec<f64>) {
+    let positions = geoInfo.vertexPositions
+    let base = idx * 3u64
+    let p0 = facePositionIndexes[base].to_i64()
+    let p1 = facePositionIndexes[base + 1u64].to_i64()
+    let p2 = facePositionIndexes[base + 2u64].to_i64()
+    buffers.vertex.push(fbx_flat_index(positions, p0))
+    buffers.vertex.push(fbx_flat_index(positions, p1))
+    buffers.vertex.push(fbx_flat_index(positions, p2))
+    if geoInfo.skeleton is .Some(_) {
+        let b4 = idx * 4u64
+        let k: u64 = 0u64
+        while k < 4u64 {
+            buffers.vertexWeights.push(faceWeights[b4 + k])
+            k += 1u64
+        }
+        let k2: u64 = 0u64
+        while k2 < 4u64 {
+            buffers.weightsIndices.push(faceWeightIndices[b4 + k2])
+            k2 += 1u64
+        }
+    }
+    if geoInfo.color is .Some(_) {
+        buffers.colors.push(faceColors[base])
+        buffers.colors.push(faceColors[base + 1u64])
+        buffers.colors.push(faceColors[base + 2u64])
+    }
+    if geoInfo.material is .Some(m) {
+        if m.mappingType != "AllSame" {
+            buffers.materialIndex.push(materialIndex)
+            buffers.materialIndex.push(materialIndex)
+            buffers.materialIndex.push(materialIndex)
+        }
+    }
+    if geoInfo.normal is .Some(_) {
+        buffers.normal.push(faceNormals[base])
+        buffers.normal.push(faceNormals[base + 1u64])
+        buffers.normal.push(faceNormals[base + 2u64])
+    }
+    if geoInfo.uv is .Some(uvs) {
+        let j: u64 = 0u64
+        while j < uvs.len() {
+            while buffers.uvs.len() <= j { buffers.uvs.push(Vec.new<f64>()) }
+            let b2 = idx * 2u64
+            buffers.uvs[j].push(faceUVs[j][b2])
+            buffers.uvs[j].push(faceUVs[j][b2 + 1u64])
+            j += 1u64
+        }
+    }
+}
+
+fn fbx_get_normal_newell(vertices: Vec<three.math.Vector3>) -> three.math.Vector3 {
+    let normal = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let i: u64 = 0u64
+    while i < vertices.len() {
+        let current = vertices[i]
+        let next = vertices[(i + 1u64) % vertices.len()]
+        normal.x += (current.y - next.y) * (current.z + next.z)
+        normal.y += (current.z - next.z) * (current.x + next.x)
+        normal.z += (current.x - next.x) * (current.y + next.y)
+        i += 1u64
+    }
+    normal.normalize()
+    return normal
+}
+
+fn fbx_flatten_vertex(vertex: three.math.Vector3, normalTangent: three.math.Vector3, normalBitangent: three.math.Vector3) -> three.math.Vector2 {
+    return three.math.Vector2.new(vertex.dot(normalTangent), vertex.dot(normalBitangent))
+}
+
+fn fbx_gen_face(mut buffers: FBXBuffers, geoInfo: FBXGeoInfo, facePositionIndexes: Vec<f64>, materialIndex: f64, faceNormals: Vec<f64>, faceColors: Vec<f64>, faceUVs: Vec<Vec<f64>>, faceWeights: Vec<f64>, faceWeightIndices: Vec<f64>, faceLength: u64) {
+    let triangles = Vec.new<[u64; 3]>()
+    if faceLength > 3u64 {
+        let vertices = Vec.new<three.math.Vector3>()
+        let positions = geoInfo.baseVertexPositions ?? geoInfo.vertexPositions
+        let i: u64 = 0u64
+        while i < facePositionIndexes.len() {
+            vertices.push(three.math.Vector3.new(
+                fbx_flat_index(positions, facePositionIndexes[i].to_i64()),
+                fbx_flat_index(positions, facePositionIndexes[i + 1u64].to_i64()),
+                fbx_flat_index(positions, facePositionIndexes[i + 2u64].to_i64())
+            ))
+            i += 3u64
+        }
+        let normalVector = fbx_get_normal_newell(vertices.clone())
+        let up = if normalVector.z.abs() > 0.5 {
+            three.math.Vector3.new(0.0, 1.0, 0.0)
+        } else {
+            three.math.Vector3.new(0.0, 0.0, 1.0)
+        }
+        let tangent = up.clone()
+        tangent.cross(normalVector)
+        tangent.normalize()
+        let bitangent = normalVector.clone()
+        bitangent.cross(tangent)
+        bitangent.normalize()
+        let triangulationInput = Vec.new<three.math.Vector2>()
+        let j: u64 = 0u64
+        while j < vertices.len() {
+            triangulationInput.push(fbx_flatten_vertex(vertices[j], tangent, bitangent))
+            j += 1u64
+        }
+        let holes = Vec.new<Vec<three.math.Vector2>>()
+        let tris = three.extras.ShapeUtils.triangulateShape(triangulationInput, holes)
+        let k: u64 = 0u64
+        while k < tris.len() {
+            triangles.push(tris[k])
+            k += 1u64
+        }
+    } else {
+        triangles.push([0u64, 1u64, 2u64])
+    }
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let tri = triangles[ti]
+        fbx_append_tri_index(mut buffers, geoInfo.clone(), facePositionIndexes.clone(), tri[0], materialIndex, faceNormals.clone(), faceColors.clone(), faceUVs.clone(), faceWeights.clone(), faceWeightIndices.clone())
+        fbx_append_tri_index(mut buffers, geoInfo.clone(), facePositionIndexes.clone(), tri[1], materialIndex, faceNormals.clone(), faceColors.clone(), faceUVs.clone(), faceWeights.clone(), faceWeightIndices.clone())
+        fbx_append_tri_index(mut buffers, geoInfo.clone(), facePositionIndexes.clone(), tri[2], materialIndex, faceNormals.clone(), faceColors.clone(), faceUVs.clone(), faceWeights.clone(), faceWeightIndices.clone())
+        ti += 1u64
+    }
+}
+
+pub struct FBXGeometryParserState {
+    pub negativeMaterialIndices: bool = false
+}
+
+fn fbx_gen_buffers(geoInfo: FBXGeoInfo, mut state: FBXGeometryParserState) -> FBXBuffers {
+    let buffers = FBXBuffers {}
+    let polygonIndex: u64 = 0u64
+    let faceLength: u64 = 0u64
+    let facePositionIndexes = Vec.new<f64>()
+    let faceNormals = Vec.new<f64>()
+    let faceColors = Vec.new<f64>()
+    let faceUVs = Vec.new<Vec<f64>>()
+    let faceWeights = Vec.new<f64>()
+    let faceWeightIndices = Vec.new<f64>()
+    let pvi: u64 = 0u64
+    while pvi < geoInfo.vertexIndices.len() {
+        let vertexIndex0 = geoInfo.vertexIndices[pvi]
+        let mut_endOfFace = false
+        let mut_vertexIndex = vertexIndex0
+        if vertexIndex0 < 0.0 {
+            mut_vertexIndex = (vertexIndex0.to_i64() ^ (-1i64)).to_f64()
+            mut_endOfFace = true
+        }
+        let mut_weightIndices = Vec.new<f64>()
+        let mut_weights = Vec.new<f64>()
+        facePositionIndexes.push(mut_vertexIndex * 3.0)
+        facePositionIndexes.push(mut_vertexIndex * 3.0 + 1.0)
+        facePositionIndexes.push(mut_vertexIndex * 3.0 + 2.0)
+        if geoInfo.color is .Some(ci) {
+            let data = fbx_get_data(pvi.to_f64(), polygonIndex.to_f64(), mut_vertexIndex, ci)
+            faceColors.push(data[0])
+            faceColors.push(data[1])
+            faceColors.push(data[2])
+        }
+        if geoInfo.skeleton is .Some(_) {
+            match fbx_weight_bucket_find(geoInfo.weightTable.clone(), mut_vertexIndex) {
+                .Some(entries) => {
+                    let wi: u64 = 0u64
+                    while wi < entries.len() {
+                        mut_weights.push(entries[wi].weight)
+                        mut_weightIndices.push(entries[wi].id)
+                        wi += 1u64
+                    }
+                }
+                .None => {}
+            }
+            if mut_weights.len() > 4u64 {
+                let wIndex: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                let Weight: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                let wi: u64 = 0u64
+                while wi < mut_weights.len() {
+                    let mut_currentWeight = mut_weights[wi]
+                    let mut_currentIndex = mut_weightIndices[wi]
+                    let cwi: u64 = 0u64
+                    while cwi < 4u64 {
+                        if mut_currentWeight > Weight[cwi] {
+                            let cw = Weight[cwi]
+                            Weight[cwi] = mut_currentWeight
+                            mut_currentWeight = cw
+                            let tmp = wIndex[cwi]
+                            wIndex[cwi] = mut_currentIndex
+                            mut_currentIndex = tmp
+                        }
+                        cwi += 1u64
+                    }
+                    wi += 1u64
+                }
+                mut_weightIndices = Vec.with_capacity<f64>(4u64)
+                mut_weights = Vec.with_capacity<f64>(4u64)
+                let z: u64 = 0u64
+                while z < 4u64 {
+                    mut_weights.push(Weight[z])
+                    mut_weightIndices.push(wIndex[z])
+                    z += 1u64
+                }
+            }
+            while mut_weights.len() < 4u64 {
+                mut_weights.push(0.0)
+                mut_weightIndices.push(0.0)
+            }
+            let i: u64 = 0u64
+            while i < 4u64 {
+                faceWeights.push(mut_weights[i])
+                faceWeightIndices.push(mut_weightIndices[i])
+                i += 1u64
+            }
+        }
+        if geoInfo.normal is .Some(ni) {
+            let data = fbx_get_data(pvi.to_f64(), polygonIndex.to_f64(), mut_vertexIndex, ni)
+            faceNormals.push(data[0])
+            faceNormals.push(data[1])
+            faceNormals.push(data[2])
+        }
+        let mut_materialIndex: f64 = 0.0
+        if geoInfo.material is .Some(mi) {
+            if mi.mappingType != "AllSame" {
+                let data = fbx_get_data(pvi.to_f64(), polygonIndex.to_f64(), mut_vertexIndex, mi)
+                mut_materialIndex = data[0]
+                if mut_materialIndex < 0.0 {
+                    state.negativeMaterialIndices = true
+                    mut_materialIndex = 0.0
+                }
+            }
+        }
+        if geoInfo.uv is .Some(uvs) {
+            let ui: u64 = 0u64
+            while ui < uvs.len() {
+                let data = fbx_get_data(pvi.to_f64(), polygonIndex.to_f64(), mut_vertexIndex, uvs[ui])
+                while faceUVs.len() <= ui { faceUVs.push(Vec.new<f64>()) }
+                faceUVs[ui].push(data[0])
+                faceUVs[ui].push(data[1])
+                ui += 1u64
+            }
+        }
+        faceLength += 1u64
+        if mut_endOfFace {
+            fbx_gen_face(mut buffers, geoInfo.clone(), facePositionIndexes.clone(), mut_materialIndex, faceNormals.clone(), faceColors.clone(), faceUVs.clone(), faceWeights.clone(), faceWeightIndices.clone(), faceLength)
+            polygonIndex += 1u64
+            faceLength = 0u64
+            facePositionIndexes.clear()
+            faceNormals.clear()
+            faceColors.clear()
+            faceUVs.clear()
+            faceWeights.clear()
+            faceWeightIndices.clear()
+        }
+        pvi += 1u64
+    }
+    return buffers
+}
+
+fn fbx_gen_morph_geometry(
+    mut parentGeo: three.core.BufferGeometry,
+    parentGeoNode: FBXNode,
+    morphGeoNode: FBXNode,
+    preTransform: three.math.Matrix4,
+    name: str
+) {
+    let basePositions = parentGeoNode.array("Vertices") ?? Vec.new<f64>()
+    let baseIndices = parentGeoNode.array("PolygonVertexIndex") ?? Vec.new<f64>()
+    let morphPositionsSparse = morphGeoNode.array("Vertices") ?? Vec.new<f64>()
+    let morphIndices = morphGeoNode.array("Indexes") ?? Vec.new<f64>()
+    let pos_attr = parentGeo.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+    let length = pos_attr.count * 3u64
+    let morphPositions = Vec.with_capacity<f64>(length)
+    let z: u64 = 0u64
+    while z < length {
+        morphPositions.push(0.0)
+        z += 1u64
+    }
+    let i: u64 = 0u64
+    while i < morphIndices.len() {
+        let morphIndex = (morphIndices[i] * 3.0).to_u64()
+        if morphIndex + 2u64 < morphPositions.len() && i * 3u64 + 2u64 < morphPositionsSparse.len() {
+            morphPositions[morphIndex] = morphPositionsSparse[i * 3u64]
+            morphPositions[morphIndex + 1u64] = morphPositionsSparse[i * 3u64 + 1u64]
+            morphPositions[morphIndex + 2u64] = morphPositionsSparse[i * 3u64 + 2u64]
+        }
+        i += 1u64
+    }
+    let morphGeoInfo = FBXGeoInfo {
+        vertexIndices: baseIndices,
+        vertexPositions: morphPositions,
+        baseVertexPositions: .Some(basePositions)
+    }
+    let st = FBXGeometryParserState {}
+    let morphBuffers = fbx_gen_buffers(morphGeoInfo, mut st)
+    let positionAttribute = fbx_float_array_to_attr(morphBuffers.vertex, 3u64)
+    positionAttribute.name = if name.len() > 0u64 { name } else { morphGeoNode.attrName.clone() }
+    positionAttribute.applyMatrix4(preTransform)
+    let list = parentGeo.morphAttributes.get_cloned("position") ?? Vec.new<three.core.BufferAttribute>()
+    list.push(positionAttribute)
+    parentGeo.morphAttributes.insert("position", move list)
+}
+
+fn fbx_add_morph_targets(
+    mut parentGeo: three.core.BufferGeometry,
+    parentGeoNode: FBXNode,
+    morphTargets: Vec<FBXMorphTarget>,
+    preTransform: three.math.Matrix4,
+    tree: FBXTree,
+    mut morph_names: Vec<str>
+) {
+    if morphTargets.len() == 0u64 { return }
+    parentGeo.morphTargetsRelative = true
+    parentGeo.morphAttributes.insert("position", Vec.new<three.core.BufferAttribute>())
+    let morphPreTransform = preTransform.clone()
+    morphPreTransform.setPosition(0.0, 0.0, 0.0)
+    let objs = tree.root("Objects") ?? FBXNode {}
+    let i: u64 = 0u64
+    while i < morphTargets.len() {
+        let mt = morphTargets[i]
+        let j: u64 = 0u64
+        while j < mt.rawTargets.len() {
+            let rawTarget = mt.rawTargets[j]
+            let morphGeoNode = objs.child_by_id("Geometry", rawTarget.geoID)
+            if morphGeoNode is .Some(mg) {
+                fbx_gen_morph_geometry(mut parentGeo, parentGeoNode.clone(), mg, morphPreTransform, rawTarget.name.clone())
+                morph_names.push(rawTarget.name.clone())
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn fbx_gen_geometry(
+    tree: FBXTree,
+    geoNode: FBXNode,
+    skeleton: Option<FBXSkeleton>,
+    morphTargets: Vec<FBXMorphTarget>,
+    preTransform: three.math.Matrix4
+) -> FBXGeometry {
+    let geo = three.core.BufferGeometry.new()
+    if geoNode.attrName.len() > 0u64 { geo.name = geoNode.attrName.clone() }
+    let geoInfo = fbx_parse_geo_node(geoNode.clone(), skeleton)
+    let st = FBXGeometryParserState {}
+    let buffers = fbx_gen_buffers(geoInfo.clone(), mut st)
+    let positionAttribute = fbx_float_array_to_attr(buffers.vertex.clone(), 3u64)
+    positionAttribute.applyMatrix4(preTransform)
+    geo.setAttribute("position", move positionAttribute)
+    if buffers.colors.len() > 0u64 {
+        geo.setAttribute("color", move fbx_float_array_to_attr(buffers.colors.clone(), 3u64))
+    }
+    if skeleton is .Some(sk) {
+        let idx = Vec.with_capacity<u16>(buffers.weightsIndices.len())
+        let i: u64 = 0u64
+        while i < buffers.weightsIndices.len() {
+            idx.push(buffers.weightsIndices[i].to_u16())
+            i += 1u64
+        }
+        geo.setAttribute("skinIndex", move three.core.BufferAttribute.new(.U16(idx), 4u64, false))
+        geo.setAttribute("skinWeight", move fbx_float_array_to_attr(buffers.vertexWeights.clone(), 4u64))
+    }
+    if buffers.normal.len() > 0u64 {
+        let normalMatrix = three.math.Matrix3.IDENTITY
+        normalMatrix.getNormalMatrix(preTransform)
+        let normalAttribute = fbx_float_array_to_attr(buffers.normal.clone(), 3u64)
+        normalAttribute.applyNormalMatrix(normalMatrix)
+        geo.setAttribute("normal", move normalAttribute)
+    }
+    let ui: u64 = 0u64
+    while ui < buffers.uvs.len() {
+        let name = if ui == 0u64 { "uv".clone() } else { "uv${ui}" }
+        geo.setAttribute(name, move fbx_float_array_to_attr(buffers.uvs[ui].clone(), 2u64))
+        ui += 1u64
+    }
+    let has_mat = match geoInfo.material {
+        .Some(m) => m.mappingType != "AllSame"
+        .None => false
+    }
+    if has_mat && buffers.materialIndex.len() > 0u64 {
+        let prev0 = buffers.materialIndex[0]
+        let mut_prevMaterialIndex = prev0
+        let mut_startIndex: u64 = 0u64
+        let i: u64 = 0u64
+        while i < buffers.materialIndex.len() {
+            let currentIndex = buffers.materialIndex[i]
+            if currentIndex != mut_prevMaterialIndex {
+                let mi: Option<u64> = if mut_prevMaterialIndex < 0.0 { .None } else { .Some(mut_prevMaterialIndex.to_u64()) }
+                geo.addGroup(mut_startIndex, i - mut_startIndex, mi)
+                mut_prevMaterialIndex = currentIndex
+                mut_startIndex = i
+            }
+            i += 1u64
+        }
+        if geo.groups.len() > 0u64 {
+            let lastGroup = geo.groups[geo.groups.len() - 1u64]
+            let lastIndex = lastGroup.start + lastGroup.count
+            if lastIndex != buffers.materialIndex.len() {
+                let mi: Option<u64> = if mut_prevMaterialIndex < 0.0 { .None } else { .Some(mut_prevMaterialIndex.to_u64()) }
+                geo.addGroup(lastIndex, buffers.materialIndex.len() - lastIndex, mi)
+            }
+        }
+        if geo.groups.len() == 0u64 {
+            let m0 = buffers.materialIndex[0]
+            let mi: Option<u64> = if m0 < 0.0 { .None } else { .Some(m0.to_u64()) }
+            geo.addGroup(0u64, buffers.materialIndex.len(), mi)
+        }
+    }
+    let morph_names = Vec.new<str>()
+    fbx_add_morph_targets(mut geo, geoNode.clone(), morphTargets, preTransform, tree, mut morph_names)
+    let deformer: Option<f64> = match skeleton {
+        .Some(sk) => .Some(sk.id)
+        .None => .None
+    }
+    return FBXGeometry { id: geoNode.id ?? 0.0, name: geoNode.attrName.clone(), geometry: geo, deformer: deformer, morph_names: morph_names }
+}
+
+fn fbx_parse_nurbs_geometry(geoNode: FBXNode) -> FBXGeometry {
+    // NURBSCurve is not ported; return an empty geometry (documented gap).
+    let geo = three.core.BufferGeometry.new()
+    return FBXGeometry { id: geoNode.id ?? 0.0, name: geoNode.attrName.clone(), geometry: geo, deformer: .None, morph_names: Vec.new<str>() }
+}
+
+fn fbx_parse_geometry_map(tree: FBXTree, conns: FBXConnections, deformers: FBXDeformers) -> Vec<FBXGeometry> {
+    let geometryMap = Vec.new<FBXGeometry>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return geometryMap
+    }
+    let geoNodes = objs.children_named("Geometry")
+    let i: u64 = 0u64
+    while i < geoNodes.len() {
+        let geoNode = geoNodes[i].clone()
+        let gid = geoNode.id ?? 0.0
+        if geoNode.attrType == "Mesh" {
+            let rels = conns.parents(gid)
+            if rels.len() == 0u64 { i += 1u64; continue }
+            let mut_skeleton: Option<FBXSkeleton> = .None
+            let ch = conns.children(gid)
+            let j: u64 = 0u64
+            while j < ch.len() {
+                let k: u64 = 0u64
+                while k < deformers.skeletons.len() {
+                    if deformers.skeletons[k].id == ch[j].id { mut_skeleton = .Some(deformers.skeletons[k].clone()) }
+                    k += 1u64
+                }
+                j += 1u64
+            }
+            let morphTargets = Vec.new<FBXMorphTarget>()
+            let j2: u64 = 0u64
+            while j2 < ch.len() {
+                let k: u64 = 0u64
+                while k < deformers.morphTargets.len() {
+                    if deformers.morphTargets[k].id == ch[j2].id { morphTargets.push(deformers.morphTargets[k].clone()) }
+                    k += 1u64
+                }
+                j2 += 1u64
+            }
+            let modelNode = objs.child_by_id("Model", rels[0].id) ?? FBXNode {}
+            let td = FBXTransformData {}
+            if modelNode.has("RotationOrder") { td.eulerOrder = get_euler_order(modelNode.num("RotationOrder", 0.0)) }
+            if modelNode.has("InheritType") { td.inheritType = modelNode.num("InheritType", 0.0) }
+            if modelNode.has("GeometricTranslation") { td.translation = modelNode.array("GeometricTranslation") }
+            if modelNode.has("GeometricRotation") { td.rotation = modelNode.array("GeometricRotation") }
+            if modelNode.has("GeometricScaling") { td.scale = modelNode.array("GeometricScaling") }
+            let transform = generate_transform(td)
+            let g = fbx_gen_geometry(tree, geoNode, mut_skeleton, morphTargets, transform)
+            geometryMap.push(g)
+        } else if geoNode.attrType == "NurbsCurve" {
+            geometryMap.push(fbx_parse_nurbs_geometry(geoNode))
+        }
+        i += 1u64
+    }
+    return geometryMap
+}
+
+fn fbx_find_geometry(map: Vec<FBXGeometry>, id: f64) -> Option<FBXGeometry> {
+    let i: u64 = 0u64
+    while i < map.len() {
+        if map[i].id == id { return .Some(map[i].clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+// ---------------------------------------------------------------------------
+// Scene: models, cameras, lights, meshes, curves, skin binding
+// ---------------------------------------------------------------------------
+
+pub struct FBXModelEntry {
+    pub id: f64 = 0.0
+    pub node: FBXSceneNode = FBXSceneNode {}
+    pub has_parent: bool = false
+}
+
+fn fbx_find_skeleton(defs: FBXDeformers, id: f64) -> Option<FBXSkeleton> {
+    let i: u64 = 0u64
+    while i < defs.skeletons.len() {
+        if defs.skeletons[i].id == id { return .Some(defs.skeletons[i].clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_find_material(map: Vec<(f64, FBXMaterial)>, id: f64) -> Option<FBXMaterial> {
+    let i: u64 = 0u64
+    while i < map.len() {
+        if map[i].0 == id { return .Some(map[i].1.clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_build_skin(sk: FBXSkeleton) -> FBXSkinBinding {
+    let inv = Vec.new<three.math.Matrix4>()
+    let i: u64 = 0u64
+    while i < sk.rawBones.len() {
+        let m = three.math.Matrix4.IDENTITY
+        if i < sk.bone_ids.len() {
+            if sk.bone_ids[i] is .Some(_) {
+                m.to_copy(sk.rawBones[i].transformLink)
+                m.invert()
+            }
+        }
+        inv.push(m)
+        i += 1u64
+    }
+    return FBXSkinBinding { bone_ids: sk.bone_ids.clone(), bone_inverses: inv }
+}
+
+fn fbx_create_mesh(
+    geometryMap: Vec<FBXGeometry>,
+    materialMap: Vec<(f64, FBXMaterial)>,
+    deformers: FBXDeformers,
+    conns: FBXConnections,
+    id: f64
+) -> Option<FBXSceneNode> {
+    let geometry: Option<FBXGeometry> = .None
+    let materials = Vec.new<FBXMaterial>()
+    let children = conns.children(id)
+    let i: u64 = 0u64
+    while i < children.len() {
+        match fbx_find_geometry(geometryMap.clone(), children[i].id) {
+            .Some(g) => { geometry = .Some(g) }
+            .None => {}
+        }
+        match fbx_find_material(materialMap.clone(), children[i].id) {
+            .Some(m) => { materials.push(m) }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if geometry is .None {
+        return .None
+    }
+    let g = geometry ?? FBXGeometry {}
+    if materials.len() == 0u64 {
+        let m = FBXMaterial.new_phong()
+        m.phong.material.name = three.loaders.Loader.DEFAULT_MATERIAL_NAME()
+        m.phong.color = three.math.Color { r: 0.8, g: 0.8, b: 0.8 }
+        materials.push(m)
+    }
+    if g.geometry.attributes.contains("color") {
+        let j: u64 = 0u64
+        while j < materials.len() {
+            materials[j].set_vertex_colors(true)
+            j += 1u64
+        }
+    }
+    if g.geometry.groups.len() > 0u64 {
+        let needsDefaultMaterial = false
+        let j: u64 = 0u64
+        while j < g.geometry.groups.len() {
+            let gi = g.geometry.groups[j]
+            let bad = match gi.materialIndex {
+                .Some(mi) => mi >= materials.len(),
+                .None => true
+            }
+            if bad {
+                g.geometry.groups[j].materialIndex = .Some(materials.len())
+                needsDefaultMaterial = true
+            }
+            j += 1u64
+        }
+        if needsDefaultMaterial {
+            materials.push(FBXMaterial.new_phong())
+        }
+    }
+    let skinned = g.deformer is .Some(_)
+    let skin: Option<FBXSkinBinding> = if skinned {
+        match fbx_find_skeleton(deformers, g.deformer ?? 0.0) {
+            .Some(sk) => .Some(fbx_build_skin(sk))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let o = three.core.Object3D.new_default()
+    o.type = "Mesh"
+    let node = FBXSceneNode {
+        object: o,
+        kind: .Mesh { geometry: g.geometry.clone(), materials: materials, skinned: skinned, skin: skin }
+    }
+    return .Some(node)
+}
+
+fn fbx_create_curve(geometryMap: Vec<FBXGeometry>, conns: FBXConnections, id: f64) -> Option<FBXSceneNode> {
+    let geometry: Option<FBXGeometry> = .None
+    let children = conns.children(id)
+    let i: u64 = 0u64
+    while i < children.len() {
+        match fbx_find_geometry(geometryMap.clone(), children[i].id) {
+            .Some(g) => { geometry = .Some(g) }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if geometry is .None { return .None }
+    let mat = three.materials.LineBasicMaterial.new()
+    mat.material.name = three.loaders.Loader.DEFAULT_MATERIAL_NAME()
+    mat.color = three.math.Color { r: 0.2, g: 0.0, b: 1.0 }
+    mat.linewidth = 1.0
+    let o = three.core.Object3D.new_default()
+    o.type = "Line"
+    let node = FBXSceneNode {
+        object: o,
+        kind: .Line { geometry: (geometry ?? FBXGeometry {}).geometry.clone(), material: mat }
+    }
+    return .Some(node)
+}
+
+fn fbx_node_attribute(tree: FBXTree, conns: FBXConnections, id: f64) -> Option<FBXNode> {
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return .None
+    }
+    let children = conns.children(id)
+    let i: u64 = 0u64
+    while i < children.len() {
+        match objs.child_by_id("NodeAttribute", children[i].id) {
+            .Some(a) => return .Some(a)
+            .None => {}
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_create_camera(tree: FBXTree, conns: FBXConnections, id: f64) -> FBXSceneNode {
+    let o = three.core.Object3D.new_default()
+    let mut_camera: Option<three.cameras.PerspectiveCamera> = .None
+    let attrOpt = fbx_node_attribute(tree, conns, id)
+    if attrOpt is .Some(attr) {
+        let a = attr ?? FBXNode {}
+        let mut_type: f64 = 0.0
+        if a.has("CameraProjectionType") && a.num("CameraProjectionType", 0.0) == 1.0 { mut_type = 1.0 }
+        let mut_near: f64 = 1.0
+        if a.has("NearPlane") { mut_near = a.num("NearPlane", 1000.0) / 1000.0 }
+        let mut_far: f64 = 1000.0
+        if a.has("FarPlane") { mut_far = a.num("FarPlane", 1000000.0) / 1000.0 }
+        let mut_width: f64 = 1.0
+        let mut_height: f64 = 1.0
+        if a.has("AspectWidth") && a.has("AspectHeight") {
+            mut_width = a.num("AspectWidth", 1.0)
+            mut_height = a.num("AspectHeight", 1.0)
+        }
+        let aspect = mut_width / mut_height
+        let mut_fov: f64 = 45.0
+        if a.has("FieldOfView") { mut_fov = a.num("FieldOfView", 45.0) }
+        let has_focal = a.has("FocalLength")
+        let focalLength = a.num("FocalLength", 0.0)
+        if mut_type == 0.0 {
+            let cam = three.cameras.PerspectiveCamera.new(mut_fov, aspect, mut_near, mut_far)
+            if has_focal { cam.setFocalLength(focalLength) }
+            o.type = "PerspectiveCamera"
+            o.isCamera = true
+            mut_camera = .Some(cam)
+        }
+    }
+    return FBXSceneNode { object: o, kind: .Camera { camera: mut_camera } }
+}
+
+fn fbx_create_light(tree: FBXTree, conns: FBXConnections, id: f64) -> FBXSceneNode {
+    let o = three.core.Object3D.new_default()
+    let attrOpt = fbx_node_attribute(tree, conns, id)
+    if attrOpt is .None {
+        return FBXSceneNode { object: o, kind: .Group }
+    }
+    let la = attrOpt ?? FBXNode {}
+    let mut_type: f64 = 0.0
+    if la.has("LightType") { mut_type = la.num("LightType", 0.0) }
+    let mut_color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    if la.has("Color") {
+        let arr = la.array("Color") ?? Vec.new<f64>()
+        if arr.len() >= 3u64 { mut_color = fbx_color_from_array(arr, 0u64) }
+    }
+    let mut_intensity: f64 = if la.has("Intensity") { la.num("Intensity", 100.0) / 100.0 } else { 1.0 }
+    if la.has("CastLightOnObject") && la.num("CastLightOnObject", 1.0) == 0.0 { mut_intensity = 0.0 }
+    let mut_distance: f64 = 0.0
+    if la.has("FarAttenuationEnd") {
+        if la.has("EnableFarAttenuation") && la.num("EnableFarAttenuation", 1.0) == 0.0 {
+            mut_distance = 0.0
+        } else {
+            mut_distance = la.num("FarAttenuationEnd", 0.0)
+        }
+    }
+    let decay: f64 = 1.0
+    let mut_light_type = "Point".clone()
+    let mut_angle: f64 = std.f64.PI / 3.0
+    let mut_penumbra: f64 = 0.0
+    if mut_type == 1.0 {
+        mut_light_type = "Directional".clone()
+        o.type = "DirectionalLight"
+    } else if mut_type == 2.0 {
+        mut_light_type = "Spot".clone()
+        o.type = "SpotLight"
+        if la.has("OuterAngle") {
+            mut_angle = three.math.degToRad(la.num("OuterAngle", 60.0))
+            if la.has("InnerAngle") {
+                let outer = la.num("OuterAngle", 1.0)
+                mut_penumbra = 1.0 - (la.num("InnerAngle", 0.0) / outer)
+                if mut_penumbra < 0.0 { mut_penumbra = 0.0 }
+            }
+        } else if la.has("InnerAngle") {
+            mut_angle = three.math.degToRad(la.num("InnerAngle", 0.0))
+        }
+    } else {
+        o.type = "PointLight"
+    }
+    let cast_shadow = la.has("CastShadows") && la.num("CastShadows", 0.0) == 1.0
+    if cast_shadow { o.castShadow = true }
+    o.isLight = true
+    return FBXSceneNode {
+        object: o,
+        kind: .Light {
+            light_type: mut_light_type,
+            color: mut_color,
+            intensity: mut_intensity,
+            distance: mut_distance,
+            decay: decay,
+            angle: mut_angle,
+            penumbra: mut_penumbra,
+            cast_shadow: cast_shadow
+        }
+    }
+}
+
+fn fbx_build_skeleton(conns: FBXConnections, mut deformers: FBXDeformers, id: f64, name: str) -> Option<FBXSceneNode> {
+    let mut_bone: Option<FBXSceneNode> = .None
+    let parents = conns.parents(id)
+    let pi: u64 = 0u64
+    while pi < parents.len() {
+        let parent = parents[pi]
+        let si: u64 = 0u64
+        while si < deformers.skeletons.len() {
+            let rbi: u64 = 0u64
+            while rbi < deformers.skeletons[si].rawBones.len() {
+                if deformers.skeletons[si].rawBones[rbi].id == parent.id {
+                    let subBone = mut_bone
+                    let o = three.core.Object3D.new_default()
+                    o.type = "Bone"
+                    o.matrixWorld.to_copy(deformers.skeletons[si].rawBones[rbi].transformLink)
+                    let b = FBXSceneNode { object: o, kind: .Bone }
+                    b.object.name = if name.len() > 0u64 { three.animation.PropertyBinding.sanitizeNodeName(name.clone()) } else { "" }
+                    b.original_name = name.clone()
+                    b.id = .Some(id)
+                    deformers.skeletons[si].bone_ids[rbi] = .Some(id)
+                    if subBone is .Some(sb) {
+                        let sub = sb.clone()
+                        b.children.push(sub)
+                    }
+                    mut_bone = .Some(b)
+                }
+                rbi += 1u64
+            }
+            si += 1u64
+        }
+        pi += 1u64
+    }
+    return mut_bone
+}
+
+fn fbx_get_transform_data(modelNode: FBXNode) -> FBXTransformData {
+    let td = FBXTransformData {}
+    if modelNode.has("InheritType") { td.inheritType = parse_float(modelNode.string("InheritType") ?? "") }
+    if modelNode.has("RotationOrder") {
+        td.eulerOrder = get_euler_order(modelNode.num("RotationOrder", 0.0))
+    } else {
+        td.eulerOrder = get_euler_order(0.0)
+    }
+    if modelNode.has("Lcl_Translation") { td.translation = modelNode.array("Lcl_Translation") }
+    if modelNode.has("PreRotation") { td.preRotation = modelNode.array("PreRotation") }
+    if modelNode.has("Lcl_Rotation") { td.rotation = modelNode.array("Lcl_Rotation") }
+    if modelNode.has("PostRotation") { td.postRotation = modelNode.array("PostRotation") }
+    if modelNode.has("Lcl_Scaling") { td.scale = modelNode.array("Lcl_Scaling") }
+    if modelNode.has("ScalingOffset") { td.scalingOffset = modelNode.array("ScalingOffset") }
+    if modelNode.has("ScalingPivot") { td.scalingPivot = modelNode.array("ScalingPivot") }
+    if modelNode.has("RotationOffset") { td.rotationOffset = modelNode.array("RotationOffset") }
+    if modelNode.has("RotationPivot") { td.rotationPivot = modelNode.array("RotationPivot") }
+    return td
+}
+
+fn fbx_parse_models(
+    tree: FBXTree,
+    conns: FBXConnections,
+    mut deformers: FBXDeformers,
+    geometryMap: Vec<FBXGeometry>,
+    materialMap: Vec<(f64, FBXMaterial)>
+) -> Vec<FBXModelEntry> {
+    let modelMap = Vec.new<FBXModelEntry>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return modelMap
+    }
+    let modelNodes = objs.children_named("Model")
+    let i: u64 = 0u64
+    while i < modelNodes.len() {
+        let node = modelNodes[i].clone()
+        let id = node.id ?? 0.0
+        let mut_model = fbx_build_skeleton(conns, mut deformers, id, node.attrName.clone())
+        if mut_model is .None {
+            if node.attrType == "Camera" {
+                mut_model = .Some(fbx_create_camera(tree, conns, id))
+            } else if node.attrType == "Light" {
+                mut_model = .Some(fbx_create_light(tree, conns, id))
+            } else if node.attrType == "Mesh" {
+                mut_model = fbx_create_mesh(geometryMap.clone(), materialMap.clone(), deformers, conns, id)
+            } else if node.attrType == "NurbsCurve" {
+                mut_model = fbx_create_curve(geometryMap.clone(), conns, id)
+            } else if node.attrType == "LimbNode" || node.attrType == "Root" {
+                let o = three.core.Object3D.new_default()
+                o.type = "Bone"
+                mut_model = .Some(FBXSceneNode { object: o, kind: .Bone })
+            } else {
+                let o = three.core.Object3D.new_default()
+                o.type = "Group"
+                mut_model = .Some(FBXSceneNode { object: o, kind: .Group })
+            }
+            if mut_model is .Some(m) {
+                let mm = m.clone()
+                mm.object.name = if node.attrName.len() > 0u64 { three.animation.PropertyBinding.sanitizeNodeName(node.attrName.clone()) } else { "" }
+                mm.original_name = node.attrName.clone()
+                mm.id = .Some(id)
+                mut_model = .Some(mm)
+            }
+        }
+        let model = mut_model ?? FBXSceneNode {}
+        model.transform_data = .Some(fbx_get_transform_data(node.clone()))
+        modelMap.push(FBXModelEntry { id: id, node: model, has_parent: false })
+        i += 1u64
+    }
+    return modelMap
+}
+
+fn fbx_model_index(models: Vec<FBXModelEntry>, id: f64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_set_look_at(tree: FBXTree, conns: FBXConnections, mut model: FBXSceneNode) {
+    let id = model.id ?? 0.0
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return
+    }
+    let modelNodes = objs.children_named("Model")
+    let i: u64 = 0u64
+    while i < modelNodes.len() {
+        if modelNodes[i].id is .Some(mid) {
+            if mid == id && modelNodes[i].has("LookAtProperty") {
+                let children = conns.children(id)
+                let j: u64 = 0u64
+                while j < children.len() {
+                    let rel = children[j].relationship ?? ""
+                    if rel == "LookAtProperty" {
+                        match objs.child_by_id("Model", children[j].id) {
+                            .Some(target) => {
+                                if target.has("Lcl_Translation") {
+                                    let pos = target.array("Lcl_Translation") ?? Vec.new<f64>()
+                                    if pos.len() >= 3u64 {
+                                        model.object.lookAt(pos[0], pos[1], pos[2])
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn fbx_collect_bind_pose_nodes(tree: FBXTree) -> Vec<(f64, three.math.Matrix4)> {
+    let out = Vec.new<(f64, three.math.Matrix4)>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return out
+    }
+    let poseNodes = objs.children_named("Pose")
+    let i: u64 = 0u64
+    while i < poseNodes.len() {
+        let pn = poseNodes[i].clone()
+        if pn.attrType == "BindPose" && pn.num("NbPoseNodes", 0.0) > 0.0 {
+            let list = pn.children_named("PoseNode")
+            let j: u64 = 0u64
+            while j < list.len() {
+                let node = list[j].clone()
+                match node.value("Node") {
+                    .Some(nv) => {
+                        let nid = match nv {
+                            .F64(x) => x
+                            .Str(s) => parse_float(s)
+                            _ => -1.0
+                        }
+                        match node.array("Matrix") {
+                            .Some(arr) => {
+                                if arr.len() >= 16u64 {
+                                    let m = three.math.Matrix4.IDENTITY
+                                    m.fromArray(arr, 0u64)
+                                    out.push((nid, m))
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    return out
+}
+
+fn fbx_find_bind_pose(list: Vec<(f64, three.math.Matrix4)>, id: f64) -> Option<three.math.Matrix4> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].0 == id { return .Some(list[i].1) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_apply_transforms(mut node: FBXSceneNode, parent_matrix: three.math.Matrix4, parent_world: three.math.Matrix4) {
+    if node.transform_data is .Some(td0) {
+        let td = td0.clone()
+        td.parentMatrix = parent_matrix
+        td.parentMatrixWorld = .Some(parent_world)
+        let transform = generate_transform(td)
+        node.object.applyMatrix4(transform)
+    }
+    node.object.matrixWorld = three.math.Matrix4.IDENTITY
+    node.object.matrixWorld.multiplyMatrices(parent_world, node.object.matrix)
+    let world = node.object.matrixWorld.clone()
+    let local = node.object.matrix.clone()
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        fbx_apply_transforms(mut node.children[i], local, world)
+        i += 1u64
+    }
+}
+
+fn fbx_apply_bind_poses(mut node: FBXSceneNode, bindPoseMatrices: Vec<(f64, three.math.Matrix4)>, clusterBoneIDs: Vec<f64>, parent_world: three.math.Matrix4) {
+    if node.kind is .Bone {
+        if node.id is .Some(nid) {
+            let mut_is_cluster = false
+            let i: u64 = 0u64
+            while i < clusterBoneIDs.len() {
+                if clusterBoneIDs[i] == nid { mut_is_cluster = true }
+                i += 1u64
+            }
+            if !mut_is_cluster {
+                match fbx_find_bind_pose(bindPoseMatrices, nid) {
+                    .Some(bindPose) => {
+                        let tempMatrix = three.math.Matrix4.IDENTITY
+                        tempMatrix.to_copy(parent_world)
+                        tempMatrix.invert()
+                        tempMatrix.multiply(bindPose)
+                        let pos = three.math.Vector3.ZERO
+                        let quat = three.math.Quaternion.IDENTITY
+                        let scl = three.math.Vector3.ONE
+                        tempMatrix.decompose(mut pos, mut quat, mut scl)
+                        node.object.position = pos
+                        node.object.quaternion = quat
+                        node.object.scale = scl
+                        three.core.syncEulerFromQuaternion(mut node.object)
+                        node.object.updateMatrix()
+                        node.object.matrixWorld.to_copy(bindPose)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    let world = node.object.matrixWorld.clone()
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        fbx_apply_bind_poses(mut node.children[i], bindPoseMatrices.clone(), clusterBoneIDs.clone(), world)
+        i += 1u64
+    }
+}
+
+fn fbx_scene_update_world(mut node: FBXSceneNode, parent_world: three.math.Matrix4) {
+    node.object.matrixWorld.multiplyMatrices(parent_world, node.object.matrix)
+    let world = node.object.matrixWorld.clone()
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        fbx_scene_update_world(mut node.children[i], world)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AnimationParser
+// ---------------------------------------------------------------------------
+
+pub struct FBXCurve {
+    pub id: f64 = 0.0
+    pub times: Vec<f64> = Vec.new()
+    pub values: Vec<f64> = Vec.new()
+}
+
+pub struct FBXCurveSet {
+    pub x: Option<FBXCurve> = .None
+    pub y: Option<FBXCurve> = .None
+    pub z: Option<FBXCurve> = .None
+    pub morph: Option<FBXCurve> = .None
+}
+
+pub fn FBXCurveSet.count(c: FBXCurveSet) -> u64 {
+    let n: u64 = 0u64
+    if c.x is .Some(_) { n += 1u64 }
+    if c.y is .Some(_) { n += 1u64 }
+    if c.z is .Some(_) { n += 1u64 }
+    return n
+}
+
+pub struct FBXCurveNode {
+    pub id: f64 = 0.0
+    pub attr: str = ""
+    pub curves: FBXCurveSet = FBXCurveSet {}
+}
+
+pub struct FBXLayerNode {
+    pub modelName: str = ""
+    pub ID: f64 = 0.0
+    pub initialPosition: [f64; 3] = [0.0, 0.0, 0.0]
+    pub initialRotation: [f64; 3] = [0.0, 0.0, 0.0]
+    pub initialScale: [f64; 3] = [1.0, 1.0, 1.0]
+    pub transform: Option<three.math.Matrix4> = .None
+    pub eulerOrder: str = "ZYX"
+    pub preRotation: Option<Vec<f64>> = .None
+    pub postRotation: Option<Vec<f64>> = .None
+    pub morphName: str = ""
+    pub is_morph: bool = false
+    pub T: Option<FBXCurveNode> = .None
+    pub R: Option<FBXCurveNode> = .None
+    pub S: Option<FBXCurveNode> = .None
+    pub DeformPercent: Option<FBXCurveNode> = .None
+}
+
+pub struct FBXLayer {
+    pub id: f64 = 0.0
+    pub nodes: Vec<Option<FBXLayerNode>> = Vec.new()
+}
+
+pub struct FBXRawClip {
+    pub name: str = ""
+    pub layer_id: f64 = 0.0
+    pub localStart: f64 = 0.0
+    pub localStop: f64 = 0.0
+}
+
+fn fbx_curve_node_index(list: Vec<FBXCurveNode>, id: f64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_str_contains(s: str, needle: str) -> bool {
+    return find(s, needle) is .Some(_)
+}
+
+fn fbx_parse_animation_curve_nodes(tree: FBXTree) -> Vec<FBXCurveNode> {
+    let out = Vec.new<FBXCurveNode>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return out
+    }
+    let rawCurveNodes = objs.children_named("AnimationCurveNode")
+    let i: u64 = 0u64
+    while i < rawCurveNodes.len() {
+        let rcn = rawCurveNodes[i].clone()
+        let attr = rcn.attrName.clone()
+        if fbx_str_contains(attr.clone(), "S") || fbx_str_contains(attr.clone(), "R") || fbx_str_contains(attr.clone(), "T") || fbx_str_contains(attr, "DeformPercent") {
+            out.push(FBXCurveNode { id: rcn.id ?? 0.0, attr: attr.clone(), curves: FBXCurveSet {} })
+        }
+        i += 1u64
+    }
+    return out
+}
+
+fn fbx_parse_animation_curves(tree: FBXTree, conns: FBXConnections, mut curveNodes: Vec<FBXCurveNode>) {
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return
+    }
+    let rawCurves = objs.children_named("AnimationCurve")
+    let i: u64 = 0u64
+    while i < rawCurves.len() {
+        let rc = rawCurves[i].clone()
+        let id = rc.id ?? 0.0
+        let keyTimes = rc.array("KeyTime") ?? Vec.new<f64>()
+        let times = Vec.with_capacity<f64>(keyTimes.len())
+        let k: u64 = 0u64
+        while k < keyTimes.len() {
+            times.push(convert_fbx_time_to_seconds(keyTimes[k]))
+            k += 1u64
+        }
+        let curve = FBXCurve { id: id, times: times, values: rc.array("KeyValueFloat") ?? Vec.new<f64>() }
+        let parents = conns.parents(id)
+        if parents.len() > 0u64 {
+            let animationCurveID = parents[0].id
+            let rel = parents[0].relationship ?? ""
+            match fbx_curve_node_index(curveNodes.clone(), animationCurveID) {
+                .Some(ci) => {
+                    if fbx_str_contains(rel.clone(), "X") {
+                        curveNodes[ci].curves.x = .Some(curve)
+                    } else if fbx_str_contains(rel.clone(), "Y") {
+                        curveNodes[ci].curves.y = .Some(curve)
+                    } else if fbx_str_contains(rel.clone(), "Z") {
+                        curveNodes[ci].curves.z = .Some(curve)
+                    } else if fbx_str_contains(rel, "DeformPercent") {
+                        curveNodes[ci].curves.morph = .Some(curve)
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn fbx_find_layer_node(nodes: Vec<Option<FBXLayerNode>>, i: u64) -> bool {
+    if i >= nodes.len() { return false }
+    return nodes[i] is .Some(_)
+}
+
+fn fbx_parse_animation_layers(tree: FBXTree, conns: FBXConnections, curveNodes: Vec<FBXCurveNode>, sceneGraph: FBXSceneNode) -> Vec<FBXLayer> {
+    let layers = Vec.new<FBXLayer>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return layers
+    }
+    let rawLayers = objs.children_named("AnimationLayer")
+    let li: u64 = 0u64
+    while li < rawLayers.len() {
+        let layerID = rawLayers[li].id ?? 0.0
+        let layerCurveNodes = Vec.new<Option<FBXLayerNode>>()
+        let children = conns.children(layerID)
+        let i: u64 = 0u64
+        while i < children.len() {
+            let child = children[i].clone()
+            match fbx_curve_node_index(curveNodes.clone(), child.id) {
+                .Some(ci) => {
+                    let curveNode = curveNodes[ci].clone()
+                    if curveNode.curves.x is .Some(_) || curveNode.curves.y is .Some(_) || curveNode.curves.z is .Some(_) {
+                        if !fbx_find_layer_node(layerCurveNodes.clone(), i) {
+                            let parents = conns.parents(child.id)
+                            let mut_modelID: Option<f64> = .None
+                            let pi: u64 = 0u64
+                            while pi < parents.len() {
+                                if parents[pi].relationship is .Some(_) {
+                                    mut_modelID = .Some(parents[pi].id)
+                                    break
+                                }
+                                pi += 1u64
+                            }
+                            if mut_modelID is .Some(modelID) {
+                                match objs.child_by_id("Model", modelID) {
+                                    .Some(rawModel) => {
+                                        let node = FBXLayerNode {
+                                            modelName: if rawModel.attrName.len() > 0u64 { three.animation.PropertyBinding.sanitizeNodeName(rawModel.attrName.clone()) } else { "" },
+                                            ID: rawModel.id ?? 0.0
+                                        }
+                                        let mut_sg = sceneGraph.clone()
+                                        let found = fbx_find_scene_node(mut mut_sg, node.ID)
+                                        if found is .Some(sn) {
+                                            node.transform = .Some(sn.object.matrix.clone())
+                                            if sn.transform_data is .Some(td) {
+                                                node.eulerOrder = td.eulerOrder.clone()
+                                                if td.rotation is .Some(rot) && rot.len() >= 3u64 {
+                                                    node.initialRotation = [rot[0], rot[1], rot[2]]
+                                                }
+                                            }
+                                        }
+                                        if node.transform is .None { node.transform = .Some(three.math.Matrix4.IDENTITY) }
+                                        if rawModel.has("PreRotation") { node.preRotation = rawModel.array("PreRotation") }
+                                        if rawModel.has("PostRotation") { node.postRotation = rawModel.array("PostRotation") }
+                                        while layerCurveNodes.len() <= i { layerCurveNodes.push(.None) }
+                                        layerCurveNodes[i] = .Some(node)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        if fbx_find_layer_node(layerCurveNodes.clone(), i) {
+                            let mut_ln = layerCurveNodes[i] ?? FBXLayerNode {}
+                            if curveNode.attr == "T" { mut_ln.T = .Some(curveNode) }
+                            else if curveNode.attr == "R" { mut_ln.R = .Some(curveNode) }
+                            else if curveNode.attr == "S" { mut_ln.S = .Some(curveNode) }
+                            else if curveNode.attr == "DeformPercent" { mut_ln.DeformPercent = .Some(curveNode) }
+                            layerCurveNodes[i] = .Some(mut_ln)
+                        }
+                    } else if curveNode.curves.morph is .Some(_) {
+                        if !fbx_find_layer_node(layerCurveNodes.clone(), i) {
+                            let parents = conns.parents(child.id)
+                            let mut_deformerID: Option<f64> = .None
+                            let pi: u64 = 0u64
+                            while pi < parents.len() {
+                                if parents[pi].relationship is .Some(_) {
+                                    mut_deformerID = .Some(parents[pi].id)
+                                    break
+                                }
+                                pi += 1u64
+                            }
+                            if mut_deformerID is .Some(deformerID) {
+                                let dpar = conns.parents(deformerID)
+                                if dpar.len() > 0u64 {
+                                    let gpar = conns.parents(dpar[0].id)
+                                    if gpar.len() > 0u64 {
+                                        let mpar = conns.parents(gpar[0].id)
+                                        if mpar.len() > 0u64 {
+                                            match objs.child_by_id("Model", mpar[0].id) {
+                                                .Some(rawModel) => {
+                                                    let node = FBXLayerNode {
+                                                        modelName: if rawModel.attrName.len() > 0u64 { three.animation.PropertyBinding.sanitizeNodeName(rawModel.attrName.clone()) } else { "" },
+                                                        ID: rawModel.id ?? 0.0,
+                                                        is_morph: true
+                                                    }
+                                                    match objs.child_by_id("Deformer", deformerID) {
+                                                        .Some(df) => { node.morphName = df.attrName.clone() }
+                                                        .None => {}
+                                                    }
+                                                    while layerCurveNodes.len() <= i { layerCurveNodes.push(.None) }
+                                                    layerCurveNodes[i] = .Some(node)
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if fbx_find_layer_node(layerCurveNodes.clone(), i) {
+                            let mut_ln = layerCurveNodes[i] ?? FBXLayerNode {}
+                            if curveNode.attr == "DeformPercent" { mut_ln.DeformPercent = .Some(curveNode) }
+                            else if curveNode.attr == "T" { mut_ln.T = .Some(curveNode) }
+                            else if curveNode.attr == "R" { mut_ln.R = .Some(curveNode) }
+                            else if curveNode.attr == "S" { mut_ln.S = .Some(curveNode) }
+                            layerCurveNodes[i] = .Some(mut_ln)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            i += 1u64
+        }
+        layers.push(FBXLayer { id: layerID, nodes: layerCurveNodes })
+        li += 1u64
+    }
+    return layers
+}
+
+fn fbx_find_scene_node(mut node: FBXSceneNode, id: f64) -> Option<FBXSceneNode> {
+    if node.id is .Some(nid) {
+        if nid == id { return .Some(node) }
+    }
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let child = node.children[i].clone()
+        match fbx_find_scene_node(mut child, id) {
+            .Some(n) => return .Some(n)
+            .None => {}
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_parse_anim_stacks(tree: FBXTree, conns: FBXConnections) -> Vec<FBXRawClip> {
+    let out = Vec.new<FBXRawClip>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return out
+    }
+    let rawStacks = objs.children_named("AnimationStack")
+    let i: u64 = 0u64
+    while i < rawStacks.len() {
+        let rawStack = rawStacks[i].clone()
+        let children = conns.children(rawStack.id ?? 0.0)
+        if children.len() == 0u64 { i += 1u64; continue }
+        let mut_localStart: f64 = 0.0
+        let mut_localStop: f64 = 0.0
+        if rawStack.has("LocalStart") {
+            mut_localStart = convert_fbx_time_to_seconds(rawStack.num("LocalStart", 0.0))
+        }
+        if rawStack.has("LocalStop") {
+            mut_localStop = convert_fbx_time_to_seconds(rawStack.num("LocalStop", 0.0))
+        }
+        out.push(FBXRawClip {
+            name: rawStack.attrName.clone(),
+            layer_id: children[0].id,
+            localStart: mut_localStart,
+            localStop: mut_localStop
+        })
+        i += 1u64
+    }
+    return out
+}
+
+fn fbx_find_layer(layers: Vec<FBXLayer>, id: f64) -> Option<FBXLayer> {
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if layers[i].id == id { return .Some(layers[i].clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_get_times_for_all_axes(curves: FBXCurveSet) -> Vec<f64> {
+    let times = Vec.new<f64>()
+    if curves.x is .Some(c) { let cx = c ?? FBXCurve {}; let i: u64 = 0u64; while i < cx.times.len() { times.push(cx.times[i]); i += 1u64 } }
+    if curves.y is .Some(c) { let cy = c ?? FBXCurve {}; let i: u64 = 0u64; while i < cy.times.len() { times.push(cy.times[i]); i += 1u64 } }
+    if curves.z is .Some(c) { let cz = c ?? FBXCurve {}; let i: u64 = 0u64; while i < cz.times.len() { times.push(cz.times[i]); i += 1u64 } }
+    times.sort()
+    if times.len() > 1u64 {
+        let out = Vec.new<f64>()
+        let mut_last = times[0]
+        out.push(mut_last)
+        let i: u64 = 1u64
+        while i < times.len() {
+            if times[i] != mut_last {
+                out.push(times[i])
+                mut_last = times[i]
+            }
+            i += 1u64
+        }
+        return out
+    }
+    return times
+}
+
+fn fbx_index_of_time(times: Vec<f64>, t: f64) -> i64 {
+    let i: u64 = 0u64
+    while i < times.len() {
+        if times[i] == t { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+fn fbx_get_keyframe_track_values(times: Vec<f64>, curves: FBXCurveSet, initialValue: [f64; 3]) -> Vec<f64> {
+    let prevValue: [f64; 3] = initialValue
+    let values = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < times.len() {
+        let time = times[i]
+        let xIndex: i64 = if curves.x is .Some(c) { fbx_index_of_time((c ?? FBXCurve {}).times, time) } else { -1i64 }
+        let yIndex: i64 = if curves.y is .Some(c) { fbx_index_of_time((c ?? FBXCurve {}).times, time) } else { -1i64 }
+        let zIndex: i64 = if curves.z is .Some(c) { fbx_index_of_time((c ?? FBXCurve {}).times, time) } else { -1i64 }
+        if xIndex != -1i64 {
+            let cx = curves.x ?? FBXCurve {}
+            let xValue = cx.values[xIndex.to_u64()]
+            values.push(xValue)
+            prevValue[0] = xValue
+        } else {
+            values.push(prevValue[0])
+        }
+        if yIndex != -1i64 {
+            let cy = curves.y ?? FBXCurve {}
+            let yValue = cy.values[yIndex.to_u64()]
+            values.push(yValue)
+            prevValue[1] = yValue
+        } else {
+            values.push(prevValue[1])
+        }
+        if zIndex != -1i64 {
+            let cz = curves.z ?? FBXCurve {}
+            let zValue = cz.values[zIndex.to_u64()]
+            values.push(zValue)
+            prevValue[2] = zValue
+        } else {
+            values.push(prevValue[2])
+        }
+        i += 1u64
+    }
+    return values
+}
+
+fn fbx_generate_vector_track(modelName: str, curves: FBXCurveSet, initialValue: [f64; 3], typ: str) -> three.animation.KeyframeTrack {
+    let times = fbx_get_times_for_all_axes(curves)
+    let values = fbx_get_keyframe_track_values(times, curves, initialValue)
+    return three.animation.KeyframeTrack.create("${modelName}.${typ}", move times, move values, three.constants.InterpolateLinear, .Vector)
+}
+
+fn fbx_sample_curve_value(curve: FBXCurve, time: f64, initialValue: f64) -> f64 {
+    let times = curve.times
+    let values = curve.values
+    if times.len() == 0u64 { return initialValue }
+    if time <= times[0] { return values[0] }
+    if time >= times[times.len() - 1u64] { return values[values.len() - 1u64] }
+    let i: u64 = 0u64
+    while i + 1u64 < times.len() {
+        if time >= times[i] && time <= times[i + 1u64] {
+            if times[i] == time { return values[i] }
+            let alpha = (time - times[i]) / (times[i + 1u64] - times[i])
+            return values[i] * (1.0 - alpha) + values[i + 1u64] * alpha
+        }
+        i += 1u64
+    }
+    return initialValue
+}
+
+fn fbx_synchronize_curve(curve: Option<FBXCurve>, targetTimes: Vec<f64>, initialValue: f64) -> FBXCurve {
+    let out = FBXCurve {}
+    if curve is .None {
+        out.times = targetTimes.clone()
+        let i: u64 = 0u64
+        while i < targetTimes.len() {
+            out.values.push(initialValue)
+            i += 1u64
+        }
+        return out
+    }
+    let c = curve ?? FBXCurve {}
+    if c.times.len() == targetTimes.len() { return c }
+    out.times = targetTimes.clone()
+    let i: u64 = 0u64
+    while i < targetTimes.len() {
+        out.values.push(fbx_sample_curve_value(c.clone(), targetTimes[i], initialValue))
+        i += 1u64
+    }
+    return out
+}
+
+fn fbx_interpolate_rotations(curvex: FBXCurve, curvey: FBXCurve, curvez: FBXCurve, eulerOrder: str, mut times: Vec<f64>, mut values: Vec<f64>) {
+    if curvex.times.len() == 0u64 { return }
+    times.push(curvex.times[0])
+    values.push(three.math.degToRad(curvex.values[0]))
+    values.push(three.math.degToRad(curvey.values[0]))
+    values.push(three.math.degToRad(curvez.values[0]))
+    let i: u64 = 1u64
+    while i < curvex.values.len() {
+        let iv0 = curvex.values[i - 1u64]
+        let iv1 = curvey.values[i - 1u64]
+        let iv2 = curvez.values[i - 1u64]
+        if iv0.is_nan() || iv1.is_nan() || iv2.is_nan() { i += 1u64; continue }
+        let cv0 = curvex.values[i]
+        let cv1 = curvey.values[i]
+        let cv2 = curvez.values[i]
+        if cv0.is_nan() || cv1.is_nan() || cv2.is_nan() { i += 1u64; continue }
+        let s0 = (cv0 - iv0).abs()
+        let s1 = (cv1 - iv1).abs()
+        let s2 = (cv2 - iv2).abs()
+        if s0 >= 180.0 || s1 >= 180.0 || s2 >= 180.0 {
+            let mut_maxAbsSpan = s0
+            if s1 > mut_maxAbsSpan { mut_maxAbsSpan = s1 }
+            if s2 > mut_maxAbsSpan { mut_maxAbsSpan = s2 }
+            let numSubIntervals = mut_maxAbsSpan / 180.0
+            let E1 = three.math.Euler.new(three.math.degToRad(iv0), three.math.degToRad(iv1), three.math.degToRad(iv2), eulerOrder.clone())
+            let E2 = three.math.Euler.new(three.math.degToRad(cv0), three.math.degToRad(cv1), three.math.degToRad(cv2), eulerOrder.clone())
+            let Q1 = three.math.Quaternion.IDENTITY
+            Q1.setFromEuler(E1)
+            let Q2 = three.math.Quaternion.IDENTITY
+            Q2.setFromEuler(E2)
+            if Q1.dot(Q2) < 0.0 {
+                Q2.set(-Q2.x, -Q2.y, -Q2.z, -Q2.w)
+            }
+            let initialTime = curvex.times[i - 1u64]
+            let timeSpan = curvex.times[i] - initialTime
+            let Q = three.math.Quaternion.IDENTITY
+            let E = three.math.Euler { x: 0.0, y: 0.0, z: 0.0, order: eulerOrder.clone() }
+            let t: f64 = 0.0
+            while t < 1.0 {
+                let qa = Q1.clone()
+                Q.to_copy(qa)
+                Q.slerp(Q2.clone(), t)
+                times.push(initialTime + t * timeSpan)
+                E.setFromQuaternion(Q, eulerOrder.clone())
+                values.push(E.x)
+                values.push(E.y)
+                values.push(E.z)
+                t += 1.0 / numSubIntervals
+            }
+        } else {
+            times.push(curvex.times[i])
+            values.push(three.math.degToRad(cv0))
+            values.push(three.math.degToRad(cv1))
+            values.push(three.math.degToRad(cv2))
+        }
+        i += 1u64
+    }
+}
+
+fn fbx_generate_rotation_track(modelName: str, curves: FBXCurveSet, preRotation: Option<Vec<f64>>, postRotation: Option<Vec<f64>>, eulerOrder: str, initialRotation: [f64; 3]) -> Option<three.animation.KeyframeTrack> {
+    let times = Vec.new<f64>()
+    let values = Vec.new<f64>()
+    let mut_has = false
+    if curves.x is .Some(_) || curves.y is .Some(_) || curves.z is .Some(_) {
+        let mergedTimes = fbx_get_times_for_all_axes(curves.clone())
+        if mergedTimes.len() > 0u64 {
+            let syncX = fbx_synchronize_curve(curves.x, mergedTimes.clone(), initialRotation[0])
+            let syncY = fbx_synchronize_curve(curves.y, mergedTimes.clone(), initialRotation[1])
+            let syncZ = fbx_synchronize_curve(curves.z, mergedTimes.clone(), initialRotation[2])
+            fbx_interpolate_rotations(syncX, syncY, syncZ, eulerOrder.clone(), mut times, mut values)
+            mut_has = true
+        }
+    }
+    let defaultEulerOrder = get_euler_order(0.0)
+    let mut_pre: Option<three.math.Quaternion> = .None
+    let mut_post: Option<three.math.Quaternion> = .None
+    if preRotation is .Some(pr) {
+        let e = fbx_euler_from_deg(pr, defaultEulerOrder.clone())
+        let q = three.math.Quaternion.IDENTITY
+        q.setFromEuler(e)
+        mut_pre = .Some(q)
+    }
+    if postRotation is .Some(po) {
+        let e = fbx_euler_from_deg(po, defaultEulerOrder.clone())
+        let q = three.math.Quaternion.IDENTITY
+        q.setFromEuler(e)
+        q.invert()
+        mut_post = .Some(q)
+    }
+    if !mut_has || values.len() == 0u64 { return .None }
+    let quaternion = three.math.Quaternion.IDENTITY
+    let euler = three.math.Euler { x: 0.0, y: 0.0, z: 0.0, order: eulerOrder.clone() }
+    let quaternionValues = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < values.len() {
+        euler.set(values[i], values[i + 1u64], values[i + 2u64], eulerOrder.clone())
+        quaternion.setFromEuler(euler)
+        if mut_pre is .Some(p) { quaternion.premultiply(p) }
+        if mut_post is .Some(p) { quaternion.multiply(p) }
+        if i > 2u64 {
+            let prevQuat = three.math.Quaternion.IDENTITY
+            prevQuat.fromArray(quaternionValues, ((i - 3u64) / 3u64) * 4u64)
+            if prevQuat.dot(quaternion) < 0.0 {
+                quaternion.set(-quaternion.x, -quaternion.y, -quaternion.z, -quaternion.w)
+            }
+        }
+        quaternion.toArray(mut quaternionValues, (i / 3u64) * 4u64)
+        i += 3u64
+    }
+    return .Some(three.animation.KeyframeTrack.create("${modelName}.quaternion", move times, move quaternionValues, three.constants.InterpolateLinear, .Quaternion))
+}
+
+fn fbx_generate_morph_track(rawTracks: FBXLayerNode) -> Option<three.animation.KeyframeTrack> {
+    let d = rawTracks.DeformPercent ?? FBXCurveNode {}
+    let curves = d.curves.morph ?? FBXCurve {}
+    let values = Vec.with_capacity<f64>(curves.values.len())
+    let i: u64 = 0u64
+    while i < curves.values.len() {
+        values.push(curves.values[i] / 100.0)
+        i += 1u64
+    }
+    // morphTargetDictionary lookup is not available; index 0 (documented gap).
+    let morphNum: u64 = 0u64
+    return .Some(three.animation.KeyframeTrack.create("${rawTracks.modelName}.morphTargetInfluences[${morphNum}]", curves.times.clone(), move values, three.constants.InterpolateLinear, .Number))
+}
+
+fn fbx_decompose_initial(rawTracks: FBXLayerNode) -> [f64; 3] {
+    let pos = three.math.Vector3.ZERO
+    let quat = three.math.Quaternion.IDENTITY
+    let scl = three.math.Vector3.ONE
+    if rawTracks.transform is .Some(tr) {
+        let m = tr.clone()
+        m.decompose(mut pos, mut quat, mut scl)
+    }
+    return [pos.x, pos.y, pos.z]
+}
+
+fn fbx_decompose_initial_scale(rawTracks: FBXLayerNode) -> [f64; 3] {
+    let pos = three.math.Vector3.ZERO
+    let quat = three.math.Quaternion.IDENTITY
+    let scl = three.math.Vector3.ONE
+    if rawTracks.transform is .Some(tr) {
+        let m = tr.clone()
+        m.decompose(mut pos, mut quat, mut scl)
+    }
+    return [scl.x, scl.y, scl.z]
+}
+
+fn fbx_generate_tracks(rawTracks: FBXLayerNode, mut tracks: Vec<three.animation.KeyframeTrack>) {
+    let initialPosition = fbx_decompose_initial(rawTracks.clone())
+    let initialScale = fbx_decompose_initial_scale(rawTracks.clone())
+    if rawTracks.T is .Some(t) {
+        let tn = t ?? FBXCurveNode {}
+        if FBXCurveSet.count(tn.curves.clone()) > 0u64 {
+            tracks.push(fbx_generate_vector_track(rawTracks.modelName.clone(), tn.curves.clone(), initialPosition, "position"))
+        }
+    }
+    if rawTracks.R is .Some(r) {
+        let rn = r ?? FBXCurveNode {}
+        if FBXCurveSet.count(rn.curves.clone()) > 0u64 {
+            match fbx_generate_rotation_track(rawTracks.modelName.clone(), rn.curves.clone(), rawTracks.preRotation.clone(), rawTracks.postRotation.clone(), rawTracks.eulerOrder.clone(), rawTracks.initialRotation) {
+                .Some(tr) => tracks.push(tr)
+                .None => {}
+            }
+        }
+    }
+    if rawTracks.S is .Some(s) {
+        let sn = s ?? FBXCurveNode {}
+        if FBXCurveSet.count(sn.curves.clone()) > 0u64 {
+            tracks.push(fbx_generate_vector_track(rawTracks.modelName.clone(), sn.curves.clone(), initialScale, "scale"))
+        }
+    }
+    if rawTracks.DeformPercent is .Some(_) {
+        match fbx_generate_morph_track(rawTracks.clone()) {
+            .Some(mt) => tracks.push(mt)
+            .None => {}
+        }
+    }
+}
+
+fn fbx_trim_tracks(tracks: Vec<three.animation.KeyframeTrack>, startTime: f64, endTime: f64) -> Vec<three.animation.KeyframeTrack> {
+    let start = std.f32.from_bits(0u32).to_f64()
+    let start32 = std.f32.from_bits(std.f64.to_bits(startTime).to_u32()).to_f64()
+    let end32 = std.f32.from_bits(std.f64.to_bits(endTime).to_u32()).to_f64()
+    let trimmed = Vec.new<three.animation.KeyframeTrack>()
+    let i: u64 = 0u64
+    while i < tracks.len() {
+        let track = tracks[i].clone()
+        let stride = track.getValueSize()
+        let times = Vec.new<f64>()
+        let values = Vec.new<f64>()
+        let j: u64 = 0u64
+        while j < track.times.len() {
+            let time = track.times[j]
+            if time < start32 || time > end32 { j += 1u64; continue }
+            times.push(time - start32)
+            let k: u64 = 0u64
+            while k < stride {
+                values.push(track.values[j * stride + k])
+                k += 1u64
+            }
+            j += 1u64
+        }
+        if times.len() > 0u64 {
+            let nt = track.clone()
+            nt.times = times
+            nt.values = values
+            trimmed.push(nt)
+        }
+        i += 1u64
+    }
+    return trimmed
+}
+
+fn fbx_add_clip(rawClip: FBXRawClip, layer: FBXLayer, trim: bool) -> three.animation.AnimationClip {
+    let tracks = Vec.new<three.animation.KeyframeTrack>()
+    let i: u64 = 0u64
+    while i < layer.nodes.len() {
+        if layer.nodes[i] is .Some(ln) {
+            let node = ln.clone()
+            fbx_generate_tracks(node, mut tracks)
+        }
+        i += 1u64
+    }
+    let mut_tracks = tracks
+    if trim && rawClip.localStop > rawClip.localStart {
+        mut_tracks = fbx_trim_tracks(mut_tracks, rawClip.localStart, rawClip.localStop)
+    }
+    return three.animation.AnimationClip.new(rawClip.name.clone(), -1.0, move mut_tracks, three.constants.NormalAnimationBlendMode)
+}
+
+fn fbx_parse_animations(tree: FBXTree, conns: FBXConnections, sceneGraph: FBXSceneNode, trim: bool) -> Vec<three.animation.AnimationClip> {
+    let clips = Vec.new<three.animation.AnimationClip>()
+    let objs = match tree.root("Objects") {
+        .Some(o) => o,
+        .None => return clips
+    }
+    if objs.children_named("AnimationCurve").len() == 0u64 {
+        return clips
+    }
+    let mut_curveNodes = fbx_parse_animation_curve_nodes(tree)
+    fbx_parse_animation_curves(tree, conns, mut mut_curveNodes)
+    let layers = fbx_parse_animation_layers(tree, conns, mut_curveNodes, sceneGraph)
+    let rawClips = fbx_parse_anim_stacks(tree, conns)
+    let i: u64 = 0u64
+    while i < rawClips.len() {
+        let rc = rawClips[i].clone()
+        match fbx_find_layer(layers.clone(), rc.layer_id) {
+            .Some(layer) => clips.push(fbx_add_clip(rc, layer, trim))
+            .None => {}
+        }
+        i += 1u64
+    }
+    return clips
+}
+
+// ---------------------------------------------------------------------------
+// parseScene
+// ---------------------------------------------------------------------------
+
+fn fbx_parse_scene(
+    tree: FBXTree,
+    conns: FBXConnections,
+    mut deformers: FBXDeformers,
+    geometryMap: Vec<FBXGeometry>,
+    materialMap: Vec<(f64, FBXMaterial)>,
+    trim: bool
+) -> FBXScene {
+    let sceneGraph = FBXSceneNode { kind: .Group }
+    sceneGraph.object.type = "Group"
+    let mut_models = fbx_parse_models(tree, conns, mut deformers, geometryMap, materialMap)
+    // setLookAtProperties
+    let mi: u64 = 0u64
+    while mi < mut_models.len() {
+        let id = mut_models[mi].id
+        let node = mut_models[mi].node.clone()
+        fbx_set_look_at(tree, conns, mut node)
+        mut_models[mi].node = node
+        mi += 1u64
+    }
+    // parent linking
+    let i: u64 = 0u64
+    while i < mut_models.len() {
+        let id = mut_models[i].id
+        let parents = conns.parents(id)
+        let pi: u64 = 0u64
+        while pi < parents.len() {
+            match fbx_model_index(mut_models.clone(), parents[pi].id) {
+                .Some(pidx) => {
+                    let child = mut_models[i].node.clone()
+                    mut_models[pidx].node.children.push(child)
+                    mut_models[i].has_parent = true
+                }
+                .None => {}
+            }
+            pi += 1u64
+        }
+        i += 1u64
+    }
+    let mut_root = FBXSceneNode { kind: .Group }
+    mut_root.object.type = "Group"
+    let i2: u64 = 0u64
+    while i2 < mut_models.len() {
+        if !mut_models[i2].has_parent {
+            mut_root.children.push(mut_models[i2].node.clone())
+        }
+        i2 += 1u64
+    }
+    // addGlobalSceneSettings (ambient light + unit scale)
+    let mut_ambient: Option<FBXSceneNode> = .None
+    match tree.root("GlobalSettings") {
+        .Some(gs) => {
+            if gs.has("AmbientColor") {
+                let arr = gs.array("AmbientColor") ?? Vec.new<f64>()
+                if arr.len() >= 3u64 {
+                    let r = arr[0]
+                    let g = arr[1]
+                    let b = arr[2]
+                    if r != 0.0 || g != 0.0 || b != 0.0 {
+                        let color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+                        color.setRGB(r, g, b, .Srgb)
+                        let o = three.core.Object3D.new_default()
+                        o.type = "AmbientLight"
+                        mut_ambient = .Some(FBXSceneNode { object: o, kind: .AmbientLight { color: color, intensity: 1.0 } })
+                    }
+                }
+            }
+            if gs.has("UnitScaleFactor") {
+                mut_root.unit_scale_factor = gs.num("UnitScaleFactor", 1.0)
+            }
+        }
+        .None => {}
+    }
+    if mut_ambient is .Some(a) {
+        let amb = a.clone()
+        mut_root.children.push(amb)
+    }
+    // apply transforms (parentMatrix / parentMatrixWorld start as identity = sceneGraph)
+    let ident = three.math.Matrix4.IDENTITY
+    let ci: u64 = 0u64
+    while ci < mut_root.children.len() {
+        fbx_apply_transforms(mut mut_root.children[ci], ident, ident)
+        ci += 1u64
+    }
+    // bind poses for non-cluster bones
+    let bindPoseMatrices = fbx_collect_bind_pose_nodes(tree)
+    let clusterBoneIDs = Vec.new<f64>()
+    let si: u64 = 0u64
+    while si < deformers.skeletons.len() {
+        let sk = deformers.skeletons[si]
+        let bi: u64 = 0u64
+        while bi < sk.bone_ids.len() {
+            if sk.bone_ids[bi] is .Some(bid) { clusterBoneIDs.push(bid) }
+            bi += 1u64
+        }
+        si += 1u64
+    }
+    let ci2: u64 = 0u64
+    while ci2 < mut_root.children.len() {
+        fbx_apply_bind_poses(mut mut_root.children[ci2], bindPoseMatrices.clone(), clusterBoneIDs.clone(), ident)
+        ci2 += 1u64
+    }
+    let ci3: u64 = 0u64
+    while ci3 < mut_root.children.len() {
+        fbx_scene_update_world(mut mut_root.children[ci3], ident)
+        ci3 += 1u64
+    }
+    // animations
+    let mut_sg2 = mut_root.clone()
+    let animations = fbx_parse_animations(tree, conns, mut_sg2, trim)
+    // unwrap single Group child (three.js: sceneGraph = sceneGraph.children[0])
+    let mut_final = mut_root
+    if mut_final.children.len() == 1u64 && mut_final.children[0].kind is .Group {
+        let child = mut_final.children[0].clone()
+        child.unit_scale_factor = mut_final.unit_scale_factor
+        mut_final = child
+    }
+    mut_final.animations = animations.clone()
+    // Z-up rotation
+    match tree.root("GlobalSettings") {
+        .Some(gs) => {
+            if gs.has("UpAxis") && gs.num("UpAxis", 1.0) == 2.0 {
+                mut_final.object.rotation.set(-std.f64.PI / 2.0, 0.0, 0.0, "XYZ")
+                three.core.syncQuaternionFromEuler(mut mut_final.object)
+            }
+        }
+        .None => {}
+    }
+    return FBXScene { root: mut_final, animations: animations }
+}
+
+// ---------------------------------------------------------------------------
+// FBXLoader entry
+// ---------------------------------------------------------------------------
+
+/// `FBXLoader.parse(FBXBuffer, path)` -> `FBXScene`.
+pub fn FBXLoader.parse(loader: FBXLoader, buffer: [u8], opts: FBXParseOptions) -> Result<FBXScene, str> {
+    let tree: FBXTree = FBXTree {}
+    if is_fbx_format_binary(buffer) {
+        match parse_binary_fbx(buffer) {
+            .Ok(t) => { tree = t }
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        // ASCII FBX: TextParser is not ported.
+        let text = std.text.from_utf8(str_to_bytes_from(buffer)) ?? ""
+        if !is_fbx_format_ascii(text.clone()) {
+            return .Err("THREE.FBXLoader: Unknown format.")
+        }
+        match get_fbx_version(text) {
+            .Some(v) => {
+                if v < 7000.0 {
+                    return .Err("THREE.FBXLoader: FBX version not supported, FileVersion: ${v}")
+                }
+            }
+            .None => return .Err("THREE.FBXLoader: Cannot find the version number for the file given.")
+        }
+        return .Err("THREE.FBXLoader: ASCII FBX (TextParser) is not supported by this port.")
+    }
+    let conns = fbx_parse_connections(tree.clone())
+    let images = fbx_parse_images(tree.clone())
+    let textures = fbx_parse_textures(tree.clone(), conns.clone(), images, opts.texture_host)
+    let materials = fbx_parse_materials(tree.clone(), conns.clone(), textures)
+    let deformers = fbx_parse_deformers(tree.clone(), conns.clone())
+    let geometryMap = fbx_parse_geometry_map(tree.clone(), conns.clone(), deformers.clone())
+    let scene = fbx_parse_scene(tree, conns, mut deformers, geometryMap, materials, loader.trimAnimationClips || opts.trimAnimationClips)
+    return .Ok(scene)
+}
+
+fn str_to_bytes_from(buffer: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(buffer.len())
+    let i: u64 = 0u64
+    while i < buffer.len() {
+        v.push(buffer[i])
+        i += 1u64
+    }
+    return v
+}
