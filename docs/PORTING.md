@@ -227,8 +227,10 @@ with a `hooks` table; `Pipelines`, `Bindings`, `BindGroup`, `Pipeline`,
 surfaces/skeletons. `extras/PMREMGenerator`, `CubeMapGenerator`,
 `BackgroundBlurGenerator` keep descriptors and pure math; the TSL fragment graphs are
 not reconstructed (materials are `CubeMaterial` descriptors). Missing vs three.js:
-`RenderPipeline.js` (renamed successor of PostProcessing) and one more common file —
-see `renderer-webgpu.md` for the list of not-ported behaviour.
+`RenderPipeline.js` (renamed successor of PostProcessing), `StandardDrawingPipeline.js`,
+`XRManager.js`, and `nodes/NodeManager.js` — see `renderer-webgpu.md` for the list of
+not-ported behaviour. The top-level `WebGLRendererPipeline.blood` is the newest file
+landing the draw-pipeline seam.
 
 ### `src/renderers/webgl-fallback` — 13 files vs 12
 
@@ -283,7 +285,7 @@ builders, `nodeProxy`/`Fn` chaining. Missing vs three.js: `Nodes.js`, `TSL.js`
 | `lines` | 10 | 7 | 6 | 30 | Line2, LineSegments2, LineGeometry, LineSegmentsGeometry, LineMaterial, Wireframe, WireframeGeometry2; `webgpu/*` (3 files) not ported |
 | `loaders` | 73 | 23 | 17 | 74 | DDS, FBX (+FBXTree), Font, GCode, GLTF, HDR, IES, KTX, LUT3dl, LUTCube, MDD, MTL, OBJ, PCD, PDB, PLY, STL, TGA, XYZ (+LoaderUtil, XmlValue); IO via host callbacks; FBX/GLTF are large pure parsers. Not ported: DRACO, KTX2, EXR, Collada, USDZ, SVG, TTF, TIFF, VRML, TDS, LWO, PVR, RGBE/UltraHDR, 3MF, AMF, 3DM, BVH, MD2, NRRD, VOX, VTK, KSPLAT/SPLAT/SPZ/PLY Gaussian splats, MaterialX, LDraw, LUTImage, JXL, KMZ, HDRCube, GaussianSplat extensions |
 | `math` | 11 | 11 | 11 | 39 | ConvexHull, MeshSurfaceSampler, Octree, Lut, … |
-x
+| `objects` | 13 | 13 | 13 | 59 | Sky, SkyMesh, Water, Water2Mesh, WaterMesh, Reflector, ShadowMesh, GroundedSkybox, GaussianSplat, Impostor, Lensflare, LensflareMesh, MarchingCubes — all ported (GL-dependent ones are value builders/placeholders) |
 | `postprocessing` | 24 | 25 | 0 | 0 | EffectComposer + 23 passes ported as pass state/data (`Pass` embedded; `ComposerPass` enum replaces `instanceof`); `PostShaders.blood` helper; no tests yet, no renderer execution |
 | `shaders` | 35 | 36 | 35 | 41 | all shader definitions as `str`/uniform tables; `ShaderEntry.blood` helper |
 | `utils` | 23 | 23 | 11 | 59 | BufferGeometryUtils, CameraUtils, ColorUtils, GeometryUtils, SkeletonUtils, SceneUtils, SortUtils, LDrawUtils, GaussianSplatUtils, GeometryCompressionUtils ported; `WorkerPool`, `ShadowMapViewer`, `ShadowMapViewerGPU`, `unwrapUVs`, `SceneOptimizer`, `GutterFillGenerator`, `ImpostorAtlas`, `SeamStitchGenerator`, `MeshletGeometryUtils`, `Reprojection`, `WebGLTextureUtils`, `WebGPUTextureUtils` are stubs/placeholders (no workers/GL) |
@@ -335,8 +337,8 @@ Files that expose the three.js names but do not perform the real work:
     `ShadowMapViewerGPU.blood`, `unwrapUVs.blood`, `SceneOptimizer.blood`,
     `WebGLTextureUtils.blood`, `WebGPUTextureUtils.blood` — placeholders.
   - `src/examples/jsm/loaders/KTXLoader.blood`, `DDSLoader.blood`, `HDRLoader.blood`,
-    `IESLoader.blood` — check headers for partial gaps (container parse ported where
-    possible; GPU transcode/upload is not).
+    `IESLoader.blood` are **not** stubs: their container parsers are ported and tested;
+    only the GPU upload/transcode step is outside Blood (the parse result is data).
 - **Helpers by design**
   - `src/examples/jsm/exporters/ExportCommon.blood`, `loaders/FBXTree.blood`,
     `LoaderUtil.blood`, `XmlValue.blood`, `postprocessing/PostShaders.blood`,

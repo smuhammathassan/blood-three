@@ -69,7 +69,7 @@ grep -rhE '^\s*test "' src --include='*_tests.blood' | wc -l
 | `controls` | 9 | 9 | ported |
 | `curves` | 5 | 5 | ported |
 | `environments` | 3 | 3 | ported |
-| `exporters` | 8 | 9 | partial — `GLTFExporter`, `OBJExporter`, `PLYExporter`, `STLExporter`, `USDZExporter` ported; `KTX2Exporter`, `DRACOExporter`, `EXRExporter` are gap stubs (external WASM/renderer dependency) |
+| `exporters` | 8 | 9 | partial — `GLTFExporter`, `OBJExporter`, `PLYExporter`, `STLExporter`, `USDZExporter` ported; `KTX2Exporter`, `DRACOExporter`, `EXRExporter` are gap stubs (external WASM/renderer dependency; their parsers/constants are kept) |
 | `geometries` | 9 | 9 | ported |
 | `helpers` | 14 | 14 | ported |
 | `lines` | 10 | 7 | partial (`webgpu/*` subdir not ported) |
