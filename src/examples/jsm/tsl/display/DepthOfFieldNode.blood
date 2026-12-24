@@ -1,0 +1,223 @@
+/// Port of three/examples/jsm/tsl/display/DepthOfFieldNode.js (three.js r189dev).
+/// `dof( node, viewZNode, focusDistance, focalLength, bokehScale )` — depth of field
+/// (CoC -> CoC blur -> 64/16-tap bokeh blur -> composite).
+///
+/// Port notes / gaps:
+/// - `DepthOfFieldNode extends Node` becomes a struct embedding `node: Node`; render
+///   targets (`_CoCRT` count 2, `_CoCBlurredRT`, `_blur64RT`, `_blur16NearRT`,
+///   `_blur16FarRT`, `_compositeRT`) are `three.core.RenderTarget` values and the five
+///   materials are `NodeMaterial`s.
+/// - `setup()`'s `blur64` / `blur16` use `Loop( 64 / 16 )` closures: documented gaps.
+///   The CoC and composite graphs are built (`build_coc`, `build_composite`), the
+///   kernels are pure (`generate_kernels`), and scalar helpers mirror the loops
+///   (`dof_blur_sample_uv`, `dof_blur16_max`, `dof_composite_value`).
+/// - `outputStruct( fields.x, fields.y )` for the CoC MRT is not modeled (no
+///   `outputStruct` builder in three.nodes); the CoC fragment node is the `vec2` fields.
+/// - `updateBefore( frame )` renderer/QuadMesh work is renderer-owned; it resizes from
+///   the input image size and returns true (renderer runs the 7 quad passes).
+/// - `gaussianBlur( _CoCTextureNode, 1, 2 )` is stored as `_CoCBlurNode: GaussianBlurNode`.
+namespace three.examples.tsl.display
+
+pub struct DofKernels {
+    pub points64: Vec<three.math.Vector2> = Vec.new()
+    pub points16: Vec<three.math.Vector2> = Vec.new()
+}
+
+pub struct DepthOfFieldNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub textureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub viewZNode: three.nodes.Node = three.nodes.Node.new("float")
+    pub focusDistanceNode: three.nodes.Node = three.nodes.Node.new("float")
+    pub focalLengthNode: three.nodes.Node = three.nodes.Node.new("float")
+    pub bokehScaleNode: three.nodes.Node = three.nodes.Node.new("float")
+    pub _invSize: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub _CoCRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _CoCBlurredRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _blur64RT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _blur16NearRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _blur16FarRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _compositeRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _CoCMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _CoCBlurredMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _blur64Material: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _blur16Material: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _compositeMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _textureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _CoCTextureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _CoCBlurNode: GaussianBlurNode = GaussianBlurNode.new(three.nodes.TextureNode.new(.None, .None, .None, .None), .None, 2.0, GaussianBlurOptions.default())
+    pub _blur64TextureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _blur16NearTextureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _blur16FarTextureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub updateBeforeType: str = three.nodes.NodeUpdateType.FRAME
+}
+
+fn dof_rt_options(format: Option<i64>, count: u64) -> three.core.RenderTargetOptions {
+    let o = three.core.RenderTargetOptions.new()
+    o.depthBuffer = false
+    o.type = .Some(three.constants.HalfFloatType)
+    o.format = format
+    o.count = count
+    return o
+}
+
+/// `new DepthOfFieldNode( textureNode, viewZNode, focusDistanceNode, focalLengthNode, bokehScaleNode )`.
+pub fn DepthOfFieldNode.new(textureNode: three.nodes.TextureNode, viewZNode: three.nodes.Node, focusDistanceNode: three.nodes.Node, focalLengthNode: three.nodes.Node, bokehScaleNode: three.nodes.Node) -> DepthOfFieldNode {
+    let zero = three.math.Vector2 { x: 0.0, y: 0.0 }
+    let cocTex = three.nodes.texture(.None, .None, .None, .None)
+    let cocBlur = GaussianBlurNode.new(cocTex, .Some(three.nodes.float(1.0)), 2.0, GaussianBlurOptions.default())
+    return DepthOfFieldNode {
+        textureNode: three.nodes.tsl_copy_texture_node(textureNode),
+        viewZNode: viewZNode.clone(),
+        focusDistanceNode: focusDistanceNode.clone(),
+        focalLengthNode: focalLengthNode.clone(),
+        bokehScaleNode: bokehScaleNode.clone(),
+        _invSize: three.nodes.uniform(.Vec2(zero), "vec2"),
+        _CoCRT: three.core.RenderTarget.new(1.0, 1.0, dof_rt_options(.Some(three.constants.RedFormat), 2u64)),
+        _CoCBlurredRT: three.core.RenderTarget.new(1.0, 1.0, dof_rt_options(.Some(three.constants.RedFormat), 1u64)),
+        _blur64RT: three.core.RenderTarget.new(1.0, 1.0, dof_rt_options(.None, 1u64)),
+        _blur16NearRT: three.core.RenderTarget.new(1.0, 1.0, dof_rt_options(.None, 1u64)),
+        _blur16FarRT: three.core.RenderTarget.new(1.0, 1.0, dof_rt_options(.None, 1u64)),
+        _compositeRT: three.core.RenderTarget.new(1.0, 1.0, dof_rt_options(.None, 1u64)),
+        _CoCTextureNode: cocTex,
+        _CoCBlurNode: cocBlur
+    }
+}
+
+/// `setSize( width, height )` — full-res CoC/composite, half-res blur targets.
+pub fn DepthOfFieldNode.setSize(mut d: DepthOfFieldNode, width: f64, height: f64) {
+    d._invSize.value = .Vec2(three.math.Vector2 { x: 1.0 / width, y: 1.0 / height })
+    d._CoCRT.setSize2(width, height)
+    d._compositeRT.setSize2(width, height)
+    let halfResX = std.f64.floor(width / 2.0 + 0.5)
+    let halfResY = std.f64.floor(height / 2.0 + 0.5)
+    d._CoCBlurredRT.setSize2(halfResX, halfResY)
+    d._blur64RT.setSize2(halfResX, halfResY)
+    d._blur16NearRT.setSize2(halfResX, halfResY)
+    d._blur16FarRT.setSize2(halfResX, halfResY)
+}
+
+/// `getTextureNode()`.
+pub fn DepthOfFieldNode.getTextureNode(d: DepthOfFieldNode) -> three.nodes.TextureNode {
+    return d._textureNode.clone()
+}
+
+/// `updateBefore( frame )` — resizes and returns true (renderer runs the 7 passes).
+pub fn DepthOfFieldNode.updateBefore(mut d: DepthOfFieldNode, width: f64, height: f64) -> bool {
+    d.setSize(width, height)
+    return true
+}
+
+/// `_generateKernels()` — golden-angle bokeh kernels: 16 points (i % 5 == 0) and 64 points.
+pub fn DepthOfFieldNode.generateKernels(d: DepthOfFieldNode) -> DofKernels {
+    let GOLDEN_ANGLE = 2.39996323
+    let SAMPLES = 80
+    let points64: Vec<three.math.Vector2> = Vec.new()
+    let points16: Vec<three.math.Vector2> = Vec.new()
+    let i: u64 = 0u64
+    while i < 80u64 {
+        let fi = i.to_f64()
+        let theta = fi * GOLDEN_ANGLE
+        let r = std.f64.sqrt(fi) / std.f64.sqrt(80.0)
+        let p = three.math.Vector2 { x: r * std.f64.cos(theta), y: r * std.f64.sin(theta) }
+        if i % 5u64 == 0u64 { points16.push(p) } else { points64.push(p) }
+        i += 1u64
+    }
+    return DofKernels { points64, points16 }
+}
+
+/// Scalar CoC: `[ nearCoC, farCoC ]` where
+/// `signedDist = -viewZ - focusDistance`, `CoC = smoothstep( 0, focalLength, |signedDist| )`.
+pub fn dof_coc_value(viewZ: f64, focusDistance: f64, focalLength: f64) -> [f64; 2] {
+    let signedDist = - viewZ - focusDistance
+    let x = std.f64.abs(signedDist)
+    let t = std.f64.clamp(x / focalLength, 0.0, 1.0)
+    let coc = t * t * (3.0 - 2.0 * t)
+    let nearCoc = if signedDist <= 0.0 { coc } else { 0.0 }
+    let farCoc = if signedDist >= 0.0 { coc } else { 0.0 }
+    return [nearCoc, farCoc]
+}
+
+/// `CoC` node graph: `vec2( step( signedDist, 0 ) * CoC, step( 0, signedDist ) * CoC )`.
+pub fn DepthOfFieldNode.build_coc(d: DepthOfFieldNode) -> three.nodes.Node {
+    let signedDist = d.viewZNode.negate().sub(d.focusDistanceNode)
+    let coc = three.nodes.float(0.0).smoothstep(d.focalLengthNode, signedDist.abs())
+    let nearCoc = three.nodes.step(signedDist.clone(), three.nodes.float(0.0)).mul(coc.clone())
+    let farCoc = three.nodes.step(three.nodes.float(0.0), signedDist).mul(coc)
+    return three.nodes.vec2(nearCoc, farCoc)
+}
+
+/// Scalar bokeh blur sample UV: `uv + invSize * bokehScale * CoC * bokehPoint`.
+pub fn dof_blur_sample_uv(uv: [f64; 2], invSize: [f64; 2], bokehScale: f64, coc: f64, bokehPoint: [f64; 2]) -> [f64; 2] {
+    let sx = invSize[0] * bokehScale * coc
+    let sy = invSize[1] * bokehScale * coc
+    return [uv[0] + sx * bokehPoint[0], uv[1] + sy * bokehPoint[1]]
+}
+
+/// Scalar `blur16` max: component-wise max of taps.
+pub fn dof_blur16_max(taps: [[f64; 3]]) -> [f64; 3] {
+    if taps.len() == 0u64 { return [0.0, 0.0, 0.0] }
+    let m: [f64; 3] = [taps[0][0], taps[0][1], taps[0][2]]
+    let i: u64 = 1u64
+    while i < taps.len() {
+        m[0] = std.f64.max(taps[i][0], m[0])
+        m[1] = std.f64.max(taps[i][1], m[1])
+        m[2] = std.f64.max(taps[i][2], m[2])
+        i += 1u64
+    }
+    return m
+}
+
+/// Scalar composite: `mix( mix( beauty, far, blendFar ), near, blendNear )` with
+/// `blendNear = min( near.a, 0.5 ) * 2`, `blendFar = min( far.a, 0.5 ) * 2`.
+pub fn dof_composite_value(beauty: [f64; 4], near: [f64; 4], far: [f64; 4]) -> [f64; 4] {
+    let blendNear = std.f64.min(near[3], 0.5) * 2.0
+    let blendFar = std.f64.min(far[3], 0.5) * 2.0
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let a = beauty[i] + (far[i] - beauty[i]) * blendFar
+        out[i] = a + (near[i] - a) * blendNear
+        i += 1u64
+    }
+    return out
+}
+
+/// Composite node graph: `result.rgb = mix( mix( beauty.rgb, far.rgb, blendFar ), near.rgb, blendNear )`.
+pub fn DepthOfFieldNode.build_composite(d: DepthOfFieldNode, near: three.nodes.Node, far: three.nodes.Node, beauty: three.nodes.Node) -> three.nodes.Node {
+    let blendNear = near.a().min(three.nodes.float(0.5)).mul(three.nodes.float(2.0))
+    let blendFar = far.a().min(three.nodes.float(0.5)).mul(three.nodes.float(2.0))
+    let rgb = beauty.rgb().mix(far.rgb(), blendFar).mix(near.rgb(), blendNear)
+    return three.nodes.vec4(rgb, three.nodes.float(1.0))
+}
+
+/// `setup( builder )` — builds CoC and composite graphs, stores placeholder materials
+/// for the loop-based blur passes (documented gap), returns `_textureNode`.
+pub fn DepthOfFieldNode.setup(mut d: DepthOfFieldNode, builder: three.nodes.NodeBuilder) -> three.nodes.TextureNode {
+    let coc = d.build_coc()
+    d._CoCMaterial.fragmentNode = .Some(coc)
+    d._CoCBlurredMaterial.fragmentNode = .Some(d._CoCBlurNode.build(d._CoCBlurNode.textureNode, three.nodes.uv(0u64), d._CoCBlurNode._horizontalStep))
+    let uvNode = three.nodes.uv(0u64)
+    let composite = d.build_composite(d._blur16NearTextureNode.sample(uvNode.clone()).node, d._blur16FarTextureNode.sample(uvNode.clone()).node, d.textureNode.sample(uvNode).node)
+    d._compositeMaterial.fragmentNode = .Some(composite)
+    return d._textureNode.clone()
+}
+
+/// `dispose()`.
+pub fn DepthOfFieldNode.dispose(d: DepthOfFieldNode) {
+    d._CoCRT.dispose()
+    d._CoCBlurredRT.dispose()
+    d._blur64RT.dispose()
+    d._blur16NearRT.dispose()
+    d._blur16FarRT.dispose()
+    d._compositeRT.dispose()
+}
+
+/// `dof( node, viewZNode, focusDistance = 1, focalLength = 1, bokehScale = 1 )`.
+pub fn dof(textureNode: three.nodes.TextureNode, viewZNode: three.nodes.Node, focusDistance: three.nodes.Node, focalLength: three.nodes.Node, bokehScale: three.nodes.Node) -> DepthOfFieldNode {
+    return DepthOfFieldNode.new(textureNode, viewZNode, focusDistance, focalLength, bokehScale)
+}
+
+/// `dof( node, viewZNode )` with defaults 1, 1, 1.
+pub fn dof_default(textureNode: three.nodes.TextureNode, viewZNode: three.nodes.Node) -> DepthOfFieldNode {
+    return DepthOfFieldNode.new(textureNode, viewZNode, three.nodes.float(1.0), three.nodes.float(1.0), three.nodes.float(1.0))
+}

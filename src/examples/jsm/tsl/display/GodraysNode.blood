@@ -1,0 +1,205 @@
+/// Port of three/examples/jsm/tsl/display/GodraysNode.js (three.js r189dev).
+/// `godrays( depthNode, camera, light )` — raymarched volumetric light scattering through
+/// a shadow-mapped light frustum.
+///
+/// Port notes / gaps:
+/// - `GodraysNode extends Node` becomes a struct embedding `node: Node`; `camera` and
+///   `light` are opaque ids (`u64`) and `_light` / `_camera` are ids too.
+/// - `setup()` is built around `Loop` / `If` closures (box clipping + raymarch +
+///   in-shadow tests): the full node graph is a documented gap. The port keeps:
+///   - all tunables (`raymarchSteps` uniform 60, `density` 0.7, `maxDensity` 0.5,
+///     `distanceAttenuation` 2, `resolutionScale` 0.5),
+///   - `godrays_directions()` (the 6 axis directions), `_updateLightParams()` for point
+///     lights (`update_light_params_point`), scalar plane / ray / illumination helpers
+///     (`godrays_sd_plane`, `godrays_intersect_ray_plane`, `godrays_illum_term`,
+///     `godrays_output_alpha`, `godrays_sample_pos`, `godrays_samples_count`), and
+///   - closure-free node helpers `godrays_sample_depth_node`,
+///     `godrays_compute_shadow_coord_node`, `godrays_box_distance_node`.
+///   Directional-light frustum planes (`Frustum.setFromProjectionMatrix`) are left to
+///   `three.math.Frustum` and not wired here.
+/// - `updateBefore( frame )` renderer work is renderer-owned; it sizes the target and
+///   returns true.
+namespace three.examples.tsl.display
+
+pub struct GodraysNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub depthNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub cameraId: u64 = 0u64
+    pub lightId: u64 = 0u64
+    pub raymarchSteps: three.nodes.Node = three.nodes.Node.new("uint")
+    pub density: three.nodes.Node = three.nodes.Node.new("float")
+    pub maxDensity: three.nodes.Node = three.nodes.Node.new("float")
+    pub distanceAttenuation: three.nodes.Node = three.nodes.Node.new("float")
+    pub resolutionScale: f64 = 0.5
+    pub updateBeforeType: str = three.nodes.NodeUpdateType.FRAME
+    pub _cameraMatrixWorld: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _cameraProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _premultipliedLightCameraMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _cameraPosition: three.nodes.Node = three.nodes.Node.new("vec3")
+    pub _cameraNear: three.nodes.Node = three.nodes.Node.new("float")
+    pub _cameraFar: three.nodes.Node = three.nodes.Node.new("float")
+    pub _shadowCameraNear: three.nodes.Node = three.nodes.Node.new("float")
+    pub _shadowCameraFar: three.nodes.Node = three.nodes.Node.new("float")
+    pub _fNormals: Vec<three.math.Vector3> = Vec.new()
+    pub _fConstants: Vec<f64> = Vec.new()
+    pub _godraysRenderTarget: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _material: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+}
+
+fn godrays_rt_options() -> three.core.RenderTargetOptions {
+    let o = three.core.RenderTargetOptions.new()
+    o.depthBuffer = false
+    return o
+}
+
+/// `new GodraysNode( depthNode, camera, light )`.
+pub fn GodraysNode.new(depthNode: three.nodes.TextureNode, cameraId: u64, lightId: u64) -> GodraysNode {
+    let g = GodraysNode {
+        depthNode: three.nodes.tsl_copy_texture_node(depthNode),
+        cameraId,
+        lightId,
+        raymarchSteps: three.nodes.uniform(.F64(60.0), "uint"),
+        density: three.nodes.uniform(.F64(0.7), "float"),
+        maxDensity: three.nodes.uniform(.F64(0.5), "float"),
+        distanceAttenuation: three.nodes.uniform(.F64(2.0), "float"),
+        _premultipliedLightCameraMatrix: three.nodes.uniform(.Mat4(three.math.Matrix4 {}), "mat4"),
+        _cameraPosition: three.nodes.uniform(.Vec3(three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }), "vec3"),
+        _cameraNear: three.nodes.reference("near", "float", .Some(cameraId)).node,
+        _cameraFar: three.nodes.reference("far", "float", .Some(cameraId)).node,
+        _shadowCameraNear: three.nodes.reference("near", "float", .Some(lightId)).node,
+        _shadowCameraFar: three.nodes.reference("far", "float", .Some(lightId)).node,
+        _godraysRenderTarget: three.core.RenderTarget.new(1.0, 1.0, godrays_rt_options())
+    }
+    let dirs = godrays_directions()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let d = dirs[i]
+        g._fNormals.push(three.math.Vector3 { x: d[0], y: d[1], z: d[2] })
+        g._fConstants.push(0.0)
+        i += 1u64
+    }
+    return g
+}
+
+/// `_DIRECTIONS` — the six axis-aligned directions.
+pub fn godrays_directions() -> [[f64; 3]; 6] {
+    return [[1.0, 0.0, 0.0], [- 1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, - 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, - 1.0]]
+}
+
+/// `getTextureNode()`.
+pub fn GodraysNode.getTextureNode(g: GodraysNode) -> three.nodes.PassTextureNode {
+    return g._textureNode.clone()
+}
+
+/// `setSize( width, height )` — `round( resolutionScale * width/height )`.
+pub fn GodraysNode.setSize(mut g: GodraysNode, width: f64, height: f64) {
+    let w = std.f64.floor(g.resolutionScale * width + 0.5)
+    let h = std.f64.floor(g.resolutionScale * height + 0.5)
+    g._godraysRenderTarget.setSize2(w, h)
+}
+
+/// `updateBefore( frame )` — sizes the target and returns true (renderer runs the pass).
+pub fn GodraysNode.updateBefore(mut g: GodraysNode, width: f64, height: f64) -> bool {
+    g.setSize(width, height)
+    return true
+}
+
+/// `_updateLightParams()` for a point light: for each axis direction `d`, the plane is
+/// `setFromNormalAndCoplanarPoint( d, lightPosition + d * shadowCameraFar )`.
+pub fn GodraysNode.updateLightParams_point(mut g: GodraysNode, lightPosition: three.math.Vector3, shadowCameraFar: f64) {
+    let dirs = godrays_directions()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let d = dirs[i]
+        let n = three.math.Vector3 { x: d[0], y: d[1], z: d[2] }
+        g._fNormals[i] = n
+        g._fConstants[i] = - (n.x * (lightPosition.x + n.x * shadowCameraFar) + n.y * (lightPosition.y + n.y * shadowCameraFar) + n.z * (lightPosition.z + n.z * shadowCameraFar))
+        i += 1u64
+    }
+}
+
+/// `_updateLightParams()` for a directional light given the 6 frustum planes
+/// (`[normalX, normalY, normalZ, constant]`): normals and constants are negated.
+pub fn GodraysNode.updateLightParams_directional(mut g: GodraysNode, planes: [[f64; 4]; 6]) {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p = planes[i]
+        g._fNormals[i] = three.math.Vector3 { x: - p[0], y: - p[1], z: - p[2] }
+        g._fConstants[i] = p[3] * - 1.0
+        i += 1u64
+    }
+}
+
+/// `sdPlane( p, n, h ) = dot( p, n ) + h`.
+pub fn godrays_sd_plane(p: [f64; 3], n: [f64; 3], h: f64) -> f64 {
+    return p[0] * n[0] + p[1] * n[1] + p[2] * n[2] + h
+}
+
+/// `intersectRayPlane( rayOrigin, rayDirection, planeNormal, planeDistance )`.
+pub fn godrays_intersect_ray_plane(rayOrigin: [f64; 3], rayDirection: [f64; 3], planeNormal: [f64; 3], planeDistance: f64) -> f64 {
+    let denom = planeNormal[0] * rayDirection[0] + planeNormal[1] * rayDirection[1] + planeNormal[2] * rayDirection[2]
+    return - (godrays_sd_plane(rayOrigin, planeNormal, planeDistance) / denom)
+}
+
+/// `samplesFloat = round( steps + ( steps / 8 + 2 ) * noise )`.
+pub fn godrays_samples_count(raymarchSteps: f64, noise: f64) -> f64 {
+    return std.f64.floor(raymarchSteps + (raymarchSteps / 8.0 + 2.0) * noise + 0.5)
+}
+
+/// `samplePos = mix( startPosition, worldPosition, i / samplesFloat )`.
+pub fn godrays_sample_pos(start: [f64; 3], end: [f64; 3], i: f64, samplesFloat: f64) -> [f64; 3] {
+    let t = i / samplesFloat
+    return [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t, start[2] + (end[2] - start[2]) * t]
+}
+
+/// One raymarch sample contribution:
+/// `shadowAmount * ( distance * ( density / 100 ) ) * pow( 1 - shadowY / shadowCameraFar, distanceAttenuation )`.
+pub fn godrays_illum_term(shadowAmount: f64, distance: f64, density: f64, shadowY: f64, shadowCameraFar: f64, distanceAttenuation: f64) -> f64 {
+    return shadowAmount * (distance * (density / 100.0)) * std.f64.pow(1.0 - shadowY / shadowCameraFar, distanceAttenuation)
+}
+
+/// Final scattering alpha: `clamp( 1 - exp( -illum ), 0, maxDensity )`.
+pub fn godrays_output_alpha(illum: f64, maxDensity: f64) -> f64 {
+    return std.f64.clamp(1.0 - std.f64.exp(- illum), 0.0, maxDensity)
+}
+
+/// `computeShadowCoord( worldPos )` scalar: shadow position `xyz / w`, flipped y.
+pub fn godrays_shadow_coord(shadowPosition: [f64; 4]) -> [f64; 3] {
+    return [shadowPosition[0] / shadowPosition[3], 1.0 - shadowPosition[1] / shadowPosition[3], shadowPosition[2] / shadowPosition[3]]
+}
+
+/// Node: `sampleDepth( uv ) = projectionDepth( depthNode.sample( uv ).r, near, far )`.
+pub fn godrays_sample_depth_node(depthNode: three.nodes.TextureNode, uvNode: three.nodes.Node, cameraNear: three.nodes.Node, cameraFar: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.projectionDepth(depthNode.sample(uvNode).node.r(), cameraNear, cameraFar, false)
+}
+
+/// Node: `computeShadowCoord( worldPos )` — `vec3( x, 1 - y, z )` of `matrix * worldPos` normalized by `w`.
+pub fn godrays_compute_shadow_coord_node(lightShadowMatrixNode: three.nodes.Node, worldPos: three.nodes.Node) -> three.nodes.Node {
+    let shadowPosition = lightShadowMatrixNode.mul(worldPos)
+    let shadowCoord = shadowPosition.xyz().div(shadowPosition.w())
+    return three.nodes.vec3(shadowCoord.x(), shadowCoord.y().oneMinus(), shadowCoord.z())
+}
+
+/// Node: `max( inBoxDist, sdPlane( p, normal, constant ) )`.
+pub fn godrays_box_distance_node(inBoxDist: three.nodes.Node, p: three.nodes.Node, normal: three.nodes.Node, constant: three.nodes.Node) -> three.nodes.Node {
+    return inBoxDist.max(p.dot(normal).add(constant))
+}
+
+/// `setup( builder )` — placeholder graph: outputs `vec4( 0, 0, 0, 1 )` (full raymarch
+/// loop is a documented gap, see header).
+pub fn GodraysNode.setup(mut g: GodraysNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    g._material.material.name = "Godrays"
+    g._material.fragmentNode = .Some(three.nodes.vec4_c(0.0, 0.0, 0.0, 1.0))
+    return g._textureNode.clone()
+}
+
+/// `dispose()`.
+pub fn GodraysNode.dispose(g: GodraysNode) {
+    g._godraysRenderTarget.dispose()
+}
+
+/// `godrays( depthNode, camera, light )`.
+pub fn godrays(depthNode: three.nodes.TextureNode, cameraId: u64, lightId: u64) -> GodraysNode {
+    return GodraysNode.new(depthNode, cameraId, lightId)
+}

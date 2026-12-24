@@ -1,0 +1,229 @@
+/// Port of three/examples/jsm/tsl/display/BloomNode.js (three.js r189dev).
+/// `bloom( node, strength, radius, threshold )` — Unreal-style multi-mip bloom
+/// (bright pass -> 5 separable blur mips -> composite).
+///
+/// Port notes / gaps:
+/// - `BloomNode extends Node` becomes a struct embedding `node: Node`; the bright target
+///   and the 5 horizontal / vertical mip targets are `three.core.RenderTarget` values in
+///   `Vec`s; the high-pass, composite and 5 separable-blur materials are `NodeMaterial`s.
+/// - `luminosityHighPass` and `compositePass` graphs are built (`build_high_pass`,
+///   `build_composite`). The separable blur pass uses `Loop( offsets.length )` ->
+///   documented gap; `get_separable_blur_kernel( kernelRadius )` is the pure coefficient
+///   / offset / weight computation and `separable_blur_sample_uv` the scalar tap offset.
+/// - `safeHalfFloat( input )` is a precision hint wrapper; the port uses `input` directly.
+/// - `bloomTintColors` is a fixed `[Vector3; 5]`; `strength` / `radius` / `threshold` are
+///   plain `Node` fields (uniform nodes when built from numbers).
+/// - `updateBefore( frame )` renderer/QuadMesh work is renderer-owned; it sizes the
+///   targets and returns true (renderer runs bright pass, 10 blur passes, composite).
+namespace three.examples.tsl.display
+
+pub const BLOOM_MIPS: u64 = 5u64
+pub const BLOOM_KERNEL_SIZES: [f64; 5] = [6.0, 10.0, 14.0, 18.0, 22.0]
+pub const BLOOM_FACTORS: [f64; 5] = [1.0, 0.8, 0.6, 0.4, 0.2]
+
+pub struct BloomSeparableKernel {
+    pub centerWeight: f64 = 0.0
+    pub offsets: Vec<f64> = Vec.new()
+    pub weights: Vec<f64> = Vec.new()
+}
+
+pub struct BloomNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub inputNode: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub strength: three.nodes.Node = three.nodes.Node.new("float")
+    pub radius: three.nodes.Node = three.nodes.Node.new("float")
+    pub threshold: three.nodes.Node = three.nodes.Node.new("float")
+    pub smoothWidth: three.nodes.Node = three.nodes.Node.new("float")
+    pub bloomTintColors: [three.math.Vector3; 5] = [three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }, three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }, three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }, three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }, three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }]
+    pub _resolutionScale: f64 = 0.5
+    pub _nMips: u64 = 5u64
+    pub _renderTargetBright: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _renderTargetsHorizontal: Vec<three.core.RenderTarget> = Vec.new()
+    pub _renderTargetsVertical: Vec<three.core.RenderTarget> = Vec.new()
+    pub _compositeMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _highPassFilterMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _separableBlurMaterials: Vec<three.materials.nodes.NodeMaterial> = Vec.new()
+    pub _textureNodeBright: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureNodeBlur0: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureNodeBlur1: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureNodeBlur2: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureNodeBlur3: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureNodeBlur4: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureOutput: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+    pub updateBeforeType: str = three.nodes.NodeUpdateType.FRAME
+}
+
+fn bloom_rt_options() -> three.core.RenderTargetOptions {
+    let o = three.core.RenderTargetOptions.new()
+    o.depthBuffer = false
+    o.type = .Some(three.constants.HalfFloatType)
+    return o
+}
+
+/// `new BloomNode( inputNode, strength = 1, radius = 0, threshold = 0 )`.
+pub fn BloomNode.new(inputNode: three.nodes.Node, strength: f64, radius: f64, threshold: f64) -> BloomNode {
+    let b = BloomNode {
+        inputNode: inputNode.clone(),
+        strength: three.nodes.uniform(.F64(strength), "float"),
+        radius: three.nodes.uniform(.F64(radius), "float"),
+        threshold: three.nodes.uniform(.F64(threshold), "float"),
+        smoothWidth: three.nodes.uniform(.F64(0.01), "float"),
+        _renderTargetBright: three.core.RenderTarget.new(1.0, 1.0, bloom_rt_options())
+    }
+    let i: u64 = 0u64
+    while i < BLOOM_MIPS {
+        b._renderTargetsHorizontal.push(three.core.RenderTarget.new(1.0, 1.0, bloom_rt_options()))
+        b._renderTargetsVertical.push(three.core.RenderTarget.new(1.0, 1.0, bloom_rt_options()))
+        i += 1u64
+    }
+    return b
+}
+
+/// `getTextureNode()`.
+pub fn BloomNode.getTextureNode(b: BloomNode) -> three.nodes.PassTextureNode {
+    return b._textureOutput.clone()
+}
+
+/// `setResolutionScale( resolutionScale )` (returns the node for chaining in JS).
+pub fn BloomNode.setResolutionScale(mut b: BloomNode, resolutionScale: f64) {
+    b._resolutionScale = resolutionScale
+}
+
+/// `getResolutionScale()`.
+pub fn BloomNode.getResolutionScale(b: BloomNode) -> f64 { return b._resolutionScale }
+
+/// `setSize( width, height )` — bright target at scale, then each mip halved.
+pub fn BloomNode.setSize(mut b: BloomNode, width: f64, height: f64) {
+    let mut_resx = std.f64.floor(width * b._resolutionScale)
+    let mut_resy = std.f64.floor(height * b._resolutionScale)
+    b._renderTargetBright.setSize2(mut_resx, mut_resy)
+    let i: u64 = 0u64
+    while i < b._nMips {
+        b._renderTargetsHorizontal[i].setSize2(mut_resx, mut_resy)
+        b._renderTargetsVertical[i].setSize2(mut_resx, mut_resy)
+        mut_resx = std.f64.floor(mut_resx / 2.0)
+        mut_resy = std.f64.floor(mut_resy / 2.0)
+        i += 1u64
+    }
+}
+
+/// `updateBefore( frame )` — returns true (renderer runs all bloom passes).
+pub fn BloomNode.updateBefore(mut b: BloomNode, width: f64, height: f64) -> bool {
+    b.setSize(width, height)
+    return true
+}
+
+/// `lerpBloomFactor( factor, radius )`: `mix( factor, 1.2 - factor, radius )`.
+pub fn lerp_bloom_factor_value(factor: f64, radius: f64) -> f64 {
+    return factor + ((1.2 - factor) - factor) * radius
+}
+
+/// Node form of `lerpBloomFactor( factor, radius )`.
+pub fn lerp_bloom_factor(factor: three.nodes.Node, radius: three.nodes.Node) -> three.nodes.Node {
+    let mirrorFactor = three.nodes.float(1.2).sub(factor.clone())
+    return factor.mix(mirrorFactor, radius)
+}
+
+/// `luminosityHighPass` node graph: `mix( vec4(0), color, smoothstep( threshold, threshold + smoothWidth, luminance ) )`.
+pub fn luminosity_high_pass(input: three.nodes.Node, threshold: three.nodes.Node, smoothWidth: three.nodes.Node) -> three.nodes.Node {
+    let color = input.clone()
+    let v = three.nodes.luminance(color.rgb(), three.nodes.workingLuminanceCoefficients())
+    let alpha = threshold.smoothstep(threshold.add(smoothWidth), v)
+    return three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).mix(color, alpha)
+}
+
+/// `_getSeparableBlurMaterial` kernel math: gaussian coefficients + paired offsets/weights.
+pub fn get_separable_blur_kernel(kernelRadius: f64) -> BloomSeparableKernel {
+    let coefficients: Vec<f64> = Vec.new()
+    let sigma = kernelRadius / 3.0
+    let n = kernelRadius.to_u64()
+    let i0: u64 = 0u64
+    while i0 < n {
+        let fi = i0.to_f64()
+        coefficients.push(0.39894 * std.f64.exp(- 0.5 * fi * fi / (sigma * sigma)) / sigma)
+        i0 += 1u64
+    }
+    let centerWeight = coefficients[0]
+    let offsets: Vec<f64> = Vec.new()
+    let weights: Vec<f64> = Vec.new()
+    let mut_i: u64 = 1u64
+    while mut_i < n {
+        let i = mut_i.to_f64()
+        let wa = coefficients[mut_i]
+        let wb = if mut_i + 1u64 < n { coefficients[mut_i + 1u64] } else { 0.0 }
+        let w = wa + wb
+        offsets.push((i * wa + (i + 1.0) * wb) / w)
+        weights.push(w)
+        mut_i += 2u64
+    }
+    return BloomSeparableKernel { centerWeight, offsets, weights }
+}
+
+/// Scalar separable blur tap offset: `direction * invSize * offset`.
+pub fn separable_blur_sample_uv(uv: [f64; 2], direction: [f64; 2], invSize: [f64; 2], offset: f64) -> [f64; 2] {
+    return [uv[0] + direction[0] * invSize[0] * offset, uv[1] + direction[1] * invSize[1] * offset]
+}
+
+/// Scalar composite: sum of `factor_i(radius) * tint_i * blur_i`, multiplied by strength.
+pub fn bloom_composite_value(blurColors: [[f64; 3]; 5], tint: [three.math.Vector3; 5], radius: f64, strength: f64) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let f = lerp_bloom_factor_value(BLOOM_FACTORS[i], radius)
+        out[0] += f * tint[i].x * blurColors[i][0]
+        out[1] += f * tint[i].y * blurColors[i][1]
+        out[2] += f * tint[i].z * blurColors[i][2]
+        i += 1u64
+    }
+    return [out[0] * strength, out[1] * strength, out[2] * strength]
+}
+
+/// `compositePass` node graph.
+pub fn BloomNode.build_composite(b: BloomNode) -> three.nodes.Node {
+    let blurs: [three.nodes.TextureNode; 5] = [b._textureNodeBlur0.clone(), b._textureNodeBlur1.clone(), b._textureNodeBlur2.clone(), b._textureNodeBlur3.clone(), b._textureNodeBlur4.clone()]
+    let mut_sum: three.nodes.Node = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let factor = three.nodes.float(BLOOM_FACTORS[i])
+        let tint = b.bloomTintColors[i]
+        let color = lerp_bloom_factor(factor, b.radius)
+            .mul(three.nodes.vec4(three.nodes.vec3_c(tint.x, tint.y, tint.z), three.nodes.float(1.0)))
+            .mul(blurs[i].sample(three.nodes.uv(0u64)).node)
+        mut_sum = mut_sum.add(color)
+        i += 1u64
+    }
+    return mut_sum.mul(b.strength)
+}
+
+/// `setup( builder )` — builds high-pass and composite materials; separable blur
+/// materials are left as placeholders (loop gap, see header). Returns `_textureOutput`.
+pub fn BloomNode.setup(mut b: BloomNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    let highPass = luminosity_high_pass(b.inputNode, b.threshold, b.smoothWidth)
+    b._highPassFilterMaterial.material.name = "Bloom_highPass"
+    b._highPassFilterMaterial.fragmentNode = .Some(highPass)
+    let composite = b.build_composite()
+    b._compositeMaterial.material.name = "Bloom_comp"
+    b._compositeMaterial.fragmentNode = .Some(composite)
+    return b._textureOutput.clone()
+}
+
+/// `dispose()`.
+pub fn BloomNode.dispose(b: BloomNode) {
+    b._renderTargetBright.dispose()
+    let i: u64 = 0u64
+    while i < b._renderTargetsHorizontal.len() {
+        b._renderTargetsHorizontal[i].dispose()
+        b._renderTargetsVertical[i].dispose()
+        i += 1u64
+    }
+}
+
+/// `bloom( node, strength, radius, threshold )`.
+pub fn bloom(inputNode: three.nodes.Node, strength: f64, radius: f64, threshold: f64) -> BloomNode {
+    return BloomNode.new(inputNode, strength, radius, threshold)
+}
+
+/// `bloom( node )` with three.js constructor defaults (strength 1, radius 0, threshold 0).
+pub fn bloom_default(inputNode: three.nodes.Node) -> BloomNode {
+    return BloomNode.new(inputNode, 1.0, 0.0, 0.0)
+}

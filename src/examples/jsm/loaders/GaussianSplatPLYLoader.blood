@@ -1,0 +1,329 @@
+/// Port of three/examples/jsm/loaders/GaussianSplatPLYLoader.js (three.js r189dev).
+/// Gaussian-splat PLY loader: spherical harmonics degree detection, property mapping
+/// and conversion of PLY vertex attributes (position / scale / rotation / f_dc /
+/// f_rest / opacity) into a gaussian-splat `BufferGeometry` via `GaussianSplatUtils`.
+///
+/// Port notes / deviations:
+/// - `parse(data)` in three.js drives `PLYLoader.setCustomPropertyNameMapping` to
+///   emit `scale` (3), `rotation` (4), `f_dc` (3), `f_rest` (n) and `opacity` (1)
+///   attributes. The ported `PLYLoader` only emits position / normal / uv / color, so
+///   `parse` returns an error explaining that the attributes must be supplied through
+///   `convert_ply_geometry` (documented gap). All the pure logic is ported:
+///   `detect_spherical_harmonics_degree`, `decode_header_text`,
+///   `get_property_mapping`, `get_rest_spherical_harmonics_degree`,
+///   `write_spherical_harmonics_from_rest` and `convert_ply_geometry`.
+/// - `createPackedSphericalHarmonicsBand` / `writeCovariance` /
+///   `writeColorBytesFromSH0` / `sigmoid` / `createGaussianSplatGeometry` come from
+///   `three.examples.utils.GaussianSplatUtils`; errors are `Result<_, str>` with the
+///   exact three.js messages.
+namespace three.examples.loaders
+
+pub const GS_SH_DEGREE_TO_COMPONENTS: [u64; 4] = [0u64, 9u64, 24u64, 45u64]
+
+pub struct SplatPropertyMapping {
+    pub scale: Vec<str> = Vec.new()
+    pub rotation: Vec<str> = Vec.new()
+    pub f_dc: Vec<str> = Vec.new()
+    pub opacity: Vec<str> = Vec.new()
+    pub f_rest: Vec<str> = Vec.new()
+}
+
+pub struct GaussianSplatPLYLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+}
+
+pub fn GaussianSplatPLYLoader.new(manager: three.loaders.LoadingManager) -> GaussianSplatPLYLoader {
+    return GaussianSplatPLYLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn GaussianSplatPLYLoader.default() -> GaussianSplatPLYLoader {
+    return GaussianSplatPLYLoader {}
+}
+
+fn gs_str_list(items: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    return out
+}
+
+fn gs_push_str(mut v: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        v.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+fn gs_bytes_to_str(bytes: [u8]) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        b.push_byte(bytes[i])
+        i += 1u64
+    }
+    return b.to_str()
+}
+
+/// `decodeHeaderText(bytes)`: text up to and including the first `end_header`
+/// (scanned within the first 1 MiB), or the whole buffer when absent.
+pub fn decode_header_text(bytes: [u8]) -> str {
+    let marker = "end_header"
+    let scanLength = if bytes.len() < 1048576u64 { bytes.len() } else { 1048576u64 }
+    let headerEnd: i64 = -1i64
+    let i: u64 = 0u64
+    while i + marker.len() <= scanLength {
+        let mut_matches = true
+        let j: u64 = 0u64
+        while j < marker.len() {
+            if bytes[i + j] != marker.byte(j) {
+                mut_matches = false
+                break
+            }
+            j += 1u64
+        }
+        if mut_matches {
+            headerEnd = (i + marker.len()).to_i64()
+            break
+        }
+        i += 1u64
+    }
+    let end: u64 = if headerEnd == -1i64 { bytes.len() } else { headerEnd.to_u64() }
+    return gs_bytes_to_str(bytes[0u64..end])
+}
+
+fn gs_header_body(headerText: str) -> str {
+    // /^ply([\s\S]*?)end_header/ -> group 1 (between "ply" and "end_header")
+    if headerText.len() < 3u64 || headerText[0u64..3u64] != "ply" {
+        return ""
+    }
+    let rest = headerText[3u64..headerText.len()]
+    match find(rest, "end_header") {
+        .Some(at) => return rest[0u64..at].clone(),
+        .None => return ""
+    }
+}
+
+fn gs_is_rest_name(name: str) -> bool {
+    if name.len() < 8u64 || name[0u64..7u64] != "f_rest_" {
+        return false
+    }
+    let i: u64 = 7u64
+    if i >= name.len() { return false }
+    while i < name.len() {
+        if !is_digit(name.byte(i)) { return false }
+        i += 1u64
+    }
+    return true
+}
+
+/// `detectSphericalHarmonicsDegree(data)`.
+pub fn detect_spherical_harmonics_degree(data: [u8]) -> Result<u64, str> {
+    let headerText = decode_header_text(data)
+    let body = gs_header_body(headerText)
+    if find(headerText, "end_header") is .None {
+        return .Err("THREE.GaussianSplatPLYLoader: Missing PLY header.")
+    }
+    let propertyNames = Vec.new<str>()
+    let restComponentCount: u64 = 0u64
+    let lines = split_lines(body)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = trim(lines[li])
+        if line.starts_with("property") {
+            let toks = split_ws(line)
+            // /^property\s+\S+\s+(\S+)\s*$/ -> 3 tokens, name = toks[2]
+            if toks.len() == 3u64 {
+                let pname = toks[2].clone()
+                propertyNames.push(pname.clone())
+                if gs_is_rest_name(pname) { restComponentCount += 1u64 }
+            }
+        }
+        li += 1u64
+    }
+    let required: [str; 12] = [
+        "x", "y", "z",
+        "scale_0", "scale_1", "scale_2",
+        "rot_0", "rot_1", "rot_2", "rot_3",
+        "f_dc_0", "f_dc_1"
+    ]
+    let required2: [str; 3] = ["f_dc_2", "opacity", ""]
+    let ri: u64 = 0u64
+    while ri < 12u64 {
+        let mut_found = false
+        let pi: u64 = 0u64
+        while pi < propertyNames.len() {
+            if propertyNames[pi] == required[ri] { mut_found = true }
+            pi += 1u64
+        }
+        if !mut_found {
+            return .Err("THREE.GaussianSplatPLYLoader: PLY file requires position, scale, rotation, f_dc and opacity properties.")
+        }
+        ri += 1u64
+    }
+    let ri2: u64 = 0u64
+    while ri2 < 2u64 {
+        let mut_found = false
+        let pi: u64 = 0u64
+        while pi < propertyNames.len() {
+            if propertyNames[pi] == required2[ri2] { mut_found = true }
+            pi += 1u64
+        }
+        if !mut_found {
+            return .Err("THREE.GaussianSplatPLYLoader: PLY file requires position, scale, rotation, f_dc and opacity properties.")
+        }
+        ri2 += 1u64
+    }
+    let di: u64 = 0u64
+    while di < 4u64 {
+        if GS_SH_DEGREE_TO_COMPONENTS[di] == restComponentCount {
+            return .Ok(di)
+        }
+        di += 1u64
+    }
+    return .Err("THREE.GaussianSplatPLYLoader: Unsupported number of f_rest spherical harmonics coefficients (${restComponentCount}).")
+}
+
+/// `getPropertyMapping(sphericalHarmonicsDegree)`.
+pub fn get_property_mapping(degree: u64) -> SplatPropertyMapping {
+    let m = SplatPropertyMapping {
+        scale: gs_str_list(["scale_0", "scale_1", "scale_2"]),
+        rotation: gs_str_list(["rot_0", "rot_1", "rot_2", "rot_3"]),
+        f_dc: gs_str_list(["f_dc_0", "f_dc_1", "f_dc_2"]),
+        opacity: gs_str_list(["opacity"])
+    }
+    let restComponentCount = if degree < 4u64 { GS_SH_DEGREE_TO_COMPONENTS[degree] } else { 0u64 }
+    if restComponentCount > 0u64 {
+        let i: u64 = 0u64
+        while i < restComponentCount {
+            m.f_rest.push("f_rest_${i}")
+            i += 1u64
+        }
+    }
+    return m
+}
+
+/// `getRestSphericalHarmonicsDegree(shRest)`: `None` itemSize -> 0.
+pub fn get_rest_spherical_harmonics_degree(sh_rest_item_size: Option<u64>) -> Result<u64, str> {
+    if sh_rest_item_size is .None { return .Ok(0u64) }
+    let size = sh_rest_item_size ?? 0u64
+    let di: u64 = 0u64
+    while di < 4u64 {
+        if GS_SH_DEGREE_TO_COMPONENTS[di] == size { return .Ok(di) }
+        di += 1u64
+    }
+    return .Err("THREE.GaussianSplatPLYLoader: Unsupported number of f_rest spherical harmonics coefficients.")
+}
+
+/// `writeSphericalHarmonicsFromRest(sphericalHarmonicsBytes, index, shRest)`.
+/// `bands[d]` (d = 0..2 for sh1..sh3) holds the packed bytes for band degree d+1.
+pub fn write_spherical_harmonics_from_rest(mut bands: Vec<Vec<u8>>, index: u64, source: [f64], item_size: u64) {
+    let stride = item_size / 3u64
+    let sourceOffset = index * item_size
+    let degree: u64 = 1u64
+    while degree <= 3u64 {
+        if degree > bands.len() { break }
+        let bandOffset: u64 = if degree == 1u64 { 0u64 } else if degree == 2u64 { 3u64 } else { 8u64 }
+        let byteStride = three.examples.utils.SH_BAND_WORDS[degree] * 4u64
+        let targetOffset = index * byteStride
+        let j: u64 = 0u64
+        while j < three.examples.utils.SH_BAND_COMPONENTS[degree] {
+            let coefficient = j / 3u64
+            let channel = j % 3u64
+            let srcIndex = sourceOffset + bandOffset + coefficient + channel * stride
+            let v = if srcIndex < source.len() { source[srcIndex] } else { 0.0 }
+            let byte: u8 = std.f64.floor(v * 128.0 + 128.0).to_i64().to_u8()
+            bands[degree - 1u64][targetOffset + j] = byte
+            j += 1u64
+        }
+        degree += 1u64
+    }
+}
+
+pub struct SplatAttributes {
+    pub count: u64 = 0u64
+    pub position: Vec<f64> = Vec.new()
+    pub scale: Vec<f64> = Vec.new()
+    pub rotation: Vec<f64> = Vec.new()
+    pub sh0: Vec<f64> = Vec.new()
+    pub sh_rest: Vec<f64> = Vec.new()
+    pub sh_rest_item_size: Option<u64> = .None
+    pub opacity: Vec<f64> = Vec.new()
+}
+
+/// `convertPLYGeometry(geometry)` over already-extracted attribute arrays.
+pub fn convert_ply_geometry(attrs: SplatAttributes) -> Result<three.core.BufferGeometry, str> {
+    let count = attrs.count
+    if attrs.position.len() != count * 3u64 || attrs.scale.len() != count * 3u64 || attrs.rotation.len() != count * 4u64 || attrs.sh0.len() != count * 3u64 || attrs.opacity.len() != count {
+        return .Err("THREE.GaussianSplatPLYLoader: Gaussian splat PLY property counts must match position.")
+    }
+    let centers = Vec.with_capacity<f64>(count * 3u64)
+    let covariances = Vec.with_capacity<f64>(count * 6u64)
+    let colors = Vec.with_capacity<f64>(count * 4u64)
+    let mut_degree: u64 = 0u64
+    match get_rest_spherical_harmonics_degree(attrs.sh_rest_item_size) {
+        .Ok(d) => { mut_degree = d }
+        .Err(e) => return .Err(e)
+    }
+    let bands = Vec.new<Vec<u8>>()
+    let mut_sh = std.Map.new<str, Vec<u32>>()
+    let d: u64 = 1u64
+    while d <= mut_degree {
+        let band = three.examples.utils.createPackedSphericalHarmonicsBand(count, d)
+        mut_sh.insert("sh${d}", band.packed.clone())
+        bands.push(band.bytes.clone())
+        d += 1u64
+    }
+    let itemSize = attrs.sh_rest_item_size ?? 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let i3 = i * 3u64
+        centers.push(attrs.position[i3])
+        centers.push(attrs.position[i3 + 1u64])
+        centers.push(attrs.position[i3 + 2u64])
+        let sx = std.f64.exp(attrs.scale[i3])
+        let sy = std.f64.exp(attrs.scale[i3 + 1u64])
+        let sz = std.f64.exp(attrs.scale[i3 + 2u64])
+        let i4 = i * 4u64
+        let qw = attrs.rotation[i4]
+        let qx = attrs.rotation[i4 + 1u64]
+        let qy = attrs.rotation[i4 + 2u64]
+        let qz = attrs.rotation[i4 + 3u64]
+        let cov: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        three.examples.utils.writeCovariance(mut cov, 0u64, sx, sy, sz, qx, qy, qz, qw)
+        let k: u64 = 0u64
+        while k < 6u64 {
+            covariances.push(cov[k])
+            k += 1u64
+        }
+        let col: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        three.examples.utils.writeColorBytesFromSH0(mut col, 0u64, attrs.sh0[i3], attrs.sh0[i3 + 1u64], attrs.sh0[i3 + 2u64], three.examples.utils.sigmoid(attrs.opacity[i]))
+        let c4: u64 = 0u64
+        while c4 < 4u64 {
+            colors.push(col[c4])
+            c4 += 1u64
+        }
+        if mut_degree > 0u64 {
+            let mut_bands = bands.clone()
+            write_spherical_harmonics_from_rest(mut mut_bands, i, attrs.sh_rest.clone(), itemSize)
+        }
+        i += 1u64
+    }
+    match three.examples.utils.createGaussianSplatGeometry(centers, covariances, colors, mut_sh) {
+        .Some(g) => return .Ok(g)
+        .None => return .Err("THREE.GaussianSplatPLYLoader: failed to create gaussian splat geometry.")
+    }
+}
+
+/// `GaussianSplatPLYLoader.parse(data)`.
+pub fn GaussianSplatPLYLoader.parse(loader: GaussianSplatPLYLoader, data: [u8]) -> Result<three.core.BufferGeometry, str> {
+    // Validate the header first (three.js: detectSphericalHarmonicsDegree then PLYLoader.parse).
+    match detect_spherical_harmonics_degree(data) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    return .Err("THREE.GaussianSplatPLYLoader: PLYLoader custom property name mapping (scale / rotation / f_dc / f_rest / opacity attributes) is not available in this port; use convert_ply_geometry with the parsed attributes.")
+}

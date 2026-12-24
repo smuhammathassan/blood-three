@@ -1,0 +1,340 @@
+/// Port of three/examples/jsm/tsl/display/FSR1Node.js (three.js r189dev).
+/// `fsr1( node, sharpness, denoise )` — AMD FidelityFX FSR 1 (EASU upscale + RCAS sharpen).
+///
+/// Port notes / gaps:
+/// - `FSR1Node extends Node` becomes a struct embedding `node: Node`; two render targets
+///   (`_easuRT`, `_rcasRT`, HalfFloatType) and two `NodeMaterial`s.
+/// - `setup( builder )` is straight-line TSL (no TSL `Loop`/`If`), so both the EASU and
+///   RCAS node graphs are built in `build_easu()` / `build_rcas()`.
+///   `_accumulateEdge` / `_accumulateTap` are JS helper functions over mutable var nodes;
+///   in Blood they are node-builder helpers that return the updated `[dir, len]` /
+///   `[aC, aW]` values.
+/// - `textureLoad( textureNode, ivec2 )` -> `TextureNode.load( ivec2 )`; the EASU render
+///   target is sampled through a `TextureNode` with no texture value (`_easuTextureNode`),
+///   because `RenderTarget` stores texture ids (renderer-binding gap).
+/// - `updateBefore( frame )` returns true (renderer runs EASU then RCAS quad passes).
+/// - Scalar helpers (`fsr1_easu_luma`, `fsr1_rcas_luma`, `fsr1_accumulate_edge_value`,
+///   `fsr1_accumulate_tap_value`, `fsr1_rcas_value`) mirror the shader math for tests.
+namespace three.examples.tsl.display
+
+pub struct Fsr1TapResult {
+    pub color: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub weight: f64 = 0.0
+}
+
+pub struct FSR1Node {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub textureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub sharpness: three.nodes.Node = three.nodes.Node.new("float")
+    pub denoise: three.nodes.Node = three.nodes.Node.new("bool")
+    pub _easuRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _rcasRT: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _easuTextureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+    pub _easuMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _rcasMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub updateBeforeType: str = three.nodes.NodeUpdateType.FRAME
+}
+
+fn fsr1_rt_options() -> three.core.RenderTargetOptions {
+    let o = three.core.RenderTargetOptions.new()
+    o.depthBuffer = false
+    o.type = .Some(three.constants.HalfFloatType)
+    return o
+}
+
+/// `new FSR1Node( textureNode, sharpness = 0.2, denoise = false )`.
+pub fn FSR1Node.new(textureNode: three.nodes.TextureNode, sharpness: three.nodes.Node, denoise: three.nodes.Node) -> FSR1Node {
+    return FSR1Node {
+        textureNode: three.nodes.tsl_copy_texture_node(textureNode),
+        sharpness: sharpness.clone(),
+        denoise: denoise.clone(),
+        _easuRT: three.core.RenderTarget.new(1.0, 1.0, fsr1_rt_options()),
+        _rcasRT: three.core.RenderTarget.new(1.0, 1.0, fsr1_rt_options())
+    }
+}
+
+/// `setSize( width, height )`.
+pub fn FSR1Node.setSize(mut f: FSR1Node, width: f64, height: f64) {
+    f._easuRT.setSize2(width, height)
+    f._rcasRT.setSize2(width, height)
+}
+
+/// `getTextureNode()`.
+pub fn FSR1Node.getTextureNode(f: FSR1Node) -> three.nodes.PassTextureNode {
+    return f._textureNode.clone()
+}
+
+/// `updateBefore( frame )` — returns true (renderer runs EASU then RCAS).
+pub fn FSR1Node.updateBefore(mut f: FSR1Node, width: f64, height: f64) -> bool {
+    f.setSize(width, height)
+    return true
+}
+
+/// EASU luma: `r * 0.5 + g + b * 0.5`.
+pub fn fsr1_easu_luma(r: f64, g: f64, b: f64) -> f64 {
+    return r * 0.5 + g + b * 0.5
+}
+
+/// RCAS luma: `g + ( b + r ) * 0.5`.
+pub fn fsr1_rcas_luma(r: f64, g: f64, b: f64) -> f64 {
+    return g + (b + r) * 0.5
+}
+
+/// Scalar `_accumulateEdge`: returns `[dirX, dirY, len]`.
+pub fn fsr1_accumulate_edge_value(dir: [f64; 2], len: f64, w: f64, aL: f64, bL: f64, cL: f64, dL: f64, eL: f64) -> [f64; 3] {
+    let dc = dL - cL
+    let cb = cL - bL
+    let dirX = dL - bL
+    let lenX = std.f64.max(std.f64.abs(dc), std.f64.abs(cb))
+    let sLenX = std.f64.clamp(std.f64.abs(dirX) / std.f64.max(lenX, 1.0 / 65536.0), 0.0, 1.0)
+    let dx = dir[0] + dirX * w
+    let l1 = len + sLenX * sLenX * w
+    let ec = eL - cL
+    let ca = cL - aL
+    let dirY = eL - aL
+    let lenY = std.f64.max(std.f64.abs(ec), std.f64.abs(ca))
+    let sLenY = std.f64.clamp(std.f64.abs(dirY) / std.f64.max(lenY, 1.0 / 65536.0), 0.0, 1.0)
+    let dy = dir[1] + dirY * w
+    let l2 = l1 + sLenY * sLenY * w
+    return [dx, dy, l2]
+}
+
+/// Scalar `_accumulateTap`.
+pub fn fsr1_accumulate_tap_value(aC: [f64; 4], aW: f64, offset: [f64; 2], dir: [f64; 2], len2: [f64; 2], lob: f64, clp: f64, color: [f64; 4]) -> Fsr1TapResult {
+    let vx = offset[0] * dir[0] + offset[1] * dir[1]
+    let vy = - offset[0] * dir[1] + offset[1] * dir[0]
+    let sx = vx * len2[0]
+    let sy = vy * len2[1]
+    let d2 = std.f64.min(sx * sx + sy * sy, clp)
+    let wB = d2 * 2.0 / 5.0 - 1.0
+    let wA = d2 * lob - 1.0
+    let w = (wB * wB * 25.0 / 16.0 - (25.0 / 16.0 - 1.0)) * (wA * wA)
+    return Fsr1TapResult {
+        color: [aC[0] + color[0] * w, aC[1] + color[1] * w, aC[2] + color[2] * w, aC[3] + color[3] * w],
+        weight: aW + w
+    }
+}
+
+/// Scalar RCAS sharpening for center `e` and neighbors `b, d, f, h`.
+pub fn fsr1_rcas_value(e: [f64; 3], b: [f64; 3], d: [f64; 3], f: [f64; 3], h: [f64; 3], sharpness: f64, denoise: bool) -> [f64; 3] {
+    let bL = fsr1_rcas_luma(b[0], b[1], b[2])
+    let dL = fsr1_rcas_luma(d[0], d[1], d[2])
+    let eL = fsr1_rcas_luma(e[0], e[1], e[2])
+    let fL = fsr1_rcas_luma(f[0], f[1], f[2])
+    let hL = fsr1_rcas_luma(h[0], h[1], h[2])
+    let con = std.f64.exp2(- sharpness)
+    let mn4: [f64; 3] = [std.f64.min(b[0], std.f64.min(d[0], std.f64.min(f[0], h[0]))), std.f64.min(b[1], std.f64.min(d[1], std.f64.min(f[1], h[1]))), std.f64.min(b[2], std.f64.min(d[2], std.f64.min(f[2], h[2])))]
+    let mx4: [f64; 3] = [std.f64.max(b[0], std.f64.max(d[0], std.f64.max(f[0], h[0]))), std.f64.max(b[1], std.f64.max(d[1], std.f64.max(f[1], h[1]))), std.f64.max(b[2], std.f64.max(d[2], std.f64.max(f[2], h[2])))]
+    let RCAS_LIMIT = 0.25 - 1.0 / 16.0
+    let hitMin: [f64; 3] = [std.f64.min(mn4[0], e[0]) / (mx4[0] * 4.0), std.f64.min(mn4[1], e[1]) / (mx4[1] * 4.0), std.f64.min(mn4[2], e[2]) / (mx4[2] * 4.0)]
+    let hitMax: [f64; 3] = [(1.0 - std.f64.max(mx4[0], e[0])) / (mn4[0] * 4.0 - 4.0), (1.0 - std.f64.max(mx4[1], e[1])) / (mn4[1] * 4.0 - 4.0), (1.0 - std.f64.max(mx4[2], e[2])) / (mn4[2] * 4.0 - 4.0)]
+    let lobeRGB: [f64; 3] = [std.f64.max(- hitMin[0], hitMax[0]), std.f64.max(- hitMin[1], hitMax[1]), std.f64.max(- hitMin[2], hitMax[2])]
+    let lobe = std.f64.max(- RCAS_LIMIT, std.f64.min(std.f64.max(lobeRGB[0], std.f64.max(lobeRGB[1], lobeRGB[2])), 0.0)) * con
+    let nz = (bL + dL + fL + hL) * 0.25 - eL
+    let nzRange = std.f64.max(std.f64.max(bL, dL), std.f64.max(eL, std.f64.max(fL, hL))) - std.f64.min(std.f64.min(bL, dL), std.f64.min(eL, std.f64.min(fL, hL)))
+    let nzFactor = 1.0 - std.f64.clamp(std.f64.abs(nz) / std.f64.max(nzRange, 1.0 / 65536.0), 0.0, 1.0) * 0.5
+    let effectiveLobe = if denoise { lobe * nzFactor } else { lobe }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        out[i] = (b[i] + d[i] + f[i] + h[i]) * effectiveLobe + e[i]
+        out[i] = out[i] / (effectiveLobe * 4.0 + 1.0)
+        i += 1u64
+    }
+    return out
+}
+
+fn fsr1_luma_node(s: three.nodes.Node) -> three.nodes.Node {
+    return s.r().mul(three.nodes.float(0.5)).add(s.g()).add(s.b().mul(three.nodes.float(0.5)))
+}
+
+fn fsr1_rcas_luma_node(s: three.nodes.Node) -> three.nodes.Node {
+    return s.g().add(s.b().add(s.r()).mul(three.nodes.float(0.5)))
+}
+
+/// `_accumulateEdge` node builder: returns `[dirX, dirY, len]` updated.
+fn fsr1_accumulate_edge_node(dirX: three.nodes.Node, dirY: three.nodes.Node, len: three.nodes.Node, w: three.nodes.Node, aL: three.nodes.Node, bL: three.nodes.Node, cL: three.nodes.Node, dL: three.nodes.Node, eL: three.nodes.Node) -> [three.nodes.Node; 3] {
+    let eps = three.nodes.float(1.0 / 65536.0)
+    let dc = dL.sub(cL).toConst()
+    let cb = cL.sub(bL).toConst()
+    let dirXDelta = dL.sub(bL).toConst()
+    let lenX = dc.abs().max(cb.abs()).toConst()
+    let sLenX = dirXDelta.abs().div(lenX.max(eps.clone())).saturate().toConst()
+    let newDirX = dirX.add(dirXDelta.mul(w))
+    let newLen1 = len.add(sLenX.mul(sLenX).mul(w))
+    let ec = eL.sub(cL).toConst()
+    let ca = cL.sub(aL).toConst()
+    let dirYDelta = eL.sub(aL).toConst()
+    let lenY = ec.abs().max(ca.abs()).toConst()
+    let sLenY = dirYDelta.abs().div(lenY.max(eps)).saturate().toConst()
+    let newDirY = dirY.add(dirYDelta.mul(w))
+    let newLen = newLen1.add(sLenY.mul(sLenY).mul(w))
+    return [newDirX, newDirY, newLen]
+}
+
+/// `_accumulateTap` node builder: returns `[aC, aW]` updated.
+fn fsr1_accumulate_tap_node(aC: three.nodes.Node, aW: three.nodes.Node, offset: three.nodes.Node, dir: three.nodes.Node, len2: three.nodes.Node, lob: three.nodes.Node, clp: three.nodes.Node, color: three.nodes.Node) -> [three.nodes.Node; 2] {
+    let vx = offset.x().mul(dir.x()).add(offset.y().mul(dir.y())).toConst()
+    let vy = offset.x().mul(dir.y()).negate().add(offset.y().mul(dir.x())).toConst()
+    let sx = vx.mul(len2.x()).toConst()
+    let sy = vy.mul(len2.y()).toConst()
+    let d2 = sx.mul(sx).add(sy.mul(sy)).min(clp).toConst()
+    let wB = d2.mul(three.nodes.float(2.0 / 5.0)).sub(three.nodes.float(1.0)).toConst()
+    let wA = d2.mul(lob).sub(three.nodes.float(1.0)).toConst()
+    let w = wB.mul(wB).mul(three.nodes.float(25.0 / 16.0)).sub(three.nodes.float(25.0 / 16.0 - 1.0)).mul(wA.mul(wA)).toConst()
+    return [aC.add(color.mul(w)), aW.add(w)]
+}
+
+/// `easu` node graph (12-tap edge-adaptive upscale).
+pub fn FSR1Node.build_easu(f: FSR1Node) -> three.nodes.Node {
+    let targetUV = three.nodes.uv(0u64)
+    let texSize = three.nodes.vec2_n(three.nodes.textureSize(f.textureNode.node, .None).node)
+    let pp = targetUV.mul(texSize).sub(three.nodes.float(0.5)).toConst()
+    let fp = pp.floor().toConst()
+    let fr = pp.fract().toConst()
+    let ifp = three.nodes.ivec2(three.nodes.int_node(fp.x()), three.nodes.int_node(fp.y())).toConst()
+    let offsets: [[i64; 2]; 12] = [[0, - 1], [1, - 1], [- 1, 0], [0, 0], [1, 0], [2, 0], [- 1, 1], [0, 1], [1, 1], [2, 1], [0, 2], [1, 2]]
+    let samples: Vec<three.nodes.Node> = Vec.new()
+    let lumas: Vec<three.nodes.Node> = Vec.new()
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let s = f.textureNode.load(ifp.add(three.nodes.ivec2_c(offsets[i][0], offsets[i][1]))).node
+        samples.push(s.clone())
+        lumas.push(fsr1_luma_node(s))
+        i += 1u64
+    }
+    let bL = lumas[0].clone()
+    let cL = lumas[1].clone()
+    let eL = lumas[2].clone()
+    let fL = lumas[3].clone()
+    let gL = lumas[4].clone()
+    let hL = lumas[5].clone()
+    let iL = lumas[6].clone()
+    let jL = lumas[7].clone()
+    let kL = lumas[8].clone()
+    let lL = lumas[9].clone()
+    let nL = lumas[10].clone()
+    let oL = lumas[11].clone()
+    let dirX = three.nodes.float(0.0).toVar()
+    let dirY = three.nodes.float(0.0).toVar()
+    let len = three.nodes.float(0.0).toVar()
+    let one = three.nodes.float(1.0)
+    let w0 = one.sub(fr.x()).mul(one.sub(fr.y())).toConst()
+    let w1 = fr.x().mul(one.sub(fr.y())).toConst()
+    let w2 = one.sub(fr.x()).mul(fr.y()).toConst()
+    let w3 = fr.x().mul(fr.y()).toConst()
+    let r0 = fsr1_accumulate_edge_node(dirX, dirY, len, w0, bL, eL, fL, gL, jL)
+    dirX = r0[0]
+    dirY = r0[1]
+    len = r0[2]
+    let r1 = fsr1_accumulate_edge_node(dirX, dirY, len, w1, cL, fL, gL, hL, kL)
+    dirX = r1[0]
+    dirY = r1[1]
+    len = r1[2]
+    let r2 = fsr1_accumulate_edge_node(dirX, dirY, len, w2, fL, iL, jL, kL, nL)
+    dirX = r2[0]
+    dirY = r2[1]
+    len = r2[2]
+    let r3 = fsr1_accumulate_edge_node(dirX, dirY, len, w3, gL, jL, kL, lL, oL)
+    dirX = r3[0]
+    dirY = r3[1]
+    len = r3[2]
+    let dirSq = dirX.mul(dirX).add(dirY.mul(dirY)).toConst()
+    let zro = dirSq.lessThan(three.nodes.float(1.0 / 32768.0)).toConst()
+    let rDirLen = one.div(dirSq.max(three.nodes.float(1.0 / 32768.0)).sqrt()).toConst()
+    let dir = three.nodes.vec2(dirX, dirY)
+    dir.x().assign(zro.select(one, dirX))
+    let dirMul = zro.select(one, rDirLen)
+    dir.x().mulAssign(dirMul)
+    dir.y().mulAssign(dirMul)
+    len.assign(len.mul(three.nodes.float(0.5)))
+    len.mulAssign(len)
+    let stretch = dir.x().mul(dir.x()).add(dir.y().mul(dir.y())).div(dir.x().abs().max(dir.y().abs())).toConst()
+    let len2 = three.nodes.vec2(one.add(stretch.sub(one).mul(len)), one.sub(len.mul(three.nodes.float(0.5)))).toConst()
+    let lob = three.nodes.float(0.5).add(three.nodes.float(1.0 / 4.0 - 0.04 - 0.5).mul(len)).toConst()
+    let clp = one.div(lob).toConst()
+    let mut_aC = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let mut_aW = three.nodes.float(0.0).toVar()
+    i = 0u64
+    while i < 12u64 {
+        let offset = three.nodes.vec2(three.nodes.float(offsets[i][0].to_f64()), three.nodes.float(offsets[i][1].to_f64())).sub(fr)
+        let tap = fsr1_accumulate_tap_node(mut_aC, mut_aW, offset, dir, len2, lob, clp, samples[i])
+        mut_aC = tap[0]
+        mut_aW = tap[1]
+        i += 1u64
+    }
+    mut_aC.divAssign(mut_aW)
+    let sF = samples[3]
+    let sG = samples[4]
+    let sJ = samples[7]
+    let sK = samples[8]
+    let min4 = sF.min(sG).min(sJ.min(sK)).toConst()
+    let max4 = sF.max(sG).max(sJ.max(sK)).toConst()
+    return mut_aC.clamp(min4, max4)
+}
+
+/// `rcas` node graph (contrast-adaptive sharpening).
+pub fn FSR1Node.build_rcas(f: FSR1Node) -> three.nodes.Node {
+    let targetUV = three.nodes.uv(0u64)
+    let texNode = f._easuTextureNode.clone()
+    let texSize = three.nodes.vec2_n(three.nodes.textureSize(texNode.node, .None).node)
+    let p = three.nodes.ivec2(
+        three.nodes.int_node(targetUV.x().mul(texSize.x()).floor()),
+        three.nodes.int_node(targetUV.y().mul(texSize.y()).floor())
+    ).toConst()
+    let e = texNode.load(p.clone()).node
+    let b = texNode.load(p.add(three.nodes.ivec2_c(0, - 1))).node
+    let d = texNode.load(p.add(three.nodes.ivec2_c(- 1, 0))).node
+    let fN = texNode.load(p.add(three.nodes.ivec2_c(1, 0))).node
+    let h = texNode.load(p.add(three.nodes.ivec2_c(0, 1))).node
+    let bL = fsr1_rcas_luma_node(b)
+    let dL = fsr1_rcas_luma_node(d)
+    let eL = fsr1_rcas_luma_node(e)
+    let fL = fsr1_rcas_luma_node(fN)
+    let hL = fsr1_rcas_luma_node(h)
+    let con = f.sharpness.negate().exp2().toConst()
+    let mn4 = b.rgb().min(d.rgb()).min(fN.rgb().min(h.rgb())).toConst()
+    let mx4 = b.rgb().max(d.rgb()).max(fN.rgb().max(h.rgb())).toConst()
+    let RCAS_LIMIT = three.nodes.float(0.25 - 1.0 / 16.0).toConst()
+    let hitMin = mn4.min(e.rgb()).div(mx4.mul(three.nodes.float(4.0))).toConst()
+    let hitMax = three.nodes.vec3_c(1.0, 1.0, 1.0).sub(mx4.max(e.rgb())).div(mn4.mul(three.nodes.float(4.0)).sub(three.nodes.float(4.0))).toConst()
+    let lobeRGB = hitMin.negate().max(hitMax).toConst()
+    let lobe = RCAS_LIMIT.negate().max(
+        lobeRGB.r().max(lobeRGB.g().max(lobeRGB.b())).min(three.nodes.float(0.0))
+    ).mul(con).toConst()
+    let nz = bL.add(dL).add(fL).add(hL).mul(three.nodes.float(0.25)).sub(eL).toConst()
+    let nzRange = bL.max(dL).max(eL.max(fL.max(hL))).sub(bL.min(dL).min(eL.min(fL.min(hL)))).toConst()
+    let nzFactor = three.nodes.float(1.0).sub(nz.abs().div(nzRange.max(three.nodes.float(1.0 / 65536.0))).saturate().mul(three.nodes.float(0.5))).toConst()
+    let effectiveLobe = f.denoise.equal(three.nodes.bool(true)).select(lobe.mul(nzFactor), lobe).toConst()
+    let result = b.rgb().add(d.rgb()).add(fN.rgb()).add(h.rgb()).mul(effectiveLobe).add(e.rgb())
+        .div(effectiveLobe.mul(three.nodes.float(4.0)).add(three.nodes.float(1.0))).toConst()
+    return three.nodes.vec4(result, e.a())
+}
+
+/// `setup( builder )` — builds EASU and RCAS materials, returns `_textureNode`.
+pub fn FSR1Node.setup(mut f: FSR1Node, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    let easu = f.build_easu()
+    f._easuMaterial.material.name = "FSR1_EASU"
+    f._easuMaterial.fragmentNode = .Some(easu)
+    let rcas = f.build_rcas()
+    f._rcasMaterial.material.name = "FSR1_RCAS"
+    f._rcasMaterial.fragmentNode = .Some(rcas)
+    return f._textureNode.clone()
+}
+
+/// `dispose()`.
+pub fn FSR1Node.dispose(f: FSR1Node) {
+    f._easuRT.dispose()
+    f._rcasRT.dispose()
+}
+
+/// `fsr1( node, sharpness, denoise )`.
+pub fn fsr1(textureNode: three.nodes.TextureNode, sharpness: three.nodes.Node, denoise: three.nodes.Node) -> FSR1Node {
+    return FSR1Node.new(textureNode, sharpness, denoise)
+}
+
+/// `fsr1( node )` with defaults sharpness 0.2, denoise false.
+pub fn fsr1_default(textureNode: three.nodes.TextureNode) -> FSR1Node {
+    return FSR1Node.new(textureNode, three.nodes.float(0.2), three.nodes.bool(false))
+}

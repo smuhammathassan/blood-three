@@ -1,0 +1,352 @@
+/// Port of three/examples/jsm/tsl/display/DenoiseNode.js (three.js r189dev).
+/// `denoise( node, options )` / `temporalDenoise( node, options )` — spatiotemporal
+/// denoiser (screen-space and texture-space, fast / high quality, temporal history).
+///
+/// Port notes / gaps:
+/// - `DenoiseNode extends Node` becomes a struct embedding `node: Node`. Option object
+///   fields (`depth`, `normal`, `camera`, `position`, `variance`, `velocity`, `roughness`,
+///   `hitDistance`, `alpha`, `coverage`, `temporal`, `quality`) become `DenoiseOptions`
+///   (`camera` is an opaque id, texture options are `Option<TextureNode>`).
+/// - Constructor validation (`throw new Error(...)`) becomes
+///   `denoise_validate( options ) -> Option<str>` returning the error message, plus the
+///   same derived flags (`alpha`, `iterations`, `_specular`, `_direct`) in `DenoiseNode.new`.
+/// - The material graphs (`_createTemporalMaterial`, `_createPrepareMaterial`,
+///   `_createFilterMaterial`, `_createResolveMaterial`) and `_filter` / `updateBefore`
+///   are built around nested `Loop` / `If` closures and render-target ping-pong: they
+///   are documented gaps. `updateBefore` only clears `textureNeedsUpdate` and returns
+///   true (renderer runs the filter chain).
+/// - The render-target layouts (`_targets`, `_renderTarget`, `_prepareTarget`,
+///   `_historyTargets`) are recorded as `DenoiseTargetSpec` descriptors (layout names
+///   + texture format/type), since `RenderTarget` texture values are ids.
+/// - Pure helpers ported and tested: `denoise_validate`, `denoise_iterations`,
+///   `denoise_step_value`, `denoise_guide_uv`, `denoise_oct_encode` / `denoise_oct_decode`
+///   (+ node forms), `denoise_jitter_value`, `denoise_view_height`,
+///   `denoise_footprint_scale`, `denoise_pack_guide_depth`, `denoise_length_at`,
+///   `denoise_plane_tolerance`, `denoise_history_uv`, `denoise_target_format`.
+namespace three.examples.tsl.display
+
+pub const DENOISE_HISTORY_FIX: f64 = 4.0
+pub const DENOISE_FAST_FRAMES: f64 = 4.0
+pub const DENOISE_PLANE_TOLERANCE: f64 = 0.02
+pub const DENOISE_ROUGHNESS_PHI: f64 = 20.0
+pub const DENOISE_HIT_DISTANCE_PHI: f64 = 8.0
+
+pub struct DenoiseOptions {
+    pub depth: Option<three.nodes.TextureNode> = .None
+    pub normal: Option<three.nodes.TextureNode> = .None
+    pub cameraId: Option<u64> = .None
+    pub position: Option<three.nodes.TextureNode> = .None
+    pub variance: Option<three.nodes.TextureNode> = .None
+    pub velocity: Option<three.nodes.TextureNode> = .None
+    pub roughness: Option<three.nodes.TextureNode> = .None
+    pub hitDistance: Option<three.nodes.TextureNode> = .None
+    pub alpha: bool = false
+    pub coverage: bool = false
+    pub temporal: bool = false
+    pub quality: str = "fast"
+}
+
+pub fn DenoiseOptions.default() -> DenoiseOptions {
+    return DenoiseOptions {}
+}
+
+/// Screen-space iff `position === null`.
+pub fn denoise_is_screen_space(options: DenoiseOptions) -> bool {
+    return options.position.is_none()
+}
+
+/// Constructor validation; returns the three.js error message or `None`.
+pub fn denoise_validate(options: DenoiseOptions) -> Option<str> {
+    let screenSpace = denoise_is_screen_space(options)
+    if screenSpace && (options.depth.is_none() || options.cameraId.is_none() || options.variance.is_some()) {
+        return .Some("THREE.DenoiseNode: Screen space needs depth and camera, and supports no variance.")
+    }
+    if ! screenSpace && (options.normal.is_none() || options.alpha || options.temporal) {
+        return .Some("THREE.DenoiseNode: Texture space needs normals, and supports neither alpha nor temporal.")
+    }
+    if options.temporal && options.velocity.is_none() {
+        return .Some("THREE.DenoiseNode: Temporal needs velocity.")
+    }
+    return .None
+}
+
+/// `iterations = quality === 'fast' ? 2 : ( screenSpace ? 3 : 4 )`.
+pub fn denoise_iterations(quality: str, screenSpace: bool) -> u64 {
+    if quality == "fast" { return 2u64 }
+    if screenSpace { return 3u64 }
+    return 4u64
+}
+
+/// `_step.value = quality === 'fast' ? 3 ** i : 1 << i`.
+pub fn denoise_step_value(quality: str, i: u64) -> i64 {
+    if quality == "fast" {
+        let r = 1i64
+        let k: u64 = 0u64
+        while k < i {
+            r *= 3i64
+            k += 1u64
+        }
+        return r
+    }
+    return 1i64 << i
+}
+
+pub struct DenoiseGuideUV {
+    pub guideCoord: [i64; 2] = [0i64, 0i64]
+    pub guideUV: [f64; 2] = [0.0, 0.0]
+}
+
+/// `_guideUV( coord )`.
+pub fn denoise_guide_uv(coord: [f64; 2], guideSize: [f64; 2], size: [f64; 2]) -> DenoiseGuideUV {
+    let gx = std.f64.floor((coord[0] + 0.5) * guideSize[0] / size[0])
+    let gy = std.f64.floor((coord[1] + 0.5) * guideSize[1] / size[1])
+    return DenoiseGuideUV {
+        guideCoord: [gx.to_i64(), gy.to_i64()],
+        guideUV: [(gx + 0.5) / guideSize[0], (gy + 0.5) / guideSize[1]]
+    }
+}
+
+/// `signNotZero( v )` for one component: `v >= 0 ? 1 : -1`.
+pub fn denoise_sign_not_zero(v: f64) -> f64 {
+    if v >= 0.0 { return 1.0 }
+    return - 1.0
+}
+
+/// `octEncode( n )` — octahedral normal encoding to two components.
+pub fn denoise_oct_encode(n: [f64; 3]) -> [f64; 2] {
+    let denom = std.f64.abs(n[0]) + std.f64.abs(n[1]) + std.f64.abs(n[2])
+    let px = n[0] / denom
+    let py = n[1] / denom
+    if n[2] < 0.0 {
+        return [
+            (1.0 - std.f64.abs(py)) * denoise_sign_not_zero(px),
+            (1.0 - std.f64.abs(px)) * denoise_sign_not_zero(py)
+        ]
+    }
+    return [px, py]
+}
+
+/// `octDecode( e )` — octahedral normal decoding + normalize.
+pub fn denoise_oct_decode(e: [f64; 2]) -> [f64; 3] {
+    let mut_nz = 1.0 - std.f64.abs(e[0]) - std.f64.abs(e[1])
+    let t = std.f64.max(- mut_nz, 0.0)
+    let mut_nx = e[0]
+    let mut_ny = e[1]
+    if mut_nx >= 0.0 { mut_nx += - t } else { mut_nx += t }
+    if mut_ny >= 0.0 { mut_ny += - t } else { mut_ny += t }
+    let len = std.f64.sqrt(mut_nx * mut_nx + mut_ny * mut_ny + mut_nz * mut_nz)
+    return [mut_nx / len, mut_ny / len, mut_nz / len]
+}
+
+/// `octEncode` node graph.
+pub fn denoise_oct_encode_node(n: three.nodes.Node) -> three.nodes.Node {
+    let p = n.xy().div(n.x().abs().add(n.y().abs()).add(n.z().abs()))
+    let sign = three.nodes.vec2(
+        p.x().greaterThanEqual(three.nodes.float(0.0)).select(three.nodes.float(1.0), three.nodes.float(- 1.0)),
+        p.y().greaterThanEqual(three.nodes.float(0.0)).select(three.nodes.float(1.0), three.nodes.float(- 1.0))
+    )
+    let flipped = three.nodes.float(1.0).sub(p.yx().abs()).mul(sign)
+    return n.z().lessThan(three.nodes.float(0.0)).select(flipped, p)
+}
+
+/// `octDecode` node graph.
+pub fn denoise_oct_decode_node(e: three.nodes.Node) -> three.nodes.Node {
+    let n = three.nodes.vec3(e.x(), e.y(), three.nodes.float(1.0).sub(e.x().abs()).sub(e.y().abs())).toVar()
+    let t = n.z().negate().max(three.nodes.float(0.0))
+    let nx = n.x().add(n.x().greaterThanEqual(three.nodes.float(0.0)).select(t.negate(), t))
+    let ny = n.y().add(n.y().greaterThanEqual(three.nodes.float(0.0)).select(t.negate(), t))
+    return three.nodes.vec3(nx, ny, n.z()).normalize()
+}
+
+/// `_renderTemporal` jitter: `isOrtho ? ( e[12] * 0.5, -e[13] * 0.5 ) : ( -e[8] * 0.5, e[9] * 0.5 )`.
+pub fn denoise_jitter_value(projElements: [f64; 16], isOrtho: bool) -> [f64; 2] {
+    if isOrtho { return [projElements[12] * 0.5, - projElements[13] * 0.5] }
+    return [- projElements[8] * 0.5, projElements[9] * 0.5]
+}
+
+/// `_viewHeight.value = 2 / e[5]`.
+pub fn denoise_view_height(projElements: [f64; 16]) -> f64 {
+    return 2.0 / projElements[5]
+}
+
+/// `_footprintScale.value = isOrtho ? size.y : e[5] * size.y / 2`.
+pub fn denoise_footprint_scale(projElements: [f64; 16], isOrtho: bool, sizeY: f64) -> f64 {
+    if isOrtho { return sizeY }
+    return projElements[5] * sizeY / 2.0
+}
+
+/// `_packGuides`: first vec4 = `( id > 0 ? positionZ : 0, id * 256 + historyLength, 0, 0 )`.
+pub fn denoise_pack_guide_depth(positionZ: f64, historyLength: f64, id: f64) -> [f64; 4] {
+    let z = if id > 0.0 { positionZ } else { 0.0 }
+    return [z, id * 256.0 + historyLength, 0.0, 0.0]
+}
+
+/// `_lengthAt( y ) = y - floor( y / 256 ) * 256`.
+pub fn denoise_length_at(y: f64) -> f64 {
+    return y - std.f64.floor(y / 256.0) * 256.0
+}
+
+/// `_lengthAt` node graph.
+pub fn denoise_length_at_node(y: three.nodes.Node) -> three.nodes.Node {
+    return y.sub(y.div(three.nodes.float(256.0)).floor().mul(three.nodes.float(256.0)))
+}
+
+/// `tolerance = abs( previous.z ) * PLANE_TOLERANCE`.
+pub fn denoise_plane_tolerance(previousZ: f64) -> f64 {
+    return std.f64.abs(previousZ) * DENOISE_PLANE_TOLERANCE
+}
+
+/// `historyUV = uv - velocity * vec2( 0.5, -0.5 ) + jitterDelta`.
+pub fn denoise_history_uv(uv: [f64; 2], velocity: [f64; 2], jitterDelta: [f64; 2]) -> [f64; 2] {
+    return [
+        uv[0] - velocity[0] * 0.5 + jitterDelta[0],
+        uv[1] - velocity[1] * - 0.5 + jitterDelta[1]
+    ]
+}
+
+/// `createTarget( layout )` texture format: `RGFormat` for `alpha` / `normal` / `depth`,
+/// `RGBAFormat` otherwise.
+pub fn denoise_target_format(kind: str) -> i64 {
+    if kind == "alpha" || kind == "normal" || kind == "depth" { return three.constants.RGFormat }
+    return three.constants.RGBAFormat
+}
+
+/// `createTarget` texture name: `'DenoiseNode.' + kind`.
+pub fn denoise_target_texture_name(kind: str) -> str {
+    return "DenoiseNode.${kind}"
+}
+
+pub struct DenoiseNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub inputNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub depthNode: Option<three.nodes.TextureNode> = .None
+    pub normalNode: Option<three.nodes.TextureNode> = .None
+    pub cameraId: Option<u64> = .None
+    pub positionNode: Option<three.nodes.TextureNode> = .None
+    pub varianceNode: Option<three.nodes.TextureNode> = .None
+    pub velocityNode: Option<three.nodes.TextureNode> = .None
+    pub roughnessNode: Option<three.nodes.TextureNode> = .None
+    pub hitDistanceNode: Option<three.nodes.TextureNode> = .None
+    pub isDenoiseNode: bool = true
+    pub alpha: bool = false
+    pub coverage: bool = false
+    pub temporal: bool = false
+    pub quality: str = "fast"
+    pub iterations: u64 = 2u64
+    pub luminancePhi: three.nodes.Node = three.nodes.Node.new("float")
+    pub normalPhi: three.nodes.Node = three.nodes.Node.new("float")
+    pub planePhi: three.nodes.Node = three.nodes.Node.new("float")
+    pub relativeNoise: three.nodes.Node = three.nodes.Node.new("float")
+    pub maxFrames: three.nodes.Node = three.nodes.Node.new("float")
+    pub autoUpdate: bool = true
+    pub textureNeedsUpdate: bool = true
+    pub updateBeforeType: str = three.nodes.NodeUpdateType.FRAME
+    pub _specular: bool = false
+    pub _direct: bool = false
+    pub _size: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub _step: three.nodes.Node = three.nodes.Node.new("int")
+    pub _blurDeviation: three.nodes.Node = three.nodes.Node.new("bool")
+    pub _footprintScale: three.nodes.Node = three.nodes.Node.new("float")
+    pub _viewHeight: three.nodes.Node = three.nodes.Node.new("float")
+    pub _jitter: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub _jitterDelta: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub _historyValid: three.nodes.Node = three.nodes.Node.new("bool")
+    pub _inputsReady: bool = false
+    pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+    pub _hasError: bool = false
+    pub _error: str = ""
+}
+
+/// `new DenoiseNode( inputNode, options = {} )`. Validation errors are recorded in
+/// `_hasError` / `_error` (see `denoise_validate`).
+pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptions) -> DenoiseNode {
+    let screenSpace = denoise_is_screen_space(options)
+    let err = denoise_validate(options)
+    let hasError = err.is_some()
+    let alpha = options.alpha || (options.coverage && screenSpace)
+    let temporal = options.temporal
+    let quality = options.quality.clone()
+    let zero = three.math.Vector2 { x: 0.0, y: 0.0 }
+    return DenoiseNode {
+        inputNode: three.nodes.tsl_copy_texture_node(inputNode),
+        depthNode: match options.depth { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        normalNode: match options.normal { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        cameraId: options.cameraId,
+        positionNode: match options.position { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        varianceNode: match options.variance { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        velocityNode: match options.velocity { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        roughnessNode: match options.roughness { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        hitDistanceNode: match options.hitDistance { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
+        alpha,
+        coverage: options.coverage,
+        temporal,
+        quality,
+        iterations: denoise_iterations(options.quality, screenSpace),
+        luminancePhi: three.nodes.uniform(.F64(3.0), "float"),
+        normalPhi: three.nodes.uniform(.F64(64.0), "float"),
+        planePhi: three.nodes.uniform(.F64(0.2), "float"),
+        relativeNoise: three.nodes.uniform(.F64(0.05), "float"),
+        maxFrames: three.nodes.uniform(.F64(8.0), "float"),
+        _specular: options.hitDistance.is_some() && options.roughness.is_some(),
+        _direct: options.quality == "fast" && temporal,
+        _size: three.nodes.uniform(.Vec2(zero.clone()), "vec2"),
+        _step: three.nodes.uniform(.F64(1.0), "int"),
+        _blurDeviation: three.nodes.uniform(.Bool(false), "bool"),
+        _footprintScale: three.nodes.uniform(.F64(1.0), "float"),
+        _viewHeight: three.nodes.uniform(.F64(1.0), "float"),
+        _jitterDelta: three.nodes.uniform(.Vec2(zero), "vec2"),
+        _historyValid: three.nodes.uniform(.Bool(false), "bool"),
+        _hasError: hasError,
+        _error: match err { .Some(e) => e.clone(), .None => "" }
+    }
+}
+
+/// `getTextureNode()`.
+pub fn DenoiseNode.getTextureNode(d: DenoiseNode) -> three.nodes.PassTextureNode {
+    return d._textureNode.clone()
+}
+
+/// `setSize( width, height )` — no-op when unchanged; updates `_size` and clears history.
+pub fn DenoiseNode.setSize(mut d: DenoiseNode, width: f64, height: f64) {
+    match d._size.value {
+        .Vec2(v) => {
+            if v.x == width && v.y == height { return }
+        }
+        _ => {}
+    }
+    d._size.value = .Vec2(three.math.Vector2 { x: width, y: height })
+    d._historyValid.value = .Bool(false)
+}
+
+/// `reset()` — clears history validity.
+pub fn DenoiseNode.reset(mut d: DenoiseNode) {
+    d._historyValid.value = .Bool(false)
+}
+
+/// `updateBefore( frame )` — returns true when the renderer should re-filter.
+pub fn DenoiseNode.updateBefore(mut d: DenoiseNode, width: f64, height: f64) -> bool {
+    if d.autoUpdate == false && d.textureNeedsUpdate == false { return false }
+    d.setSize(width, height)
+    d.textureNeedsUpdate = false
+    return true
+}
+
+/// `_getOutput()` — index of the output target: `( iterations + 1 ) % 2` for texture
+/// space (screen space uses `_renderTarget`).
+pub fn DenoiseNode.getOutputTargetIndex(d: DenoiseNode) -> u64 {
+    return (d.iterations + 1u64) % 2u64
+}
+
+/// `denoise( node, options )` — forces `temporal: false`.
+pub fn denoise(inputNode: three.nodes.TextureNode, options: DenoiseOptions) -> DenoiseNode {
+    let o = options.clone()
+    o.temporal = false
+    return DenoiseNode.new(inputNode, o)
+}
+
+/// `temporalDenoise( node, options )` — forces `temporal: true`.
+pub fn temporalDenoise(inputNode: three.nodes.TextureNode, options: DenoiseOptions) -> DenoiseNode {
+    let o = options.clone()
+    o.temporal = true
+    return DenoiseNode.new(inputNode, o)
+}

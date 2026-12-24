@@ -1,0 +1,249 @@
+/// Port of three/examples/jsm/tsl/display/GTAONode.js (three.js r189dev).
+/// `ao( depthNode, normalNode, camera )` — ground-truth ambient occlusion node (`float`).
+///
+/// Port notes / gaps:
+/// - `GTAONode extends Node` becomes a struct embedding `node: Node`; `camera` is an
+///   opaque id (`u64`) and `normalNode` is `Option<TextureNode>`.
+/// - `setup()` uses `Loop` / `If` closures (direction slices, horizon steps, gather
+///   depth branch): the full node graph is a documented gap. The port keeps:
+///   - tunables (`radius` 0.25, `thickness` 1, `distanceExponent` 1, `distanceFallOff`
+///     1, `scale` 1, `samples` 16, `useTemporalFiltering` false, `resolutionScale` 1),
+///   - `generate_magic_square` / `generate_magic_square_noise_data` (exact, tested) and
+///     the noise texture data in `_noiseData: Vec<u8>` (DataTexture is renderer-owned),
+///   - `_temporalRotations` / `_spatialOffsets` and `gtao_temporal_values`,
+///   - scalar helpers (`gtao_directions`, `gtao_steps`, `gtao_ao_value`,
+///     `gtao_term_value`, `gtao_noise_uv`, `gtao_random_vec`, `gtao_dist_fac_sq`),
+///   - closure-free node helpers `gtao_valid_sample_node`, `gtao_normalize_ao_node`.
+/// - `updateBefore( frame )` renderer work is renderer-owned; it updates the temporal
+///   uniforms, sizes the target and returns true.
+namespace three.examples.tsl.display
+
+pub const GTAO_TEMPORAL_ROTATIONS: [f64; 6] = [60.0, 300.0, 180.0, 240.0, 120.0, 0.0]
+pub const GTAO_SPATIAL_OFFSETS: [f64; 4] = [0.0, 0.5, 0.25, 0.75]
+
+pub struct GTAONode {
+    pub node: three.nodes.Node = three.nodes.Node.new("float")
+    pub depthNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub normalNode: Option<three.nodes.TextureNode> = .None
+    pub cameraId: u64 = 0u64
+    pub resolutionScale: f64 = 1.0
+    pub updateBeforeType: str = three.nodes.NodeUpdateType.FRAME
+    pub _aoRenderTarget: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub radius: three.nodes.Node = three.nodes.Node.new("float")
+    pub thickness: three.nodes.Node = three.nodes.Node.new("float")
+    pub distanceExponent: three.nodes.Node = three.nodes.Node.new("float")
+    pub distanceFallOff: three.nodes.Node = three.nodes.Node.new("float")
+    pub scale: three.nodes.Node = three.nodes.Node.new("float")
+    pub samples: three.nodes.Node = three.nodes.Node.new("float")
+    pub useTemporalFiltering: bool = false
+    pub _resolution: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub _noiseData: Vec<u8> = Vec.new()
+    pub _noiseNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _cameraProjectionMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _cameraProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _cameraNear: three.nodes.Node = three.nodes.Node.new("float")
+    pub _cameraFar: three.nodes.Node = three.nodes.Node.new("float")
+    pub _temporalDirection: three.nodes.Node = three.nodes.Node.new("float")
+    pub _temporalOffset: three.nodes.Node = three.nodes.Node.new("float")
+    pub _resolutionScale: three.nodes.Node = three.nodes.Node.new("float")
+    pub _currentSamples: i64 = - 1i64
+    pub _material: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+}
+
+fn gtao_rt_options() -> three.core.RenderTargetOptions {
+    let o = three.core.RenderTargetOptions.new()
+    o.depthBuffer = false
+    o.format = .Some(three.constants.RedFormat)
+    return o
+}
+
+/// `new GTAONode( depthNode, normalNode, camera )`.
+pub fn GTAONode.new(depthNode: three.nodes.TextureNode, normalNode: Option<three.nodes.TextureNode>, cameraId: u64) -> GTAONode {
+    let zero = three.math.Vector2 { x: 0.0, y: 0.0 }
+    let g = GTAONode {
+        depthNode: three.nodes.tsl_copy_texture_node(depthNode),
+        normalNode: match normalNode {
+            .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)),
+            .None => .None
+        },
+        cameraId,
+        _aoRenderTarget: three.core.RenderTarget.new(1.0, 1.0, gtao_rt_options()),
+        radius: three.nodes.uniform(.F64(0.25), "float"),
+        thickness: three.nodes.uniform(.F64(1.0), "float"),
+        distanceExponent: three.nodes.uniform(.F64(1.0), "float"),
+        distanceFallOff: three.nodes.uniform(.F64(1.0), "float"),
+        scale: three.nodes.uniform(.F64(1.0), "float"),
+        samples: three.nodes.uniform(.F64(16.0), "float"),
+        _resolution: three.nodes.uniform(.Vec2(zero), "vec2"),
+        _cameraNear: three.nodes.reference("near", "float", .Some(cameraId)).node,
+        _cameraFar: three.nodes.reference("far", "float", .Some(cameraId)).node,
+        _temporalDirection: three.nodes.uniform(.F64(0.0), "float"),
+        _temporalOffset: three.nodes.uniform(.F64(0.0), "float"),
+        _resolutionScale: three.nodes.uniform(.F64(0.0), "float")
+    }
+    g._noiseData = generate_magic_square_noise_data(5.0)
+    return g
+}
+
+/// `getTextureNode()`.
+pub fn GTAONode.getTextureNode(g: GTAONode) -> three.nodes.PassTextureNode {
+    return g._textureNode.clone()
+}
+
+/// `setSize( width, height )` — rounds by `resolutionScale`.
+pub fn GTAONode.setSize(mut g: GTAONode, width: f64, height: f64) {
+    let w = std.f64.floor(g.resolutionScale * width + 0.5)
+    let h = std.f64.floor(g.resolutionScale * height + 0.5)
+    g._resolutionScale.value = .F64(g.resolutionScale)
+    g._resolution.value = .Vec2(three.math.Vector2 { x: w, y: h })
+    g._aoRenderTarget.setSize2(w, h)
+}
+
+/// Temporal uniform values `[ direction, offset ]` for `frameId`.
+pub fn gtao_temporal_values(useTemporalFiltering: bool, frameId: u64) -> [f64; 2] {
+    if useTemporalFiltering == true {
+        return [GTAO_TEMPORAL_ROTATIONS[frameId % 6u64] / 360.0, GTAO_SPATIAL_OFFSETS[frameId % 4u64]]
+    }
+    return [0.0, 1.0]
+}
+
+/// `updateBefore( frame )` — updates temporal uniforms, sizes the target, returns true.
+pub fn GTAONode.updateBefore(mut g: GTAONode, frameId: u64, width: f64, height: f64) -> bool {
+    let tv = gtao_temporal_values(g.useTemporalFiltering, frameId)
+    g._temporalDirection.value = .F64(tv[0])
+    g._temporalOffset.value = .F64(tv[1])
+    g.setSize(width, height)
+    return true
+}
+
+/// `generateMagicSquare( size )` — odd-order magic square (Siamese method).
+pub fn generate_magic_square(size: f64) -> Vec<i64> {
+    let fsize = std.f64.floor(size)
+    let noiseSize = if fsize.to_i64() % 2i64 == 0i64 { fsize.to_i64() + 1i64 } else { fsize.to_i64() }
+    let noiseSquareSize = noiseSize * noiseSize
+    let magicSquare: Vec<i64> = Vec.new()
+    let k: i64 = 0i64
+    while k < noiseSquareSize {
+        magicSquare.push(0i64)
+        k += 1i64
+    }
+    let i: i64 = noiseSize / 2i64
+    let j: i64 = noiseSize - 1i64
+    let mut_num: i64 = 1i64
+    while mut_num <= noiseSquareSize {
+        if i == - 1i64 && j == noiseSize {
+            j = noiseSize - 2i64
+            i = 0i64
+        } else {
+            if j == noiseSize { j = 0i64 }
+            if i < 0i64 { i = noiseSize - 1i64 }
+        }
+        let idx = i * noiseSize + j
+        if magicSquare[idx.to_u64()] != 0i64 {
+            j -= 2i64
+            i += 1i64
+        } else {
+            magicSquare[idx.to_u64()] = mut_num
+            mut_num += 1i64
+            j += 1i64
+            i -= 1i64
+        }
+    }
+    return magicSquare
+}
+
+/// `generateMagicSquareNoise( size )` data: `(noiseSize*noiseSize) * 4` bytes.
+pub fn generate_magic_square_noise_data(size: f64) -> Vec<u8> {
+    let fsize = std.f64.floor(size)
+    let noiseSize = if fsize.to_i64() % 2i64 == 0i64 { fsize.to_i64() + 1i64 } else { fsize.to_i64() }
+    let magicSquare = generate_magic_square(size)
+    let noiseSquareSize = magicSquare.len().to_i64()
+    let data: Vec<u8> = Vec.new()
+    let inx: i64 = 0i64
+    while inx < noiseSquareSize {
+        let iAng = magicSquare[inx.to_u64()].to_f64()
+        let angle = (2.0 * std.f64.PI * iAng) / noiseSquareSize.to_f64()
+        let rx = std.f64.cos(angle)
+        let ry = std.f64.sin(angle)
+        data.push(((rx * 0.5 + 0.5) * 255.0).to_i64().to_u8())
+        data.push(((ry * 0.5 + 0.5) * 255.0).to_i64().to_u8())
+        data.push(127u8)
+        data.push(255u8)
+        inx += 1i64
+    }
+    return data
+}
+
+/// `DIRECTIONS = SAMPLES < 30 ? 3 : 5`.
+pub fn gtao_directions(samples: i64) -> i64 {
+    if samples < 30i64 { return 3i64 }
+    return 5i64
+}
+
+/// `STEPS = ceil( SAMPLES / DIRECTIONS )`.
+pub fn gtao_steps(samples: i64, directions: i64) -> i64 {
+    return (samples + directions - 1i64) / directions
+}
+
+/// Final AO: `pow( clamp( ao / directions, 0, 1 ), scale )`.
+pub fn gtao_ao_value(ao: f64, directions: f64, scale: f64) -> f64 {
+    return std.f64.pow(std.f64.clamp(ao / directions, 0.0, 1.0), scale)
+}
+
+/// Slice term: `( termPos + termNeg ) * 0.25` where
+/// `term = -cos( h * 2 - angleN ) + nCos + h * 2 * nSin`.
+pub fn gtao_term_value(hPos: f64, hNeg: f64, angleN: f64, nCos: f64, nSin: f64) -> f64 {
+    let termPos = - std.f64.cos(hPos * 2.0 - angleN) + nCos + hPos * 2.0 * nSin
+    let termNeg = - std.f64.cos(hNeg * 2.0 - angleN) + nCos + hNeg * 2.0 * nSin
+    return (termPos + termNeg) * 0.25
+}
+
+/// `noiseUv = vec2( uv.x, 1 - uv.y ) * ( resolution / noiseResolution )`.
+pub fn gtao_noise_uv(uv: [f64; 2], resolution: [f64; 2], noiseResolution: [f64; 2]) -> [f64; 2] {
+    return [uv[0] * (resolution[0] / noiseResolution[0]), (1.0 - uv[1]) * (resolution[1] / noiseResolution[1])]
+}
+
+/// `randomVec = noiseTexel.xyz * 2 - 1`.
+pub fn gtao_random_vec(noiseTexel: [f64; 3]) -> [f64; 3] {
+    return [noiseTexel[0] * 2.0 - 1.0, noiseTexel[1] * 2.0 - 1.0, noiseTexel[2] * 2.0 - 1.0]
+}
+
+/// `distFacSq = min( len * invRadius, 1 )^2`.
+pub fn gtao_dist_fac_sq(len: f64, invRadius: f64) -> f64 {
+    let d = std.f64.min(len * invRadius, 1.0)
+    return d * d
+}
+
+/// `isValidSample( uv, centerTexel, size )` node.
+pub fn gtao_valid_sample_node(uv: three.nodes.Node, centerTexel: three.nodes.Node, size: three.nodes.Node) -> three.nodes.Node {
+    let texel = uv.mul(size).floor().toConst()
+    return uv.x().greaterThan(three.nodes.float(0.0))
+        .and(uv.x().lessThan(three.nodes.float(1.0)))
+        .and(uv.y().greaterThan(three.nodes.float(0.0)))
+        .and(uv.y().lessThan(three.nodes.float(1.0)))
+        .and(texel.x().notEqual(centerTexel.x()).or(texel.y().notEqual(centerTexel.y())))
+}
+
+/// Final AO node: `pow( clamp( ao / directions, 0, 1 ), scale )`.
+pub fn gtao_normalize_ao_node(ao: three.nodes.Node, directions: three.nodes.Node, scale: three.nodes.Node) -> three.nodes.Node {
+    return ao.div(directions).clamp(three.nodes.float(0.0), three.nodes.float(1.0)).pow(scale)
+}
+
+/// `setup( builder )` — placeholder graph: outputs `float( 1 )` (full loop graph is a
+/// documented gap, see header). Returns `_textureNode`.
+pub fn GTAONode.setup(mut g: GTAONode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    g._material.material.name = "GTAO"
+    g._material.fragmentNode = .Some(three.nodes.float(1.0))
+    return g._textureNode.clone()
+}
+
+/// `dispose()`.
+pub fn GTAONode.dispose(g: GTAONode) {
+    g._aoRenderTarget.dispose()
+}
+
+/// `ao( depthNode, normalNode, camera )`.
+pub fn ao(depthNode: three.nodes.TextureNode, normalNode: Option<three.nodes.TextureNode>, cameraId: u64) -> GTAONode {
+    return GTAONode.new(depthNode, normalNode, cameraId)
+}
