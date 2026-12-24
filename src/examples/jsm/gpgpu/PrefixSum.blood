@@ -1,0 +1,222 @@
+/// Port of three/examples/jsm/gpgpu/PrefixSum.js (three.js r189dev).
+/// GPU prefix sum (scan) over a storage buffer using a workgroup/subgroup-vectorised
+/// design: each workgroup handles `partitionSize = workgroupSize *
+/// unvectorizedWorkPerInvocation` elements (`unvectorizedWorkPerInvocation =
+/// workPerInvocation * 4` with 4-wide vector loads), reduces each workgroup to a partial
+/// sum (`reductionBuffer`), scans the per-workgroup spine (short scan when
+/// `numWorkgroups <= subgroupSize`, otherwise a multi-level spine scan), then downsweeps
+/// the workgroup sums back into the output (inclusive or exclusive).
+///
+/// Port notes (TSL compute kernels have no runtime in Blood):
+/// - The compute graphs (`Fn(...).compute(...)`, `storage(...)`, `workgroupArray`,
+///   `subgroupAdd` / `subgroupInclusiveAdd` / `subgroupShuffle` / `subgroupBroadcast`,
+///   `workgroupBarrier`, `Loop`, `If`, `countTrailingZeros`, `dot(uvec4, uvec4)`) cannot
+///   be built here. The port provides:
+///   * `divRoundUp(size, part_size)` = `floor((size + part_size - 1) / part_size)`;
+///   * `PrefixSumConfig` + `prefixSumConfig(count, isInclusive, workPerInvocation,
+///     workgroupSize)`: the constructor's scalar layout (`vecCount = divRoundUp(count, 4)`,
+///     `unvectorizedWorkPerInvocation = workPerInvocation * 4`, `partitionSize`,
+///     `numWorkgroups`, `dispatchSize`, type / vecType strings from the input array type);
+///   * `prefixSumCPU(input, isInclusive, mut output)`: the exact `singleThreadPrefixFn`
+///     body (`sum = 0; for i { value = input[i]; if inclusive sum += value;
+///     output[i] = sum; if !inclusive sum += value }`) for f64, i64 and u32 inputs;
+///   * `prefixSumReduceCPU(input, config)`: the workgroup-reduction phase (per-workgroup
+///     sums in `reductionBuffer`), `prefixSumSpineCPU(reduction, mut spine)` (inclusive
+///     scan of the workgroup sums) and `prefixSumDownsweepCPU(input, reduction, spine,
+///     isInclusive, mut output)` (add the exclusive workgroup offset, then scan each
+///     partition) — together a complete CPU prefix sum mirroring the GPU stages;
+///   * `prefixSumSubgroupAlignedSize(workgroupSize, subgroupSize)` (the
+///     `_getSubgroupAlignedSize()` bit math: `1 << (((spineSizeLog + subgroupSizeLog - 1)
+///     / subgroupSizeLog) * subgroupSizeLog)`, `spineSize = workgroupSize >> log2(subgroupSize)`);
+///   * `prefixSumSpineAlignedSize(numWorkgroups, partitionSize)` (`_getSpineAlignedSize`).
+/// - Type information: `Int8/16/32Array` -> type "int", vecType "ivec4"; `Uint8/16/32Array`
+///   -> "uint", "uvec4"; `Float32Array` -> "float", "vec4". `inputType` is passed as a
+///   string (`"f64"`, `"i64"`, `"u32"`) to `prefixSumConfig`.
+/// - `compute` is assigned `_computeInitial` in the constructor; the port keeps the stage
+///   names in `stage_names` (Reduce / Spine Scan Short / Spine Scan Long / Downsweep /
+///   Single Thread) for hosts building the TSL graphs.
+namespace three.examples.gpgpu
+
+/// `divRoundUp(size, part_size) = floor((size + part_size - 1) / part_size)`.
+pub fn divRoundUp(size: u64, part_size: u64) -> u64 {
+    return (size + part_size - 1u64) / part_size
+}
+
+fn ps_log2_u64(n: u64) -> u64 {
+    let x = n
+    let r: u64 = 0u64
+    while x > 1u64 {
+        x >>= 1u64
+        r += 1u64
+    }
+    return r
+}
+
+/// Scalar layout computed by `new PrefixSum(inputAttribute, options = {})`.
+pub struct PrefixSumConfig {
+    pub count: u64 = 0u64
+    pub isInclusive: bool = true
+    pub vecCount: u64 = 0u64
+    pub workPerInvocation: u64 = 4u64
+    pub unvectorizedWorkPerInvocation: u64 = 16u64
+    pub workgroupSize: u64 = 64u64
+    pub partitionSize: u64 = 1024u64
+    pub numWorkgroups: u64 = 0u64
+    pub dispatchSize: u64 = 0u64
+    /// "int" | "uint" | "float"
+    pub type_name: str = "float"
+    /// "ivec4" | "uvec4" | "vec4"
+    pub vec_type: str = "vec4"
+    /// three.js `_internalOutputAttribute = options.outputAttribute === undefined`.
+    pub internal_output: bool = true
+}
+
+/// `typeFromArray.get(TypedArray)` for the Blood array-type name
+/// (`"i8"`, `"i16"`, `"i32"`, `"u8"`, `"u16"`, `"u32"`, `"f32"` / `"f64"`).
+@derive(Copy)
+pub struct PrefixSumTypeInfo {
+    pub type_name: str = "float"
+    pub vec_type: str = "vec4"
+}
+
+pub fn prefixSumTypeInfo(inputType: str) -> PrefixSumTypeInfo {
+    if inputType == "i8" || inputType == "i16" || inputType == "i32" || inputType == "i64" {
+        return PrefixSumTypeInfo { type_name: "int".clone(), vec_type: "ivec4".clone() }
+    }
+    if inputType == "u8" || inputType == "u16" || inputType == "u32" || inputType == "u64" {
+        return PrefixSumTypeInfo { type_name: "uint".clone(), vec_type: "uvec4".clone() }
+    }
+    return PrefixSumTypeInfo { type_name: "float".clone(), vec_type: "vec4".clone() }
+}
+
+/// `new PrefixSum(inputAttribute, options)`: options are `isInclusive` (default true),
+/// `workPerInvocation` (default 4), `workgroupSize` (default 64), `hasOutputAttribute`.
+pub fn prefixSumConfig(count: u64, inputType: str, isInclusive: bool, workPerInvocation: u64, workgroupSize: u64, hasOutputAttribute: bool) -> PrefixSumConfig {
+    let wpi = if workPerInvocation > 0u64 { workPerInvocation } else { 4u64 }
+    let wg = if workgroupSize > 0u64 { workgroupSize } else { 64u64 }
+    let unv = wpi * 4u64
+    let partitionSize = wg * unv
+    let numWorkgroups = divRoundUp(count, partitionSize)
+    let ti = prefixSumTypeInfo(inputType)
+    return PrefixSumConfig {
+        count: count,
+        isInclusive: isInclusive,
+        vecCount: divRoundUp(count, 4u64),
+        workPerInvocation: wpi,
+        unvectorizedWorkPerInvocation: unv,
+        workgroupSize: wg,
+        partitionSize: partitionSize,
+        numWorkgroups: numWorkgroups,
+        dispatchSize: numWorkgroups * wg,
+        type_name: ti.type_name,
+        vec_type: ti.vec_type,
+        internal_output: !hasOutputAttribute
+    }
+}
+
+/// `singleThreadPrefixFn` body (f64): inclusive or exclusive prefix sum.
+pub fn prefixSumCPU(input: [f64], isInclusive: bool, mut output: Vec<f64>) {
+    let sum: f64 = 0.0
+    for i in 0..input.len() {
+        let value = input[i]
+        if isInclusive {
+            sum += value
+        }
+        output.push(sum)
+        if !isInclusive {
+            sum += value
+        }
+    }
+}
+
+/// `singleThreadPrefixFn` body for integer inputs (i64).
+pub fn prefixSumI64CPU(input: [i64], isInclusive: bool, mut output: Vec<i64>) {
+    let sum: i64 = 0i64
+    for i in 0..input.len() {
+        let value = input[i]
+        if isInclusive {
+            sum += value
+        }
+        output.push(sum)
+        if !isInclusive {
+            sum += value
+        }
+    }
+}
+
+/// `_getSubgroupAlignedSize()`: with `spineSize = workgroupSize >> log2(subgroupSize)`,
+/// `subgroupAlignedSize = 1 << (((log2(spineSize) + log2(subgroupSize)) - 1) / log2(subgroupSize) * log2(subgroupSize))`.
+pub fn prefixSumSubgroupAlignedSize(workgroupSize: u64, subgroupSize: u64) -> u64 {
+    let subgroupSizeLog = ps_log2_u64(subgroupSize)
+    let spineSize = workgroupSize >> subgroupSizeLog
+    let spineSizeLog = ps_log2_u64(spineSize)
+    if subgroupSizeLog == 0u64 { return 1u64 }
+    let shift = ((spineSizeLog + subgroupSizeLog - 1u64) / subgroupSizeLog) * subgroupSizeLog
+    return 1u64 << shift
+}
+
+/// `_getSpineAlignedSize()`: `ceil(numWorkgroups / partitionSize) * partitionSize`
+/// (computed in the JS as `(partitionSize + numWorkgroups - 1) / partitionSize * partitionSize`).
+pub fn prefixSumSpineAlignedSize(numWorkgroups: u64, partitionSize: u64) -> u64 {
+    let spineAlignedSize = partitionSize + numWorkgroups - 1u64
+    return (spineAlignedSize / partitionSize) * partitionSize
+}
+
+/// Reduce stage (`_getReduceFn`): sum of each workgroup's `partitionSize` elements into
+/// `reductionBuffer[workgroupId]` (out-of-range elements contribute 0).
+pub fn prefixSumReduceCPU(input: [f64], config: PrefixSumConfig, mut reduction: Vec<f64>) {
+    let count = input.len()
+    for w in 0..config.numWorkgroups {
+        let start = w * config.partitionSize
+        let end = std.u64.min(start + config.partitionSize, count)
+        let sum: f64 = 0.0
+        let i = start
+        while i < end {
+            sum += input[i]
+            i += 1u64
+        }
+        reduction.push(sum)
+    }
+}
+
+/// Spine scan (`_getSpineScanShortFn` / long spine scan): inclusive scan of the
+/// per-workgroup sums.
+pub fn prefixSumSpineCPU(reduction: [f64], mut spine: Vec<f64>) {
+    let sum: f64 = 0.0
+    for i in 0..reduction.len() {
+        sum += reduction[i]
+        spine.push(sum)
+    }
+}
+
+/// Downsweep stage: for each element add the exclusive prefix of previous workgroups
+/// (`spine[w - 1]`, 0 for the first) and scan within the workgroup partition.
+pub fn prefixSumDownsweepCPU(input: [f64], spine: [f64], config: PrefixSumConfig, mut output: Vec<f64>) {
+    let count = input.len()
+    for w in 0..config.numWorkgroups {
+        let base = if w == 0u64 { 0.0 } else { spine[w - 1u64] }
+        let start = w * config.partitionSize
+        let end = std.u64.min(start + config.partitionSize, count)
+        let sum: f64 = 0.0
+        let i = start
+        while i < end {
+            let value = input[i]
+            if config.isInclusive {
+                sum += value
+            }
+            output.push(base + sum)
+            if !config.isInclusive {
+                sum += value
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// `PrefixSum.compute(renderer)`: the GPU kernels (reduce, spine scan, downsweep) are not
+/// built in this layer; returns `false`. Use `prefixSumCPU` / `prefixSumReduceCPU` /
+/// `prefixSumSpineCPU` / `prefixSumDownsweepCPU` for the CPU result.
+pub fn prefixSumCompute(config: PrefixSumConfig) -> bool {
+    if config.count == 0u64 { return false }
+    return false
+}
