@@ -1,0 +1,920 @@
+/// Port of three/examples/jsm/inspector/RendererInspector.js (three.js r189dev).
+/// Renderer-side inspector: per-frame render/compute call timing tree, GPU timer
+/// bookkeeping, call grouping, FPS measurement and overdraw hook.
+///
+/// Port notes / deviations:
+/// - three.js `ObjectStats` / `RenderStats` / `ComputeStats` / `GroupStats` use
+///   class inheritance and object references (`parent`, `children`, `timer`).
+///   Blood has neither: every stats node is one `ObjectStats` struct tagged with
+///   `kind` (`StatsKind`), stored in the `stats` arena and linked by `u64` index.
+///   Frames live in the `frames` arena (`Frame`), referenced by index; `framesLib`
+///   maps `frameId -> frame index`.
+/// - `RendererInspector extends InspectorBase` is an embedded `base` field with the
+///   same forwarded methods (`setRenderer`, `getRenderer`, `dispose`, `begin`,
+///   `finish`, `enabled`, `isRunning`).
+/// - `scene`, `camera`, `renderTarget`, `computeNode` are opaque ids / names
+///   (`RenderDesc`, `ComputeDesc`), since there are no JS object graphs.
+/// - GPU timers: `GPUTimer.end()` returns a Promise in three.js and the frame is
+///   resolved in its `.then()`. Blood has no promises here: `beginRender` /
+///   `beginCompute` take an opaque `timer_handle` (stored on the stats node) and the
+///   host reports the result through `completeTimer( frame, stats, gpuAvailable,
+///   delta, start, end )`, which performs the `.then()` body (`pendingTimers--`,
+///   resolve if complete).
+/// - `resolveFrame()` / `updateTabs()` are empty in the JS base and overridden by
+///   `Inspector`. Blood has no virtual dispatch: `resolveFrameIfComplete` performs
+///   the grouping work and returns `Option<u64>` (the resolved frame index) so the
+///   Inspector can run its own `resolveFrame`; `updateTabs` is a no-op hook.
+/// - Overdraw (`_renderOverdraw`): creating `MeshBasicNodeMaterial` / calling
+///   `renderer.render` is GPU work. `finishRender` still sets the `overdraw_requested`
+///   flag under the same conditions and invokes the optional `on_overdraw: fn()` hook
+///   (the host renders the additive pass and sets `renderingOverdraw`).
+/// - `_callNames` (WeakMap keyed by call object) becomes `call_names:
+///   Vec<CallNameEntry>` keyed by the call id (`u64`).
+/// - `performance.now()` is passed in as `now` (milliseconds).
+namespace three.examples.inspector
+
+@derive(Copy, Eq, Show)
+pub enum StatsKind {
+    Object
+    Render
+    Compute
+    Group
+}
+
+pub struct ObjectStats {
+    pub id: u64 = 0u64
+    pub uid: str = ""
+    pub cid: str = ""
+    pub name: str = ""
+    pub timestamp: f64 = 0.0
+    pub timer: Option<u64> = .None
+    pub cpu: f64 = 0.0
+    pub gpu: f64 = 0.0
+    pub gpuStart: Option<f64> = .None
+    pub gpuEnd: Option<f64> = .None
+    pub cpuOffset: f64 = -1.0
+    pub gpuOffset: f64 = -1.0
+    pub gpuNotAvailable: bool = false
+    pub fps: f64 = 0.0
+    pub children: Vec<u64> = Vec.new()
+    pub parent: Option<u64> = .None
+    pub kind: StatsKind = .Object
+    // RenderStats
+    pub scene_id: Option<u64> = .None
+    pub scene_is_scene: bool = false
+    pub camera_id: Option<u64> = .None
+    pub renderTarget_id: Option<u64> = .None
+    // ComputeStats
+    pub computeNode_id: Option<u64> = .None
+}
+
+pub struct Frame {
+    pub frameId: u64 = 0u64
+    pub finished: bool = false
+    pub pendingTimers: u64 = 0u64
+    pub deltaTime: f64 = 0.0
+    pub startTime: f64 = 0.0
+    pub finishTime: f64 = 0.0
+    pub miscellaneous: f64 = 0.0
+    pub children: Vec<u64> = Vec.new()
+    pub renders: Vec<u64> = Vec.new()
+    pub computes: Vec<u64> = Vec.new()
+    pub gpuSpanTime: Option<f64> = .None
+    pub cpu: f64 = 0.0
+    pub gpu: f64 = 0.0
+    pub total: f64 = 0.0
+}
+
+pub struct RenderNameInput {
+    pub scene_name: str = ""
+    pub scene_type: str = ""
+    pub scene_is_scene: bool = false
+    pub scene_is_quad_mesh: bool = false
+    pub material_name: Option<str> = .None
+    pub camera_name: str = ""
+    pub render_target_is_cube: bool = false
+    pub render_target_texture_name: str = ""
+    pub active_cube_face: i64 = 0i64
+    pub active_mipmap_level: i64 = 0i64
+}
+
+pub struct RenderDesc {
+    pub uid: str = ""
+    pub scene_id: Option<u64> = .None
+    pub scene_is_scene: bool = false
+    pub camera_id: Option<u64> = .None
+    pub renderTarget_id: Option<u64> = .None
+    pub name: RenderNameInput = RenderNameInput {}
+}
+
+pub struct ComputeDesc {
+    pub uid: str = ""
+    pub computeNode_id: Option<u64> = .None
+    pub name: str = ""
+    pub is_compute_node: bool = false
+}
+
+pub struct CallNameEntry {
+    pub call_id: u64 = 0u64
+    pub name: str = ""
+    pub names: Vec<str> = Vec.new()
+}
+
+pub struct CallRef {
+    pub call_id: u64 = 0u64
+    pub fallback_name: str = ""
+}
+
+pub struct ParsedName {
+    pub group: Option<str> = .None
+    pub pass: str = ""
+}
+
+pub struct RendererInspector {
+    pub base: three.renderers.common.InspectorBase = three.renderers.common.InspectorBase {}
+    pub stats: Vec<ObjectStats> = Vec.new()
+    pub frames: Vec<Frame> = Vec.new()
+    pub framesLib: std.Map<u64, u64> = std.Map.new()
+    pub maxFrames: u64 = 512u64
+    pub currentFrame: Option<u64> = .None
+    pub currentContext: Option<u64> = .None
+    pub currentRender: Option<u64> = .None
+    pub currentCompute: Option<u64> = .None
+    pub currentNodes: Option<Vec<u64>> = .None
+    pub lastFrame: Option<u64> = .None
+    pub call_names: Vec<CallNameEntry> = Vec.new()
+    pub callCounts: std.Map<str, u64> = std.Map.new()
+    pub lastFinishTime: f64 = 0.0
+    pub lastRenderedFinishTime: f64 = 0.0
+    pub overdraw: bool = false
+    pub overdrawMaterial: Option<u64> = .None
+    pub renderingOverdraw: bool = false
+    pub overdraw_requested: bool = false
+    pub fps: f64 = 0.0
+    pub warnings: Vec<str> = Vec.new()
+    pub on_overdraw: Option<fn()> = .None
+    pub on_warn: Option<fn(str)> = .None
+}
+
+pub fn RendererInspector.new() -> RendererInspector {
+    return RendererInspector {}
+}
+
+// --- pure name helpers ---
+
+/// `getRenderName( scene, camera, renderTarget, activeCubeFace, activeMipmapLevel )`
+pub fn getRenderName(input: RenderNameInput) -> str {
+    let materialLabel = match input.material_name {
+        .Some(m) => replaceAll(m, ": ", " / ")
+        .None => "".clone()
+    }
+    if input.render_target_is_cube {
+        let mut_label = input.scene_name.clone()
+        if mut_label == "" { mut_label = materialLabel.clone() }
+        if mut_label == "" { mut_label = input.render_target_texture_name.clone() }
+        if mut_label == "" { mut_label = "Cube Capture".clone() }
+        let b = std.text.Builder.new()
+        b.push_str(mut_label)
+        b.push_str(" / Mip ")
+        b.push_i64(input.active_mipmap_level)
+        b.push_str(" / Face ")
+        b.push_i64(input.active_cube_face)
+        return b.to_str()
+    }
+    if input.scene_name != "" { return input.scene_name.clone() }
+    if materialLabel != "" { return materialLabel }
+    if input.camera_name != "" { return input.camera_name.clone() }
+    if input.scene_is_quad_mesh { return "Quad Mesh".clone() }
+    return input.scene_type.clone()
+}
+
+fn replaceAll(s: str, from: str, to: str) -> str {
+    let out = std.text.Builder.new()
+    let n = s.len()
+    let m = from.len()
+    let i: u64 = 0u64
+    while i < n {
+        if m > 0u64 && i + m <= n {
+            let mut_ok = true
+            for j in 0..m {
+                if s.byte(i + j) != from.byte(j) { mut_ok = false; break }
+            }
+            if mut_ok {
+                out.push_str(to.clone())
+                i += m
+                continue
+            }
+        }
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        one.push_byte(s.byte(i))
+        out.push_str(one.to_str() ?? "")
+        i += 1u64
+    }
+    return out.to_str()
+}
+
+/// `getComputeName( computeNode )`
+pub fn getComputeName(name: str, isComputeNode: bool) -> str {
+    if name != "" { return name.clone() }
+    return if isComputeNode { "Compute".clone() } else { "Compute Group".clone() }
+}
+
+/// `parseName( name )`: splits the first level of names like `"Group / Stage / Pass"`
+/// into `{ group, pass }` using the three.js regex
+/// `/^\s*([^/]*?[^/\s])\s*\/\s*(\S.*?)\s*$/s`.
+pub fn parseName(name: str) -> ParsedName {
+    let n = name.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n && name.byte(mut_i) != 47u8 { mut_i += 1u64 }
+    if mut_i >= n { return ParsedName { group: .None, pass: name.clone() } }
+    let group = three.examples.loaders.trim(three.examples.loaders.substring(name, 0i64, mut_i.to_i64()))
+    let pass = three.examples.loaders.trim(three.examples.loaders.substring(name, mut_i.to_i64() + 1i64, n.to_i64()))
+    if group == "" || pass == "" { return ParsedName { group: .None, pass: name.clone() } }
+    return ParsedName { group: .Some(group.clone()), pass: pass.clone() }
+}
+
+/// `cid` from a call uid: `uid.match( /^(.*):f(\d+)$/ )[ 1 ]`
+pub fn callCidFromUid(uid: str) -> str {
+    let n = uid.len()
+    // scan backwards for ":f" followed by digits to the end
+    let mut_end = n
+    let mut_i = n
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let c = uid.byte(mut_i)
+        if c < 48u8 || c > 57u8 { break }
+        mut_end = mut_i
+    }
+    if mut_end < n && mut_end >= 2u64 && uid.byte(mut_end - 2u64) == 58u8 && uid.byte(mut_end - 1u64) == 102u8 {
+        return three.examples.loaders.substring(uid, 0i64, (mut_end - 2u64).to_i64())
+    }
+    return uid.clone()
+}
+
+/// `_getCallId( uid )`: `/^([rc]):\d+:(.*):f\d+$/s` → `key#count`, where
+/// `key = match[1] + ':' + match[2]`; calls without that shape fall back to the cid.
+pub fn getCallId(uid: str, mut counts: std.Map<str, u64>) -> str {
+    let n = uid.len()
+    if n > 8u64 && (uid.byte(0u64) == 114u8 || uid.byte(0u64) == 99u8) && uid.byte(1u64) == 58u8 {
+        // digits up to next ':'
+        let mut_i: u64 = 2u64
+        while mut_i < n && uid.byte(mut_i) >= 48u8 && uid.byte(mut_i) <= 57u8 { mut_i += 1u64 }
+        if mut_i > 2u64 && mut_i < n && uid.byte(mut_i) == 58u8 {
+            let rest_start = mut_i + 1u64
+            // suffix ":f<digits>" at the end
+            let mut_end = n
+            let mut_j = n
+            while mut_j > rest_start {
+                mut_j -= 1u64
+                let c = uid.byte(mut_j)
+                if c < 48u8 || c > 57u8 { break }
+                mut_end = mut_j
+            }
+            if mut_end < n && mut_end >= rest_start + 2u64 && uid.byte(mut_end - 2u64) == 58u8 && uid.byte(mut_end - 1u64) == 102u8 {
+                let b = std.text.Builder.new()
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                one.push_byte(uid.byte(0u64))
+                b.push_str(one.to_str() ?? "")
+                b.push_str(":")
+                b.push_str(three.examples.loaders.substring(uid, rest_start.to_i64(), (mut_end - 2u64).to_i64()))
+                let key = b.to_str()
+                let count = counts.get(key) ?? 0u64
+                counts.insert(key.clone(), count + 1u64)
+                let out = std.text.Builder.new()
+                out.push_str(key)
+                out.push_str("#")
+                out.push_u64(count)
+                return out.to_str()
+            }
+        }
+    }
+    return callCidFromUid(uid)
+}
+
+/// `isRenderedFrame( frame )`
+pub fn isRenderedFrame(frame: Frame) -> bool {
+    return frame.renders.len() > 0u64 || frame.computes.len() > 0u64
+}
+
+/// `getSpanTime( children )`: union of the measured GPU call spans, or the sum of
+/// their times when no timestamps are available.
+pub fn getSpanTime(stats: Vec<ObjectStats>, children: Vec<u64>) -> f64 {
+    // collect timed children and insertion-sort by gpuStart
+    let ids = Vec.new<u64>()
+    let starts = Vec.new<f64>()
+    let ends = Vec.new<f64>()
+    for i in 0..children.len() {
+        let c = stats[children[i]]
+        if c.gpuStart is .Some(gs) {
+            let ge = c.gpuEnd ?? gs
+            // insertion sort
+            let at = ids.len()
+            ids.push(children[i])
+            starts.push(gs)
+            ends.push(ge)
+            let mut_j = at
+            while mut_j > 0u64 && starts[mut_j - 1u64] > starts[mut_j] {
+                let ti = ids[mut_j - 1u64]
+                let ts = starts[mut_j - 1u64]
+                let te = ends[mut_j - 1u64]
+                ids[mut_j - 1u64] = ids[mut_j]
+                starts[mut_j - 1u64] = starts[mut_j]
+                ends[mut_j - 1u64] = ends[mut_j]
+                ids[mut_j] = ti
+                starts[mut_j] = ts
+                ends[mut_j] = te
+                mut_j -= 1u64
+            }
+        }
+    }
+    if ids.len() == 0u64 {
+        let sum: f64 = 0.0
+        for i in 0..children.len() { sum += stats[children[i]].gpu }
+        return sum
+    }
+    let mut_duration: f64 = 0.0
+    let mut_end: f64 = -std.f64.INFINITY
+    for i in 0..ids.len() {
+        let gpuStart = starts[i]
+        let gpuEnd = ends[i]
+        if gpuEnd > mut_end {
+            let lo = if gpuStart > mut_end { gpuStart } else { mut_end }
+            mut_duration += gpuEnd - lo
+            mut_end = gpuEnd
+        }
+    }
+    return mut_duration
+}
+
+/// `sequenceCalls( children, end = -Infinity )`: each call starts after the previous
+/// ones ended; the sum of the sequenced spans is the union of the GPU spans.
+/// Returns the new `end`.
+pub fn sequenceCalls(mut stats: Vec<ObjectStats>, children: Vec<u64>, end: f64) -> f64 {
+    let mut_end = end
+    let ids = Vec.new<u64>()
+    let starts = Vec.new<f64>()
+    for i in 0..children.len() {
+        if stats[children[i]].gpuStart is .Some(gs) {
+            let at = ids.len()
+            ids.push(children[i])
+            starts.push(gs)
+            let mut_j = at
+            while mut_j > 0u64 && starts[mut_j - 1u64] > starts[mut_j] {
+                let ti = ids[mut_j - 1u64]
+                let ts = starts[mut_j - 1u64]
+                ids[mut_j - 1u64] = ids[mut_j]
+                starts[mut_j - 1u64] = starts[mut_j]
+                ids[mut_j] = ti
+                starts[mut_j] = ts
+                mut_j -= 1u64
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let gs = stats[id].gpuStart ?? 0.0
+        let ge = stats[id].gpuEnd ?? 0.0
+        let newStart = if gs > mut_end { gs } else { mut_end }
+        let newEnd = if ge > newStart { ge } else { newStart }
+        stats[id].gpuStart = .Some(newStart)
+        stats[id].gpuEnd = .Some(newEnd)
+        stats[id].gpu = newEnd - newStart
+        let child_end = sequenceCalls(mut stats, stats[id].children.clone(), newStart)
+        let _ = child_end
+        mut_end = newEnd
+    }
+    return mut_end
+}
+
+/// `resolveOffsets( frame )`: CPU offsets from frame.startTime, GPU offsets from the
+/// earliest GPU start in the frame.
+pub fn resolveOffsets(mut stats: Vec<ObjectStats>, mut frame: Frame) {
+    let mut_gpuStart: f64 = std.f64.INFINITY
+    for i in 0..frame.renders.len() {
+        let c = stats[frame.renders[i]]
+        if c.gpuStart is .Some(gs) {
+            if gs < mut_gpuStart { mut_gpuStart = gs }
+        }
+    }
+    for i in 0..frame.computes.len() {
+        let c = stats[frame.computes[i]]
+        if c.gpuStart is .Some(gs) {
+            if gs < mut_gpuStart { mut_gpuStart = gs }
+        }
+    }
+    for i in 0..frame.renders.len() {
+        let id = frame.renders[i]
+        stats[id].cpuOffset = stats[id].timestamp - frame.startTime
+        if stats[id].gpuStart is .Some(gs) { stats[id].gpuOffset = gs - mut_gpuStart }
+    }
+    for i in 0..frame.computes.len() {
+        let id = frame.computes[i]
+        stats[id].cpuOffset = stats[id].timestamp - frame.startTime
+        if stats[id].gpuStart is .Some(gs) { stats[id].gpuOffset = gs - mut_gpuStart }
+    }
+}
+
+/// `groupCalls( parent, frameId )`: moves consecutive calls of the same group under a
+/// `GroupStats` (even a single one) and recurses into the children.
+pub fn groupCalls(mut stats: Vec<ObjectStats>, parent: u64, frameId: u64) {
+    let children = stats[parent].children.clone()
+    // runs
+    let run_group: Vec<Option<str>> = Vec.new()
+    let run_group_set: Vec<bool> = Vec.new()
+    let run_index: Vec<u64> = Vec.new()
+    let run_calls: Vec<Vec<u64>> = Vec.new()
+    let run_passes: Vec<Vec<str>> = Vec.new()
+    for ci in 0..children.len() {
+        let child = children[ci]
+        let mut_g: Option<str> = .None
+        let mut_pass = "".clone()
+        if stats[child].kind == .Group {
+            mut_g = .None
+            mut_pass = stats[child].name.clone()
+        } else {
+            let parsed = parseName(stats[child].name)
+            mut_g = parsed.group
+            mut_pass = parsed.pass
+        }
+        let last = run_calls.len()
+        let mut_merged = false
+        if run_calls.len() > 0u64 {
+            if mut_g is .Some(g) && run_group_set[last - 1u64] && run_group[last - 1u64] == .Some(g) {
+                run_calls[last - 1u64].push(child)
+                run_passes[last - 1u64].push(mut_pass.clone())
+                mut_merged = true
+            }
+        }
+        if mut_merged == false {
+            // index = number of earlier runs with the same group (including null groups)
+            let mut_count: u64 = 0u64
+            for r in 0..run_calls.len() {
+                if run_group_set[r] == (mut_g is .Some(_)) {
+                    if mut_g is .None {
+                        mut_count += 1u64
+                    } else if run_group[r] == mut_g {
+                        mut_count += 1u64
+                    }
+                }
+            }
+            let calls = Vec.new<u64>()
+            calls.push(child)
+            let passes = Vec.new<str>()
+            passes.push(mut_pass.clone())
+            run_calls.push(move calls)
+            run_passes.push(move passes)
+            run_group.push(mut_g.clone())
+            run_group_set.push(mut_g is .Some(_))
+            run_index.push(mut_count)
+        }
+    }
+    let new_children = Vec.new<u64>()
+    for r in 0..run_calls.len() {
+        if run_group_set[r] == false {
+            let first = run_calls[r][0]
+            groupCalls(mut stats, first, frameId)
+            new_children.push(first)
+        } else {
+            let g = run_group[r] ?? "".clone()
+            let b = std.text.Builder.new()
+            b.push_str(stats[parent].cid.clone())
+            b.push_str("/")
+            b.push_str(g.clone())
+            b.push_str("/")
+            b.push_u64(run_index[r])
+            b.push_str(":f")
+            b.push_u64(frameId)
+            let uid = b.to_str()
+            let gid = stats.len()
+            let calls = run_calls[r].clone()
+            let first = calls[0]
+            let last = calls[calls.len() - 1u64]
+            let gs = ObjectStats {
+                id: gid,
+                uid: uid.clone(),
+                cid: callCidFromUid(uid),
+                name: g.clone(),
+                parent: .Some(parent),
+                children: calls.clone(),
+                kind: .Group
+            }
+            gs.timestamp = stats[first].timestamp
+            gs.cpu = stats[last].timestamp + stats[last].cpu - stats[first].timestamp
+            gs.cpuOffset = stats[first].cpuOffset
+            gs.gpu = getSpanTime(stats, calls)
+            let mut_all_unavailable = true
+            for i in 0..calls.len() {
+                if stats[calls[i]].gpuNotAvailable == false { mut_all_unavailable = false }
+            }
+            gs.gpuNotAvailable = mut_all_unavailable
+            let mut_min_start: f64 = std.f64.INFINITY
+            let mut_max_end: f64 = -std.f64.INFINITY
+            let mut_min_offset: f64 = std.f64.INFINITY
+            let mut_timed: u64 = 0u64
+            for i in 0..calls.len() {
+                let c = stats[calls[i]]
+                if c.gpuStart is .Some(st) {
+                    mut_timed += 1u64
+                    if st < mut_min_start { mut_min_start = st }
+                    let en = c.gpuEnd ?? st
+                    if en > mut_max_end { mut_max_end = en }
+                    if c.gpuOffset < mut_min_offset { mut_min_offset = c.gpuOffset }
+                }
+            }
+            if mut_timed > 0u64 {
+                gs.gpuStart = .Some(mut_min_start)
+                gs.gpuEnd = .Some(mut_max_end)
+                gs.gpuOffset = mut_min_offset
+            }
+            stats.push(gs)
+            for i in 0..calls.len() {
+                stats[calls[i]].name = run_passes[r][i].clone()
+                stats[calls[i]].parent = .Some(gid)
+            }
+            groupCalls(mut stats, gid, frameId)
+            new_children.push(gid)
+        }
+    }
+    stats[parent].children = move new_children
+}
+
+// --- RendererInspector ---
+
+pub fn RendererInspector.getParent(r: RendererInspector) -> Option<u64> {
+    match r.currentContext {
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+}
+
+pub fn RendererInspector.getRenderer(r: RendererInspector) -> Option<u64> {
+    return r.base.renderer_id
+}
+
+pub fn RendererInspector.setRenderer(mut r: RendererInspector, rendererId: Option<u64>) {
+    r.base.renderer_id = rendererId
+}
+
+pub fn RendererInspector.isAvailable(r: RendererInspector) -> bool {
+    return r.base.renderer_id is .Some(_)
+}
+
+/// `begin()`: starts a new frame (`now` = performance.now(), `frameId` = nodeFrame.frameId).
+pub fn RendererInspector.begin(mut r: RendererInspector, now: f64, frameId: u64) {
+    r.base.begin()
+    let frame = Frame { frameId, startTime: now }
+    let idx = r.frames.len()
+    r.frames.push(frame)
+    r.currentFrame = .Some(idx)
+    r.currentContext = .None
+    r.currentRender = .None
+    r.currentCompute = .None
+    let nodes = Vec.new<u64>()
+    r.currentNodes = .Some(move nodes)
+    r.callCounts = std.Map.new()
+}
+
+/// `finish()`: closes the current frame, computes deltaTime and FPS.
+pub fn RendererInspector.finish(mut r: RendererInspector, now: f64) {
+    r.base.finish()
+    let idx = match r.currentFrame {
+        .Some(i) => i
+        .None => { return }
+    }
+    r.frames[idx].finishTime = now
+    if isRenderedFrame(r.frames[idx]) {
+        let prev = if r.lastRenderedFinishTime > 0.0 { r.lastRenderedFinishTime } else { now }
+        r.frames[idx].deltaTime = now - prev
+        r.lastRenderedFinishTime = now
+    } else {
+        let prev = if r.lastFinishTime > 0.0 { r.lastFinishTime } else { now }
+        r.frames[idx].deltaTime = now - prev
+    }
+    RendererInspector.addFrame(mut r, idx)
+    r.fps = RendererInspector.getFPS(r)
+    r.lastFrame = .Some(idx)
+    r.currentFrame = .None
+    r.currentContext = .None
+    r.currentRender = .None
+    r.currentCompute = .None
+    r.currentNodes = .None
+    r.lastFinishTime = now
+}
+
+/// `_getFPS()`: frames which rendered or computed, within the last second.
+pub fn RendererInspector.getFPS(r: RendererInspector) -> f64 {
+    let mut_frameSum: f64 = 0.0
+    let mut_timeSum: f64 = 0.0
+    let mut_i = r.frames.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        if isRenderedFrame(r.frames[mut_i]) == false { continue }
+        mut_frameSum += 1.0
+        mut_timeSum += r.frames[mut_i].deltaTime
+        if mut_timeSum >= 1000.0 { break }
+    }
+    return if mut_timeSum > 0.0 { (mut_frameSum * 1000.0) / mut_timeSum } else { 0.0 }
+}
+
+/// `getFrame()`: current frame or the last finished one.
+pub fn RendererInspector.getFrame(r: RendererInspector) -> Option<u64> {
+    match r.currentFrame {
+        .Some(i) => .Some(i)
+        .None => r.lastFrame
+    }
+}
+
+/// `getFrameById( frameId )`
+pub fn RendererInspector.getFrameById(r: RendererInspector, frameId: u64) -> Option<u64> {
+    return r.framesLib.get(frameId)
+}
+
+/// `getPrimaryPass()`: first scene render of the frame.
+pub fn RendererInspector.getPrimaryPass(r: RendererInspector) -> Option<u64> {
+    let frame = match RendererInspector.getFrame(r) {
+        .Some(f) => f
+        .None => { return .None }
+    }
+    for i in 0..r.frames[frame].renders.len() {
+        let id = r.frames[frame].renders[i]
+        if r.stats[id].scene_is_scene { return .Some(id) }
+    }
+    return .None
+}
+
+/// `updateTabs()` — no-op in the base class (Inspector overrides).
+pub fn RendererInspector.updateTabs(r: RendererInspector) {}
+
+/// `resolveFrame()` — no-op in the base class (Inspector overrides).
+pub fn RendererInspector.resolveFrame(r: RendererInspector, frameIdx: u64) {}
+
+/// `addFrame( frame )`: appends the frame, evicting the oldest at `maxFrames`.
+pub fn RendererInspector.addFrame(mut r: RendererInspector, frameIdx: u64) {
+    if r.frames.len() >= r.maxFrames {
+        let removed_frame_id = r.frames[0].frameId
+        let remaining = Vec.new<Frame>()
+        for i in 1..r.frames.len() { remaining.push(r.frames[i].clone()) }
+        r.frames = move remaining
+        let _ = r.framesLib.remove(removed_frame_id) ?? 0u64
+        // the new frame moved down by one
+        for i in 0..r.frames.len() {
+            let fid = r.frames[i].frameId
+            r.framesLib.insert(fid, i)
+        }
+        r.lastFrame = match r.lastFrame {
+            .Some(lf) => if lf > 0u64 { .Some(lf - 1u64) } else { .None }
+            .None => .None
+        }
+    }
+    let idx = r.frames.len()
+    let f = r.frames[frameIdx].clone()
+    let fid = f.frameId
+    r.frames.push(move f)
+    r.framesLib.insert(fid, idx)
+    r.frames[idx].finished = true
+    if RendererInspector.isAvailable(r) {
+        RendererInspector.updateTabs(r)
+        let _ = RendererInspector.resolveFrameIfComplete(mut r, idx)
+    }
+}
+
+/// `inspect( node )`
+pub fn RendererInspector.inspect(mut r: RendererInspector, nodeId: u64) {
+    if r.base.enabled == false { return }
+    match r.currentNodes {
+        .Some(nodes) => { nodes.push(nodeId); r.currentNodes = .Some(move nodes) }
+        .None => {
+            let msg = "RendererInspector: Unable to inspect node outside of frame scope. Use \"renderer.setAnimationLoop()\".".clone()
+            r.warnings.push(msg.clone())
+            if r.on_warn is .Some(f) { f(msg) }
+        }
+    }
+}
+
+/// `_setCallName( name )` — keyed by the backend's `info.currentCall` id.
+pub fn RendererInspector.setCallName(mut r: RendererInspector, callId: u64, name: str) {
+    for i in 0..r.call_names.len() {
+        if r.call_names[i].call_id == callId {
+            r.call_names[i].name = name.clone()
+            r.call_names[i].names = Vec.new()
+            return
+        }
+    }
+    let names = Vec.new<str>()
+    r.call_names.push(CallNameEntry { call_id: callId, name: name.clone(), names: move names })
+}
+
+/// `getCreatorPath( creator )`: the path of names of the render / compute calls
+/// which created a resource. `creator` entries carry a fallback name used when no
+/// call name was stored (calls that began before the inspector was set).
+pub fn RendererInspector.getCreatorPath(mut r: RendererInspector, creator: Vec<CallRef>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for ci in 0..creator.len() {
+        let call_id = creator[ci].call_id
+        let mut_idx: i64 = -1i64
+        for i in 0..r.call_names.len() {
+            if r.call_names[i].call_id == call_id { mut_idx = i.to_i64(); break }
+        }
+        if mut_idx < 0i64 {
+            let name = creator[ci].fallback_name.clone()
+            let names = splitCallName(name)
+            let stored = names.clone()
+            r.call_names.push(CallNameEntry { call_id, name, names })
+            for j in 0..stored.len() { out.push(stored[j].clone()) }
+        } else {
+            let idx = mut_idx.to_u64()
+            if r.call_names[idx].names.len() == 0u64 {
+                let name = if r.call_names[idx].name != "" { r.call_names[idx].name.clone() } else { creator[ci].fallback_name.clone() }
+                r.call_names[idx].names = splitCallName(name)
+            }
+            for j in 0..r.call_names[idx].names.len() { out.push(r.call_names[idx].names[j].clone()) }
+        }
+    }
+    return out
+}
+
+/// `name.trim().split( /\s*\/\s*/ )`
+fn splitCallName(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = three.examples.loaders.split_char(name, 47u8)
+    for i in 0..parts.len() {
+        let p = three.examples.loaders.trim(parts[i])
+        if p != "" { out.push(p.clone()) }
+    }
+    return out
+}
+
+/// `_getCallId( uid )`
+pub fn RendererInspector.getCallIdForUid(mut r: RendererInspector, uid: str) -> str {
+    return getCallId(uid, mut r.callCounts)
+}
+
+fn pushToParent(mut r: RendererInspector, frameIdx: u64, parent: Option<u64>, id: u64) {
+    match parent {
+        .Some(p) => { r.stats[p].children.push(id) }
+        .None => { r.frames[frameIdx].children.push(id) }
+    }
+}
+
+/// `beginCompute( uid, computeNode )`
+pub fn RendererInspector.beginCompute(mut r: RendererInspector, desc: ComputeDesc, now: f64, callId: u64, timerHandle: Option<u64>) {
+    let name = getComputeName(desc.name, desc.is_compute_node)
+    RendererInspector.setCallName(mut r, callId, name.clone())
+    let frame = match RendererInspector.getFrame(r) {
+        .Some(f) => f
+        .None => { return }
+    }
+    let parent = RendererInspector.getParent(r)
+    let id = r.stats.len()
+    let stats = ObjectStats {
+        id,
+        uid: desc.uid.clone(),
+        cid: RendererInspector.getCallIdForUid(mut r, desc.uid),
+        name: name.clone(),
+        timestamp: now,
+        parent,
+        kind: .Compute,
+        computeNode_id: desc.computeNode_id
+    }
+    r.stats.push(stats)
+    r.frames[frame].computes.push(id)
+    pushToParent(mut r, frame, parent, id)
+    r.currentCompute = .Some(id)
+    r.currentContext = .Some(id)
+    RendererInspector.beginTimer(mut r, id, timerHandle)
+}
+
+/// `_beginTimer( stats )`
+pub fn RendererInspector.beginTimer(mut r: RendererInspector, statsId: u64, timerHandle: Option<u64>) {
+    r.stats[statsId].timer = timerHandle
+}
+
+/// `finishCompute()`
+pub fn RendererInspector.finishCompute(mut r: RendererInspector, now: f64) {
+    let frame = match RendererInspector.getFrame(r) {
+        .Some(f) => f
+        .None => { return }
+    }
+    let id = match r.currentCompute {
+        .Some(i) => i
+        .None => { return }
+    }
+    r.stats[id].cpu = now - r.stats[id].timestamp
+    RendererInspector.endTimer(mut r, frame, id)
+    let parent = r.stats[id].parent
+    r.currentContext = parent
+    r.currentCompute = match parent {
+        .Some(p) => if r.stats[p].kind == .Compute { .Some(p) } else { .None }
+        .None => .None
+    }
+}
+
+/// `beginRender( uid, scene, camera, renderTarget )`
+pub fn RendererInspector.beginRender(mut r: RendererInspector, desc: RenderDesc, now: f64, callId: u64, timerHandle: Option<u64>) {
+    let name = getRenderName(desc.name)
+    RendererInspector.setCallName(mut r, callId, name.clone())
+    let frame = match RendererInspector.getFrame(r) {
+        .Some(f) => f
+        .None => { return }
+    }
+    let parent = RendererInspector.getParent(r)
+    let id = r.stats.len()
+    let stats = ObjectStats {
+        id,
+        uid: desc.uid.clone(),
+        cid: RendererInspector.getCallIdForUid(mut r, desc.uid),
+        name: name.clone(),
+        timestamp: now,
+        parent,
+        kind: .Render,
+        scene_id: desc.scene_id,
+        scene_is_scene: desc.scene_is_scene,
+        camera_id: desc.camera_id,
+        renderTarget_id: desc.renderTarget_id
+    }
+    r.stats.push(stats)
+    r.frames[frame].renders.push(id)
+    pushToParent(mut r, frame, parent, id)
+    r.currentRender = .Some(id)
+    r.currentContext = .Some(id)
+    RendererInspector.beginTimer(mut r, id, timerHandle)
+}
+
+/// `finishRender()`: `renderTargetIsNull` mirrors `getRenderer().getRenderTarget()
+/// === null` for the overdraw check.
+pub fn RendererInspector.finishRender(mut r: RendererInspector, now: f64, renderTargetIsNull: bool) {
+    let frame = match RendererInspector.getFrame(r) {
+        .Some(f) => f
+        .None => { return }
+    }
+    let id = match r.currentRender {
+        .Some(i) => i
+        .None => { return }
+    }
+    r.stats[id].cpu = now - r.stats[id].timestamp
+    RendererInspector.endTimer(mut r, frame, id)
+    let parent = r.stats[id].parent
+    r.currentContext = parent
+    r.currentRender = match parent {
+        .Some(p) => if r.stats[p].kind == .Render { .Some(p) } else { .None }
+        .None => .None
+    }
+    if r.overdraw && r.renderingOverdraw == false && parent is .None && renderTargetIsNull {
+        r.overdraw_requested = true
+        if r.on_overdraw is .Some(f) { f() }
+    }
+}
+
+/// `_endTimer( frame, stats )`: increments `pendingTimers`; the async timer result is
+/// delivered later through `completeTimer` (the `.then()` callback body).
+pub fn RendererInspector.endTimer(mut r: RendererInspector, frameIdx: u64, statsId: u64) {
+    r.frames[frameIdx].pendingTimers += 1u64
+    let _ = statsId
+}
+
+/// Body of the GPU timer `.then( ( gpu ) => ... )` callback.
+pub fn RendererInspector.completeTimer(mut r: RendererInspector, frameIdx: u64, statsId: u64, gpuAvailable: bool, delta: f64, start: f64, end: f64) {
+    if gpuAvailable == false {
+        r.stats[statsId].gpuNotAvailable = true
+    } else {
+        r.stats[statsId].gpu = delta
+        r.stats[statsId].gpuStart = .Some(start)
+        r.stats[statsId].gpuEnd = .Some(end)
+    }
+    if r.frames[frameIdx].pendingTimers > 0u64 { r.frames[frameIdx].pendingTimers -= 1u64 }
+    let _ = RendererInspector.resolveFrameIfComplete(mut r, frameIdx)
+}
+
+/// `_resolveFrameIfComplete( frame )`: once the frame is finished and all timers
+/// reported, sequences calls, resolves offsets, groups calls and (in three.js)
+/// calls the overridden `resolveFrame`. Returns the frame index when it resolved so
+/// the Inspector can run its own `resolveFrame`.
+pub fn RendererInspector.resolveFrameIfComplete(mut r: RendererInspector, frameIdx: u64) -> Option<u64> {
+    if r.frames[frameIdx].finished == false { return .None }
+    if r.frames[frameIdx].pendingTimers != 0u64 { return .None }
+    let fid = r.frames[frameIdx].frameId
+    match r.framesLib.get(fid) {
+        .Some(lib_idx) => { if lib_idx != frameIdx { return .None } }
+        .None => { return .None }
+    }
+    let children = r.frames[frameIdx].children.clone()
+    let span = getSpanTime(r.stats, children)
+    r.frames[frameIdx].gpuSpanTime = .Some(span)
+    let _ = sequenceCalls(mut r.stats, children, -std.f64.INFINITY)
+    let f = r.frames[frameIdx].clone()
+    resolveOffsets(mut r.stats, mut f)
+    r.frames[frameIdx] = move f
+    for i in 0..r.frames[frameIdx].children.len() {
+        let child = r.frames[frameIdx].children[i]
+        groupCalls(mut r.stats, child, fid)
+    }
+    return .Some(frameIdx)
+}
+
+/// `dispose()`
+pub fn RendererInspector.dispose(mut r: RendererInspector) {
+    r.overdrawMaterial = .None
+    r.base.dispose()
+    r.frames = Vec.new()
+    r.framesLib = std.Map.new()
+}
