@@ -474,6 +474,168 @@ pub fn copyTextureToBuffer(textureId: u64) -> Option<Vec<u8>> {
     return .None
 }
 
+/// `copyTextureToTexture(srcTexture, dstTexture, srcRegion, dstPosition, srcLevel, dstLevel)`
+/// with the resolved copy descriptor (see `TextureCopyDesc` / `resolveCopyRegion`).
+/// - depth source or GPU-resident source (`useGpuPath`): scratch read/draw framebuffers +
+///   `framebufferTexture2D`/`framebufferTextureLayer` + `blitFramebuffer` (for mip levels
+///   / depth) or `copyTexSubImage2D` / `copyTexSubImage3D` (level 0 color).
+/// - CPU data source (`hasSrcBytes`): `pixelStorei` unpack state + `texSubImage2D` /
+///   `texSubImage3D`.
+/// - regenerates mipmaps when `dstLevel == 0 && generateMipmaps`.
+/// Returns false when neither path is available.
+pub fn copyTextureToTextureDesc(ctx: three.gl.GlContext, mut state: WebGLState, data: std.Map<u64, BackendData>, desc: TextureCopyDesc) -> bool needs { three.gl.Gl } {
+    let _ = data
+    let w = desc.width.to_i32()
+    let h = desc.height.to_i32()
+    let d = desc.depth.to_i32()
+    let minX = desc.minX.to_i32()
+    let minY = desc.minY.to_i32()
+    let dstX = desc.dstX.to_i32()
+    let dstY = desc.dstY.to_i32()
+    let ok = false
+    if desc.isDepth || desc.useGpuPath {
+        let srcFb = three.gl.Gl.createFramebuffer(move ctx)
+        let dstFb = three.gl.Gl.createFramebuffer(move ctx)
+        let _ = state.bindFramebuffer(GLConst.READ_FRAMEBUFFER, srcFb)
+        let _ = state.bindFramebuffer(GLConst.DRAW_FRAMEBUFFER, dstFb)
+        let attachment = if desc.isDepth { GLConst.DEPTH_ATTACHMENT } else { GLConst.COLOR_ATTACHMENT0 }
+        let mask = if desc.isDepth { 0x0100 } else { 0x4000 } // DEPTH_BUFFER_BIT : COLOR_BUFFER_BIT
+        for i in 0..d.to_u64() {
+            if desc.isSrc3D {
+                three.gl.Gl.framebufferTextureLayer(move ctx, GLConst.READ_FRAMEBUFFER, attachment, desc.srcTextureGPU, desc.srcLevel, (desc.minZ.to_i32()) + i.to_i32())
+            } else {
+                three.gl.Gl.framebufferTexture2D(move ctx, GLConst.READ_FRAMEBUFFER, attachment, GLConst.TEXTURE_2D, desc.srcTextureGPU, desc.srcLevel)
+            }
+            if desc.isDst3D {
+                three.gl.Gl.framebufferTextureLayer(move ctx, GLConst.DRAW_FRAMEBUFFER, attachment, desc.dstTextureGPU, desc.dstLevel, (desc.dstZ.to_i32()) + i.to_i32())
+            } else {
+                three.gl.Gl.framebufferTexture2D(move ctx, GLConst.DRAW_FRAMEBUFFER, attachment, GLConst.TEXTURE_2D, desc.dstTextureGPU, desc.dstLevel)
+            }
+            if desc.isDepth || desc.srcLevel != 0 {
+                three.gl.Gl.blitFramebuffer(move ctx, minX, minY, minX + w, minY + h, dstX, dstY, dstX + w, dstY + h, mask, GLConst.NEAREST)
+            } else if desc.isDst3D {
+                three.gl.Gl.copyTexSubImage3D(move ctx, desc.dstGlTextureType, desc.dstLevel, dstX, dstY, desc.dstZ.to_i32(), minX, minY, w, h)
+            } else {
+                three.gl.Gl.copyTexSubImage2D(move ctx, desc.dstGlTextureType, desc.dstLevel, dstX, dstY, minX, minY, w, h)
+            }
+        }
+        let _ = state.bindFramebuffer(GLConst.READ_FRAMEBUFFER, 0u64)
+        let _ = state.bindFramebuffer(GLConst.DRAW_FRAMEBUFFER, 0u64)
+        three.gl.Gl.deleteFramebuffer(move ctx, srcFb)
+        three.gl.Gl.deleteFramebuffer(move ctx, dstFb)
+        ok = true
+    } else if desc.hasSrcBytes {
+        state.pixelStorei(GLConst.UNPACK_FLIP_Y_WEBGL, if desc.unpackFlipY { 1 } else { 0 })
+        state.pixelStorei(GLConst.UNPACK_PREMULTIPLY_ALPHA_WEBGL, if desc.unpackPremultiplyAlpha { 1 } else { 0 })
+        state.pixelStorei(GLConst.UNPACK_ALIGNMENT, desc.unpackAlignment.to_i32())
+        state.bindTexture(desc.dstGlTextureType, desc.dstTextureGPU, .None)
+        if desc.isDst3D {
+            three.gl.Gl.texSubImage3D(move ctx, desc.dstGlTextureType, desc.dstLevel, dstX, dstY, desc.dstZ.to_i32(), w, h, d, desc.glFormat, desc.glType, desc.srcBytes)
+        } else {
+            three.gl.Gl.texSubImage2D(move ctx, desc.dstGlTextureType, desc.dstLevel, dstX, dstY, w, h, desc.glFormat, desc.glType, desc.srcBytes)
+        }
+        state.unbindTexture()
+        ok = true
+    }
+    if ok && desc.dstLevel == 0 && desc.generateMipmaps {
+        state.bindTexture(desc.dstGlTextureType, desc.dstTextureGPU, .None)
+        three.gl.Gl.generateMipmap(move ctx, desc.dstGlTextureType)
+        state.unbindTexture()
+    }
+    return ok
+}
+
+/// `copyFramebufferToTexture(texture, renderContext, rectangle)`:
+/// - depth texture or MSAA render target: for a partial rectangle, blits the MSAA
+///   framebuffer into the render target framebuffer and `copyTexSubImage2D` from it;
+///   otherwise attaches the texture to a scratch framebuffer and blits the current
+///   framebuffer into it.
+/// - plain path: `copyTexSubImage2D(TEXTURE_2D, 0, 0, 0, x, srcHeight - height - y, w, h)`.
+/// Regenerates mipmaps when requested and unbinds the texture.
+pub fn copyFramebufferToTextureImpl(ctx: three.gl.GlContext, mut state: WebGLState, data: std.Map<u64, BackendData>, textureId: u64, rectangle: three.math.Vector4, isDepthTexture: bool, hasRenderTarget: bool, rtSamples: u64, srcHeight: f64, generateMipmaps: bool, dstFramebuffer: u64, msaaFrameBuffer: u64) -> bool needs { three.gl.Gl } {
+    let rec = data.get(textureId) ?? BackendData {}
+    let textureGPU = rec.textureGPU
+    let x = rectangle.x.to_i32()
+    let y = rectangle.y.to_i32()
+    let width = rectangle.z.to_i32()
+    let height = rectangle.w.to_i32()
+    let requireDrawFrameBuffer = isDepthTexture || (hasRenderTarget && rtSamples > 0u64)
+    if requireDrawFrameBuffer {
+        let partial = x != 0 || y != 0
+        let mask = if isDepthTexture { 0x0100 } else { 0x4000 } // DEPTH_BUFFER_BIT : COLOR_BUFFER_BIT
+        let attachment = if isDepthTexture { GLConst.DEPTH_ATTACHMENT } else { GLConst.COLOR_ATTACHMENT0 }
+        if partial && hasRenderTarget {
+            let _ = state.bindFramebuffer(GLConst.DRAW_FRAMEBUFFER, dstFramebuffer)
+            let _ = state.bindFramebuffer(GLConst.READ_FRAMEBUFFER, msaaFrameBuffer)
+            let flippedY = srcHeight - rectangle.w - rectangle.y
+            let fy = flippedY.to_i32()
+            three.gl.Gl.blitFramebuffer(move ctx, x, fy, x + width, fy + height, x, fy, x + width, fy + height, mask, GLConst.NEAREST)
+            let _ = state.bindFramebuffer(GLConst.READ_FRAMEBUFFER, dstFramebuffer)
+            state.bindTexture(GLConst.TEXTURE_2D, textureGPU, .None)
+            three.gl.Gl.copyTexSubImage2D(move ctx, GLConst.TEXTURE_2D, 0, 0, 0, x, fy, width, height)
+            state.unbindTexture()
+        } else {
+            let fb = three.gl.Gl.createFramebuffer(move ctx)
+            let _ = state.bindFramebuffer(GLConst.DRAW_FRAMEBUFFER, fb)
+            three.gl.Gl.framebufferTexture2D(move ctx, GLConst.DRAW_FRAMEBUFFER, attachment, GLConst.TEXTURE_2D, textureGPU, 0)
+            three.gl.Gl.blitFramebuffer(move ctx, 0, 0, width, height, 0, 0, width, height, mask, GLConst.NEAREST)
+            three.gl.Gl.deleteFramebuffer(move ctx, fb)
+        }
+    } else {
+        state.bindTexture(GLConst.TEXTURE_2D, textureGPU, .None)
+        let srcY = (srcHeight - rectangle.w - rectangle.y).to_i32()
+        three.gl.Gl.copyTexSubImage2D(move ctx, GLConst.TEXTURE_2D, 0, 0, 0, x, srcY, width, height)
+        state.unbindTexture()
+    }
+    if generateMipmaps {
+        state.bindTexture(GLConst.TEXTURE_2D, textureGPU, .None)
+        three.gl.Gl.generateMipmap(move ctx, GLConst.TEXTURE_2D)
+        state.unbindTexture()
+    }
+    return true
+}
+
+/// `copyTextureToBuffer(texture, x, y, width, height, faceIndex)`: attaches the texture
+/// (layer for array/3D, cube face for cube, else 2D) to a read framebuffer, reads pixels
+/// through a `PIXEL_PACK_BUFFER` (`readPixels` then `getBufferSubData`) and returns the
+/// bytes. The async fence wait is synchronous here (`_clientWaitAsync` is a no-op).
+pub fn copyTextureToBufferImpl(ctx: three.gl.GlContext, mut state: WebGLState, data: std.Map<u64, BackendData>, textureId: u64, x: i32, y: i32, width: i32, height: i32, faceIndex: i32, kind: TextureKind) -> Option<Vec<u8>> needs { three.gl.Gl } {
+    let rec = data.get(textureId) ?? BackendData {}
+    if rec.textureGPU == 0u64 { return .None }
+    let fb = three.gl.Gl.createFramebuffer(move ctx)
+    let _ = state.bindFramebuffer(GLConst.READ_FRAMEBUFFER, fb)
+    match kind {
+        .Array => { three.gl.Gl.framebufferTextureLayer(move ctx, GLConst.READ_FRAMEBUFFER, GLConst.COLOR_ATTACHMENT0, rec.textureGPU, 0, faceIndex) },
+        .DataArray => { three.gl.Gl.framebufferTextureLayer(move ctx, GLConst.READ_FRAMEBUFFER, GLConst.COLOR_ATTACHMENT0, rec.textureGPU, 0, faceIndex) },
+        .CompressedArray => { three.gl.Gl.framebufferTextureLayer(move ctx, GLConst.READ_FRAMEBUFFER, GLConst.COLOR_ATTACHMENT0, rec.textureGPU, 0, faceIndex) },
+        .Data3D => { three.gl.Gl.framebufferTextureLayer(move ctx, GLConst.READ_FRAMEBUFFER, GLConst.COLOR_ATTACHMENT0, rec.textureGPU, 0, faceIndex) },
+        .Cube => {
+            let target = GLConst.TEXTURE_CUBE_MAP_POSITIVE_X + faceIndex
+            three.gl.Gl.framebufferTexture2D(move ctx, GLConst.READ_FRAMEBUFFER, GLConst.COLOR_ATTACHMENT0, target, rec.textureGPU, 0)
+        },
+        _ => { three.gl.Gl.framebufferTexture2D(move ctx, GLConst.READ_FRAMEBUFFER, GLConst.COLOR_ATTACHMENT0, GLConst.TEXTURE_2D, rec.textureGPU, 0) }
+    }
+    let bytesPerTexel = getBytesPerTexel(rec.glType, rec.glFormat)
+    let byteLength = (width.to_f64() * height.to_f64() * bytesPerTexel.to_f64()).to_u64()
+    let buffer = three.gl.Gl.createBuffer(move ctx)
+    state.pixelStorei(GLConst.PACK_ALIGNMENT, 1)
+    three.gl.Gl.bindBuffer(move ctx, GLConst.PIXEL_PACK_BUFFER, buffer)
+    three.gl.Gl.bufferDataSize(move ctx, GLConst.PIXEL_PACK_BUFFER, byteLength.to_i64(), 0x88E1) // STREAM_READ
+    let scratch = Vec.new<u8>()
+    for i in 0..byteLength { scratch.push(0u8) }
+    three.gl.Gl.readPixels(move ctx, x, y, width, height, rec.glFormat, rec.glType, mut scratch)
+    three.gl.Gl.bindBuffer(move ctx, GLConst.PIXEL_PACK_BUFFER, 0u64)
+    let dst = Vec.new<u8>()
+    for i in 0..byteLength { dst.push(0u8) }
+    three.gl.Gl.bindBuffer(move ctx, GLConst.PIXEL_PACK_BUFFER, buffer)
+    three.gl.Gl.getBufferSubData(move ctx, GLConst.PIXEL_PACK_BUFFER, 0i64, mut dst)
+    three.gl.Gl.bindBuffer(move ctx, GLConst.PIXEL_PACK_BUFFER, 0u64)
+    let _ = state.bindFramebuffer(GLConst.READ_FRAMEBUFFER, 0u64)
+    three.gl.Gl.deleteBuffer(move ctx, buffer)
+    three.gl.Gl.deleteFramebuffer(move ctx, fb)
+    return .Some(dst)
+}
+
 /// `dispose()` — deletes the scratch framebuffers (tracked by the caller).
 pub fn disposeCopyFramebuffers(ctx: three.gl.GlContext, srcFramebuffer: u64, dstFramebuffer: u64) needs { three.gl.Gl } {
     if srcFramebuffer != 0u64 { three.gl.Gl.deleteFramebuffer(move ctx, srcFramebuffer) }

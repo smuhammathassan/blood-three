@@ -1,0 +1,513 @@
+/// Port of three/examples/jsm/renderers/Projector.js (three.js r189dev).
+/// CPU projector used by SVGRenderer: projects geometry vertices to 2D screen
+/// space (NDC), clips triangles/lines against the near/far planes, culls
+/// back-faces and produces flat renderable faces / lines / sprites sorted by
+/// painter's order.
+///
+/// Port notes:
+/// - JS `Projector.projectScene(scene, camera, ...)` walks the scene graph and
+///   dispatches on `object.isMesh / isLine / isPoints / isSprite` and morph
+///   targets, and stores materials/objects in pools. Blood has no heterogeneous
+///   scene graph access here, so this port keeps the full projection math in a
+///   stateful `Projector` fed with raw geometry arrays:
+///   `beginScene(projection, matrixWorldInverse)` -> `setObject(matrixWorld)` ->
+///   `pushVertex/pushNormal/pushColor/pushUv` -> `pushTriangle/pushLine/pushPoint`.
+///   The caller (e.g. SVGRenderer.blood) iterates its own objects.
+/// - `RenderableFace.material` etc. are opaque `materialId: u64` values.
+/// - `clipLine` mutates its Vector4 args in JS; here it returns the clipped pair
+///   via `Option<ClippedLine>`.
+/// - `clipTriangle` returns the clipped polygon vertices as `Vec<Vector4>`.
+/// - `painterSort` is exposed as `painterCompare` (negative/zero/positive int).
+/// - Near/far triangle clipping (`pushTriangle`'s partial-clip path) mirrors the
+///   JS code: clipped polygon vertices are triangulated as a fan and use the
+///   unclipped triangle's normals/uvs/colour (as JS does).
+namespace three.examples.renderers
+
+@derive(Copy)
+pub struct RenderableObject {
+    pub id: u64 = 0u64
+    pub z: f64 = 0.0
+    pub renderOrder: i64 = 0i64
+}
+
+@derive(Copy)
+pub struct RenderableVertex {
+    pub position: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub positionWorld: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub positionScreen: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub visible: bool = true
+}
+
+/// `RenderableVertex.copy(vertex)`: copies positionWorld/positionScreen.
+pub fn RenderableVertex.copyFrom(v: RenderableVertex, source: RenderableVertex) -> RenderableVertex {
+    return RenderableVertex {
+        position: v.position,
+        positionWorld: source.positionWorld,
+        positionScreen: source.positionScreen,
+        visible: v.visible
+    }
+}
+
+@derive(Copy)
+pub struct RenderableFace {
+    pub id: u64 = 0u64
+    pub v1: RenderableVertex = RenderableVertex {}
+    pub v2: RenderableVertex = RenderableVertex {}
+    pub v3: RenderableVertex = RenderableVertex {}
+    pub normalModel: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub vertexNormalsModel: [three.math.Vector3; 3] = [three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }, three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }, three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }]
+    pub vertexNormalsLength: u64 = 0u64
+    pub color: three.math.Color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    pub materialId: u64 = 0u64
+    pub uvs: [three.math.Vector2; 3] = [three.math.Vector2 { x: 0.0, y: 0.0 }, three.math.Vector2 { x: 0.0, y: 0.0 }, three.math.Vector2 { x: 0.0, y: 0.0 }]
+    pub z: f64 = 0.0
+    pub renderOrder: i64 = 0i64
+}
+
+@derive(Copy)
+pub struct RenderableLine {
+    pub id: u64 = 0u64
+    pub v1: RenderableVertex = RenderableVertex {}
+    pub v2: RenderableVertex = RenderableVertex {}
+    pub vertexColors: [three.math.Color; 2] = [three.math.Color { r: 1.0, g: 1.0, b: 1.0 }, three.math.Color { r: 1.0, g: 1.0, b: 1.0 }]
+    pub materialId: u64 = 0u64
+    pub z: f64 = 0.0
+    pub renderOrder: i64 = 0i64
+}
+
+@derive(Copy)
+pub struct RenderableSprite {
+    pub id: u64 = 0u64
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub rotation: f64 = 0.0
+    pub scale: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub materialId: u64 = 0u64
+    pub renderOrder: i64 = 0i64
+}
+
+/// `painterSort(a, b)`: renderOrder asc, then z desc, then id asc.
+pub fn painterCompare(renderOrderA: i64, zA: f64, idA: u64, renderOrderB: i64, zB: f64, idB: u64) -> i64 {
+    if renderOrderA != renderOrderB {
+        return renderOrderA - renderOrderB
+    } else if zA != zB {
+        if zB > zA {
+            return 1i64
+        }
+        return -1i64
+    } else if idA != idB {
+        if idA > idB {
+            return 1i64
+        }
+        return -1i64
+    }
+    return 0i64
+}
+
+/// `projectVertex(vertex)`: world = position * modelMatrix; screen = world * viewProjection,
+/// then divide x/y/z by w and test the [-1, 1] cube for `visible`.
+pub fn projectVertex(vertex: RenderableVertex, modelMatrix: three.math.Matrix4, viewProjectionMatrix: three.math.Matrix4) -> RenderableVertex {
+    let v = vertex.clone()
+    v.positionWorld = v.position.clone()
+    v.positionWorld.applyMatrix4(modelMatrix)
+    v.positionScreen = three.math.Vector4.new(v.positionWorld.x, v.positionWorld.y, v.positionWorld.z, 1.0)
+    v.positionScreen.applyMatrix4(viewProjectionMatrix)
+    let invW = 1.0 / v.positionScreen.w
+    v.positionScreen.x *= invW
+    v.positionScreen.y *= invW
+    v.positionScreen.z *= invW
+    v.visible = v.positionScreen.x >= -1.0 && v.positionScreen.x <= 1.0 && v.positionScreen.y >= -1.0 && v.positionScreen.y <= 1.0 && v.positionScreen.z >= -1.0 && v.positionScreen.z <= 1.0
+    return v
+}
+
+/// `checkTriangleVisibility(v1, v2, v3)`: true when any vertex is visible or the
+/// NDC bounding box of the three screen positions intersects the [-1,1]^3 clip box.
+pub fn checkTriangleVisibility(v1: RenderableVertex, v2: RenderableVertex, v3: RenderableVertex) -> bool {
+    if v1.visible || v2.visible || v3.visible {
+        return true
+    }
+    let pts = [
+        three.math.Vector3.new(v1.positionScreen.x, v1.positionScreen.y, v1.positionScreen.z),
+        three.math.Vector3.new(v2.positionScreen.x, v2.positionScreen.y, v2.positionScreen.z),
+        three.math.Vector3.new(v3.positionScreen.x, v3.positionScreen.y, v3.positionScreen.z)
+    ]
+    let bb = three.math.Box3.empty()
+    bb.setFromPoints(pts)
+    let clip = three.math.Box3.new(three.math.Vector3.new(-1.0, -1.0, -1.0), three.math.Vector3.new(1.0, 1.0, 1.0))
+    return clip.intersectsBox(bb)
+}
+
+/// `checkBackfaceCulling(v1, v2, v3)`: signed area test in screen space.
+pub fn checkBackfaceCulling(v1: RenderableVertex, v2: RenderableVertex, v3: RenderableVertex) -> bool {
+    return ((v3.positionScreen.x - v1.positionScreen.x) * (v2.positionScreen.y - v1.positionScreen.y) - (v3.positionScreen.y - v1.positionScreen.y) * (v2.positionScreen.x - v1.positionScreen.x)) < 0.0
+}
+
+/// Result of `clipLine`.
+@derive(Copy)
+pub struct ClippedLine {
+    pub s1: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub s2: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+priv fn vec4_lerp(a: three.math.Vector4, b: three.math.Vector4, t: f64) -> three.math.Vector4 {
+    return three.math.Vector4.new(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+        a.w + (b.w - a.w) * t
+    )
+}
+
+/// `clipLine(s1, s2)`: clips the homogeneous line against the near (z + w) and far
+/// (-z + w) planes. Returns the clipped endpoints, or `.None` when fully outside.
+pub fn clipLine(s1: three.math.Vector4, s2: three.math.Vector4) -> Option<ClippedLine> {
+    let alpha1 = 0.0
+    let alpha2 = 1.0
+    let bc1near = s1.z + s1.w
+    let bc2near = s2.z + s2.w
+    let bc1far = -s1.z + s1.w
+    let bc2far = -s2.z + s2.w
+    if bc1near >= 0.0 && bc2near >= 0.0 && bc1far >= 0.0 && bc2far >= 0.0 {
+        return .Some(ClippedLine { s1: s1, s2: s2 })
+    } else if (bc1near < 0.0 && bc2near < 0.0) || (bc1far < 0.0 && bc2far < 0.0) {
+        return .None
+    } else {
+        if bc1near < 0.0 {
+            alpha1 = std.f64.max(alpha1, bc1near / (bc1near - bc2near))
+        } else if bc2near < 0.0 {
+            alpha2 = std.f64.min(alpha2, bc1near / (bc1near - bc2near))
+        }
+        if bc1far < 0.0 {
+            alpha1 = std.f64.max(alpha1, bc1far / (bc1far - bc2far))
+        } else if bc2far < 0.0 {
+            alpha2 = std.f64.min(alpha2, bc1far / (bc1far - bc2far))
+        }
+        if alpha2 < alpha1 {
+            return .None
+        }
+        // JS: s1.lerp(s2, alpha1); s2.lerp(s1, 1 - alpha2);  (second uses the updated s1)
+        let n1 = vec4_lerp(s1, s2, alpha1)
+        let n2 = vec4_lerp(n1, s2, 1.0 - alpha2)
+        return .Some(ClippedLine { s1: n1, s2: n2 })
+    }
+}
+
+/// `clipTriangle(vertices)`: Sutherland-Hodgman clip of a homogeneous triangle
+/// against the two planes `sign * z + w >= 0` with sign +1 (near) and -1 (far).
+/// Returns 0, 3 or 4 vertices.
+pub fn clipTriangle(vertices: [three.math.Vector4; 3]) -> Vec<three.math.Vector4> {
+    let cur = Vec.new<three.math.Vector4>()
+    cur.push(vertices[0])
+    cur.push(vertices[1])
+    cur.push(vertices[2])
+    let plane: u64 = 0u64
+    while plane < 2u64 {
+        let sign = if plane == 0u64 { 1.0 } else { -1.0 }
+        let out = Vec.new<three.math.Vector4>()
+        let n = cur.len()
+        if n == 0u64 {
+            break
+        }
+        let i: u64 = 0
+        while i < n {
+            let v1 = cur[i]
+            let v2 = cur[(i + 1u64) % n]
+            let d1 = sign * v1.z + v1.w
+            let d2 = sign * v2.z + v2.w
+            let v1Inside = d1 >= 0.0
+            let v2Inside = d2 >= 0.0
+            if v1Inside && v2Inside {
+                out.push(v1)
+            } else if v1Inside && !v2Inside {
+                out.push(v1)
+                let t = d1 / (d1 - d2)
+                out.push(vec4_lerp(v1, v2, t))
+            } else if !v1Inside && v2Inside {
+                let t = d1 / (d1 - d2)
+                out.push(vec4_lerp(v1, v2, t))
+            }
+            i += 1u64
+        }
+        cur = out
+        plane += 1u64
+    }
+    return cur
+}
+
+/// Stateful projector: the projection half of `Projector.projectScene`.
+pub struct Projector {
+    pub vertices: Vec<RenderableVertex> = Vec.new<RenderableVertex>()
+    pub normals: Vec<f64> = Vec.new<f64>()
+    pub colors: Vec<f64> = Vec.new<f64>()
+    pub uvs: Vec<f64> = Vec.new<f64>()
+    pub faces: Vec<RenderableFace> = Vec.new<RenderableFace>()
+    pub lines: Vec<RenderableLine> = Vec.new<RenderableLine>()
+    pub sprites: Vec<RenderableSprite> = Vec.new<RenderableSprite>()
+    pub objects: Vec<RenderableObject> = Vec.new<RenderableObject>()
+    pub modelMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub viewProjectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub modelViewProjectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub normalMatrix: three.math.Matrix3 = three.math.Matrix3 {}
+    pub objectId: u64 = 0u64
+    pub renderOrder: i64 = 0i64
+}
+
+pub fn Projector.new() -> Projector {
+    return Projector {}
+}
+
+/// Start a new scene: clears element pools and stores `viewProjection = projection * view`.
+pub fn Projector.beginScene(mut p: Projector, projection: three.math.Matrix4, matrixWorldInverse: three.math.Matrix4) {
+    p.vertices = Vec.new<RenderableVertex>()
+    p.normals = Vec.new<f64>()
+    p.colors = Vec.new<f64>()
+    p.uvs = Vec.new<f64>()
+    p.faces = Vec.new<RenderableFace>()
+    p.lines = Vec.new<RenderableLine>()
+    p.sprites = Vec.new<RenderableSprite>()
+    p.objects = Vec.new<RenderableObject>()
+    p.viewProjectionMatrix.multiplyMatrices(projection, matrixWorldInverse)
+}
+
+/// `renderList.setObject(object)`: sets the current object id/renderOrder and
+/// model matrix and recomputes the normal matrix; clears vertex attribute buffers.
+pub fn Projector.setObject(mut p: Projector, id: u64, renderOrder: i64, matrixWorld: three.math.Matrix4) {
+    p.objectId = id
+    p.renderOrder = renderOrder
+    p.modelMatrix = matrixWorld
+    p.normalMatrix.getNormalMatrix(matrixWorld)
+    p.modelViewProjectionMatrix.multiplyMatrices(p.viewProjectionMatrix, matrixWorld)
+    p.vertices = Vec.new<RenderableVertex>()
+    p.normals = Vec.new<f64>()
+    p.colors = Vec.new<f64>()
+    p.uvs = Vec.new<f64>()
+}
+
+/// `addObject(object)`: records the object with `z = worldPosition * viewProjection`.
+pub fn Projector.addObject(mut p: Projector, id: u64, renderOrder: i64, matrixWorld: three.math.Matrix4) {
+    let v = three.math.Vector3.new(0.0, 0.0, 0.0)
+    v.setFromMatrixPosition(matrixWorld)
+    v.applyMatrix4(p.viewProjectionMatrix)
+    p.objects.push(RenderableObject { id: id, z: v.z, renderOrder: renderOrder })
+}
+
+/// `pushVertex(x, y, z)`: stores a projected vertex.
+pub fn Projector.pushVertex(mut p: Projector, x: f64, y: f64, z: f64) {
+    let v = RenderableVertex { position: three.math.Vector3.new(x, y, z) }
+    p.vertices.push(projectVertex(v, p.modelMatrix, p.viewProjectionMatrix))
+}
+
+pub fn Projector.pushNormal(mut p: Projector, x: f64, y: f64, z: f64) {
+    p.normals.push(x)
+    p.normals.push(y)
+    p.normals.push(z)
+}
+
+pub fn Projector.pushColor(mut p: Projector, r: f64, g: f64, b: f64) {
+    p.colors.push(r)
+    p.colors.push(g)
+    p.colors.push(b)
+}
+
+pub fn Projector.pushUv(mut p: Projector, x: f64, y: f64) {
+    p.uvs.push(x)
+    p.uvs.push(y)
+}
+
+priv fn proj_emit_face(mut p: Projector, tv1: RenderableVertex, tv2: RenderableVertex, tv3: RenderableVertex, a: u64, b: u64, c: u64, materialId: u64) -> RenderableFace {
+    let f = RenderableFace {}
+    f.id = p.objectId
+    f.v1 = tv1
+    f.v2 = tv2
+    f.v3 = tv3
+    f.z = (tv1.positionScreen.z + tv2.positionScreen.z + tv3.positionScreen.z) / 3.0
+    f.renderOrder = p.renderOrder
+    let v3 = three.math.Vector3.new(tv3.position.x, tv3.position.y, tv3.position.z)
+    let v2 = three.math.Vector3.new(tv2.position.x, tv2.position.y, tv2.position.z)
+    let v1 = three.math.Vector3.new(tv1.position.x, tv1.position.y, tv1.position.z)
+    let t3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    t3.subVectors(v3, v2)
+    let t4 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    t4.subVectors(v1, v2)
+    t3.cross(t4)
+    f.normalModel = t3.clone()
+    f.normalModel.applyMatrix3(p.normalMatrix)
+    f.normalModel.normalize()
+    let ids = [a, b, c]
+    let i: u64 = 0
+    while i < 3u64 {
+        let nrm = three.math.Vector3.new(0.0, 0.0, 0.0)
+        let o = ids[i] * 3u64
+        if o + 2u64 < p.normals.len() {
+            nrm.set(p.normals[o], p.normals[o + 1u64], p.normals[o + 2u64])
+        }
+        nrm.applyMatrix3(p.normalMatrix)
+        nrm.normalize()
+        let u = three.math.Vector2 { x: 0.0, y: 0.0 }
+        let uo = ids[i] * 2u64
+        if uo + 1u64 < p.uvs.len() {
+            u.set(p.uvs[uo], p.uvs[uo + 1u64])
+        }
+        if i == 0u64 {
+            f.vertexNormalsModel[0] = nrm
+            f.uvs[0] = u
+        } else if i == 1u64 {
+            f.vertexNormalsModel[1] = nrm
+            f.uvs[1] = u
+        } else {
+            f.vertexNormalsModel[2] = nrm
+            f.uvs[2] = u
+        }
+        i += 1u64
+    }
+    f.vertexNormalsLength = 3u64
+    f.materialId = materialId
+    if a * 3u64 + 2u64 < p.colors.len() {
+        f.color.fromArray(p.colors, a * 3u64)
+    }
+    return f
+}
+
+/// `pushTriangle(a, b, c, material)`: near/far clip test, full-clip fan path,
+/// visibility + back-face culling (`doubleSided` = `material.side === DoubleSide`).
+pub fn Projector.pushTriangle(mut p: Projector, a: u64, b: u64, c: u64, doubleSided: bool, materialId: u64) {
+    let v1 = p.vertices[a]
+    let v2 = p.vertices[b]
+    let v3 = p.vertices[c]
+    let w1 = v1.positionScreen.w
+    let w2 = v2.positionScreen.w
+    let w3 = v3.positionScreen.w
+    let nearDist1 = w1 * (v1.positionScreen.z + 1.0)
+    let nearDist2 = w2 * (v2.positionScreen.z + 1.0)
+    let nearDist3 = w3 * (v3.positionScreen.z + 1.0)
+    let farDist1 = w1 * (1.0 - v1.positionScreen.z)
+    let farDist2 = w2 * (1.0 - v2.positionScreen.z)
+    let farDist3 = w3 * (1.0 - v3.positionScreen.z)
+    if (nearDist1 < 0.0 && nearDist2 < 0.0 && nearDist3 < 0.0) || (farDist1 < 0.0 && farDist2 < 0.0 && farDist3 < 0.0) {
+        return
+    }
+    if nearDist1 >= 0.0 && nearDist2 >= 0.0 && nearDist3 >= 0.0 && farDist1 >= 0.0 && farDist2 >= 0.0 && farDist3 >= 0.0 {
+        if !checkTriangleVisibility(v1, v2, v3) {
+            return
+        }
+        if doubleSided || checkBackfaceCulling(v1, v2, v3) {
+            p.faces.push(proj_emit_face(mut p, v1, v2, v3, a, b, c, materialId))
+        }
+        return
+    }
+    let cp1 = three.math.Vector4.new(v1.positionScreen.x * w1, v1.positionScreen.y * w1, v1.positionScreen.z * w1, w1)
+    let cp2 = three.math.Vector4.new(v2.positionScreen.x * w2, v2.positionScreen.y * w2, v2.positionScreen.z * w2, w2)
+    let cp3 = three.math.Vector4.new(v3.positionScreen.x * w3, v3.positionScreen.y * w3, v3.positionScreen.z * w3, w3)
+    let clipped = clipTriangle([cp1, cp2, cp3])
+    if clipped.len() < 3u64 {
+        return
+    }
+    let sv = Vec.new<RenderableVertex>()
+    let i: u64 = 0
+    while i < clipped.len() {
+        let cv = clipped[i]
+        let invW = 1.0 / cv.w
+        let v = RenderableVertex {
+            position: cv_vertex_position(cv),
+            positionWorld: v1.positionWorld.clone(),
+            positionScreen: three.math.Vector4.new(cv.x * invW, cv.y * invW, cv.z * invW, 1.0),
+            visible: true
+        }
+        sv.push(v)
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j + 1u64 < sv.len() {
+        let tv1 = sv[0]
+        let tv2 = sv[j]
+        let tv3 = sv[j + 1u64]
+        if doubleSided || checkBackfaceCulling(tv1, tv2, tv3) {
+            p.faces.push(proj_emit_face(mut p, tv1, tv2, tv3, a, b, c, materialId))
+        }
+        j += 1u64
+    }
+}
+
+priv fn cv_vertex_position(cv: three.math.Vector4) -> three.math.Vector3 {
+    return three.math.Vector3.new(cv.x, cv.y, cv.z)
+}
+
+/// `pushLine(a, b)`: clips the segment in homogeneous space and appends a
+/// `RenderableLine`; `useVertexColors` reads colours from the colour buffer.
+pub fn Projector.pushLine(mut p: Projector, a: u64, b: u64, useVertexColors: bool, materialId: u64) {
+    let v1 = p.vertices[a]
+    let v2 = p.vertices[b]
+    let s1 = three.math.Vector4.new(v1.position.x, v1.position.y, v1.position.z, 1.0)
+    s1.applyMatrix4(p.modelViewProjectionMatrix)
+    let s2 = three.math.Vector4.new(v2.position.x, v2.position.y, v2.position.z, 1.0)
+    s2.applyMatrix4(p.modelViewProjectionMatrix)
+    v1.positionScreen = s1
+    v2.positionScreen = s2
+    match clipLine(v1.positionScreen, v2.positionScreen) {
+        .None => {},
+        .Some(cl) => {
+            v1.positionScreen = cl.s1
+            v2.positionScreen = cl.s2
+            v1.positionScreen.multiplyScalar(1.0 / v1.positionScreen.w)
+            v2.positionScreen.multiplyScalar(1.0 / v2.positionScreen.w)
+            let line = RenderableLine {}
+            line.id = p.objectId
+            line.v1 = v1
+            line.v2 = v2
+            line.z = std.f64.max(v1.positionScreen.z, v2.positionScreen.z)
+            line.renderOrder = p.renderOrder
+            line.materialId = materialId
+            if useVertexColors && a * 3u64 + 2u64 < p.colors.len() && b * 3u64 + 2u64 < p.colors.len() {
+                let c0 = three.math.Color.new(0.0, 0.0, 0.0)
+                c0.fromArray(p.colors, a * 3u64)
+                let c1 = three.math.Color.new(0.0, 0.0, 0.0)
+                c1.fromArray(p.colors, b * 3u64)
+                line.vertexColors[0] = c0
+                line.vertexColors[1] = c1
+            }
+            p.lines.push(line)
+        }
+    }
+}
+
+/// `pushPoint(_vector4, object, camera)`: points/sprites -> `RenderableSprite`
+/// with the JS scale formula using the projection matrix diagonal terms.
+pub fn Projector.pushPoint(mut p: Projector, x: f64, y: f64, z: f64, w: f64, rotation: f64, scaleX: f64, scaleY: f64, projectionMatrix: three.math.Matrix4, materialId: u64) {
+    let invW = 1.0 / w
+    let zz = z * invW
+    if zz >= -1.0 && zz <= 1.0 {
+        let s = RenderableSprite {}
+        s.id = p.objectId
+        s.x = x * invW
+        s.y = y * invW
+        s.z = zz
+        s.renderOrder = p.renderOrder
+        s.rotation = rotation
+        let pe = projectionMatrix.elements
+        s.scale.x = scaleX * std.f64.abs(s.x - (x + pe[0]) / (w + pe[12]))
+        s.scale.y = scaleY * std.f64.abs(s.y - (y + pe[5]) / (w + pe[13]))
+        s.materialId = materialId
+        p.sprites.push(s)
+    }
+}
+
+/// Insertion-sort the projected faces by `painterCompare` (JS `elements.sort(painterSort)`).
+pub fn Projector.sortFaces(mut p: Projector) {
+    let i: u64 = 1u64
+    while i < p.faces.len() {
+        let key = p.faces[i]
+        let mut_j = i
+        while mut_j > 0u64 {
+            let prev = p.faces[mut_j - 1u64]
+            if painterCompare(prev.renderOrder, prev.z, prev.id, key.renderOrder, key.z, key.id) > 0i64 {
+                p.faces[mut_j] = prev
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        p.faces[mut_j] = key
+        i += 1u64
+    }
+}

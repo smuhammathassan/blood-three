@@ -2182,10 +2182,9 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
     }
 }
 
-/// Shadow-map pass: runs `WebGLShadowMap.render` over the supplied shadow-light
-/// states. The Blood `WebGLShadowMap.render` is a simplified CPU pass (it builds /
-/// resizes the shadow render targets and records the per-face draw requests; it
-/// does not walk the scene), so the caller supplies the shadow caster states.
+/// Shadow-map pass over caller-supplied states: runs `WebGLShadowMap.render`
+/// (target creation/resize, shadow-camera matrix + frustum updates, per-face
+/// viewports, VSM pass descriptors) and returns the updated light states.
 /// Returns the updated light states (three.js keeps them in `light.shadow`).
 pub fn WebGLRenderer.renderShadowMapExplicit(
     mut r: WebGLRenderer,
@@ -2205,19 +2204,195 @@ pub fn WebGLRenderer.renderShadowMapExplicit(
     return result.lightsState
 }
 
-/// JS `shadowMap.render( shadowsArray, scene, camera )` entry used by the frame
-/// pipeline. The Blood `ShadowLightState` values are registered with
-/// `WebGLPipeline.registerShadowLight`; because the ported shadow pass takes them by
-/// value, the frame pipeline only records the pass here — callers that need the
-/// full pass call `renderShadowMapExplicit` with their own states.
-pub fn WebGLRenderer.renderShadowMap(mut r: WebGLRenderer, mut p: WebGLPipeline, camera: three.cameras.Camera) {
+/// Shadow depth-material path for one caster (`WebGLShadowMap.getDepthMaterial`):
+/// fills a `ShadowDrawItem` from the registered material and the
+/// `depthMaterialParams` rules (side / shadowSide / alphaTest / wireframe / variant).
+/// Returns the item (not yet appended to `p.shadowDraws`).
+pub fn WebGLRenderer.shadowDepthMaterial(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    light_id: u64,
+    kind: three.webgl.ShadowLightKind,
+    face: three.webgl.ShadowFaceResult,
+    object: three.core.Object3D,
+    flags: ObjectFlags,
+    mapType: i64
+) -> ShadowDrawItem {
+    let material = match p.materialIndex(flags.material_id) {
+        .Some(i) => copyMaterial(p.materialsById[i])
+        .None => three.materials.Material.new()
+    }
+    let wireframe = propsOf(p, material.id).wireframe
+    let source = three.webgl.ShadowMaterialSource {}
+    source.visible = material.visible
+    source.wireframe = wireframe
+    source.side = material.side
+    source.shadowSide = material.shadowSide
+    source.alphaTest = material.alphaTest
+    source.alphaToCoverage = material.alphaToCoverage
+    source.clipShadows = material.clipShadows
+    source.clippingPlanesCount = material.clippingPlanes.len()
+    source.clipIntersection = material.clipIntersection
+    source.wireframeLinewidth = if flags.hasWireframeLinewidth { flags.wireframeLinewidth } else { 1.0 }
+    source.linewidth = if flags.hasLinewidth { flags.linewidth } else { 1.0 }
+    // map / alphaMap / displacementMap are subtype fields that the flat Blood
+    // Material base does not carry; they stay at their three.js "absent" defaults.
+    let isPoint = kind == .Point
+    let params = three.webgl.WebGLShadowMap.depthMaterialParams(source, isPoint, mapType, r.localClippingEnabled)
+    let item = ShadowDrawItem {}
+    item.light_id = light_id
+    item.light_kind = kind
+    item.face = face.face
+    item.cube = face.cube
+    item.object_id = object.id
+    item.geometry_id = flags.geometry_id
+    item.material_id = flags.material_id
+    item.depth_material_type = if isPoint { "MeshDistanceMaterial" } else { "MeshDepthMaterial" }
+    item.depth_side = params.side
+    item.depth_alpha_test = params.alphaTest
+    item.depth_wireframe = params.wireframe
+    item.depth_packing = 0
+    item.needs_variant = params.needsVariant
+    item.is_point_distance = params.isPointDistance
+    return item
+}
+
+/// three.js `WebGLShadowMap.renderObject` traversal for one shadow face:
+/// walks `object` and its children recursively, applies `shadowObjectVisible`
+/// (visible, layers vs the shadow camera layers mask, isMesh/isLine/isPoints,
+/// castShadow || (receiveShadow && VSM), frustum culling against the face frustum)
+/// and calls the depth-material path for every visible caster, appending a
+/// `ShadowDrawItem` to `p.shadowDraws`.
+pub fn WebGLRenderer.shadowRenderObject(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    object: three.core.Object3D,
+    light_id: u64,
+    kind: three.webgl.ShadowLightKind,
+    face: three.webgl.ShadowFaceResult,
+    mapType: i64,
+    geometryForCull: three.core.BufferGeometry
+) {
+    if object.visible {
+        p.shadowObjectsVisited += 1u64
+        let flags = p.flagsOfId(object.id)
+        let layersMatch = (object.layers.mask & face.layersMask) != 0
+        let isRenderable = flags.isMesh || flags.isLine || flags.isPoints || object.type == "Mesh" || object.type == "Line" || object.type == "LineSegments" || object.type == "LineLoop" || object.type == "Points"
+        let mutIntersects = true
+        if object.frustumCulled {
+            let geo = match p.geometryIndex(flags.geometry_id) {
+                .Some(i) => copyGeometry(p.geometriesById[i])
+                .None => copyGeometry(geometryForCull)
+            }
+            mutIntersects = WebGLRenderer.objectIntersectsFrustum(object, flags, geo, face.frustum)
+        }
+        let visibleForShadow = three.webgl.shadowObjectVisible(
+            object.visible,
+            layersMatch,
+            isRenderable,
+            object.castShadow,
+            object.receiveShadow,
+            object.frustumCulled,
+            mutIntersects,
+            mapType
+        )
+        if visibleForShadow {
+            let mutItem = r.shadowDepthMaterial(mut p, light_id, kind, face, object, flags, mapType)
+            if mutItem.depth_material_type.len() > 0u64 {
+                mutItem.depth_material_built = true
+                p.shadowDepthMaterials += 1u64
+            }
+            p.shadowDraws.push(mutItem)
+            p.shadowDrawCount += 1u64
+        }
+    }
+    for i in 0..object.children.len() {
+        let child = object.children[i].clone()
+        r.shadowRenderObject(mut p, child, light_id, kind, face, mapType, geometryForCull.clone())
+    }
+}
+
+/// JS `shadowMap.render( shadowsArray, scene, camera )` frame-path entry.
+///
+/// What runs here (three.js `WebGLShadowMap.render`):
+/// 1. Gather the shadow-casting light states registered with
+///    `WebGLPipeline.registerShadowLight` for the lights in the current render
+///    state's `shadowsArray` (fallback: all registered states), then run the
+///    ported `WebGLShadowMap.render` (target create/resize, `updateMatrices`,
+///    per-face viewports, VSM descriptors, `needsUpdate` clearing). Updated
+///    states are stored back into `p.shadowLights`.
+/// 2. For every rendered light and every face, traverse `scene.object.children`
+///    recursively with `shadowRenderObject` (visibility / layers / castShadow /
+///    frustum culling) and call the depth-material path (`shadowDepthMaterial`),
+///    recording one `ShadowDrawItem` per caster in `p.shadowDraws`.
+///
+/// Limits (documented): the Blood `WebGLShadowMap` builds CPU `ShadowMapTarget`
+/// descriptors, not GL shadow-map framebuffers, and the pipeline has no
+/// per-shadow-camera program/uniform pass, so the collected `ShadowDrawItem`s
+/// are not submitted as GPU depth draws yet; multi-material arrays and
+/// `onBeforeShadow`/`onAfterShadow` hooks are omitted. `WebGLShadowMap.enabled`
+/// must be set by the caller (it defaults to false, as in three.js).
+pub fn WebGLRenderer.renderShadowMap(mut r: WebGLRenderer, mut p: WebGLPipeline, scene: three.scenes.Scene, camera: three.cameras.Camera) {
     p.shadowPasses += 1u64
     if p.shadowMap.enabled == false { return }
+    // collect light ids from the current render state's shadowsArray
+    let ids: Vec<u64> = Vec.new()
     let idx = p.currentRenderState ?? 0u64
     if idx < p.renderStates.items.len() {
-        if p.renderStates.items[idx].shadowsArray.len() > 0u64 {
-            // see renderShadowMapExplicit (documented gap: value-semantics handoff)
-            p.shadowPasses += 0u64
+        let arr = p.renderStates.items[idx].shadowsArray.clone()
+        for i in 0..arr.len() {
+            ids.push(arr[i])
+        }
+    }
+    if ids.len() == 0u64 {
+        let keys = p.shadowLights.keys_view()
+        for i in 0..keys.len() {
+            ids.push(keys[i])
+        }
+    }
+    let mutLights = Vec.new<three.webgl.ShadowLightState>()
+    let mutLightIds = Vec.new<u64>()
+    for i in 0..ids.len() {
+        match p.shadowLights.lookup(ids[i]) {
+            .Some(st) => {
+                mutLights.push(st.clone())
+                mutLightIds.push(ids[i])
+            }
+            .None => {}
+        }
+    }
+    if mutLights.len() == 0u64 { return }
+    let lights = mutLights.clone()
+    let reversed = p.state.buffers.depth.getReversed()
+    let map = p.shadowMap
+    let gs = p.shadowGlState
+    let result = map.render(lights, mut gs, reversed, camera.object.layers.mask)
+    p.shadowMap = map
+    p.shadowGlState = gs
+    for i in 0..result.warnings.len() {
+        p.warnings.push(result.warnings[i].clone())
+    }
+    // store updated light states (map created/resized, matrices, needsUpdate cleared)
+    for i in 0..result.lightsState.len() {
+        if i < mutLightIds.len() {
+            p.shadowLights.insert(mutLightIds[i], result.lightsState[i].clone())
+        }
+    }
+    if result.rendered == false { return }
+    p.shadowDraws.clear()
+    let emptyGeo = three.core.BufferGeometry.new()
+    for i in 0..result.lights.len() {
+        let lr = result.lights[i]
+        if lr.skipped { continue }
+        let lightId = if lr.lightIndex < mutLightIds.len() { mutLightIds[lr.lightIndex] } else { 0u64 }
+        let mutKind: three.webgl.ShadowLightKind = .Directional
+        if lr.lightIndex < mutLights.len() {
+            mutKind = mutLights[lr.lightIndex].kind
+        }
+        let kind = mutKind
+        for f in 0..lr.faces.len() {
+            let face = lr.faces[f]
+            r.shadowRenderObject(mut p, scene.object.clone(), lightId, kind, face, result.type, emptyGeo.clone())
         }
     }
 }
@@ -2374,7 +2549,7 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
         clipping.beginShadows()
         p.clipping = clipping
     }
-    r.renderShadowMap(mut p, copyCamera(camera))
+    r.renderShadowMap(mut p, copyScene(scene), copyCamera(camera))
     if r._clippingEnabled {
         let clipping = p.clipping
         clipping.endShadows()
@@ -2402,7 +2577,7 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
     match r._currentRenderTarget {
         .Some(rt) => {
             if r._currentActiveMipmapLevel == 0u64 {
-                match p.renderTargetViewIndex(rt.target.width.to_u64()) {
+                match p.renderTargetViewIndex(WebGLPipeline.renderTargetKey(rt)) {
                     .Some(i) => {
                         let textures = p.textures
                         textures.updateMultisampleRenderTarget(p.renderTargetViews[i])
