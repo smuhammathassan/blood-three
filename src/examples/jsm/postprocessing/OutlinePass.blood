@@ -1,0 +1,634 @@
+/// Port of three/examples/jsm/postprocessing/OutlinePass.js (three.js r189dev).
+/// Renders a coloured outline around selected meshes (depth + mask render, edge detection,
+/// separable blur, additive overlay).
+///
+/// Port notes:
+/// - Embeds `pub pass: Pass`.
+/// - Object references: three.js keeps `selectedObjects` as object references, a
+///   `Map`/`Set` keyed by object identity and mutates `object.visible` in the scene.
+///   Blood values are owned, so `selectedObjects` is a `Vec<u64>` of `Object3D.id`s and the
+///   selection / visibility caches are keyed by `id` (`_selectionCache: Vec<u64>`,
+///   `_visibilityCache: std.Map<u64, bool>`). Visibility changes are applied to the pass's
+///   own `renderScene` value, which is then rendered by value, so the caller's scene copy is
+///   untouched (same observable behaviour as three.js, which restores everything after).
+/// - Mesh / Points / Line / Line2 / Sprite checks use `Object3D.type` strings
+///   ("Mesh", "Points", "Line", "Line2", "Sprite"); Object3D has no is* flags.
+/// - `renderCamera` is `three.cameras.Camera` plus `camera_is_perspective: bool` (three.js
+///   reads `camera.isPerspectiveCamera`). `new_perspective(resolution, scene, camera,
+///   selectedObjects)` accepts a `PerspectiveCamera` and converts it.
+/// - `_getPrepareMaskMaterial().fragmentShader = replaceDepthToViewZ(shader, camera)`:
+///   the `DEPTH_TO_VIEW_Z` macro is replaced at build time; the two variants live in
+///   `OUTLINE_PREPARE_MASK_FRAGMENT_PERSPECTIVE` / `_ORTHOGRAPHIC` (picked in the
+///   constructor).
+/// - `patternTexture` is `Option<u64>` (opaque texture id); `usePatternTexture` is a bool
+///   written to the overlay uniform as 0.0 / 1.0.
+/// - `if (maskActive) renderer.state.buffers.stencil.setTest(...)` goes through
+///   `hooks.stencil_test` (`StateHooks`); a `.None` hook is a no-op.
+/// - `performance.now()` is `std.perf.now_ns() / 1_000_000` milliseconds.
+/// - `OutlinePass.BlurDirectionX/Y` become `outline_blur_direction_x()` / `_y()`.
+/// - Material uniforms live in each material's `.uniforms` map (three.js's `copyUniforms`
+///   alias is not duplicated).
+namespace three.examples.postprocessing
+
+/// `OutlinePass.BlurDirectionX = new Vector2( 1.0, 0.0 )`.
+pub fn outline_blur_direction_x() -> three.math.Vector2 {
+    return three.math.Vector2.new(1.0, 0.0)
+}
+
+/// `OutlinePass.BlurDirectionY = new Vector2( 0.0, 1.0 )`.
+pub fn outline_blur_direction_y() -> three.math.Vector2 {
+    return three.math.Vector2.new(0.0, 1.0)
+}
+
+// ---- GLSL (extracted verbatim from OutlinePass.js) ----
+pub const OUTLINE_PREPARE_MASK_VERTEX: str = r####"#include <batching_pars_vertex>
+				#include <morphtarget_pars_vertex>
+				#include <skinning_pars_vertex>
+				varying vec4 projTexCoord;
+				varying vec4 vPosition;
+				uniform mat4 textureMatrix;
+				void main() {
+					#include <batching_vertex>
+					#include <skinbase_vertex>
+					#include <begin_vertex>
+					#include <morphtarget_vertex>
+					#include <skinning_vertex>
+					#include <project_vertex>
+					vPosition = mvPosition;
+					vec4 worldPosition = vec4( transformed, 1.0 );
+					#ifdef USE_INSTANCING
+						worldPosition = instanceMatrix * worldPosition;
+					#endif
+					worldPosition = modelMatrix * worldPosition;
+					projTexCoord = textureMatrix * worldPosition;
+				}"####
+
+pub const OUTLINE_PREPARE_MASK_FRAGMENT_PERSPECTIVE: str = r####"#include <packing>
+				varying vec4 vPosition;
+				varying vec4 projTexCoord;
+				uniform sampler2D depthTexture;
+				uniform vec2 cameraNearFar;
+				void main() {
+					float depth = unpackRGBAToDepth(texture2DProj( depthTexture, projTexCoord ));
+					float viewZ = - perspectiveDepthToViewZ( depth, cameraNearFar.x, cameraNearFar.y );
+					float depthTest = (-vPosition.z > viewZ) ? 1.0 : 0.0;
+					gl_FragColor = vec4(0.0, depthTest, 1.0, 1.0);
+				}"####
+
+pub const OUTLINE_PREPARE_MASK_FRAGMENT_ORTHOGRAPHIC: str = r####"#include <packing>
+				varying vec4 vPosition;
+				varying vec4 projTexCoord;
+				uniform sampler2D depthTexture;
+				uniform vec2 cameraNearFar;
+				void main() {
+					float depth = unpackRGBAToDepth(texture2DProj( depthTexture, projTexCoord ));
+					float viewZ = - orthographicDepthToViewZ( depth, cameraNearFar.x, cameraNearFar.y );
+					float depthTest = (-vPosition.z > viewZ) ? 1.0 : 0.0;
+					gl_FragColor = vec4(0.0, depthTest, 1.0, 1.0);
+				}"####
+
+pub const OUTLINE_EDGE_DETECTION_VERTEX: str = r####"varying vec2 vUv;
+				void main() {
+					vUv = uv;
+					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+				}"####
+
+pub const OUTLINE_EDGE_DETECTION_FRAGMENT: str = r####"varying vec2 vUv;
+				uniform sampler2D maskTexture;
+				uniform vec2 texSize;
+				uniform vec3 visibleEdgeColor;
+				uniform vec3 hiddenEdgeColor;
+				void main() {
+					vec2 invSize = 1.0 / texSize;
+					vec4 uvOffset = vec4(1.0, 0.0, 0.0, 1.0) * vec4(invSize, invSize);
+					vec4 c1 = texture2D( maskTexture, vUv + uvOffset.xy);
+					vec4 c2 = texture2D( maskTexture, vUv - uvOffset.xy);
+					vec4 c3 = texture2D( maskTexture, vUv + uvOffset.yw);
+					vec4 c4 = texture2D( maskTexture, vUv - uvOffset.yw);
+					float diff1 = (c1.r - c2.r)*0.5;
+					float diff2 = (c3.r - c4.r)*0.5;
+					float d = length( vec2(diff1, diff2) );
+					float a1 = min(c1.g, c2.g);
+					float a2 = min(c3.g, c4.g);
+					float visibilityFactor = min(a1, a2);
+					vec3 edgeColor = 1.0 - visibilityFactor > 0.001 ? visibleEdgeColor : hiddenEdgeColor;
+					gl_FragColor = vec4(edgeColor, 1.0) * vec4(d);
+				}"####
+
+pub const OUTLINE_SEPARABLE_BLUR_VERTEX: str = r####"varying vec2 vUv;
+				void main() {
+					vUv = uv;
+					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+				}"####
+
+pub const OUTLINE_SEPARABLE_BLUR_FRAGMENT: str = r####"#include <common>
+				varying vec2 vUv;
+				uniform sampler2D colorTexture;
+				uniform vec2 texSize;
+				uniform vec2 direction;
+				uniform float kernelRadius;
+				float gaussianPdf(in float x, in float sigma) {
+					return 0.39894 * exp( -0.5 * x * x/( sigma * sigma))/sigma;
+				}
+				void main() {
+					vec2 invSize = 1.0 / texSize;
+					float sigma = kernelRadius/2.0;
+					float weightSum = gaussianPdf(0.0, sigma);
+					vec4 diffuseSum = texture2D( colorTexture, vUv) * weightSum;
+					vec2 delta = direction * invSize * kernelRadius/float(MAX_RADIUS);
+					vec2 uvOffset = delta;
+					for( int i = 1; i <= MAX_RADIUS; i ++ ) {
+						float x = kernelRadius * float(i) / float(MAX_RADIUS);
+						float w = gaussianPdf(x, sigma);
+						vec4 sample1 = texture2D( colorTexture, vUv + uvOffset);
+						vec4 sample2 = texture2D( colorTexture, vUv - uvOffset);
+						diffuseSum += ((sample1 + sample2) * w);
+						weightSum += (2.0 * w);
+						uvOffset += delta;
+					}
+					gl_FragColor = diffuseSum/weightSum;
+				}"####
+
+pub const OUTLINE_OVERLAY_VERTEX: str = r####"varying vec2 vUv;
+				void main() {
+					vUv = uv;
+					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+				}"####
+
+pub const OUTLINE_OVERLAY_FRAGMENT: str = r####"varying vec2 vUv;
+				uniform sampler2D maskTexture;
+				uniform sampler2D edgeTexture1;
+				uniform sampler2D edgeTexture2;
+				uniform sampler2D patternTexture;
+				uniform float edgeStrength;
+				uniform float edgeGlow;
+				uniform bool usePatternTexture;
+				void main() {
+					vec4 edgeValue1 = texture2D(edgeTexture1, vUv);
+					vec4 edgeValue2 = texture2D(edgeTexture2, vUv);
+					vec4 maskColor = texture2D(maskTexture, vUv);
+					vec4 patternColor = texture2D(patternTexture, 6.0 * vUv);
+					float visibilityFactor = 1.0 - maskColor.g > 0.0 ? 1.0 : 0.5;
+					vec4 edgeValue = edgeValue1 + edgeValue2 * edgeGlow;
+					vec4 finalColor = edgeStrength * maskColor.r * edgeValue;
+					if(usePatternTexture)
+						finalColor += + visibilityFactor * (1.0 - maskColor.r) * (1.0 - patternColor.r);
+					gl_FragColor = finalColor;
+				}"####
+
+// ---- material factories (`_get*Material`) ----
+
+pub fn outline_prepare_mask_uniforms() -> std.Map<str, three.core.Uniform> {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("depthTexture", u_tex(0u64))
+    u.insert("cameraNearFar", u_vec2(0.5, 0.5))
+    u.insert("textureMatrix", u_f64vec(Vec.new<f64>()))
+    return u
+}
+
+pub fn outline_edge_detection_uniforms() -> std.Map<str, three.core.Uniform> {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("maskTexture", u_tex(0u64))
+    u.insert("texSize", u_vec2(0.5, 0.5))
+    u.insert("visibleEdgeColor", u_vec3(1.0, 1.0, 1.0))
+    u.insert("hiddenEdgeColor", u_vec3(1.0, 1.0, 1.0))
+    return u
+}
+
+pub fn outline_separable_blur_uniforms() -> std.Map<str, three.core.Uniform> {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("colorTexture", u_tex(0u64))
+    u.insert("texSize", u_vec2(0.5, 0.5))
+    u.insert("direction", u_vec2(0.5, 0.5))
+    u.insert("kernelRadius", u_f64(1.0))
+    return u
+}
+
+pub fn outline_overlay_uniforms() -> std.Map<str, three.core.Uniform> {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("maskTexture", u_tex(0u64))
+    u.insert("edgeTexture1", u_tex(0u64))
+    u.insert("edgeTexture2", u_tex(0u64))
+    u.insert("patternTexture", u_tex(0u64))
+    u.insert("edgeStrength", u_f64(1.0))
+    u.insert("edgeGlow", u_f64(1.0))
+    u.insert("usePatternTexture", u_f64(0.0))
+    return u
+}
+
+/// `_getPrepareMaskMaterial()`: `perspective` selects the DEPTH_TO_VIEW_Z variant.
+pub fn OutlinePass._getPrepareMaskMaterial(perspective: bool) -> three.materials.ShaderMaterial {
+    let frag = if perspective { OUTLINE_PREPARE_MASK_FRAGMENT_PERSPECTIVE } else { OUTLINE_PREPARE_MASK_FRAGMENT_ORTHOGRAPHIC }
+    return make_shader_material("", outline_prepare_mask_uniforms(), OUTLINE_PREPARE_MASK_VERTEX, frag)
+}
+
+/// `_getEdgeDetectionMaterial()`.
+pub fn OutlinePass._getEdgeDetectionMaterial() -> three.materials.ShaderMaterial {
+    return make_shader_material("", outline_edge_detection_uniforms(), OUTLINE_EDGE_DETECTION_VERTEX, OUTLINE_EDGE_DETECTION_FRAGMENT)
+}
+
+/// `_getSeparableBlurMaterial(maxRadius)`.
+pub fn OutlinePass._getSeparableBlurMaterial(maxRadius: f64) -> three.materials.ShaderMaterial {
+    let m = make_shader_material("", outline_separable_blur_uniforms(), OUTLINE_SEPARABLE_BLUR_VERTEX, OUTLINE_SEPARABLE_BLUR_FRAGMENT)
+    let b = std.text.Builder.new()
+    b.push_i64(maxRadius.to_i64())
+    m.defines.insert("MAX_RADIUS", b.to_str())
+    return m
+}
+
+/// `_getOverlayMaterial()`.
+pub fn OutlinePass._getOverlayMaterial() -> three.materials.ShaderMaterial {
+    let m = make_shader_material("", outline_overlay_uniforms(), OUTLINE_OVERLAY_VERTEX, OUTLINE_OVERLAY_FRAGMENT)
+    m.material.blending = three.constants.AdditiveBlending
+    m.material.depthTest = false
+    m.material.depthWrite = false
+    m.material.transparent = true
+    return m
+}
+
+pub struct OutlinePass {
+    pub pass: Pass = Pass.new(),
+    pub renderScene: three.scenes.Scene = three.scenes.Scene.new_default(),
+    pub renderCamera: three.cameras.Camera = three.cameras.Camera.new(),
+    pub camera_is_perspective: bool = true,
+    pub _camera_near: f64 = 0.1,
+    pub _camera_far: f64 = 2000.0,
+    pub selectedObjects: Vec<u64> = Vec.new(),
+    pub visibleEdgeColor: three.math.Color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 },
+    pub hiddenEdgeColor: three.math.Color = three.math.Color { r: 0.1, g: 0.04, b: 0.02 },
+    pub edgeGlow: f64 = 0.0,
+    pub usePatternTexture: bool = false,
+    pub patternTexture: Option<u64> = .None,
+    pub edgeThickness: f64 = 1.0,
+    pub edgeStrength: f64 = 3.0,
+    pub downSampleRatio: f64 = 2.0,
+    pub pulsePeriod: f64 = 0.0,
+    pub _visibilityCache: std.Map<u64, bool> = std.Map.new(),
+    pub _selectionCache: Vec<u64> = Vec.new(),
+    pub resolution: three.math.Vector2 = three.math.Vector2.new(256.0, 256.0),
+    pub renderTargetMaskBuffer: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub depthMaterial: three.materials.MeshDepthMaterial = three.materials.MeshDepthMaterial.new(),
+    pub prepareMaskMaterial: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub renderTargetDepthBuffer: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub renderTargetMaskDownSampleBuffer: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub renderTargetBlurBuffer1: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub renderTargetBlurBuffer2: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub edgeDetectionMaterial: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub renderTargetEdgeBuffer1: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub renderTargetEdgeBuffer2: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub separableBlurMaterial1: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub separableBlurMaterial2: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub overlayMaterial: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub materialCopy: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub _oldClearColor: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+    pub oldClearAlpha: f64 = 1.0,
+    pub _fsQuad: FullScreenQuad = FullScreenQuad.new(.None),
+    pub tempPulseColor1: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+    pub tempPulseColor2: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+    pub textureMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY,
+    pub hooks: StateHooks = StateHooks.new(),
+}
+
+/// `new OutlinePass(resolution, scene, camera, selectedObjects)` (`resolution` `.None` =
+/// 256 x 256; `camera_is_perspective` replaces `camera.isPerspectiveCamera`).
+pub fn OutlinePass.new(resolution: Option<three.math.Vector2>, scene: three.scenes.Scene, camera: three.cameras.Camera, selectedObjects: Vec<u64>, camera_is_perspective: bool) -> OutlinePass {
+    let res = if resolution is .Some(r) { three.math.Vector2.new(r.x, r.y) } else { three.math.Vector2.new(256.0, 256.0) }
+    let op = OutlinePass {
+        pass: Pass.new(),
+        renderScene: scene,
+        renderCamera: camera,
+        camera_is_perspective: camera_is_perspective,
+        selectedObjects: selectedObjects,
+        resolution: res,
+        _fsQuad: FullScreenQuad.new(.None),
+        hooks: StateHooks.new()
+    }
+    let resx = std.f64.floor(op.resolution.x / op.downSampleRatio + 0.5)
+    let resy = std.f64.floor(op.resolution.y / op.downSampleRatio + 0.5)
+    let optsDefault = three.core.RenderTargetOptions.new()
+    op.renderTargetMaskBuffer = three.renderers.WebGLRenderTarget.new(op.resolution.x, op.resolution.y, optsDefault)
+    let depthMat = three.materials.MeshDepthMaterial.new()
+    depthMat.material.side = three.constants.DoubleSide
+    depthMat.depthPacking = three.constants.RGBADepthPacking
+    depthMat.material.blending = three.constants.NoBlending
+    op.depthMaterial = depthMat
+    let pm = OutlinePass._getPrepareMaskMaterial(camera_is_perspective)
+    pm.material.side = three.constants.DoubleSide
+    op.prepareMaskMaterial = pm
+    op.renderTargetDepthBuffer = three.renderers.WebGLRenderTarget.new(op.resolution.x, op.resolution.y, rt_options(.Some(three.constants.HalfFloatType), true, false, .None, .None, .None))
+    let optsNoDepth = rt_options(.Some(three.constants.HalfFloatType), false, false, .None, .None, .None)
+    op.renderTargetMaskDownSampleBuffer = three.renderers.WebGLRenderTarget.new(resx, resy, optsNoDepth)
+    op.renderTargetBlurBuffer1 = three.renderers.WebGLRenderTarget.new(resx, resy, optsNoDepth)
+    op.renderTargetBlurBuffer2 = three.renderers.WebGLRenderTarget.new(std.f64.floor(resx / 2.0 + 0.5), std.f64.floor(resy / 2.0 + 0.5), optsNoDepth)
+    op.edgeDetectionMaterial = OutlinePass._getEdgeDetectionMaterial()
+    op.renderTargetEdgeBuffer1 = three.renderers.WebGLRenderTarget.new(resx, resy, optsNoDepth)
+    op.renderTargetEdgeBuffer2 = three.renderers.WebGLRenderTarget.new(std.f64.floor(resx / 2.0 + 0.5), std.f64.floor(resy / 2.0 + 0.5), optsNoDepth)
+    let MAX_EDGE_THICKNESS: f64 = 4.0
+    let MAX_EDGE_GLOW: f64 = 4.0
+    let sb1 = OutlinePass._getSeparableBlurMaterial(MAX_EDGE_THICKNESS)
+    set_uniform_vec2(mut sb1.uniforms, "texSize", resx, resy)
+    set_uniform_f64(mut sb1.uniforms, "kernelRadius", 1.0)
+    op.separableBlurMaterial1 = sb1
+    let sb2 = OutlinePass._getSeparableBlurMaterial(MAX_EDGE_GLOW)
+    set_uniform_vec2(mut sb2.uniforms, "texSize", std.f64.floor(resx / 2.0 + 0.5), std.f64.floor(resy / 2.0 + 0.5))
+    set_uniform_f64(mut sb2.uniforms, "kernelRadius", MAX_EDGE_GLOW)
+    op.separableBlurMaterial2 = sb2
+    op.overlayMaterial = OutlinePass._getOverlayMaterial()
+    let copy = make_shader_material(COPY_SHADER_NAME, copy_shader_uniforms(), COPY_SHADER_VERTEX, COPY_SHADER_FRAGMENT)
+    copy.material.blending = three.constants.NoBlending
+    copy.material.depthTest = false
+    copy.material.depthWrite = false
+    op.materialCopy = copy
+    op.pass.enabled = true
+    op.pass.needsSwap = false
+    op.oldClearAlpha = 1.0
+    op.tempPulseColor1 = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+    op.tempPulseColor2 = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+    op.textureMatrix = three.math.Matrix4.IDENTITY
+    return op
+}
+
+/// `new OutlinePass(resolution, scene, perspectiveCamera, selectedObjects)`.
+pub fn OutlinePass.new_perspective(resolution: Option<three.math.Vector2>, scene: three.scenes.Scene, camera: three.cameras.PerspectiveCamera, selectedObjects: Vec<u64>) -> OutlinePass {
+    let op = OutlinePass.new(resolution, scene, camera_from_perspective(camera), selectedObjects, true)
+    op._camera_near = camera.near
+    op._camera_far = camera.far
+    return op
+}
+
+/// Set the near / far clip planes written to the `cameraNearFar` uniform (three.js reads
+/// `renderCamera.near` / `.far`; the base `Camera` value has no such fields).
+pub fn OutlinePass.set_camera_near_far(mut p: OutlinePass, near: f64, far: f64) {
+    p._camera_near = near
+    p._camera_far = far
+}
+
+/// `new OutlinePass()`-style default: 256 x 256, no selected objects.
+pub fn OutlinePass.new_default(scene: three.scenes.Scene, camera: three.cameras.Camera, camera_is_perspective: bool) -> OutlinePass {
+    return OutlinePass.new(.None, scene, camera, Vec.new(), camera_is_perspective)
+}
+
+// ---- scene-graph helpers (replace the closures over selectedObjects / caches) ----
+
+priv fn outline_find_by_id(o: three.core.Object3D, id: u64) -> Option<three.core.Object3D> {
+    if o.id == id { return .Some(o) }
+    for i in 0..o.children.len() {
+        match outline_find_by_id(o.children[i], id) {
+            .Some(found) => return .Some(found)
+            .None => {}
+        }
+    }
+    return .None
+}
+
+priv fn outline_gather_meshes(o: three.core.Object3D, mut cache: Vec<u64>) {
+    if o.type == "Mesh" {
+        let exists = false
+        for i in 0..cache.len() {
+            if cache[i] == o.id { exists = true }
+        }
+        if !exists { cache.push(o.id) }
+    }
+    for i in 0..o.children.len() {
+        outline_gather_meshes(o.children[i], mut cache)
+    }
+}
+
+priv fn outline_selection_has(cache: Vec<u64>, id: u64) -> bool {
+    for i in 0..cache.len() {
+        if cache[i] == id { return true }
+    }
+    return false
+}
+
+priv fn outline_set_visible_by_id(mut o: three.core.Object3D, id: u64, visible: bool) {
+    if o.id == id { o.visible = visible }
+    for i in 0..o.children.len() {
+        let c = o.children[i]
+        outline_set_visible_by_id(mut c, id, visible)
+        o.children[i] = c
+    }
+}
+
+priv fn outline_visibility_callback(mut o: three.core.Object3D, mut visibilityCache: std.Map<u64, bool>, selectionCache: Vec<u64>, bVisible: bool) {
+    let t = o.type
+    if t == "Points" || t == "Line" || t == "Line2" {
+        if bVisible == true {
+            o.visible = visibilityCache.get(o.id) ?? o.visible
+        } else {
+            visibilityCache.insert(o.id, o.visible)
+            o.visible = bVisible
+        }
+    } else if t == "Mesh" || t == "Sprite" {
+        if !outline_selection_has(selectionCache, o.id) {
+            let visibility = o.visible
+            let cached = visibilityCache.get(o.id) ?? false
+            if bVisible == false || cached == true {
+                o.visible = bVisible
+            }
+            visibilityCache.insert(o.id, visibility)
+        }
+    }
+    for i in 0..o.children.len() {
+        let c = o.children[i]
+        outline_visibility_callback(mut c, mut visibilityCache, selectionCache, bVisible)
+        o.children[i] = c
+    }
+}
+
+/// `_updateSelectionCache()`.
+pub fn OutlinePass._updateSelectionCache(mut p: OutlinePass) {
+    p._selectionCache = Vec.new()
+    for i in 0..p.selectedObjects.len() {
+        let id = p.selectedObjects[i]
+        match outline_find_by_id(p.renderScene.object, id) {
+            .Some(obj) => { outline_gather_meshes(obj, mut p._selectionCache) }
+            .None => {}
+        }
+    }
+}
+
+/// `_changeVisibilityOfSelectedObjects(bVisible)`.
+pub fn OutlinePass._changeVisibilityOfSelectedObjects(mut p: OutlinePass, bVisible: bool) {
+    for i in 0..p._selectionCache.len() {
+        let id = p._selectionCache[i]
+        let vis = bVisible
+        if bVisible == true {
+            vis = p._visibilityCache.get(id) ?? true
+        } else {
+            match outline_find_by_id(p.renderScene.object, id) {
+                .Some(mesh) => { p._visibilityCache.insert(id, mesh.visible) }
+                .None => {}
+            }
+            vis = bVisible
+        }
+        outline_set_visible_by_id(mut p.renderScene.object, id, vis)
+    }
+}
+
+/// `_changeVisibilityOfNonSelectedObjects(bVisible)`.
+pub fn OutlinePass._changeVisibilityOfNonSelectedObjects(mut p: OutlinePass, bVisible: bool) {
+    let visCache = std.Map.new<u64, bool>()
+    let keys = p._visibilityCache.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        visCache.insert(k, p._visibilityCache.get(k) ?? false)
+    }
+    outline_visibility_callback(mut p.renderScene.object, mut visCache, p._selectionCache, bVisible)
+    p._visibilityCache = visCache
+}
+
+/// `_updateTextureMatrix()`.
+pub fn OutlinePass._updateTextureMatrix(mut p: OutlinePass) {
+    p.textureMatrix.set(
+        0.5, 0.0, 0.0, 0.5,
+        0.0, 0.5, 0.0, 0.5,
+        0.0, 0.0, 0.5, 0.5,
+        0.0, 0.0, 0.0, 1.0
+    )
+    p.textureMatrix.multiply(p.renderCamera.projectionMatrix)
+    p.textureMatrix.multiply(p.renderCamera.matrixWorldInverse)
+}
+
+/// `dispose()`.
+pub fn OutlinePass.dispose(mut p: OutlinePass) {
+    p.renderTargetMaskBuffer.dispose()
+    p.renderTargetDepthBuffer.dispose()
+    p.renderTargetMaskDownSampleBuffer.dispose()
+    p.renderTargetBlurBuffer1.dispose()
+    p.renderTargetBlurBuffer2.dispose()
+    p.renderTargetEdgeBuffer1.dispose()
+    p.renderTargetEdgeBuffer2.dispose()
+    p.depthMaterial.material.dispose()
+    p.prepareMaskMaterial.material.dispose()
+    p.edgeDetectionMaterial.material.dispose()
+    p.separableBlurMaterial1.material.dispose()
+    p.separableBlurMaterial2.material.dispose()
+    p.overlayMaterial.material.dispose()
+    p.materialCopy.material.dispose()
+    p._fsQuad.dispose()
+}
+
+/// `setSize(width, height)`.
+pub fn OutlinePass.setSize(mut p: OutlinePass, width: f64, height: f64) {
+    p.renderTargetMaskBuffer.setSize2(width, height)
+    p.renderTargetDepthBuffer.setSize2(width, height)
+    let mut_rx = Vec.new<f64>()
+    let mut_ry = Vec.new<f64>()
+    mut_rx.push(std.f64.floor(width / p.downSampleRatio + 0.5))
+    mut_ry.push(std.f64.floor(height / p.downSampleRatio + 0.5))
+    p.renderTargetMaskDownSampleBuffer.setSize2(mut_rx[0], mut_ry[0])
+    p.renderTargetBlurBuffer1.setSize2(mut_rx[0], mut_ry[0])
+    p.renderTargetEdgeBuffer1.setSize2(mut_rx[0], mut_ry[0])
+    set_uniform_vec2(mut p.separableBlurMaterial1.uniforms, "texSize", mut_rx[0], mut_ry[0])
+    mut_rx[0] = std.f64.floor(mut_rx[0] / 2.0 + 0.5)
+    mut_ry[0] = std.f64.floor(mut_ry[0] / 2.0 + 0.5)
+    p.renderTargetBlurBuffer2.setSize2(mut_rx[0], mut_ry[0])
+    p.renderTargetEdgeBuffer2.setSize2(mut_rx[0], mut_ry[0])
+    set_uniform_vec2(mut p.separableBlurMaterial2.uniforms, "texSize", mut_rx[0], mut_ry[0])
+}
+
+/// `render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)`.
+pub fn OutlinePass.render(mut p: OutlinePass, mut renderer: three.renderers.WebGLRenderer, writeBuffer: three.renderers.WebGLRenderTarget, readBuffer: three.renderers.WebGLRenderTarget, maskActive: bool) needs { three.gl.Gl } {
+    if p.selectedObjects.len() > 0u64 {
+        renderer.getClearColor(mut p._oldClearColor)
+        p.oldClearAlpha = renderer.getClearAlpha()
+        let oldAutoClear = renderer.autoClear
+        renderer.autoClear = false
+        if maskActive { p.hooks.stencil_test(mut renderer, false) }
+        let white = three.math.Color.new(0.0, 0.0, 0.0)
+        white.setHexSrgb(16777215.0)
+        renderer.setClearColor(white, renderer.getClearAlpha())
+        renderer.setClearAlpha(1.0)
+        p._updateSelectionCache()
+        p._changeVisibilityOfSelectedObjects(false)
+        let currentBackground = p.renderScene.background
+        let currentOverrideMaterial = p.renderScene.overrideMaterial
+        p.renderScene.background = .None
+        p.renderScene.overrideMaterial = .Some(copy_material(p.depthMaterial.material))
+        renderer.setRenderTarget1(.Some(p.renderTargetDepthBuffer))
+        renderer.clearAll()
+        let cam = copy_camera(p.renderCamera)
+        renderer.render(mut p.renderScene, mut cam)
+        p._changeVisibilityOfSelectedObjects(true)
+        p._visibilityCache = std.Map.new()
+        p._updateTextureMatrix()
+        p._changeVisibilityOfNonSelectedObjects(false)
+        p.renderScene.overrideMaterial = .Some(copy_material(p.prepareMaskMaterial.material))
+        set_uniform_vec2(mut p.prepareMaskMaterial.uniforms, "cameraNearFar", p._camera_near, p._camera_far)
+        set_uniform_tex(mut p.prepareMaskMaterial.uniforms, "depthTexture", rt_texture(p.renderTargetDepthBuffer))
+        set_uniform_mat4(mut p.prepareMaskMaterial.uniforms, "textureMatrix", p.textureMatrix)
+        renderer.setRenderTarget1(.Some(p.renderTargetMaskBuffer))
+        renderer.clearAll()
+        let cam2 = copy_camera(p.renderCamera)
+        renderer.render(mut p.renderScene, mut cam2)
+        p._changeVisibilityOfNonSelectedObjects(true)
+        p._visibilityCache = std.Map.new()
+        p._selectionCache = Vec.new()
+        p.renderScene.background = currentBackground
+        p.renderScene.overrideMaterial = currentOverrideMaterial
+        p._fsQuad.set_material(.Some(p.materialCopy))
+        set_uniform_tex(mut p.materialCopy.uniforms, "tDiffuse", rt_texture(p.renderTargetMaskBuffer))
+        renderer.setRenderTarget1(.Some(p.renderTargetMaskDownSampleBuffer))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        p.tempPulseColor1 = p.visibleEdgeColor
+        p.tempPulseColor2 = p.hiddenEdgeColor
+        if p.pulsePeriod > 0.0 {
+            let now_ms = std.perf.now_ns().to_f64() / 1000000.0
+            let scalar = (1.0 + 0.25) / 2.0 + std.f64.cos(now_ms * 0.01 / p.pulsePeriod) * (1.0 - 0.25) / 2.0
+            p.tempPulseColor1.multiplyScalar(scalar)
+            p.tempPulseColor2.multiplyScalar(scalar)
+        }
+        p._fsQuad.set_material(.Some(p.edgeDetectionMaterial))
+        set_uniform_tex(mut p.edgeDetectionMaterial.uniforms, "maskTexture", rt_texture(p.renderTargetMaskDownSampleBuffer))
+        set_uniform_vec2(mut p.edgeDetectionMaterial.uniforms, "texSize", p.renderTargetMaskDownSampleBuffer.width(), p.renderTargetMaskDownSampleBuffer.height())
+        set_uniform_color(mut p.edgeDetectionMaterial.uniforms, "visibleEdgeColor", p.tempPulseColor1)
+        set_uniform_color(mut p.edgeDetectionMaterial.uniforms, "hiddenEdgeColor", p.tempPulseColor2)
+        renderer.setRenderTarget1(.Some(p.renderTargetEdgeBuffer1))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        p._fsQuad.set_material(.Some(p.separableBlurMaterial1))
+        set_uniform_tex(mut p.separableBlurMaterial1.uniforms, "colorTexture", rt_texture(p.renderTargetEdgeBuffer1))
+        set_uniform_vec2(mut p.separableBlurMaterial1.uniforms, "direction", 1.0, 0.0)
+        set_uniform_f64(mut p.separableBlurMaterial1.uniforms, "kernelRadius", p.edgeThickness)
+        renderer.setRenderTarget1(.Some(p.renderTargetBlurBuffer1))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        set_uniform_tex(mut p.separableBlurMaterial1.uniforms, "colorTexture", rt_texture(p.renderTargetBlurBuffer1))
+        set_uniform_vec2(mut p.separableBlurMaterial1.uniforms, "direction", 0.0, 1.0)
+        renderer.setRenderTarget1(.Some(p.renderTargetEdgeBuffer1))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        p._fsQuad.set_material(.Some(p.separableBlurMaterial2))
+        set_uniform_tex(mut p.separableBlurMaterial2.uniforms, "colorTexture", rt_texture(p.renderTargetEdgeBuffer1))
+        set_uniform_vec2(mut p.separableBlurMaterial2.uniforms, "direction", 1.0, 0.0)
+        renderer.setRenderTarget1(.Some(p.renderTargetBlurBuffer2))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        set_uniform_tex(mut p.separableBlurMaterial2.uniforms, "colorTexture", rt_texture(p.renderTargetBlurBuffer2))
+        set_uniform_vec2(mut p.separableBlurMaterial2.uniforms, "direction", 0.0, 1.0)
+        renderer.setRenderTarget1(.Some(p.renderTargetEdgeBuffer2))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        p._fsQuad.set_material(.Some(p.overlayMaterial))
+        set_uniform_tex(mut p.overlayMaterial.uniforms, "maskTexture", rt_texture(p.renderTargetMaskBuffer))
+        set_uniform_tex(mut p.overlayMaterial.uniforms, "edgeTexture1", rt_texture(p.renderTargetEdgeBuffer1))
+        set_uniform_tex(mut p.overlayMaterial.uniforms, "edgeTexture2", rt_texture(p.renderTargetEdgeBuffer2))
+        set_uniform_tex(mut p.overlayMaterial.uniforms, "patternTexture", p.patternTexture ?? 0u64)
+        set_uniform_f64(mut p.overlayMaterial.uniforms, "edgeStrength", p.edgeStrength)
+        set_uniform_f64(mut p.overlayMaterial.uniforms, "edgeGlow", p.edgeGlow)
+        set_uniform_f64(mut p.overlayMaterial.uniforms, "usePatternTexture", if p.usePatternTexture { 1.0 } else { 0.0 })
+        if maskActive { p.hooks.stencil_test(mut renderer, true) }
+        renderer.setRenderTarget1(.Some(readBuffer))
+        p._fsQuad.render(mut renderer)
+        renderer.setClearColor(p._oldClearColor, p.oldClearAlpha)
+        renderer.autoClear = oldAutoClear
+    }
+    if p.pass.renderToScreen {
+        p._fsQuad.set_material(.Some(p.materialCopy))
+        set_uniform_tex(mut p.materialCopy.uniforms, "tDiffuse", rt_texture(readBuffer))
+        renderer.setRenderTarget1(.None)
+        p._fsQuad.render(mut renderer)
+    }
+}

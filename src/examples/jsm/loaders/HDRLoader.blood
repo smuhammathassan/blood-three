@@ -1,0 +1,368 @@
+/// Port of three/examples/jsm/loaders/HDRLoader.js (three.js r189dev).
+/// Radiance RGBE (.hdr) parser: header + (RLE) scanlines -> RGBA half-float or float texture data.
+///
+/// Port notes:
+/// - `parse(buffer)` returns `HDRData` (the `texDatas` object: width, height, data,
+///   header, gamma, exposure, type, colorSpace, minFilter, magFilter, generateMipmaps, flipY).
+///   Errors are `Result<_, str>` with the exact three.js messages.
+/// - `HDRLoader.parse(buffer)` uses the constructor default `HalfFloatType` (half data in
+///   `data_half: Vec<u16>`); `HDRLoader.parse_typed(buffer, data_type)` mirrors `setDataType`
+///   (`FloatType` fills `data: Vec<f32>`).
+/// - `RGBELoader.js` is only a deprecated subclass alias of HDRLoader; not ported separately.
+namespace three.examples.loaders
+
+pub struct HDRHeader {
+    pub valid: u64 = 0u64
+    pub string: str = ""
+    pub comments: str = ""
+    pub programtype: str = "RGBE"
+    pub format: str = ""
+    pub gamma: f64 = 1.0
+    pub exposure: f64 = 1.0
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+}
+
+pub struct HDRData {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub data: Vec<f32> = Vec.new()
+    pub data_half: Vec<u16> = Vec.new()
+    pub data_type: i64 = three.constants.HalfFloatType
+    pub header: str = ""
+    pub comments: str = ""
+    pub gamma: f64 = 1.0
+    pub exposure: f64 = 1.0
+    pub colorSpace: str = three.constants.LinearSRGBColorSpace
+    pub minFilter: i64 = three.constants.LinearFilter
+    pub magFilter: i64 = three.constants.LinearFilter
+    pub generateMipmaps: bool = false
+    pub flipY: bool = true
+}
+
+const HDR_RGBE_VALID_PROGRAMTYPE: u64 = 1u64
+const HDR_RGBE_VALID_FORMAT: u64 = 2u64
+const HDR_RGBE_VALID_DIMENSIONS: u64 = 4u64
+
+fn hdr_is_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 11u8 || b == 12u8
+}
+
+fn hdr_has_space(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if hdr_is_space(s.byte(i)) { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn hdr_skip_space(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && hdr_is_space(s.byte(i)) { i += 1u64 }
+    return i
+}
+
+fn hdr_trim_end(s: str, start: u64, end: u64) -> str {
+    let e = end
+    while e > start && hdr_is_space(s.byte(e - 1u64)) { e -= 1u64 }
+    return s[start..e].clone()
+}
+
+/// Parse a non-negative decimal number (`\d+(\.\d+)?`) at `start`; returns (value, end index).
+fn hdr_parse_number(s: str, start: u64) -> Option<(f64, u64)> {
+    let i = hdr_skip_space(s, start)
+    let int_start = i
+    let value: f64 = 0.0
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        value = value * 10.0 + (s.byte(i) - 48u8).to_f64()
+        i += 1u64
+    }
+    if i == int_start { return .None }
+    if i < s.len() && s.byte(i) == 46u8 {
+        let frac_start = i
+        let mut_scale: f64 = 0.1
+        let v2: f64 = value
+        let j = i + 1u64
+        while j < s.len() && s.byte(j) >= 48u8 && s.byte(j) <= 57u8 {
+            v2 += (s.byte(j) - 48u8).to_f64() * mut_scale
+            mut_scale = mut_scale * 0.1
+            j += 1u64
+        }
+        if j == frac_start + 1u64 { return .None }
+        return .Some { value: (v2, j) }
+    }
+    return .Some { value: (value, i) }
+}
+
+fn hdr_parse_uint(s: str, start: u64) -> Option<(u64, u64)> {
+    let i = hdr_skip_space(s, start)
+    let digits_start = i
+    let value: u64 = 0u64
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        value = value * 10u64 + (s.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    if i == digits_start { return .None }
+    return .Some { value: (value, i) }
+}
+
+/// Match `^\s*KEY\s*=\s*(value)\s*$`; returns the value slice.
+fn hdr_after_key(trimmed: str, key: str) -> Option<str> {
+    if !trimmed.starts_with(key) { return .None }
+    let i = hdr_skip_space(trimmed, key.len())
+    if i >= trimmed.len() || trimmed.byte(i) != 61u8 { return .None }
+    let j = hdr_skip_space(trimmed, i + 1u64)
+    return .Some { value: hdr_trim_end(trimmed, j, trimmed.len()) }
+}
+
+/// `fgets(buffer)` — reads one newline-terminated line starting at `pos`.
+fn hdr_fgets(buffer: [u8], pos: u64, line_limit: u64) -> Option<(str, u64)> {
+    let limit = if line_limit == 0u64 { 1024u64 } else { line_limit }
+    let i = pos
+    while i < buffer.len() && (i - pos) < limit {
+        if buffer[i] == 10u8 {
+            let line = std.text.from_utf8_slice(buffer[pos..i]) ?? ""
+            return .Some { value: (line, i + 1u64) }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+fn hdr_read_header(buffer: [u8]) -> Result<(HDRHeader, u64), str> {
+    let header = HDRHeader {}
+    if buffer.len() == 0u64 { return .Err { error: "THREE.HDRLoader: Read Error: no header found" } }
+    let first = hdr_fgets(buffer, 0u64, 1024u64)
+    let mut_pos: u64 = 0u64
+    let line0: str = match first {
+        .Some(pair) => {
+            let (l, p) = pair
+            mut_pos = p
+            l
+        }
+        .None => return .Err { error: "THREE.HDRLoader: Read Error: no header found" }
+    }
+    if !line0.starts_with("#?") || line0.len() <= 2u64 || hdr_is_space(line0.byte(2u64)) {
+        return .Err { error: "THREE.HDRLoader: Bad File Format: bad initial token" }
+    }
+    // programtype = first whitespace-delimited token after "#?"
+    let pt_end = hdr_skip_space(line0, 2u64)
+    let pt_stop = if pt_end > 2u64 { pt_end } else { line0.len() }
+    header.programtype = line0[2u64..pt_stop].clone()
+    header.valid = header.valid | HDR_RGBE_VALID_PROGRAMTYPE
+    header.string = "${line0}\n"
+    while true {
+        let next = hdr_fgets(buffer, mut_pos, 1024u64)
+        let line: str = match next {
+            .Some { value } => {
+                let (l, p) = value
+                mut_pos = p
+                l
+            }
+            .None => break
+        }
+        header.string = "${header.string}${line}\n"
+        if line.starts_with("#") {
+            header.comments = "${header.comments}${line}\n"
+            continue
+        }
+        let trimmed = line.trim()
+        // GAMMA
+        let g = hdr_after_key(trimmed, "GAMMA")
+        if g is .Some(gv) {
+            let num = hdr_parse_number(gv, 0u64)
+            if num is .Some(nv) {
+                let (v, e) = nv
+                if e == gv.len() { header.gamma = v }
+            }
+        }
+        // EXPOSURE
+        let ex = hdr_after_key(trimmed, "EXPOSURE")
+        if ex is .Some(ev) {
+            let num = hdr_parse_number(ev, 0u64)
+            if num is .Some(nv) {
+                let (v, e) = nv
+                if e == ev.len() { header.exposure = v }
+            }
+        }
+        // FORMAT
+        let fm = hdr_after_key(trimmed, "FORMAT")
+        if fm is .Some(fv) {
+            if fv.len() > 0u64 && !hdr_has_space(fv) {
+                header.valid = header.valid | HDR_RGBE_VALID_FORMAT
+                header.format = fv.clone()
+            }
+        }
+        // -Y height +X width
+        if trimmed.starts_with("-Y") {
+            let r1 = hdr_parse_uint(trimmed, 2u64)
+            if r1 is .Some(a) {
+                let (hh, p1) = a
+                let p2 = hdr_skip_space(trimmed, p1)
+                if p2 + 2u64 <= trimmed.len() && trimmed[p2..p2 + 2u64] == "+X" {
+                    let r2 = hdr_parse_uint(trimmed, p2 + 2u64)
+                    if r2 is .Some(b) {
+                        let (ww, p3) = b
+                        if hdr_skip_space(trimmed, p3) == trimmed.len() {
+                            header.valid = header.valid | HDR_RGBE_VALID_DIMENSIONS
+                            header.height = hh
+                            header.width = ww
+                        }
+                    }
+                }
+            }
+        }
+        if (header.valid & HDR_RGBE_VALID_FORMAT) != 0u64 && (header.valid & HDR_RGBE_VALID_DIMENSIONS) != 0u64 { break }
+    }
+    if (header.valid & HDR_RGBE_VALID_FORMAT) == 0u64 {
+        return .Err { error: "THREE.HDRLoader: Bad File Format: missing format specifier" }
+    }
+    if (header.valid & HDR_RGBE_VALID_DIMENSIONS) == 0u64 {
+        return .Err { error: "THREE.HDRLoader: Bad File Format: missing image size specifier" }
+    }
+    return .Ok { value: (header, mut_pos) }
+}
+
+fn hdr_read_pixels_rle(buffer: [u8], start: u64, w: u64, h: u64) -> Result<Vec<u8>, str> {
+    let scanline_width = w
+    let rem = buffer.len() - start
+    if scanline_width < 8u64 || scanline_width > 0x7fffu64 || rem < 3u64 ||
+        buffer[start] != 2u8 || buffer[start + 1u64] != 2u8 || (buffer[start + 2u64] & 0x80u8) != 0u8 {
+        // raw: new Uint8Array( buffer )
+        let raw: Vec<u8> = Vec.with_capacity(rem)
+        let i = start
+        while i < buffer.len() {
+            raw.push(buffer[i])
+            i += 1u64
+        }
+        return .Ok { value: raw }
+    }
+    let sw_from_header = (buffer[start + 2u64].to_u64() << 8u64) | buffer[start + 3u64].to_u64()
+    if scanline_width != sw_from_header {
+        return .Err { error: "THREE.HDRLoader: Bad File Format: wrong scanline width" }
+    }
+    let total = 4u64 * w * h
+    if total == 0u64 { return .Err { error: "THREE.HDRLoader: Memory Error: unable to allocate buffer space" } }
+    let data_rgba: Vec<u8> = Vec.with_capacity(total)
+    let z = 0u64
+    while z < total {
+        data_rgba.push(0u8)
+        z += 1u64
+    }
+    let ptr_end = 4u64 * scanline_width
+    let scanline_buffer: Vec<u8> = Vec.with_capacity(ptr_end)
+    let z2 = 0u64
+    while z2 < ptr_end {
+        scanline_buffer.push(0u8)
+        z2 += 1u64
+    }
+    let pos = start
+    let offset: u64 = 0u64
+    let num_scanlines = h
+    while num_scanlines > 0u64 && pos < buffer.len() {
+        if pos + 4u64 > buffer.len() { return .Err { error: "THREE.HDRLoader: Read Error: " } }
+        let r0 = buffer[pos]
+        let r1 = buffer[pos + 1u64]
+        let r2 = buffer[pos + 2u64]
+        let r3 = buffer[pos + 3u64]
+        pos += 4u64
+        if r0 != 2u8 || r1 != 2u8 || ((r2.to_u64() << 8u64) | r3.to_u64()) != scanline_width {
+            return .Err { error: "THREE.HDRLoader: Bad File Format: bad rgbe scanline format" }
+        }
+        let ptr: u64 = 0u64
+        while ptr < ptr_end && pos < buffer.len() {
+            let mut_count = buffer[pos]
+            pos += 1u64
+            let is_encoded_run = mut_count > 128u8
+            if is_encoded_run { mut_count = mut_count - 128u8 }
+            let count = mut_count.to_u64()
+            if count == 0u64 || ptr + count > ptr_end {
+                return .Err { error: "THREE.HDRLoader: Bad File Format: bad scanline data" }
+            }
+            if is_encoded_run {
+                let byte_value = buffer[pos]
+                pos += 1u64
+                let k = 0u64
+                while k < count {
+                    scanline_buffer[ptr] = byte_value
+                    ptr += 1u64
+                    k += 1u64
+                }
+            } else {
+                let k = 0u64
+                while k < count {
+                    scanline_buffer[ptr] = buffer[pos]
+                    ptr += 1u64
+                    pos += 1u64
+                    k += 1u64
+                }
+            }
+        }
+        let i = 0u64
+        while i < scanline_width {
+            data_rgba[offset] = scanline_buffer[i]
+            data_rgba[offset + 1u64] = scanline_buffer[i + scanline_width]
+            data_rgba[offset + 2u64] = scanline_buffer[i + 2u64 * scanline_width]
+            data_rgba[offset + 3u64] = scanline_buffer[i + 3u64 * scanline_width]
+            offset += 4u64
+            i += 1u64
+        }
+        num_scanlines -= 1u64
+    }
+    return .Ok { value: data_rgba }
+}
+
+/// `parse( buffer )` with the default `HalfFloatType` (as after `new HDRLoader()`).
+pub fn HDRLoader.parse(buffer: [u8]) -> Result<HDRData, str> {
+    return HDRLoader.parse_typed(buffer, three.constants.HalfFloatType)
+}
+
+/// `parse( buffer )` after `setDataType( data_type )` (`FloatType` or `HalfFloatType`).
+pub fn HDRLoader.parse_typed(buffer: [u8], data_type: i64) -> Result<HDRData, str> {
+    let hdr = hdr_read_header(buffer)
+    let (header, pos) = hdr?
+    let w = header.width
+    let h = header.height
+    let image_rgba_data = hdr_read_pixels_rle(buffer, pos, w, h)?
+    let out = HDRData {}
+    out.width = w
+    out.height = h
+    out.header = header.string.clone()
+    out.comments = header.comments.clone()
+    out.gamma = header.gamma
+    out.exposure = header.exposure
+    out.data_type = data_type
+    let num_elements = image_rgba_data.len() / 4u64
+    if data_type == three.constants.FloatType {
+        let j = 0u64
+        while j < num_elements {
+            let so = j * 4u64
+            let e = image_rgba_data[so + 3u64].to_f64()
+            let scale = std.f64.pow(2.0, e - 128.0) / 255.0
+            out.data.push((image_rgba_data[so].to_f64() * scale).to_f32())
+            out.data.push((image_rgba_data[so + 1u64].to_f64() * scale).to_f32())
+            out.data.push((image_rgba_data[so + 2u64].to_f64() * scale).to_f32())
+            out.data.push(1.0f32)
+            j += 1u64
+        }
+    } else if data_type == three.constants.HalfFloatType {
+        let j = 0u64
+        while j < num_elements {
+            let so = j * 4u64
+            let e = image_rgba_data[so + 3u64].to_f64()
+            let scale = std.f64.pow(2.0, e - 128.0) / 255.0
+            let r = image_rgba_data[so].to_f64() * scale
+            let g = image_rgba_data[so + 1u64].to_f64() * scale
+            let b = image_rgba_data[so + 2u64].to_f64() * scale
+            out.data_half.push(three.extras.toHalfFloat(if r < 65504.0 { r } else { 65504.0 }).to_u16())
+            out.data_half.push(three.extras.toHalfFloat(if g < 65504.0 { g } else { 65504.0 }).to_u16())
+            out.data_half.push(three.extras.toHalfFloat(if b < 65504.0 { b } else { 65504.0 }).to_u16())
+            out.data_half.push(three.extras.toHalfFloat(1.0).to_u16())
+            j += 1u64
+        }
+    } else {
+        return .Err { error: "THREE.HDRLoader: Unsupported type: ${data_type}" }
+    }
+    return .Ok { value: out }
+}

@@ -1,0 +1,377 @@
+/// Port of three/examples/jsm/objects/Reflector.js (three.js r189dev).
+/// Planar mirror Reflector: Mesh + ShaderMaterial + reflection-camera math and a
+/// render-target pass hook.
+///
+/// Port notes:
+/// - No inheritance: `mesh` is the embedded `three.objects.Mesh` (type "Reflector",
+///   geometry passed to `new`), and `shader` is the `ShaderMaterial` holding uniforms /
+///   GLSL. `mesh.material` is a copy of `shader.material`; call `Reflector.syncMaterial`
+///   after changing base-material fields (uniforms always live in `shader.uniforms`).
+/// - `onBeforeRender(renderer, scene, camera)` becomes a function-pointer hook
+///   `onBeforeRender: Option<fn(u64, u64, u64, mut Reflector)>` with the documented
+///   `ReflectorRenderer` contract: the hook calls `Reflector.updateReflection` (or
+///   `computeReflection`) first, then `renderer.setRenderTarget(r.renderTarget)`,
+///   clears, renders `scene` with the reflection camera state, restores the target and
+///   sets `visible` back to true. `Reflector.updateReflection` does all the pure math
+///   and stores `textureMatrix` / `reflectionCamera` / `forceUpdate = false`.
+/// - `_reflectionCameras` WeakMap<Camera, Camera> is not cached: `computeReflection`
+///   returns a fresh reflection-camera state (position / up / target / matrixWorld /
+///   matrixWorldInverse / projectionMatrix / far / isOrthographic) every call.
+/// - Render target texture ids are `u64` placeholders (0 = unassigned); `tDiffuse`
+///   uniform is `.I64(id)` and is left at 0 here for the host to bind to
+///   `renderTarget.target.textures[0]`.
+/// - `multisample` maps to `RenderTargetOptions.samples` (u64).
+/// - GLSL strings are byte-identical to the JS template literal contents.
+namespace three.examples.objects
+
+pub const ReflectorShader_vertexShader: str = r##"
+		uniform mat4 textureMatrix;
+		varying vec4 vUv;
+
+		#include <common>
+		#include <logdepthbuf_pars_vertex>
+
+		void main() {
+
+			vUv = textureMatrix * vec4( position, 1.0 );
+
+			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+
+			#include <logdepthbuf_vertex>
+
+		}"##
+
+pub const ReflectorShader_fragmentShader: str = r##"
+		uniform vec3 color;
+		uniform sampler2D tDiffuse;
+		varying vec4 vUv;
+
+		#include <logdepthbuf_pars_fragment>
+
+		float blendOverlay( float base, float blend ) {
+
+			return( base < 0.5 ? ( 2.0 * base * blend ) : ( 1.0 - 2.0 * ( 1.0 - base ) * ( 1.0 - blend ) ) );
+
+		}
+
+		vec3 blendOverlay( vec3 base, vec3 blend ) {
+
+			return vec3( blendOverlay( base.r, blend.r ), blendOverlay( base.g, blend.g ), blendOverlay( base.b, blend.b ) );
+
+		}
+
+		void main() {
+
+			#include <logdepthbuf_fragment>
+
+			vec4 base = texture2DProj( tDiffuse, vUv );
+			gl_FragColor = vec4( blendOverlay( base.rgb, color ), 1.0 );
+
+			#include <tonemapping_fragment>
+			#include <colorspace_fragment>
+
+		}"##
+
+/// Uniforms of `Reflector.ReflectorShader` (`null` slots become `.I64(0)`).
+pub fn ReflectorShader_uniforms() -> std.Map<str, three.core.Uniform> {
+    let m = std.Map.new<str, three.core.Uniform>()
+    m.insert("color", three.examples.shaders.shaderUniformNull("color"))
+    m.insert("tDiffuse", three.examples.shaders.shaderUniformNull("tDiffuse"))
+    m.insert("textureMatrix", three.examples.shaders.shaderUniformNull("textureMatrix"))
+    return m
+}
+
+/// `Reflector.ReflectorShader` descriptor.
+pub fn ReflectorShader() -> three.examples.shaders.ShaderEntry {
+    return three.examples.shaders.ShaderEntry.new("ReflectorShader", ReflectorShader_uniforms(), ReflectorShader_vertexShader, ReflectorShader_fragmentShader)
+}
+
+/// Constructor options of `Reflector` (`Reflector~Options`). `color` defaults to
+/// `0x7F7F7F` (converted with `Color.setHexSrgb`); `shader` is `.None` for the default
+/// `ReflectorShader`.
+pub struct ReflectorOptions {
+    pub color: Option<three.math.Color> = .None
+    pub textureWidth: f64 = 512.0
+    pub textureHeight: f64 = 512.0
+    pub clipBias: f64 = 0.0
+    pub multisample: f64 = 4.0
+    pub shader: Option<three.examples.shaders.ShaderEntry> = .None
+}
+
+/// Result of the reflection-camera computation (replaces three.js's cloned
+/// `reflectionCamera` + `textureMatrix` side effects).
+pub struct ReflectorReflection {
+    pub should_render: bool = false
+    pub is_orthographic: bool = false
+    pub position: three.math.Vector3 = three.math.Vector3.ZERO
+    pub up: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub target: three.math.Vector3 = three.math.Vector3.ZERO
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub matrixWorldInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub projectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub textureMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub far: f64 = 0.0
+}
+
+pub struct Reflector {
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub shader: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new()
+    pub forceUpdate: bool = false
+    pub renderTarget: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default()
+    pub textureMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub clipBias: f64 = 0.0
+    pub reflectionCamera: Option<ReflectorReflection> = .None
+    /// `onBeforeRender(renderer, scene, camera, mut reflector)` render-pass hook
+    /// (see the `ReflectorRenderer` contract in the file header).
+    pub onBeforeRender: Option<fn(u64, u64, u64, mut Reflector)> = .None
+}
+
+fn reflector_set_uniform(mut uniforms: std.Map<str, three.core.Uniform>, name: str, move value: three.core.UniformValue) {
+    let u = uniforms.get(name) ?? three.core.Uniform.new(name.clone(), .F64(0.0))
+    u.value = value
+    uniforms.insert(name.clone(), u)
+}
+
+fn reflector_mat4_vec(m: three.math.Matrix4) -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        xs.push(m.elements[i])
+        i += 1u64
+    }
+    return xs
+}
+
+fn reflector_sign(x: f64) -> f64 {
+    if x > 0.0 { return 1.0 }
+    if x < 0.0 { return -1.0 }
+    return 0.0
+}
+
+/// `new Reflector(geometry, options)`.
+pub fn Reflector.new(move geometry: three.core.BufferGeometry, options: ReflectorOptions) -> Reflector {
+    let shaderEntry = options.shader ?? ReflectorShader()
+    let color = options.color ?? {
+        let c = three.math.Color.new(0.0, 0.0, 0.0)
+        c.setHexSrgb(8355711.0)
+        c
+    }
+    let sm = three.materials.ShaderMaterial.new()
+    sm.material.name = if shaderEntry.name.len() > 0u64 { shaderEntry.name.clone() } else { "unspecified" }
+    sm.uniforms = three.shaders.cloneUniforms(shaderEntry.uniforms)
+    sm.fragmentShader = shaderEntry.fragmentShader.clone()
+    sm.vertexShader = shaderEntry.vertexShader.clone()
+    reflector_set_uniform(mut sm.uniforms, "tDiffuse", .I64(0))
+    reflector_set_uniform(mut sm.uniforms, "color", .F64Vec({
+        let xs = Vec.new<f64>()
+        xs.push(color.r)
+        xs.push(color.g)
+        xs.push(color.b)
+        xs
+    }))
+    reflector_set_uniform(mut sm.uniforms, "textureMatrix", .F64Vec(reflector_mat4_vec(three.math.Matrix4.IDENTITY)))
+
+    let ro = three.core.RenderTargetOptions.new()
+    ro.samples = options.multisample.to_u64()
+    ro.type = .Some(three.constants.HalfFloatType)
+    let rt = three.renderers.WebGLRenderTarget.new(options.textureWidth, options.textureHeight, ro)
+
+    let m = three.objects.Mesh.new(geometry, sm.material.clone())
+    m.object.type = "Reflector"
+    let r = Reflector {
+        mesh: m,
+        shader: sm,
+        forceUpdate: false,
+        renderTarget: rt,
+        textureMatrix: three.math.Matrix4.IDENTITY,
+        clipBias: options.clipBias,
+        reflectionCamera: .None,
+        onBeforeRender: .None
+    }
+    return r
+}
+
+/// Sync `mesh.material` from `shader.material` (base-material fields only).
+pub fn Reflector.syncMaterial(mut r: Reflector) {
+    r.mesh.material = r.shader.material.clone()
+}
+
+/// `getRenderTarget()`.
+pub fn Reflector.getRenderTarget(r: Reflector) -> three.renderers.WebGLRenderTarget {
+    return r.renderTarget.clone()
+}
+
+/// Sets one uniform value in `r.shader.uniforms`.
+pub fn Reflector.setUniform(mut r: Reflector, name: str, move value: three.core.UniformValue) {
+    reflector_set_uniform(mut r.shader.uniforms, name, value)
+}
+
+/// Reads one uniform value (`null`/missing -> `.I64(0)`).
+pub fn Reflector.getUniform(r: Reflector, name: str) -> three.core.UniformValue {
+    let u = r.shader.uniforms.get(name) ?? three.core.Uniform.new(name.clone(), .I64(0))
+    return u.value.clone()
+}
+
+/// three.js `dispose()`: disposes the render target and the shader material.
+pub fn Reflector.dispose(mut r: Reflector) {
+    r.renderTarget.dispose()
+    r.shader.material.dispose()
+}
+
+/// Pure reflection-camera math of `onBeforeRender` (everything except the renderer
+/// calls). Returns `should_render == false` when the reflector faces away and
+/// `force_update` is false. `textureMatrix` is filled in when rendering.
+pub fn Reflector.computeReflection(
+    reflectorMatrixWorld: three.math.Matrix4,
+    cameraMatrixWorld: three.math.Matrix4,
+    cameraProjectionMatrix: three.math.Matrix4,
+    cameraFar: f64,
+    isOrthographicCamera: bool,
+    clipBias: f64,
+    forceUpdate: bool
+) -> ReflectorReflection {
+    let out = ReflectorReflection {
+        should_render: false,
+        is_orthographic: isOrthographicCamera,
+        far: cameraFar
+    }
+
+    let reflectorWorldPosition = three.math.Vector3.zero()
+    let cameraWorldPosition = three.math.Vector3.zero()
+    reflectorWorldPosition.setFromMatrixPosition(reflectorMatrixWorld)
+    cameraWorldPosition.setFromMatrixPosition(cameraMatrixWorld)
+
+    let rotationMatrix = three.math.Matrix4.IDENTITY
+    rotationMatrix.extractRotation(reflectorMatrixWorld)
+
+    let normal = three.math.Vector3.new(0.0, 0.0, 1.0)
+    normal.applyMatrix4(rotationMatrix)
+
+    let view = three.math.Vector3.zero()
+    view.subVectors(reflectorWorldPosition, cameraWorldPosition)
+
+    // Avoid rendering when reflector is facing away unless forcing an update
+    let isFacingAway = view.dot(normal) > 0.0
+    if isFacingAway && forceUpdate == false {
+        return out
+    }
+
+    view.reflect(normal)
+    view.negate()
+    view.add(reflectorWorldPosition)
+
+    rotationMatrix.extractRotation(cameraMatrixWorld)
+
+    let lookAtPosition = three.math.Vector3.new(0.0, 0.0, -1.0)
+    lookAtPosition.applyMatrix4(rotationMatrix)
+    lookAtPosition.add(cameraWorldPosition)
+
+    let target = three.math.Vector3.zero()
+    target.subVectors(reflectorWorldPosition, lookAtPosition)
+    target.reflect(normal)
+    target.negate()
+    target.add(reflectorWorldPosition)
+
+    let up = three.math.Vector3.new(0.0, 1.0, 0.0)
+    up.applyMatrix4(rotationMatrix)
+    up.reflect(normal)
+
+    // reflectionCamera.position.copy( view ); reflectionCamera.up.copy( up );
+    // reflectionCamera.lookAt( target ); reflectionCamera.updateMatrixWorld();
+    let mw = three.math.Matrix4.IDENTITY
+    mw.lookAt(view, target, up)
+    mw.setPosition(view.x, view.y, view.z)
+    let mwi = mw.clone()
+    mwi.invert()
+
+    let proj = cameraProjectionMatrix.clone()
+    // The reflection is mirrored horizontally, so the view offset must be mirrored as well.
+    proj.elements[8] = proj.elements[8] * -1.0
+    proj.elements[12] = proj.elements[12] * -1.0
+
+    // Update the texture matrix
+    let textureMatrix = three.math.Matrix4.IDENTITY
+    textureMatrix.set(
+        0.5, 0.0, 0.0, 0.5,
+        0.0, 0.5, 0.0, 0.5,
+        0.0, 0.0, 0.5, 0.5,
+        0.0, 0.0, 0.0, 1.0
+    )
+    textureMatrix.multiply(proj)
+    textureMatrix.multiply(mwi)
+    textureMatrix.multiply(reflectorMatrixWorld)
+
+    // Oblique near-plane clipping (Lengyel): plane in reflection-camera view space.
+    let reflectorPlane = three.math.Plane.new(three.math.Vector3.ZERO, 0.0)
+    reflectorPlane.setFromNormalAndCoplanarPoint(normal, reflectorWorldPosition)
+    reflectorPlane.applyMatrix4Default(mwi)
+
+    let clipPlane = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    clipPlane.set(reflectorPlane.normal.x, reflectorPlane.normal.y, reflectorPlane.normal.z, reflectorPlane.constant)
+
+    let q = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    if isOrthographicCamera {
+        q.x = (reflector_sign(clipPlane.x) + proj.elements[8]) / proj.elements[0]
+        q.y = (reflector_sign(clipPlane.y) + proj.elements[9]) / proj.elements[5]
+        q.z = -cameraFar
+        q.w = 1.0
+    } else {
+        q.x = (reflector_sign(clipPlane.x) + proj.elements[8]) / proj.elements[0]
+        q.y = (reflector_sign(clipPlane.y) + proj.elements[9]) / proj.elements[5]
+        q.z = -1.0
+        q.w = (1.0 + proj.elements[10]) / proj.elements[14]
+    }
+
+    // Calculate the scaled plane vector
+    clipPlane.multiplyScalar(2.0 / clipPlane.dot(q))
+
+    // Replacing the third row of the projection matrix
+    proj.elements[2] = clipPlane.x
+    proj.elements[6] = clipPlane.y
+    if isOrthographicCamera {
+        proj.elements[10] = clipPlane.z - clipBias
+        proj.elements[14] = clipPlane.w - 1.0
+    } else {
+        proj.elements[10] = clipPlane.z + 1.0 - clipBias
+        proj.elements[14] = clipPlane.w
+    }
+
+    out.should_render = true
+    out.position = view
+    out.up = up
+    out.target = target
+    out.matrixWorld = mw
+    out.matrixWorldInverse = mwi
+    out.projectionMatrix = proj
+    out.textureMatrix = textureMatrix
+    return out
+}
+
+/// Runs `computeReflection` against the reflector's current `mesh.object.matrixWorld`
+/// and stores the results on `r` (`textureMatrix`, `reflectionCamera`, and clears
+/// `forceUpdate` when a render is required, like three.js). Returns the reflection
+/// camera state; `should_render == false` means the hook must skip the render pass.
+pub fn Reflector.updateReflection(
+    mut r: Reflector,
+    cameraMatrixWorld: three.math.Matrix4,
+    cameraProjectionMatrix: three.math.Matrix4,
+    cameraFar: f64,
+    isOrthographicCamera: bool
+) -> ReflectorReflection {
+    let res = Reflector.computeReflection(
+        r.mesh.object.matrixWorld,
+        cameraMatrixWorld,
+        cameraProjectionMatrix,
+        cameraFar,
+        isOrthographicCamera,
+        r.clipBias,
+        r.forceUpdate
+    )
+    if res.should_render {
+        r.textureMatrix = res.textureMatrix.clone()
+        reflector_set_uniform(mut r.shader.uniforms, "textureMatrix", .F64Vec(reflector_mat4_vec(res.textureMatrix)))
+        r.reflectionCamera = .Some(res.clone())
+        r.forceUpdate = false
+    }
+    return res
+}

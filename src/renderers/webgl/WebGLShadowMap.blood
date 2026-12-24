@@ -1,0 +1,772 @@
+/// Port of three/src/renderers/webgl/WebGLShadowMap.js (three.js r189dev).
+/// Shadow map pass: per-light shadow render target creation / resize (PCF, Basic, VSM),
+/// cube maps for point lights, shadow camera matrix updates, viewport computation and
+/// the VSM blur pass, plus the depth-material selection rules.
+///
+/// Port notes:
+/// - No GL: render targets are `ShadowMapTarget` CPU descriptors (size, format, type,
+///   filters and depth-texture settings), `renderer.state` is the `ShadowGlState` stub
+///   (records blending / clear / depth test / scissor / viewport / setRenderTarget /
+///   clear / renderBufferDirect calls), and the per-light shadow is the flat
+///   `ShadowLightState` (built by `ShadowLightState.fromDirectional/fromSpot/fromPoint`).
+/// - `render(lights, scene, camera)` becomes `render(mut map, mut lights, state,
+///   reversedDepth, typeChangedMaterialCallback: bool)`: the scene traversal for
+///   `typeChanged` (setting `needsUpdate` on every material) is reported as
+///   `typeChanged` in the result, and `renderObject` is not walked (it needs the full
+///   renderer); the per-face render work is reported in `ShadowFaceResult` and the
+///   object filter condition is exported as `shadowObjectVisible`.
+/// - `shadow.updateMatrices(light, camera)` is performed for directional lights with
+///   `three.lights.DirectionalLightShadow`, for spot lights with
+///   `three.lights.SpotLightShadow` (angle / distance / focus / aspect from the state),
+///   writing camera / matrix / frustum back. Point lights get the cube-face camera
+///   setup ported inline.
+/// - `getDepthMaterial`'s side/alphaTest/variant rules are pure helpers over
+///   `ShadowMaterialSource` (`shadowMaterialSide`, `depthMaterialAlphaTest`,
+///   `needsDepthMaterialVariant`); the cached material variant itself is renderer-owned.
+/// - Warnings are collected in `result.warnings` (strings matching three.js `warn`).
+namespace three.webgl
+
+/// CPU descriptor of a shadow render target (WebGLRenderTarget / WebGLCubeRenderTarget).
+@derive(Copy)
+pub struct ShadowMapTarget {
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub isCube: bool = false
+    pub format: i64 = three.constants.RGBAFormat
+    pub type: i64 = three.constants.UnsignedByteType
+    pub minFilter: i64 = three.constants.NearestFilter
+    pub magFilter: i64 = three.constants.NearestFilter
+    pub generateMipmaps: bool = true
+    pub hasDepthTexture: bool = false
+    pub depthWidth: f64 = 1.0
+    pub depthHeight: f64 = 1.0
+    pub depthType: i64 = three.constants.UnsignedIntType
+    pub depthFormat: i64 = three.constants.DepthFormat
+    pub depthCompareFunction: Option<i64> = .None
+    pub depthMinFilter: i64 = three.constants.NearestFilter
+    pub depthMagFilter: i64 = three.constants.NearestFilter
+    pub depthIsCube: bool = false
+}
+
+/// `setSize(width, height)` on a shadow render target.
+pub fn ShadowMapTarget.setSize(mut t: ShadowMapTarget, width: f64, height: f64) {
+    t.width = width
+    t.height = height
+}
+
+/// Light kinds that cast shadows in the shadow map pass.
+@derive(Copy, Eq, Show)
+pub enum ShadowLightKind {
+    Directional
+    Spot
+    Point
+}
+
+/// Flat per-light shadow state (three.js `light` + `light.shadow`).
+pub struct ShadowLightState {
+    pub kind: ShadowLightKind = .Directional
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub targetMatrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub angle: f64 = 0.0
+    pub distance: f64 = 0.0
+    // LightShadow
+    pub autoUpdate: bool = true
+    pub needsUpdate: bool = false
+    pub mapSize: three.math.Vector2 = three.math.Vector2.new(512.0, 512.0)
+    pub frameExtents: three.math.Vector2 = three.math.Vector2.new(1.0, 1.0)
+    pub viewportCount: u64 = 1
+    pub viewports: Vec<three.math.Vector4> = [three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)]
+    pub blurSamples: f64 = 8.0
+    pub radius: f64 = 1.0
+    pub camera: three.lights.ShadowCamera = three.lights.ShadowCamera {}
+    pub frustum: three.math.Frustum = three.math.Frustum.empty()
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub map: Option<ShadowMapTarget> = .None
+    pub mapPass: Option<ShadowMapTarget> = .None
+    /// `shadow.camera.layers.mask`.
+    pub cameraLayersMask: u32 = 1
+    // SpotLightShadow
+    pub focus: f64 = 1.0
+    pub aspect: f64 = 1.0
+}
+
+/// `DirectionalLight` + its `DirectionalLightShadow`.
+pub fn ShadowLightState.fromDirectional(d: three.lights.DirectionalLight) -> ShadowLightState {
+    let s = d.shadow.shadow
+    return ShadowLightState {
+        kind: .Directional,
+        matrixWorld: d.light.object.matrixWorld,
+        targetMatrixWorld: d.target.matrixWorld,
+        autoUpdate: s.autoUpdate,
+        needsUpdate: s.needsUpdate,
+        mapSize: s.mapSize,
+        frameExtents: s.frameExtents,
+        viewportCount: s.viewportCount,
+        viewports: s.viewports.clone(),
+        blurSamples: s.blurSamples,
+        radius: s.radius,
+        camera: s.camera.clone(),
+        frustum: s.frustum.clone(),
+        matrix: s.matrix,
+        map: .None,
+        mapPass: .None,
+        cameraLayersMask: shadowCameraLayersMask(s.camera),
+    }
+}
+
+/// `SpotLight` + its `SpotLightShadow`.
+pub fn ShadowLightState.fromSpot(l: three.lights.SpotLight) -> ShadowLightState {
+    let s = l.shadow.shadow
+    return ShadowLightState {
+        kind: .Spot,
+        matrixWorld: l.light.object.matrixWorld,
+        targetMatrixWorld: l.target.matrixWorld,
+        angle: l.angle,
+        distance: l.distance,
+        autoUpdate: s.autoUpdate,
+        needsUpdate: s.needsUpdate,
+        mapSize: s.mapSize,
+        frameExtents: s.frameExtents,
+        viewportCount: s.viewportCount,
+        viewports: s.viewports.clone(),
+        blurSamples: s.blurSamples,
+        radius: s.radius,
+        camera: s.camera.clone(),
+        frustum: s.frustum.clone(),
+        matrix: s.matrix,
+        cameraLayersMask: shadowCameraLayersMask(s.camera),
+        focus: l.shadow.focus,
+        aspect: l.shadow.aspect,
+    }
+}
+
+/// `PointLight` + its `PointLightShadow`.
+pub fn ShadowLightState.fromPoint(l: three.lights.PointLight) -> ShadowLightState {
+    let s = l.shadow.shadow
+    return ShadowLightState {
+        kind: .Point,
+        matrixWorld: l.light.object.matrixWorld,
+        distance: l.distance,
+        autoUpdate: s.autoUpdate,
+        needsUpdate: s.needsUpdate,
+        mapSize: s.mapSize,
+        frameExtents: s.frameExtents,
+        viewportCount: s.viewportCount,
+        viewports: s.viewports.clone(),
+        blurSamples: s.blurSamples,
+        radius: s.radius,
+        camera: s.camera.clone(),
+        frustum: s.frustum.clone(),
+        matrix: s.matrix,
+        cameraLayersMask: shadowCameraLayersMask(s.camera),
+    }
+}
+
+priv fn shadowCameraLayersMask(c: three.lights.ShadowCamera) -> u32 {
+    if c.isOrthographic {
+        return c.orthographic.object.layers.mask
+    }
+    return c.perspective.object.layers.mask
+}
+
+/// `renderer.state` calls made by the shadow pass.
+pub struct ShadowGlState {
+    pub blending: i64 = three.constants.NormalBlending
+    pub blendingCalls: u64 = 0
+    pub clearR: f64 = 0.0
+    pub clearG: f64 = 0.0
+    pub clearB: f64 = 0.0
+    pub clearA: f64 = 0.0
+    pub clearColorCalls: u64 = 0
+    pub depthTest: bool = false
+    pub scissorTest: bool = true
+    pub viewport: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)
+    pub viewportCalls: u64 = 0
+    pub setRenderTargetCalls: u64 = 0
+    pub lastRenderTargetFace: u64 = 0
+    pub clearCalls: u64 = 0
+    pub renderBufferDirectCalls: u64 = 0
+}
+
+pub fn ShadowGlState.new() -> ShadowGlState {
+    ShadowGlState {}
+}
+
+/// `state.setBlending(NoBlending)`.
+pub fn ShadowGlState.setBlending(mut s: ShadowGlState, blending: i64) {
+    s.blending = blending
+    s.blendingCalls += 1
+}
+
+/// `state.buffers.color.setClear(r, g, b, a)`.
+pub fn ShadowGlState.setClear(mut s: ShadowGlState, r: f64, g: f64, b: f64, a: f64) {
+    s.clearR = r
+    s.clearG = g
+    s.clearB = b
+    s.clearA = a
+    s.clearColorCalls += 1
+}
+
+/// `state.buffers.depth.setTest(true)`.
+pub fn ShadowGlState.setDepthTest(mut s: ShadowGlState, enabled: bool) {
+    s.depthTest = enabled
+}
+
+/// `state.setScissorTest(false)`.
+pub fn ShadowGlState.setScissorTest(mut s: ShadowGlState, enabled: bool) {
+    s.scissorTest = enabled
+}
+
+/// `state.viewport(viewport)`.
+pub fn ShadowGlState.viewport(mut s: ShadowGlState, v: three.math.Vector4) {
+    s.viewport = v
+    s.viewportCalls += 1
+}
+
+/// `renderer.setRenderTarget(target, face)`.
+pub fn ShadowGlState.setRenderTarget(mut s: ShadowGlState, face: u64) {
+    s.setRenderTargetCalls += 1
+    s.lastRenderTargetFace = face
+}
+
+/// `renderer.clear()`.
+pub fn ShadowGlState.clear(mut s: ShadowGlState) {
+    s.clearCalls += 1
+}
+
+/// `renderer.renderBufferDirect(...)`.
+pub fn ShadowGlState.renderBufferDirect(mut s: ShadowGlState) {
+    s.renderBufferDirectCalls += 1
+}
+
+/// Per-face shadow pass description.
+@derive(Copy)
+pub struct ShadowFaceResult {
+    pub face: u64 = 0
+    pub cube: bool = false
+    pub setRenderTarget: bool = true
+    pub cleared: bool = true
+    pub viewport: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)
+    /// `camera.matrixWorldInverse` of the shadow camera used for this face.
+    pub cameraMatrixWorldInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// `shadow.frustum` for this face.
+    pub frustum: three.math.Frustum = three.math.Frustum.empty()
+    /// `camera.far` used (point lights may override it with light.distance).
+    pub cameraFar: f64 = 0.0
+    pub layersMask: u32 = 1
+    pub reversedDepth: bool = false
+}
+
+/// Per-light shadow pass description.
+pub struct ShadowLightResult {
+    pub lightIndex: u64 = 0
+    pub mapCreated: bool = false
+    pub mapDisposed: bool = false
+    pub mapWidth: f64 = 0.0
+    pub mapHeight: f64 = 0.0
+    pub isCube: bool = false
+    pub mapResized: bool = false
+    pub clampedX: bool = false
+    pub clampedY: bool = false
+    pub faces: Vec<ShadowFaceResult> = Vec.new()
+    pub vsmPass: bool = false
+    pub vsmVertical: bool = false
+    pub vsmHorizontal: bool = false
+    pub skipped: bool = false
+    pub updateMatricesCalled: bool = false
+}
+
+/// Result of `WebGLShadowMap.render`.
+pub struct ShadowRenderResult {
+    pub rendered: bool = false
+    pub typeChanged: bool = false
+    /// The type actually used (PCFSoftShadowMap is rewritten to PCFShadowMap).
+    pub type: i64 = three.constants.PCFShadowMap
+    pub lights: Vec<ShadowLightResult> = Vec.new()
+    /// Updated per-light shadow state (map created/resized, matrices, needsUpdate
+    /// cleared). Blood cannot write through the input `Vec` while its elements are
+    /// borrowed, so the post-render state is returned here.
+    pub lightsState: Vec<ShadowLightState> = Vec.new()
+    pub warnings: Vec<str> = Vec.new()
+    pub needsUpdateCleared: bool = false
+}
+
+pub struct WebGLShadowMap {
+    pub enabled: bool = false
+    pub autoUpdate: bool = true
+    pub needsUpdate: bool = false
+    pub type: i64 = three.constants.PCFShadowMap
+    pub previousType: i64 = three.constants.PCFShadowMap
+    pub maxTextureSize: f64 = 4096.0
+    /// VSM_SAMPLES define of the VSM material (starts at 8).
+    pub vsmSamples: f64 = 8.0
+    pub vsmMaterialNeedsUpdate: bool = false
+}
+
+/// `new WebGLShadowMap(renderer, objects, capabilities)`: `maxTextureSize` is
+/// `capabilities.maxTextureSize`.
+pub fn WebGLShadowMap.new(maxTextureSize: f64) -> WebGLShadowMap {
+    WebGLShadowMap { maxTextureSize }
+}
+
+/// `shadowSide[side]` map used for PCF/Basic shadow maps.
+pub fn shadowSideFor(side: i64) -> i64 {
+    if side == three.constants.FrontSide { return three.constants.BackSide }
+    if side == three.constants.BackSide { return three.constants.FrontSide }
+    return three.constants.DoubleSide
+}
+
+/// `result.side = material.shadowSide !== null ? material.shadowSide : (type === VSM ? material.side : shadowSide[material.side])`.
+pub fn shadowMaterialSide(materialShadowSide: Option<i64>, materialSide: i64, type: i64) -> i64 {
+    match materialShadowSide {
+        .Some(s) => return s,
+        .None => {}
+    }
+    if type == three.constants.VSMShadowMap {
+        return materialSide
+    }
+    return shadowSideFor(materialSide)
+}
+
+/// `result.alphaTest = material.alphaToCoverage === true ? 0.5 : material.alphaTest`.
+pub fn depthMaterialAlphaTest(alphaToCoverage: bool, alphaTest: f64) -> f64 {
+    return if alphaToCoverage { 0.5 } else { alphaTest }
+}
+
+/// Material fields read by `getDepthMaterial`.
+@derive(Copy)
+pub struct ShadowMaterialSource {
+    pub visible: bool = true
+    pub wireframe: bool = false
+    pub side: i64 = three.constants.FrontSide
+    pub shadowSide: Option<i64> = .None
+    pub hasAlphaMap: bool = false
+    pub alphaTest: f64 = 0.0
+    pub alphaToCoverage: bool = false
+    pub hasMap: bool = false
+    pub clipShadows: bool = false
+    pub clippingPlanesCount: u64 = 0
+    pub clipIntersection: bool = false
+    pub hasDisplacementMap: bool = false
+    pub displacementScale: f64 = 1.0
+    pub displacementBias: f64 = 0.0
+    pub wireframeLinewidth: f64 = 1.0
+    pub linewidth: f64 = 1.0
+}
+
+/// The depth-material variant condition of `getDepthMaterial`:
+/// clipping planes + clipShadows, displacement, alphaMap/map with alphaTest > 0, or
+/// alphaToCoverage. (`localClippingEnabled` is `renderer.localClippingEnabled`.)
+pub fn needsDepthMaterialVariant(m: ShadowMaterialSource, localClippingEnabled: bool) -> bool {
+    return (localClippingEnabled && m.clipShadows && m.clippingPlanesCount != 0) ||
+        (m.hasDisplacementMap && m.displacementScale != 0.0) ||
+        (m.hasAlphaMap && m.alphaTest > 0.0) ||
+        (m.hasMap && m.alphaTest > 0.0) ||
+        m.alphaToCoverage
+}
+
+/// The fields `getDepthMaterial` copies from the source material onto the depth material.
+@derive(Copy)
+pub struct ShadowDepthMaterialParams {
+    pub visible: bool = true
+    pub wireframe: bool = false
+    pub side: i64 = three.constants.FrontSide
+    pub alphaTest: f64 = 0.0
+    pub hasAlphaMap: bool = false
+    pub hasMap: bool = false
+    pub clipShadows: bool = false
+    pub clippingPlanesCount: u64 = 0
+    pub clipIntersection: bool = false
+    pub hasDisplacementMap: bool = false
+    pub displacementScale: f64 = 1.0
+    pub displacementBias: f64 = 0.0
+    pub wireframeLinewidth: f64 = 1.0
+    pub linewidth: f64 = 1.0
+    pub needsVariant: bool = false
+    /// True when the point light's distance material gets `materialProperties.light = light`.
+    pub isPointLightDistance: bool = false
+}
+
+/// `getDepthMaterial` rules (excluding the cached variant object itself).
+pub fn depthMaterialParams(m: ShadowMaterialSource, lightIsPoint: bool, type: i64, localClippingEnabled: bool) -> ShadowDepthMaterialParams {
+    let p = ShadowDepthMaterialParams {}
+    p.visible = m.visible
+    p.wireframe = m.wireframe
+    p.side = shadowMaterialSide(m.shadowSide, m.side, type)
+    p.hasAlphaMap = m.hasAlphaMap
+    p.alphaTest = depthMaterialAlphaTest(m.alphaToCoverage, m.alphaTest)
+    p.hasMap = m.hasMap
+    p.clipShadows = m.clipShadows
+    p.clippingPlanesCount = m.clippingPlanesCount
+    p.clipIntersection = m.clipIntersection
+    p.hasDisplacementMap = m.hasDisplacementMap
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    p.wireframeLinewidth = m.wireframeLinewidth
+    p.linewidth = m.linewidth
+    p.needsVariant = needsDepthMaterialVariant(m, localClippingEnabled)
+    p.isPointLightDistance = lightIsPoint
+    return p
+}
+
+/// `_cubeDirections[face]`.
+pub fn cubeDirection(face: u64) -> three.math.Vector3 {
+    if face == 0 { return three.math.Vector3.new(1.0, 0.0, 0.0) }
+    if face == 1 { return three.math.Vector3.new(-1.0, 0.0, 0.0) }
+    if face == 2 { return three.math.Vector3.new(0.0, 1.0, 0.0) }
+    if face == 3 { return three.math.Vector3.new(0.0, -1.0, 0.0) }
+    if face == 4 { return three.math.Vector3.new(0.0, 0.0, 1.0) }
+    return three.math.Vector3.new(0.0, 0.0, -1.0)
+}
+
+/// `_cubeUps[face]`.
+pub fn cubeUp(face: u64) -> three.math.Vector3 {
+    if face == 0 { return three.math.Vector3.new(0.0, -1.0, 0.0) }
+    if face == 1 { return three.math.Vector3.new(0.0, -1.0, 0.0) }
+    if face == 2 { return three.math.Vector3.new(0.0, 0.0, 1.0) }
+    if face == 3 { return three.math.Vector3.new(0.0, 0.0, -1.0) }
+    if face == 4 { return three.math.Vector3.new(0.0, -1.0, 0.0) }
+    return three.math.Vector3.new(0.0, -1.0, 0.0)
+}
+
+/// `renderObject`'s per-object visibility condition:
+/// visible && layers.test(layers) && (isMesh || isLine || isPoints) &&
+/// (castShadow || (receiveShadow && type === VSMShadowMap)) &&
+/// (!frustumCulled || intersectsFrustum).
+pub fn shadowObjectVisible(
+    visible: bool,
+    layersMatch: bool,
+    isRenderable: bool,
+    castShadow: bool,
+    receiveShadow: bool,
+    frustumCulled: bool,
+    intersectsFrustum: bool,
+    type: i64,
+) -> bool {
+    if !visible { return false }
+    if !(layersMatch && isRenderable) { return false }
+    let shadowCast = castShadow || (receiveShadow && type == three.constants.VSMShadowMap)
+    if !shadowCast { return false }
+    if frustumCulled && !intersectsFrustum { return false }
+    return true
+}
+
+/// Build a fresh shadow map target for the given type / light kind.
+pub fn createShadowMapTarget(kind: ShadowLightKind, type: i64, shadowMapSizeX: f64, shadowMapSizeY: f64, reversedDepthBuffer: bool) -> ShadowMapTarget {
+    let t = ShadowMapTarget {}
+    if type == three.constants.VSMShadowMap {
+        t.isCube = false
+        t.width = shadowMapSizeX
+        t.height = shadowMapSizeY
+        t.format = three.constants.RGFormat
+        t.type = three.constants.HalfFloatType
+        t.minFilter = three.constants.LinearFilter
+        t.magFilter = three.constants.LinearFilter
+        t.generateMipmaps = false
+        t.hasDepthTexture = true
+        t.depthWidth = shadowMapSizeX
+        t.depthHeight = shadowMapSizeY
+        t.depthType = three.constants.FloatType
+        t.depthFormat = three.constants.DepthFormat
+        t.depthCompareFunction = .None
+        t.depthMinFilter = three.constants.NearestFilter
+        t.depthMagFilter = three.constants.NearestFilter
+        t.depthIsCube = false
+        return t
+    }
+    if kind == .Point {
+        t.isCube = true
+        t.width = shadowMapSizeX
+        t.height = shadowMapSizeX
+        t.hasDepthTexture = true
+        t.depthWidth = shadowMapSizeX
+        t.depthHeight = shadowMapSizeX
+        t.depthType = three.constants.UnsignedIntType
+        t.depthFormat = three.constants.DepthFormat
+        t.depthIsCube = true
+        t.depthCompareFunction = .None
+        t.depthMinFilter = three.constants.NearestFilter
+        t.depthMagFilter = three.constants.NearestFilter
+        return t
+    }
+    t.isCube = false
+    t.width = shadowMapSizeX
+    t.height = shadowMapSizeY
+    t.hasDepthTexture = true
+    t.depthWidth = shadowMapSizeX
+    t.depthHeight = shadowMapSizeY
+    t.depthType = three.constants.UnsignedIntType
+    t.depthFormat = three.constants.DepthFormat
+    t.depthIsCube = false
+    if type == three.constants.PCFShadowMap {
+        t.depthCompareFunction = .Some(if reversedDepthBuffer { three.constants.GreaterEqualCompare } else { three.constants.LessEqualCompare })
+        t.depthMinFilter = three.constants.LinearFilter
+        t.depthMagFilter = three.constants.LinearFilter
+    } else {
+        t.depthCompareFunction = .None
+        t.depthMinFilter = three.constants.NearestFilter
+        t.depthMagFilter = three.constants.NearestFilter
+    }
+    return t
+}
+
+/// Update `shadow.camera` / `matrix` / `frustum` for a directional or spot light
+/// (`shadow.updateMatrices(light, camera)`).
+fn updateShadowMatrices(mut light: ShadowLightState) {
+    if light.kind == .Directional {
+        let dls = three.lights.DirectionalLightShadow.new()
+        dls.shadow.camera = light.camera
+        dls.shadow.mapSize.to_copy(light.mapSize)
+        dls.shadow.frameExtents.to_copy(light.frameExtents)
+        dls.shadow.viewportCount = light.viewportCount
+        dls.shadow.viewports = light.viewports.clone()
+        dls.shadow.matrix = light.matrix
+        dls.shadow.frustum = light.frustum
+        let sl = three.lights.ShadowLight.directional(light.matrixWorld, light.targetMatrixWorld)
+        dls.updateMatrices(sl)
+        light.camera = dls.shadow.camera
+        light.matrix = dls.shadow.matrix
+        light.frustum = dls.shadow.frustum
+        light.viewports = dls.shadow.viewports.clone()
+    } else if light.kind == .Spot {
+        let sls = three.lights.SpotLightShadow.new()
+        sls.shadow.camera = light.camera
+        sls.shadow.mapSize.to_copy(light.mapSize)
+        sls.shadow.frameExtents.to_copy(light.frameExtents)
+        sls.shadow.viewportCount = light.viewportCount
+        sls.shadow.viewports = light.viewports.clone()
+        sls.shadow.matrix = light.matrix
+        sls.shadow.frustum = light.frustum
+        sls.focus = light.focus
+        sls.aspect = light.aspect
+        let sl = three.lights.ShadowLight.spot(light.matrixWorld, light.targetMatrixWorld, light.angle, light.distance)
+        sls.updateMatrices(sl)
+        light.camera = sls.shadow.camera
+        light.matrix = sls.shadow.matrix
+        light.frustum = sls.shadow.frustum
+        light.viewports = sls.shadow.viewports.clone()
+    }
+}
+
+/// `render(lights, scene, camera)`. `reversedDepth` is
+/// `state.buffers.depth.getReversed()`; `cameraLayersMask` is `camera.layers.mask`.
+pub fn WebGLShadowMap.render(
+    mut map: WebGLShadowMap,
+    lights: Vec<ShadowLightState>,
+    mut state: ShadowGlState,
+    reversedDepth: bool,
+    cameraLayersMask: u32,
+) -> ShadowRenderResult {
+    let result = ShadowRenderResult {}
+    if map.enabled == false { return result }
+    if map.autoUpdate == false && map.needsUpdate == false { return result }
+    if lights.len() == 0 { return result }
+
+    if map.type == three.constants.PCFSoftShadowMap {
+        result.warnings.push("WebGLShadowMap: PCFSoftShadowMap has been removed. Using PCFShadowMap instead.")
+        map.type = three.constants.PCFShadowMap
+    }
+
+    state.setBlending(three.constants.NoBlending)
+    if reversedDepth {
+        state.setClear(0.0, 0.0, 0.0, 0.0)
+    } else {
+        state.setClear(1.0, 1.0, 1.0, 1.0)
+    }
+    state.setDepthTest(true)
+    state.setScissorTest(false)
+
+    let typeChanged = map.previousType != map.type
+    result.typeChanged = typeChanged
+    result.type = map.type
+    result.rendered = true
+    let outLights = Vec.new<ShadowLightState>()
+
+    for i in 0..lights.len() {
+        let lr = ShadowLightResult { lightIndex: i }
+        let shadow = lights[i].clone()
+        if shadow.autoUpdate == false && shadow.needsUpdate == false {
+            lr.skipped = true
+            result.lights.push(lr)
+            outLights.push(shadow.clone())
+            continue
+        }
+        // _shadowMapSize.copy(shadow.mapSize).multiply(shadowFrameExtents)
+        let shadowMapSize = shadow.mapSize.clone()
+        shadowMapSize.multiply(shadow.frameExtents)
+        let viewportSize = shadow.mapSize.clone()
+        if shadowMapSize.x > map.maxTextureSize || shadowMapSize.y > map.maxTextureSize {
+            if shadowMapSize.x > map.maxTextureSize {
+                viewportSize.x = std.f64.floor(map.maxTextureSize / shadow.frameExtents.x)
+                shadowMapSize.x = viewportSize.x * shadow.frameExtents.x
+                shadow.mapSize.x = viewportSize.x
+                lr.clampedX = true
+            }
+            if shadowMapSize.y > map.maxTextureSize {
+                viewportSize.y = std.f64.floor(map.maxTextureSize / shadow.frameExtents.y)
+                shadowMapSize.y = viewportSize.y * shadow.frameExtents.y
+                shadow.mapSize.y = viewportSize.y
+                lr.clampedY = true
+            }
+        }
+
+        // shadow.camera._reversedDepth = reversedDepthBuffer
+        let cam = shadow.camera.clone()
+        if cam.isOrthographic {
+            cam.orthographic._reversedDepth = reversedDepth
+        } else {
+            cam.perspective._reversedDepth = reversedDepth
+        }
+        shadow.camera = cam
+
+        if shadow.map is .None || typeChanged {
+            if shadow.map is .Some(_) {
+                lr.mapDisposed = true
+            }
+            if map.type == three.constants.VSMShadowMap && shadow.kind == .Point {
+                result.warnings.push("WebGLShadowMap: VSM shadow maps are not supported for PointLights. Use PCF or BasicShadowMap instead.")
+                lr.skipped = true
+                result.lights.push(lr)
+                outLights.push(shadow.clone())
+                continue
+            }
+            let t = createShadowMapTarget(shadow.kind, map.type, shadowMapSize.x, shadowMapSize.y, reversedDepth)
+            shadow.map = .Some(t)
+            lr.mapCreated = true
+            // shadow.camera.updateProjectionMatrix()
+            let c2 = shadow.camera.clone()
+            if c2.isOrthographic {
+                c2.orthographic.updateProjectionMatrix()
+            } else {
+                c2.perspective.updateProjectionMatrix()
+            }
+            shadow.camera = c2
+        }
+
+        let curMap = shadow.map ?? ShadowMapTarget {}
+        if !curMap.isCube && (curMap.width != shadowMapSize.x || curMap.height != shadowMapSize.y) {
+            let resized = curMap.clone()
+            resized.setSize(shadowMapSize.x, shadowMapSize.y)
+            shadow.map = .Some(resized)
+            lr.mapResized = true
+        }
+        let m = shadow.map ?? ShadowMapTarget {}
+        lr.mapWidth = m.width
+        lr.mapHeight = m.height
+        lr.isCube = m.isCube
+
+        let faceCount = if m.isCube { 6 } else { shadow.viewportCount }
+        if shadow.kind != .Point {
+            updateShadowMatrices(mut shadow)
+            lr.updateMatricesCalled = true
+        }
+        let shadowCamMask = shadow.cameraLayersMask
+        let maskNoZero: u32 = 0xFFFFFFFE
+        let layersMask: u32 = if (shadowCamMask & maskNoZero) != 0 { shadowCamMask } else { cameraLayersMask }
+
+        for face in 0..faceCount {
+            let fr = ShadowFaceResult { face, cube: m.isCube }
+            fr.layersMask = layersMask
+            fr.reversedDepth = reversedDepth
+            if shadow.kind == .Point {
+                // cube face camera setup
+                let cam2 = shadow.camera.perspective.clone()
+                let far = if shadow.distance != 0.0 { shadow.distance } else { cam2.far }
+                if far != cam2.far {
+                    cam2.far = far
+                    cam2.updateProjectionMatrix()
+                }
+                let lightPos = three.math.Vector3.new(0.0, 0.0, 0.0)
+                lightPos.setFromMatrixPosition(shadow.matrixWorld)
+                cam2.object.position.to_copy(lightPos)
+                let lookTarget = cam2.object.position.clone()
+                lookTarget.add(cubeDirection(face))
+                cam2.object.up.to_copy(cubeUp(face))
+                cam2.object.lookAtVector3(lookTarget)
+                cam2.object.updateMatrixWorld(true)
+                let shadowMatrix = three.math.Matrix4.IDENTITY
+                shadowMatrix.makeTranslation(-lightPos.x, -lightPos.y, -lightPos.z)
+                let projScreen = three.math.Matrix4.IDENTITY
+                projScreen.multiplyMatrices(cam2.projectionMatrix, cam2.matrixWorldInverse)
+                let frustum = three.math.Frustum.empty()
+                let cs: three.math.CoordinateSystem = if cam2.coordinateSystem == three.constants.WebGPUCoordinateSystem { .WebGPU } else { .WebGL }
+                frustum.setFromProjectionMatrix(projScreen, cs, cam2._reversedDepth)
+                shadow.camera.perspective = cam2.clone()
+                shadow.matrix = shadowMatrix
+                shadow.frustum = frustum
+                fr.cameraFar = far
+                fr.cameraMatrixWorldInverse = cam2.matrixWorldInverse
+                fr.frustum = frustum
+            } else {
+                let cam3 = shadow.camera.clone()
+                fr.cameraMatrixWorldInverse = three.lights.ShadowCamera.matrixWorldInverse(cam3)
+                fr.frustum = shadow.frustum
+                fr.cameraFar = if cam3.isOrthographic { cam3.orthographic.far } else { cam3.perspective.far }
+            }
+
+            if m.isCube {
+                state.setRenderTarget(face)
+                state.clear()
+            } else {
+                if face == 0 {
+                    state.setRenderTarget(0)
+                    state.clear()
+                }
+                let vp = if face < shadow.viewports.len() { shadow.viewports[face] } else { three.math.Vector4.new(0.0, 0.0, 1.0, 1.0) }
+                let viewport = three.math.Vector4.new(
+                    viewportSize.x * vp.x,
+                    viewportSize.y * vp.y,
+                    viewportSize.x * vp.z,
+                    viewportSize.y * vp.w,
+                )
+                state.viewport(viewport)
+                fr.viewport = viewport
+            }
+            lr.faces.push(fr)
+        }
+
+        if shadow.kind != .Point && map.type == three.constants.VSMShadowMap {
+            lr.vsmPass = true
+            if map.vsmSamples != shadow.blurSamples {
+                map.vsmSamples = shadow.blurSamples
+                map.vsmMaterialNeedsUpdate = true
+            }
+            let mapNow = shadow.map ?? ShadowMapTarget {}
+            let passTarget = shadow.mapPass
+            if passTarget is .None {
+                let mp = ShadowMapTarget {}
+                mp.width = shadowMapSize.x
+                mp.height = shadowMapSize.y
+                mp.format = three.constants.RGFormat
+                mp.type = three.constants.HalfFloatType
+                shadow.mapPass = .Some(mp)
+            } else {
+                let mp = passTarget ?? ShadowMapTarget {}
+                if mp.width != mapNow.width || mp.height != mapNow.height {
+                    mp.setSize(mapNow.width, mapNow.height)
+                    shadow.mapPass = .Some(mp)
+                }
+            }
+            // vertical pass: shadow_pass = shadow.map.depthTexture, resolution = map size, radius
+            state.setRenderTarget(0)
+            state.clear()
+            state.renderBufferDirect()
+            lr.vsmVertical = true
+            // horizontal pass: shadow_pass = shadow.mapPass.texture, same resolution/radius
+            state.setRenderTarget(0)
+            state.clear()
+            state.renderBufferDirect()
+            lr.vsmHorizontal = true
+        }
+
+        shadow.needsUpdate = false
+        outLights.push(shadow.clone())
+        result.lights.push(lr)
+    }
+    result.lightsState = outLights
+
+    map.previousType = map.type
+    map.needsUpdate = false
+    result.needsUpdateCleared = true
+    return result
+}

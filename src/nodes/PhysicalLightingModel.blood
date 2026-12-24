@@ -1,0 +1,673 @@
+/// Port of three/src/nodes/functions/PhysicalLightingModel.js (three.js r189dev).
+/// PBR lighting model with clearcoat, sheen, iridescence, anisotropy, transmission,
+/// dispersion, retroreflection and EON diffuse-roughness options.
+///
+/// Shader functions ported here:
+/// `getVolumeTransmissionRay`, `applyIorToRoughness`, `getTransmissionSample`,
+/// `volumeAttenuation`, `getIBLVolumeRefraction`, `Fresnel0ToIor`, `IorToFresnel0`,
+/// `evalSensitivity`, `evalIridescence`, `IBLSheenBRDF`, `multiBounceOcclusion`,
+/// constants `XYZ_TO_REC709`, `clearcoatF0`, `clearcoatF90`.
+///
+/// Port notes:
+/// - `Fn(...)` wrappers become plain functions over `Node`; array inputs are explicit
+///   arguments. Variadic TSL operators (`mul( a, b, c )`, `add( a, b, c )`,
+///   `max( a, b, c )`) become chained binary calls.
+/// - `If( cond, () => { ... return x } )` has no closure form in Blood:
+///   `volumeAttenuation` and `evalIridescence` return `cond.select( x, fallback )`.
+/// - `Loop( { start: 0, end: 3 } )` (dispersion) and `Loop( { start: 1, end: 2 } )`
+///   (iridescence series) are unrolled (`for i in 0..3`, `for m in 1..3`), which is
+///   equivalent to the fixed-trip-count loops in three.js. `transmittedLight.a.addAssign`
+///   inside the dispersion loop is accumulated in `alpha_sum` and assigned once after
+///   the loop.
+/// - `viewportBackSideTexture` / `viewportFrontSideTexture` are module-level
+///   `viewportMipTexture()` / `viewportOpaqueMipTexture()` nodes (display/ViewportTextureNode);
+///   `cameraViewport` / `screenSize()` come from the camera / screen accessors, and
+///   `textureBicubicLevel` from TextureBicubic.blood.
+/// - `PropertyNode.blood` currently exposes `roughness`, `metalness`, `specular_color`,
+///   `specular_color_blended`, `specular_f90`, `clearcoat`, `clearcoat_roughness`,
+///   `sheen`, `sheen_roughness`, `iridescence`, `iridescence_ior`,
+///   `iridescence_thickness`, `diffuse_color`, `diffuse_contribution`,
+///   `diffuse_roughness`, `anisotropy_t`, `anisotropy_b`; the remaining properties
+///   used here (`IOR`, `Thickness`, `Transmission`, `AttenuationDistance`,
+///   `AttenuationColor`, `Dispersion`, `Retroreflectivity`) are built with the public
+///   `property( type, name, .None )` helper (`prop_*` below) so this file does not
+///   depend on edits to PropertyNode.blood.
+/// - `radianceAlong( lookupVec, lookupNormal, roughness )` and the `radianceAt` callback
+///   are closures in three.js; `indirect_radiance` takes a `fn(Node, Node) -> Node`
+///   function pointer instead (it cannot capture local state).
+/// - two-component `vec4( v, 1.0 )` calls are written with explicit trailing zeros
+///   (`vec4( v, 1.0, 0.0, 0.0 )`, identical value) because the Blood `vec4` helper
+///   takes four arguments.
+/// - `builder.material.side` is not on the Blood NodeBuilder: `getTransmissionSample`
+///   takes `side_is_back: bool` (pass `material.side == three.constants.BackSide`).
+namespace three.nodes
+
+// ---------------------------------------------------------------------------
+// Property helpers for properties not yet exposed by PropertyNode.blood
+// ---------------------------------------------------------------------------
+
+priv fn prop_ior() -> Node { return property("float", "IOR", .None) }
+priv fn prop_thickness() -> Node { return property("float", "Thickness", .None) }
+priv fn prop_transmission() -> Node { return property("float", "Transmission", .None) }
+priv fn prop_attenuation_distance() -> Node { return property("float", "AttenuationDistance", .None) }
+priv fn prop_attenuation_color() -> Node { return property("color", "AttenuationColor", .None) }
+priv fn prop_dispersion() -> Node { return property("float", "Dispersion", .None) }
+priv fn prop_retroreflectivity() -> Node { return property("float", "Retroreflectivity", .None) }
+
+// ---------------------------------------------------------------------------
+// Shader functions
+// ---------------------------------------------------------------------------
+
+/// `getVolumeTransmissionRay( [ n, v, thickness, ior, modelMatrix ] )` — vec3.
+pub fn getVolumeTransmissionRay(n: Node, v: Node, thickness: Node, ior: Node, modelMatrix: Node) -> Node {
+    let refractionVector = refract(v.negate(), normalize(n), div(float(1.0), ior))
+    let modelScale = vec3(
+        length(modelMatrix.element(int(0i64)).xyz()),
+        length(modelMatrix.element(int(1i64)).xyz()),
+        length(modelMatrix.element(int(2i64)).xyz())
+    )
+    return normalize(refractionVector).mul(thickness.mul(modelScale))
+}
+
+/// `applyIorToRoughness( [ roughness, ior ] )` — float.
+pub fn applyIorToRoughness(roughness: Node, ior: Node) -> Node {
+    return roughness.mul(clamp(ior.mul(float(2.0)).sub(float(2.0)), float(0.0), float(1.0)))
+}
+
+/// `getTransmissionSample( [ fragCoord, roughness, ior ], { material } )` — vec4.
+pub fn getTransmissionSample(builder: NodeBuilder, fragCoord: Node, roughness: Node, ior: Node, side_is_back: bool) -> Node {
+    let vTexture = if side_is_back { viewportMipTexture() } else { viewportOpaqueMipTexture() }
+    let vp = cameraViewport(builder)
+    let transmissionSample = vTexture.sample(fragCoord.mul(vp.zw()).add(vp.xy()).div(screenSize()))
+    let lod = log2(vp.z()).mul(applyIorToRoughness(roughness, ior))
+    return textureBicubicLevel(transmissionSample, lod)
+}
+
+/// `volumeAttenuation( [ transmissionDistance, attenuationColor, attenuationDistance ] )` — vec3.
+pub fn volumeAttenuation(transmissionDistance: Node, attenuationColor: Node, attenuationDistance: Node) -> Node {
+    let attenuationCoefficient = log(attenuationColor).negate().div(attenuationDistance.clone())
+    let transmittance = exp(attenuationCoefficient.negate().mul(transmissionDistance))
+    // If( attenuationDistance.notEqual( 0 ), () => return transmittance ); return vec3( 1.0 );
+    return attenuationDistance.notEqual(float(0.0)).select(transmittance, vec3(float(1.0), float(1.0), float(1.0)))
+}
+
+/// `getIBLVolumeRefraction( [ n, v, roughness, diffuseColor, specularColor, specularF90,
+/// position, modelMatrix, viewMatrix, projMatrix, ior, thickness, attenuationColor,
+/// attenuationDistance, dispersion ] )` — vec4. `dispersion` is `Option<Node>` (JS `null`
+/// when the dispersion option is off).
+pub fn getIBLVolumeRefraction(
+    builder: NodeBuilder,
+    n: Node,
+    v: Node,
+    roughness: Node,
+    diffuseColor: Node,
+    specularColor: Node,
+    specularF90: Node,
+    position: Node,
+    modelMatrix: Node,
+    viewMatrix: Node,
+    projMatrix: Node,
+    ior: Node,
+    thickness: Node,
+    attenuationColor: Node,
+    attenuationDistance: Node,
+    dispersion: Option<Node>,
+    side_is_back: bool
+) -> Node {
+    let transmittedLight: Node = vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let transmittance: Node = vec3_c(0.0, 0.0, 0.0).toVar()
+    match dispersion {
+        .Some(disp) => {
+            let alpha_sum: Node = float(0.0)
+            let halfSpread = ior.sub(float(1.0)).mul(disp.mul(float(0.025)))
+            let iors = vec3(ior.sub(halfSpread.clone()), ior.clone(), ior.add(halfSpread))
+            for i in 0..3u64 {
+                let ior_i = iors.element(int(i.to_i64()))
+                let transmissionRay = getVolumeTransmissionRay(n.clone(), v.clone(), thickness.clone(), ior_i.clone(), modelMatrix.clone())
+                let refractedRayExit = position.add(transmissionRay.clone())
+                let ndcPos = projMatrix.mul(viewMatrix.mul(vec4(refractedRayExit, float(1.0), float(0.0), float(0.0))))
+                let refractionCoords = vec2(ndcPos.xy().div(ndcPos.w()), float(0.0))
+                let coords = vec2(refractionCoords.x().add(float(1.0)).div(float(2.0)), refractionCoords.y().add(float(1.0)).div(float(2.0)).oneMinus())
+                let transmissionSample = getTransmissionSample(builder, coords, roughness.clone(), ior_i, side_is_back)
+                transmittedLight = transmittedLight.element(int(i.to_i64())).assign(transmissionSample.element(int(i.to_i64())))
+                alpha_sum = alpha_sum.add(transmissionSample.a())
+                let attenuation = volumeAttenuation(length(transmissionRay.clone()), attenuationColor.clone(), attenuationDistance.clone())
+                transmittance = transmittance.element(int(i.to_i64())).assign(diffuseColor.element(int(i.to_i64())).mul(attenuation.element(int(i.to_i64()))))
+            }
+            transmittedLight = transmittedLight.a().assign(alpha_sum.div(float(3.0)))
+        },
+        .None => {
+            let transmissionRay = getVolumeTransmissionRay(n.clone(), v.clone(), thickness, ior.clone(), modelMatrix)
+            let refractedRayExit = position.add(transmissionRay.clone())
+            let ndcPos = projMatrix.mul(viewMatrix.mul(vec4(refractedRayExit, float(1.0), float(0.0), float(0.0))))
+            let refractionCoords = vec2(ndcPos.xy().div(ndcPos.w()), float(0.0))
+            let coords = vec2(refractionCoords.x().add(float(1.0)).div(float(2.0)), refractionCoords.y().add(float(1.0)).div(float(2.0)).oneMinus())
+            transmittedLight = getTransmissionSample(builder, coords, roughness.clone(), ior, side_is_back)
+            transmittance = diffuseColor.mul(volumeAttenuation(length(transmissionRay), attenuationColor, attenuationDistance))
+        }
+    }
+    let attenuatedColor = transmittance.rgb().mul(transmittedLight.rgb())
+    let dotNV = n.dot(v).clamp(float(0.0), float(1.0))
+    let F = EnvironmentBRDF(dotNV, specularColor, specularF90, roughness)
+    let F3 = vec3(F.clone(), F.clone(), F)
+    let transmittanceFactor = transmittance.r().add(transmittance.g()).add(transmittance.b()).div(float(3.0))
+    return vec4(F3.oneMinus().mul(attenuatedColor), transmittedLight.a().oneMinus().mul(transmittanceFactor).oneMinus())
+}
+
+/// `XYZ_TO_REC709` matrix (sRGB D65 -> Rec.709 XYZ, column-major).
+pub fn XYZ_TO_REC709() -> Node {
+    return mat3(
+        vec3_c(3.2404542, -1.5371385, -0.4985314),
+        vec3_c(-0.9692660, 1.8760108, 0.0415560),
+        vec3_c(0.0556434, -0.2040259, 1.0572252)
+    )
+}
+
+/// `Fresnel0ToIor( fresnel0 )` — vec3.
+pub fn Fresnel0ToIor(fresnel0: Node) -> Node {
+    let sqrtF0 = fresnel0.sqrt()
+    return vec3(float(1.0), float(1.0), float(1.0)).add(sqrtF0.clone()).div(vec3(float(1.0), float(1.0), float(1.0)).sub(sqrtF0))
+}
+
+/// `IorToFresnel0( transmittedIor, incidentIor )` — float.
+pub fn IorToFresnel0(transmittedIor: Node, incidentIor: Node) -> Node {
+    return transmittedIor.sub(incidentIor.clone()).div(transmittedIor.add(incidentIor)).pow2()
+}
+
+/// `evalSensitivity( OPD, shift )` — vec3.
+pub fn evalSensitivity(OPD: Node, shift: Node) -> Node {
+    let phase = OPD.mul(float(2.0 * std.f64.PI * 1.0e-9))
+    let val = vec3(float(5.4856e-13), float(4.4201e-13), float(5.2481e-13))
+    let pos = vec3(float(1.6810e+06), float(1.7953e+06), float(2.2084e+06))
+    let VAR = vec3(float(4.3278e+09), float(9.3046e+09), float(6.6121e+09))
+    let x = float(9.7470e-14 * std.f64.sqrt(2.0 * std.f64.PI * 4.5282e+09))
+        .mul(phase.mul(float(2.2399e+06)).add(shift.x()).cos())
+        .mul(phase.pow2().mul(float(-4.5282e+09)).exp())
+    let xyzRaw = val.mul(VAR.mul(float(2.0 * std.f64.PI)).sqrt())
+        .mul(pos.mul(phase.clone()).add(shift).cos())
+        .mul(phase.pow2().negate().mul(VAR).exp())
+    let xyz = vec3(xyzRaw.x().add(x), xyzRaw.y(), xyzRaw.z()).div(float(1.0685e-7))
+    let rgb = XYZ_TO_REC709().mul(xyz)
+    return rgb
+}
+
+/// `evalIridescence( { outsideIOR, eta2, cosTheta1, thinFilmThickness, baseF0 } )` — vec3.
+pub fn evalIridescence(outsideIOR: Node, eta2: Node, cosTheta1: Node, thinFilmThickness: Node, baseF0: Node) -> Node {
+    let iridescenceIOR = mix(outsideIOR.clone(), eta2.clone(), smoothstep(float(0.0), float(0.03), thinFilmThickness.clone()))
+    let sinTheta2Sq = outsideIOR.clone().div(iridescenceIOR.clone()).pow2().mul(cosTheta1.clone().pow2().oneMinus())
+    let cosTheta2Sq = sinTheta2Sq.oneMinus()
+    let cosTheta2 = cosTheta2Sq.clone().sqrt()
+    let R0 = IorToFresnel0(iridescenceIOR.clone(), outsideIOR.clone())
+    let R12 = F_Schlick(R0.clone(), float(1.0), cosTheta1.clone())
+    let T121 = R12.oneMinus()
+    let phi12 = iridescenceIOR.clone().lessThan(outsideIOR.clone()).select(float(std.f64.PI), float(0.0))
+    let phi21 = float(std.f64.PI).sub(phi12)
+    let baseIOR = Fresnel0ToIor(baseF0.clamp(float(0.0), float(0.9999))) // guard against 1.0
+    let R1 = IorToFresnel0(baseIOR.clone(), iridescenceIOR.clone().toVec3())
+    let R23 = F_Schlick(R1, float(1.0), cosTheta2)
+    let phi23 = vec3(
+        baseIOR.x().lessThan(iridescenceIOR.clone()).select(float(std.f64.PI), float(0.0)),
+        baseIOR.y().lessThan(iridescenceIOR.clone()).select(float(std.f64.PI), float(0.0)),
+        baseIOR.z().lessThan(iridescenceIOR).select(float(std.f64.PI), float(0.0))
+    )
+    let OPD = iridescenceIOR.clone().mul(thinFilmThickness).mul(cosTheta2.clone()).mul(float(2.0))
+    let phi = vec3(phi21.clone(), phi21.clone(), phi21).add(phi23)
+    let R123 = R12.mul(R23.clone()).clamp(float(1e-5), float(0.9999))
+    let r123 = R123.sqrt()
+    let Rs = T121.pow2().mul(R23).div(vec3(float(1.0), float(1.0), float(1.0)).sub(R123))
+    let C0 = R12.add(Rs.clone())
+    let I: Node = C0.toVar()
+    let Cm: Node = Rs.sub(T121).toVar()
+    // Loop( { start: 1, end: 2, condition: '<=', name: 'm' } ) — unrolled
+    for m in 1..3u64 {
+        Cm = Cm.mulAssign(r123.clone())
+        let Sm = evalSensitivity(float(m.to_f64()).mul(OPD.clone()), float(m.to_f64()).mul(phi.clone())).mul(float(2.0))
+        I = I.addAssign(Cm.mul(Sm))
+    }
+    // If( cosTheta2Sq.lessThan( 0 ), () => return vec3( 1.0 ) )
+    return cosTheta2Sq.lessThan(float(0.0)).select(vec3(float(1.0), float(1.0), float(1.0)), I.max(vec3(float(0.0), float(0.0), float(0.0))))
+}
+
+/// `IBLSheenBRDF( { normal, viewDir, roughness } )` — float.
+pub fn IBLSheenBRDF(normal: Node, viewDir: Node, roughness: Node) -> Node {
+    let dotNV = normal.dot(viewDir).saturate()
+    let r2 = roughness.clone().mul(roughness.clone())
+    let rInv = roughness.add(float(0.1)).reciprocal()
+    let a = float(-1.9362).add(roughness.clone().mul(float(1.0678))).add(r2.clone().mul(float(0.4573))).sub(rInv.clone().mul(float(0.8469)))
+    let b = float(-0.6014).add(roughness.mul(float(0.5538))).sub(r2.mul(float(0.4670))).sub(rInv.mul(float(0.1255)))
+    let DG = a.mul(dotNV).add(b).exp()
+    return DG.saturate()
+}
+
+/// Scalar `IBLSheenBRDF` mirror for tests.
+pub fn ibl_sheen_brdf_value(dotNV: f64, roughness: f64) -> f64 {
+    let r2 = roughness * roughness
+    let rInv = 1.0 / (roughness + 0.1)
+    let a = -1.9362 + roughness * 1.0678 + r2 * 0.4573 - rInv * 0.8469
+    let b = -0.6014 + roughness * 0.5538 - r2 * 0.4670 - rInv * 0.1255
+    return std.f64.clamp(std.f64.exp(a * dotNV + b), 0.0, 1.0)
+}
+
+/// `multiBounceOcclusion( [ visibility, albedo ] )` — float/vec3 (same type as albedo).
+pub fn multiBounceOcclusion(visibility: Node, albedo: Node) -> Node {
+    let a = albedo.clone().mul(float(2.0404)).sub(float(0.3324))
+    let b = albedo.clone().mul(float(-4.7951)).add(float(0.6417))
+    let c = albedo.mul(float(2.7552)).add(float(0.6903))
+    return visibility.clone().mul(a).add(b).mul(visibility.clone()).add(c).mul(visibility).max(visibility.clone())
+}
+
+/// Scalar `multiBounceOcclusion` mirror for tests.
+pub fn multi_bounce_occlusion_value(visibility: f64, albedo: f64) -> f64 {
+    let a = albedo * 2.0404 - 0.3324
+    let b = albedo * -4.7951 + 0.6417
+    let c = albedo * 2.7552 + 0.6903
+    return std.f64.max(((visibility * a + b) * visibility + c) * visibility, visibility)
+}
+
+/// `clearcoatF0 = vec3( 0.04 )`.
+pub fn clearcoatF0() -> Node {
+    return vec3(float(0.04), float(0.04), float(0.04))
+}
+
+/// `clearcoatF90 = float( 1 )`.
+pub fn clearcoatF90() -> Node {
+    return float(1.0)
+}
+
+// ---------------------------------------------------------------------------
+// PhysicalLightingModel
+// ---------------------------------------------------------------------------
+
+pub struct PhysicalLightingModel {
+    pub lighting_model: LightingModel = LightingModel {
+        name: "PhysicalLightingModel",
+        has_direct: true,
+        has_direct_rect_area: true,
+        has_indirect: true,
+        has_indirect_radiance: true,
+        has_ambient_occlusion: true,
+        has_finish: true
+    }
+    pub clearcoat: bool = false
+    pub sheen: bool = false
+    pub iridescence: bool = false
+    pub anisotropy: bool = false
+    pub transmission: bool = false
+    pub dispersion: bool = false
+    pub retroreflection: bool = false
+    pub diffuse_roughness: bool = false
+    pub clearcoat_radiance: Node = Node.new("vec3")
+    pub clearcoat_specular_direct: Node = Node.new("vec3")
+    pub clearcoat_specular_indirect: Node = Node.new("vec3")
+    pub sheen_specular_direct: Node = Node.new("vec3")
+    pub sheen_specular_indirect: Node = Node.new("vec3")
+    pub iridescence_fresnel: Option<Node> = .None
+    pub iridescence_f0_dielectric: Option<Node> = .None
+    pub iridescence_f0_metallic: Option<Node> = .None
+    pub dfg: Option<Node> = .None
+    pub eon_directional_albedo: Option<Node> = .None
+    pub multi_scattering_compensation: Option<Node> = .None
+    pub total_scattering_dielectric: Option<Node> = .None
+}
+
+/// `new PhysicalLightingModel( clearcoat = false, sheen = false, iridescence = false,
+/// anisotropy = false, transmission = false, dispersion = false, retroreflection = false,
+/// diffuseRoughness = false )`.
+pub fn PhysicalLightingModel.new(
+    clearcoat: bool,
+    sheen: bool,
+    iridescence: bool,
+    anisotropy: bool,
+    transmission: bool,
+    dispersion: bool,
+    retroreflection: bool,
+    diffuseRoughness: bool
+) -> PhysicalLightingModel {
+    return PhysicalLightingModel {
+        clearcoat: clearcoat,
+        sheen: sheen,
+        iridescence: iridescence,
+        anisotropy: anisotropy,
+        transmission: transmission,
+        dispersion: dispersion,
+        retroreflection: retroreflection,
+        diffuse_roughness: diffuseRoughness
+    }
+}
+
+/// `new PhysicalLightingModel()` — all options off.
+pub fn PhysicalLightingModel.new_default() -> PhysicalLightingModel {
+    return PhysicalLightingModel.new(false, false, false, false, false, false, false, false)
+}
+
+/// `start( builder )` — allocates the option var nodes, evaluates the iridescence
+/// Fresnel terms, computes the transmission backdrop (when enabled) and prepares the
+/// DFG / multi-scattering compensation / EON directional albedo nodes.
+pub fn PhysicalLightingModel.start(mut m: PhysicalLightingModel, mut context: LightingContext, builder: NodeBuilder, side_is_back: bool) {
+    if m.clearcoat == true {
+        m.clearcoat_radiance = vec3_c(0.0, 0.0, 0.0).toVarName("clearcoatRadiance")
+        m.clearcoat_specular_direct = vec3_c(0.0, 0.0, 0.0).toVarName("clearcoatSpecularDirect")
+        m.clearcoat_specular_indirect = vec3_c(0.0, 0.0, 0.0).toVarName("clearcoatSpecularIndirect")
+    }
+    if m.sheen == true {
+        m.sheen_specular_direct = vec3_c(0.0, 0.0, 0.0).toVarName("sheenSpecularDirect")
+        m.sheen_specular_indirect = vec3_c(0.0, 0.0, 0.0).toVarName("sheenSpecularIndirect")
+    }
+    if m.iridescence == true {
+        let dotNVi = normalView(builder).dot(positionViewDirection(builder)).clamp(float(0.0), float(1.0))
+        let iridescenceFresnelDielectric = evalIridescence(
+            float(1.0), iridescence_ior(), dotNVi.clone(), iridescence_thickness(), specular_color()
+        )
+        let iridescenceFresnelMetallic = evalIridescence(
+            float(1.0), iridescence_ior(), dotNVi.clone(), iridescence_thickness(), diffuse_color().rgb()
+        )
+        m.iridescence_fresnel = .Some(mix(iridescenceFresnelDielectric.clone(), iridescenceFresnelMetallic.clone(), metalness()))
+        m.iridescence_f0_dielectric = .Some(Schlick_to_F0(iridescenceFresnelDielectric, float(1.0), dotNVi.clone()))
+        m.iridescence_f0_metallic = .Some(Schlick_to_F0(iridescenceFresnelMetallic, float(1.0), dotNVi))
+    }
+    if m.transmission == true {
+        let position = positionWorld(builder)
+        let v = cameraPosition(builder).sub(positionWorld(builder)).normalize() // TODO: Create Node for this, same issue in MaterialX
+        let n = normalWorld(builder)
+        let disp: Option<Node> = if m.dispersion { .Some(prop_dispersion()) } else { .None }
+        context.backdrop = .Some(getIBLVolumeRefraction(
+            builder,
+            n,
+            v,
+            roughness(),
+            diffuse_contribution(),
+            specular_color_blended(),
+            specular_f90(),
+            position,
+            modelWorldMatrix(),
+            cameraViewMatrix(builder),
+            cameraProjectionMatrix(builder),
+            prop_ior(),
+            prop_thickness(),
+            prop_attenuation_color(),
+            prop_attenuation_distance(),
+            disp,
+            side_is_back
+        ))
+        context.backdrop_alpha = .Some(prop_transmission())
+        let transm = prop_transmission()
+        let backdropAlpha = match context.backdrop {
+            .Some(b) => b.a(),
+            .None => float(0.0)
+        }
+        // diffuseColor.a.mulAssign( mix( 1, context.backdrop.a, transmission ) )
+        context.diffuse_alpha = .Some(diffuse_color().a().mulAssign(mix(float(1.0), backdropAlpha, transm)))
+    }
+    let dotNV = normalView(builder).dot(positionViewDirection(builder)).clamp(float(0.0), float(1.0))
+    let dfgNode = DFGLUT(roughness(), dotNV.clone()).toConstName("dfg")
+    m.dfg = .Some(dfgNode.clone())
+    let Ess = dfgNode.x().add(dfgNode.y())
+    m.multi_scattering_compensation = .Some(specular_color_blended().mul(Ess.reciprocal().sub(float(1.0))).add(float(1.0)).toConstName("multiScatteringCompensation"))
+    m.total_scattering_dielectric = .Some(m.compute_multiscattering(specular_f90(), specular_color(), m.iridescence_f0_dielectric.clone()).toVarName("totalScatteringDielectric"))
+    if m.diffuse_roughness == true {
+        m.eon_directional_albedo = .Some(EON_DirectionalAlbedo(diffuse_color().rgb(), diffuse_roughness(), dotNV))
+    }
+}
+
+/// `computeMultiscattering( specularF90, f0, iridescenceF0 = null )`.
+pub fn PhysicalLightingModel.compute_multiscattering(m: PhysicalLightingModel, specularF90: Node, f0: Node, iridescenceF0: Option<Node>) -> Node {
+    let specColor = match iridescenceF0 {
+        .Some(f) => iridescence().mix(f0, f),
+        .None => f0
+    }
+    let dfgNode = match m.dfg {
+        .Some(d) => d,
+        .None => vec2_c(0.0, 0.0)
+    }
+    return EnvironmentBRDF_MultiScattering(specColor, specularF90, dfgNode)
+}
+
+/// `direct( { lightDirection, lightColor, reflectedLight } )`.
+pub fn PhysicalLightingModel.direct(mut m: PhysicalLightingModel, mut context: LightingContext, light: DirectLight, builder: NodeBuilder) {
+    let nView = normalView(builder)
+    let viewDir = positionViewDirection(builder)
+    let dotNL = nView.dot(light.light_direction.clone()).clamp(float(0.0), float(1.0))
+    let mut_irradiance = dotNL.mul(light.light_color).toVar()
+    if m.sheen == true {
+        m.sheen_specular_direct = m.sheen_specular_direct.addAssign(mut_irradiance.mul(BRDF_Sheen(builder, light.light_direction.clone())))
+        let sheenAlbedoV = IBLSheenBRDF(nView.clone(), viewDir.clone(), sheen_roughness())
+        let sheenAlbedoL = IBLSheenBRDF(nView.clone(), light.light_direction.clone(), sheen_roughness())
+        let sheenNode = sheen()
+        let sheenEnergyComp = sheenNode.r().max(sheenNode.g()).max(sheenNode.b()).mul(sheenAlbedoV.max(sheenAlbedoL)).oneMinus()
+        mut_irradiance = mut_irradiance.mulAssign(sheenEnergyComp)
+    }
+    if m.clearcoat == true {
+        let dotNLcc = clearcoatNormalView(builder).dot(light.light_direction.clone()).clamp(float(0.0), float(1.0))
+        let ccIrradiance = dotNLcc.mul(light.light_color)
+        let ccBrdf = BRDF_GGX(
+            light.light_direction.clone(), clearcoatF0(), clearcoatF90(), clearcoat_roughness(),
+            clearcoatNormalView(builder), viewDir.clone(),
+            clearcoatF0(), false, false
+        )
+        m.clearcoat_specular_direct = m.clearcoat_specular_direct.addAssign(ccIrradiance.mul(ccBrdf))
+    }
+    let halfDir = light.light_direction.add(viewDir.clone()).normalize()
+    let dotVH = viewDir.dot(halfDir).clamp(float(0.0), float(1.0))
+    let F = F_Schlick(specular_color(), specular_f90(), dotVH)
+    let irFresnel = match m.iridescence_fresnel {
+        .Some(f) => f,
+        .None => specular_color()
+    }
+    let mut_specularBRDF = BRDF_GGX(
+        light.light_direction.clone(), specular_color_blended(), specular_f90(), roughness(),
+        nView.clone(), viewDir.clone(), irFresnel.clone(), m.iridescence, m.anisotropy
+    )
+    let mut_F = F
+    if m.retroreflection == true {
+        let retroViewDirection = viewDir.negate().reflect(nView.clone())
+        let retroHalfDir = light.light_direction.add(retroViewDirection.clone()).normalize()
+        let dotRetroVH = retroViewDirection.dot(retroHalfDir).clamp(float(0.0), float(1.0))
+        let retroF = F_Schlick(specular_color(), specular_f90(), dotRetroVH)
+        let retroSpecularBRDF = BRDF_GGX(
+            light.light_direction.clone(), specular_color_blended(), specular_f90(), roughness(),
+            nView, retroViewDirection, irFresnel, m.iridescence, m.anisotropy
+        )
+        let retro = prop_retroreflectivity().clamp(float(0.0), float(1.0))
+        mut_F = mix(mut_F, retroF, retro.clone())
+        mut_specularBRDF = mix(mut_specularBRDF, retroSpecularBRDF, retro)
+    }
+    let diffuseBRDF = if m.diffuse_roughness {
+        BRDF_EON(light.light_direction, diffuse_color().rgb(), diffuse_roughness(), normalView(builder), positionViewDirection(builder)).mul(metalness().oneMinus())
+    } else {
+        BRDF_Lambert(diffuse_contribution())
+    }
+    context.reflected_light.direct_diffuse = context.reflected_light.direct_diffuse.addAssign(
+        mut_irradiance.clone().mul(diffuseBRDF).mul(mut_F.oneMinus())
+    )
+    let msc = match m.multi_scattering_compensation {
+        .Some(v) => v,
+        .None => float(1.0)
+    }
+    context.reflected_light.direct_specular = context.reflected_light.direct_specular.addAssign(
+        mut_irradiance.mul(mut_specularBRDF).mul(msc)
+    )
+}
+
+/// `directRectArea( { lightColor, lightPosition, halfWidth, halfHeight, reflectedLight, ltc_1, ltc_2 } )`.
+pub fn PhysicalLightingModel.direct_rect_area(mut m: PhysicalLightingModel, mut context: LightingContext, light: RectAreaLight, builder: NodeBuilder) {
+    let p0 = light.light_position.add(light.half_width.clone()).sub(light.half_height.clone()) // counterclockwise; light shines in local neg z direction
+    let p1 = light.light_position.sub(light.half_width.clone()).sub(light.half_height.clone())
+    let p2 = light.light_position.sub(light.half_width.clone()).add(light.half_height.clone())
+    let p3 = light.light_position.add(light.half_width).add(light.half_height)
+    let N = normalView(builder)
+    let V = positionViewDirection(builder)
+    let P = positionView(builder).toVar()
+    let uv = LTC_Uv(N.clone(), V.clone(), roughness())
+    let ltc1 = match light.ltc_1 { .Some(t) => t, .None => float(0.0) }
+    let ltc2 = match light.ltc_2 { .Some(t) => t, .None => float(0.0) }
+    let t1 = ltc1.sample(uv.clone()).level(float(0.0)).toVar()
+    let t2 = ltc2.sample(uv).level(float(0.0)).toVar()
+    let mInv = mat3(
+        vec3(t1.x(), float(0.0), t1.y()),
+        vec3(float(0.0), float(1.0), float(0.0)),
+        vec3(t1.z(), float(0.0), t1.w())
+    ).toVar()
+    let fresnel = specular_color_blended().mul(t2.x()).add(specular_f90().sub(specular_color_blended()).mul(t2.y())).toVar()
+    let evalSpec = LTC_Evaluate(N.clone(), V.clone(), P.clone(), mInv.clone(), p0.clone(), p1.clone(), p2.clone(), p3.clone())
+    context.reflected_light.direct_specular = context.reflected_light.direct_specular.addAssign(light.light_color.clone().mul(fresnel).mul(evalSpec))
+    let identity = mat3(
+        vec3_c(1.0, 0.0, 0.0),
+        vec3_c(0.0, 1.0, 0.0),
+        vec3_c(0.0, 0.0, 1.0)
+    )
+    let evalDiff = LTC_Evaluate(N.clone(), V.clone(), P.clone(), identity, p0.clone(), p1.clone(), p2.clone(), p3.clone())
+    context.reflected_light.direct_diffuse = context.reflected_light.direct_diffuse.addAssign(light.light_color.mul(diffuse_contribution()).mul(evalDiff))
+    if m.clearcoat == true {
+        let Ncc = clearcoatNormalView(builder)
+        let uvClearcoat = LTC_Uv(Ncc.clone(), V.clone(), clearcoat_roughness())
+        let t1Clearcoat = ltc1.sample(uvClearcoat.clone()).level(float(0.0))
+        let t2Clearcoat = ltc2.sample(uvClearcoat).level(float(0.0))
+        let mInvClearcoat = mat3(
+            vec3(t1Clearcoat.x(), float(0.0), t1Clearcoat.y()),
+            vec3(float(0.0), float(1.0), float(0.0)),
+            vec3(t1Clearcoat.z(), float(0.0), t1Clearcoat.w())
+        )
+        let fresnelClearcoat = clearcoatF0().mul(t2Clearcoat.x()).add(clearcoatF90().sub(clearcoatF0()).mul(t2Clearcoat.y()))
+        let evalClearcoat = LTC_Evaluate(Ncc, V, P, mInvClearcoat, p0, p1, p2, p3)
+        m.clearcoat_specular_direct = m.clearcoat_specular_direct.addAssign(light.light_color.mul(fresnelClearcoat).mul(evalClearcoat))
+    }
+}
+
+/// `indirect( builder )`.
+pub fn PhysicalLightingModel.indirect(mut m: PhysicalLightingModel, mut context: LightingContext, builder: NodeBuilder, transparent: bool) {
+    m.indirect_diffuse(mut context, builder, transparent)
+    m.indirect_specular(mut context, builder, transparent)
+    m.ambient_occlusion(mut context, builder)
+}
+
+/// `indirectRadiance( radianceAt, builder )` — `radiance_at` replaces the JS closure
+/// `( direction, roughness ) => Node`; `lookup` is the `radianceAlong` closure
+/// `( lookupVec, lookupNormal, roughness ) => radiance_at( direction, roughness )`
+/// passed as a function pointer as well (it cannot capture `m` / `builder`).
+pub fn PhysicalLightingModel.indirect_radiance(
+    mut m: PhysicalLightingModel,
+    mut context: LightingContext,
+    builder: NodeBuilder,
+    radiance_at: fn(Node, Node) -> Node
+) {
+    let nView = normalView(builder)
+    let viewDir = positionViewDirection(builder)
+    let radianceNormal = if m.anisotropy == true {
+        bentNormalView(anisotropy_b(), viewDir.clone(), nView.clone(), anisotropy(), roughness())
+    } else {
+        nView.clone()
+    }
+    let radiance = radiance_along(radiance_at, viewDir.clone().negate().reflect(radianceNormal.clone()), radianceNormal.clone(), roughness(), builder)
+    let mut_radiance = radiance
+    if m.retroreflection == true {
+        let retro = radiance_along(radiance_at, viewDir, radianceNormal, roughness(), builder)
+        mut_radiance = prop_retroreflectivity().clamp(float(0.0), float(1.0)).mix(mut_radiance, retro)
+    }
+    context.radiance = context.radiance.addAssign(mut_radiance)
+    if m.clearcoat == true {
+        let ccRadiance = radiance_along(radiance_at, positionViewDirection(builder).negate().reflect(clearcoatNormalView(builder)), clearcoatNormalView(builder), clearcoat_roughness(), builder)
+        m.clearcoat_radiance = m.clearcoat_radiance.addAssign(ccRadiance)
+    }
+}
+
+/// `radianceAlong` helper: `direction = pow4( roughness ).mix( lookupVec, lookupNormal ).normalize().transformDirection( cameraWorldMatrix )`;
+/// `return radianceAt( direction, roughness )`.
+pub fn radiance_along(radiance_at: fn(Node, Node) -> Node, lookupVec: Node, lookupNormal: Node, roughness: Node, builder: NodeBuilder) -> Node {
+    let direction = pow4(roughness).mix(lookupVec, lookupNormal).normalize().transformDirection(cameraWorldMatrix(builder))
+    return radiance_at(direction, roughness)
+}
+
+/// `indirectDiffuse( builder )`.
+pub fn PhysicalLightingModel.indirect_diffuse(mut m: PhysicalLightingModel, mut context: LightingContext, builder: NodeBuilder, transparent: bool) {
+    let ambientOcclusion = context.ambient_occlusion
+    let irradiance = context.irradiance
+    let indirectDiffuse = getIndirectDiffuseNode(context.indirect_diffuse, transparent)
+    let totalScattering = match m.total_scattering_dielectric {
+        .Some(v) => v,
+        .None => float(1.0)
+    }
+    let diffuseBRDF = if m.diffuse_roughness {
+        let albedo = match m.eon_directional_albedo { .Some(v) => v, .None => float(1.0) }
+        albedo.mul(metalness().oneMinus()).mul(float(1.0 / std.f64.PI))
+    } else {
+        BRDF_Lambert(diffuse_contribution())
+    }
+    let diffuseIrradiance = applyIndirectCoverage(
+        irradiance.mul(multiBounceOcclusion(ambientOcclusion.clone(), diffuse_contribution())),
+        indirectDiffuse.clone()
+    )
+    let mut_diffuse = diffuseIrradiance.mul(diffuseBRDF).mul(totalScattering.oneMinus()).toVar()
+    if m.sheen == true {
+        let sheenAlbedo = IBLSheenBRDF(normalView(builder), positionViewDirection(builder), sheen_roughness())
+        let sheenIrradiance = applyIndirectCoverage(irradiance.mul(ambientOcclusion), indirectDiffuse)
+        m.sheen_specular_indirect = m.sheen_specular_indirect.addAssign(sheenIrradiance.mul(sheen()).mul(sheenAlbedo.clone()).mul(float(1.0 / std.f64.PI)))
+        let sheenNode = sheen()
+        let sheenEnergyComp = sheenNode.r().max(sheenNode.g()).max(sheenNode.b()).mul(sheenAlbedo).oneMinus()
+        mut_diffuse = mut_diffuse.mulAssign(sheenEnergyComp)
+    }
+    context.reflected_light.indirect_diffuse = context.reflected_light.indirect_diffuse.addAssign(mut_diffuse)
+}
+
+/// `indirectSpecular( builder )`.
+pub fn PhysicalLightingModel.indirect_specular(mut m: PhysicalLightingModel, mut context: LightingContext, builder: NodeBuilder, transparent: bool) {
+    let environmentRadiance = context.radiance
+    let radiance = applyIndirectCoverage(environmentRadiance, getIndirectSpecularNode(context.indirect_specular, transparent))
+    if m.clearcoat == true {
+        let dotNVcc = clearcoatNormalView(builder).dot(positionViewDirection(builder)).clamp(float(0.0), float(1.0))
+        let clearcoatEnv = EnvironmentBRDF(dotNVcc, clearcoatF0(), clearcoatF90(), clearcoat_roughness())
+        m.clearcoat_specular_indirect = m.clearcoat_specular_indirect.addAssign(m.clearcoat_radiance.mul(clearcoatEnv))
+    }
+    let totalScatteringMetallic = m.compute_multiscattering(specular_f90(), diffuse_color().rgb(), m.iridescence_f0_metallic.clone())
+    let totalScatteringDielectric = match m.total_scattering_dielectric {
+        .Some(v) => v,
+        .None => float(1.0)
+    }
+    let totalScattering = mix(totalScatteringDielectric, totalScatteringMetallic, metalness())
+    let mut_indirectSpecular = radiance.mul(totalScattering).toVar()
+    if m.sheen == true {
+        let sheenAlbedo = IBLSheenBRDF(normalView(builder), positionViewDirection(builder), sheen_roughness())
+        let sheenNode = sheen()
+        let sheenEnergyComp = sheenNode.r().max(sheenNode.g()).max(sheenNode.b()).mul(sheenAlbedo).oneMinus()
+        mut_indirectSpecular = mut_indirectSpecular.mulAssign(sheenEnergyComp)
+    }
+    context.reflected_light.indirect_specular = context.reflected_light.indirect_specular.addAssign(mut_indirectSpecular)
+}
+
+/// `computeSpecularOcclusion( normal, roughness )` closure from `ambientOcclusion( builder )`.
+pub fn compute_specular_occlusion(normal: Node, roughness: Node, ambientOcclusion: Node, builder: NodeBuilder) -> Node {
+    let dotNV = normal.dot(positionViewDirection(builder)).clamp(float(0.0), float(1.0)) // @ TODO: Move to core dotNV
+    let aoNV = dotNV.add(ambientOcclusion.clone())
+    let aoExp = roughness.mul(float(-16.0)).oneMinus().negate().exp2()
+    return ambientOcclusion.sub(aoNV.pow(aoExp).oneMinus()).clamp(float(0.0), float(1.0))
+}
+
+/// `ambientOcclusion( builder )`.
+pub fn PhysicalLightingModel.ambient_occlusion(mut m: PhysicalLightingModel, mut context: LightingContext, builder: NodeBuilder) {
+    let ambientOcclusion = context.ambient_occlusion
+    if m.clearcoat == true {
+        let cc = compute_specular_occlusion(clearcoatNormalView(builder), clearcoat_roughness(), ambientOcclusion.clone(), builder)
+        m.clearcoat_specular_indirect = m.clearcoat_specular_indirect.mulAssign(cc)
+    }
+    let soNode = compute_specular_occlusion(normalView(builder), roughness(), ambientOcclusion, builder)
+    context.reflected_light.indirect_specular = context.reflected_light.indirect_specular.mulAssign(
+        multiBounceOcclusion(soNode, specular_color_blended())
+    )
+}
+
+/// `finish( { context } )` — applies clearcoat then sheen; returns the resulting
+/// outgoing light node.
+pub fn PhysicalLightingModel.finish(m: PhysicalLightingModel, mut context: LightingContext, builder: NodeBuilder) -> Node {
+    let mut_outgoingLight = context.outgoing_light
+    if m.clearcoat == true {
+        let dotNVcc = clearcoatNormalView(builder).dot(positionViewDirection(builder)).clamp(float(0.0), float(1.0))
+        let Fcc = F_Schlick(clearcoatF0(), clearcoatF90(), dotNVcc)
+        let clearcoatLight = mut_outgoingLight.mul(clearcoat().mul(Fcc).oneMinus()).add(m.clearcoat_specular_direct.add(m.clearcoat_specular_indirect.clone()).mul(clearcoat()))
+        mut_outgoingLight = mut_outgoingLight.assign(clearcoatLight)
+    }
+    if m.sheen == true {
+        let sheenLight = mut_outgoingLight.add(m.sheen_specular_direct.clone()).add(m.sheen_specular_indirect.clone())
+        mut_outgoingLight = mut_outgoingLight.assign(sheenLight)
+    }
+    context.outgoing_light = mut_outgoingLight.clone()
+    return context.outgoing_light
+}

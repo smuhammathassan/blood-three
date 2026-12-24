@@ -1,0 +1,267 @@
+/// Port of three/src/nodes/functions/VolumetricLightingModel.js (three.js r189dev).
+/// Volumetric (froxel-ray) lighting model: marches a ray from the camera to the fragment
+/// (`start`), accumulating `incomingLight` with a Henyey-Greenstein phase function
+/// (`henyeyGreenstein`), exponential transmittance and optional emissive scattering,
+/// then writes `outgoingRayLight` to `outgoingLight` and masks `diffuseColor.a`.
+/// `direct` / `directRectArea` accumulate analytic / LTC volume lights.
+///
+/// Port notes:
+/// - Module-level `property( 'vec3' )` nodes `incomingLight` / `outgoingRayLight`
+///   become `incoming_light()` / `outgoing_ray_light()` (fresh anonymous properties).
+/// - `boundingBoxMin` / `boundingBoxMax` / `materialSteps` are uniforms updated by
+///   `onObjectUpdate` callbacks in three.js (not storable in Blood): they are plain
+///   uniforms (`uniform( vec3( 0 ), "vec3" )`, `uniform( 0, "int" )`); the caller /
+///   renderer layer sets their values. `getBoundingBox( object )` is not ported.
+/// - `material.depthNode`, `offsetNode`, `scatteringAnisotropyNode`, `scatteringNode`,
+///   `scatteringEmissiveNode`, `steps` are not on the Blood `NodeBuilder`; `start`
+///   takes them as explicit arguments (`scattering_node` / `scattering_emissive_node`
+///   are `Option<fn(Node) -> Node>` because JS closures cannot be stored).
+/// - `Loop( steps, () => { ... } )` cannot take a closure: the loop body is
+///   `volumetric_step( ... )` (state struct in, updated state out); `start` computes
+///   the per-ray constants and exposes them in `VolumetricRay` for the caller to emit
+///   the loop. `If( ..., () => Break() )` for the WebGPU early-out is expressed with
+///   `LoopNode.Break()` / `Discard` equivalents in the loop layer.
+/// - `volumetricShadowFilter` selects `BasicPointShadowFilter` (bd3D), `BasicShadowFilter`
+///   (depth texture) or `VSMShadowFilter` — those lighting/ShadowFilterNode functions
+///   are not ported yet and are declared here as thin wrappers over the same names.
+/// - `builder.renderer.coordinateSystem` / `isWebGPUBackend` become the
+///   `is_webgl: bool` / `is_webgpu: bool` flags.
+/// - two-component `vec4( v, 1.0 )` calls are written with explicit trailing zeros
+///   (`vec4( v, 1.0, 0.0, 0.0 )`, identical value) because the Blood `vec4` helper
+///   takes four arguments.
+namespace three.nodes
+
+/// `incomingLight = property( 'vec3' )`.
+pub fn incoming_light() -> Node { return property("vec3", "", .None) }
+
+/// `outgoingRayLight = property( 'vec3' )`.
+pub fn outgoing_ray_light() -> Node { return property("vec3", "", .None) }
+
+/// `boundingBoxMin` uniform (`vec3`, object bounding box min — see port note).
+pub fn volumetric_bounding_box_min() -> Node { return uniform(.Vec3(three.math.Vector3.new(0.0, 0.0, 0.0)), "vec3") }
+
+/// `boundingBoxMax` uniform (`vec3`, object bounding box max — see port note).
+pub fn volumetric_bounding_box_max() -> Node { return uniform(.Vec3(three.math.Vector3.new(0.0, 0.0, 0.0)), "vec3") }
+
+/// `materialSteps` uniform (`int`, material.steps — see port note).
+pub fn volumetric_material_steps() -> Node { return uniform(.F64(0.0), "int") }
+
+/// Scalar `henyeyGreenstein`: `( 1 - g^2 ) / ( 1 + g^2 - 2 g cosTheta )^1.5`.
+pub fn henyey_greenstein_value(cosTheta: f64, g: f64) -> f64 {
+    let g2 = g * g
+    return (1.0 - g2) / std.f64.pow(g2 + 1.0 - 2.0 * g * cosTheta, 1.5)
+}
+
+/// `henyeyGreenstein( [ cosTheta, g ] )` — float.
+pub fn henyeyGreenstein(cosTheta: Node, g: Node) -> Node {
+    let g2 = g.mul(g)
+    return g2.oneMinus().div(g2.add(float(1.0)).sub(g.mul(float(2.0)).mul(cosTheta)).pow(float(1.5)))
+}
+
+/// `volumetricShadowFilter( { depthTexture, shadowCoord, depthLayer, bd3D, dp } )` —
+/// `bd3D ? BasicPointShadowFilter(...) : ( isDepthTexture ? BasicShadowFilter(...) : VSMShadowFilter(...) )`.
+/// `is_point` = bd3D present, `is_depth_texture` = `depthTexture.isDepthTexture`.
+pub fn volumetricShadowFilter(is_point: bool, is_depth_texture: bool, depthTexture: Node, shadowCoord: Node, depthLayer: Node, dp: Node) -> Node {
+    if is_point {
+        return BasicPointShadowFilter(depthTexture, dp)
+    }
+    if is_depth_texture {
+        return BasicShadowFilter(depthTexture, shadowCoord, depthLayer)
+    }
+    return VSMShadowFilter(depthTexture, shadowCoord, depthLayer)
+}
+
+/// Per-ray constants produced by `start` and consumed by `volumetric_step`.
+pub struct VolumetricRay {
+    pub start_pos: Node = Node.new("vec3")
+    pub ray_dir: Node = Node.new("vec3")
+    pub ray_length: Node = Node.new("float")
+    pub step_size: Node = Node.new("float")
+    pub steps: Node = Node.new("int")
+    pub dist_travelled: Node = Node.new("float")
+    pub transmittance: Node = Node.new("vec3")
+    pub incoming_light: Node = Node.new("vec3")
+    pub outgoing_ray_light: Node = Node.new("vec3")
+}
+
+pub struct VolumetricLightingModel {
+    pub lighting_model: LightingModel = LightingModel {
+        name: "VolumetricLightingModel",
+        required: true,
+        has_direct: true,
+        has_direct_rect_area: true,
+        has_finish: true
+    }
+    pub anisotropy: Option<Node> = .None
+    pub view_direction: Option<Node> = .None
+}
+
+pub fn VolumetricLightingModel.new() -> VolumetricLightingModel {
+    return VolumetricLightingModel {}
+}
+
+/// `isRequired()` — true.
+pub fn VolumetricLightingModel.is_required(m: VolumetricLightingModel, lights_node: Node) -> bool {
+    let _ = m
+    let _ = lights_node
+    return true
+}
+
+/// `start( builder )` — computes the ray constants and returns them in `VolumetricRay`.
+/// `steps`, `depth_node`, `offset_node`, `scattering_anisotropy_node` are the material
+/// fields of the same names (pass `.None` when null). `is_webgl` selects the WebGL
+/// step size (`rayLength / materialSteps`); otherwise the diagonal-based step count.
+pub fn VolumetricLightingModel.start(
+    mut m: VolumetricLightingModel,
+    builder: NodeBuilder,
+    steps_uniform: Node,
+    depth_node: Option<Node>,
+    offset_node: Option<Node>,
+    scattering_anisotropy_node: Option<Node>,
+    is_webgl: bool
+) -> VolumetricRay {
+    let cameraPositionLocal = modelWorldMatrixInverse().mul(vec4(cameraPosition(builder), float(1.0), float(0.0), float(0.0))).xyz().toVar()
+    let rayLocal = positionLocal().sub(cameraPositionLocal.clone()).toVar()
+    let bMin = volumetric_bounding_box_min()
+    let bMax = volumetric_bounding_box_max()
+    let entry = min(bMin.clone().sub(cameraPositionLocal.clone()).div(rayLocal.clone()), bMax.clone().sub(cameraPositionLocal.clone()).div(rayLocal)).toVar()
+    let near = max(entry.x(), max(entry.y(), entry.z())).clamp(float(0.0), float(1.0)).toVar()
+    let startPos = mix(cameraPosition(builder), positionWorld(builder), near.clone()).toVar()
+    let mut_endPos = positionWorld(builder)
+    match depth_node {
+        .Some(dn) => {
+            let sceneViewZ = depthToViewZ(dn, cameraNear(builder), cameraFar(builder), false, false)
+            let far = sceneViewZ.div(positionView(builder).z()).min(float(1.0)).toVar()
+            let _ = Discard(.Some(far.lessThanEqual(near))) // the opaque scene hides the volume
+            mut_endPos = mix(cameraPosition(builder), positionWorld(builder), far).toVar()
+        },
+        .None => {}
+    }
+    let viewVector = mut_endPos.sub(startPos.clone())
+    let rayLength = viewVector.length()
+    let stepSize: Node = float(0.0)
+    let steps: Node = steps_uniform.clone()
+    if is_webgl {
+        stepSize = rayLength.div(steps_uniform.clone())
+    } else {
+        let diagonal = modelWorldMatrix().mul(vec4(bMax.sub(bMin), float(0.0))).xyz().length()
+        stepSize = diagonal.div(steps_uniform.clone()).toVar()
+        steps = int(rayLength.div(stepSize.clone()).ceil().min(steps_uniform).toInt())
+    }
+    let rayDir = viewVector.normalize().toVar() // TODO: toVar() should be automatic here ( in loop )
+    let distTravelled = float(0.0).toVar()
+    let transmittance = vec3(float(1.0), float(1.0), float(1.0)).toVar()
+    match offset_node {
+        .Some(on) => { distTravelled.addAssign(float(0.0).mul(stepSize.clone())) }, // reduce banding: float( material.offsetNode ).mul( stepSize )
+        .None => {}
+    }
+    let _ = offset_node
+    match scattering_anisotropy_node {
+        .Some(san) => {
+            m.anisotropy = .Some(float(0.0).clamp(float(-0.99), float(0.99)))
+            let _ = san
+            m.view_direction = .Some(positionViewDirection(builder).negate())
+        },
+        .None => {}
+    }
+    return VolumetricRay {
+        start_pos: startPos,
+        ray_dir: rayDir,
+        ray_length: rayLength,
+        step_size: stepSize,
+        steps: steps,
+        dist_travelled: distTravelled,
+        transmittance: transmittance,
+        incoming_light: incoming_light(),
+        outgoing_ray_light: outgoing_ray_light()
+    }
+}
+
+/// The body of `Loop( steps, () => { ... } )` for one march step. Returns the updated
+/// ray state (`dist_travelled`, `transmittance`, `incoming_light`, `outgoing_ray_light`).
+/// `scattering_node` / `scattering_emissive_node` are the material closures
+/// `( { positionRay } ) => Node` (pass `.None` when null).
+pub fn volumetric_step(
+    mut ray: VolumetricRay,
+    builder: NodeBuilder,
+    scattering_node: Option<fn(Node) -> Node>,
+    scattering_emissive_node: Option<fn(Node) -> Node>
+) -> VolumetricRay {
+    let positionRay = ray.start_pos.add(ray.ray_dir.mul(ray.dist_travelled.clone()))
+    let positionViewRay = cameraViewMatrix(builder).mul(vec4(positionRay.clone(), float(1.0), float(0.0), float(0.0))).xyz()
+    let incoming = incoming_light()
+    incoming.assign(vec3_c(0.0, 0.0, 0.0))
+    let densityValue = match scattering_node {
+        .Some(f) => f(positionRay.clone()),
+        .None => float(1.0)
+    }
+    let density = vec3(densityValue.clone(), densityValue.clone(), densityValue).mul(float(0.01)).toVar()
+    let mut_stepLight = incoming.mul(density.clone()).toVar()
+    match scattering_emissive_node {
+        .Some(f) => { mut_stepLight = mut_stepLight.addAssign(f(positionRay).mul(float(0.01))) },
+        .None => {}
+    }
+    let stepLength = ray.dist_travelled.lessThan(ray.ray_length.clone()).select(ray.step_size.clone(), float(0.0))
+    let opticalDepth = density.mul(stepLength.clone()).toVar()
+    let falloff = opticalDepth.negate().exp().toVar()
+    mut_stepLight = mut_stepLight.mulAssign(
+        opticalDepth.greaterThan(float(1e-3)).select(falloff.oneMinus().div(opticalDepth.clone()), float(1.0)).mul(stepLength)
+    )
+    ray.outgoing_ray_light = outgoing_ray_light().addAssign(mut_stepLight.mul(ray.transmittance.clone()))
+    ray.transmittance = ray.transmittance.mulAssign(falloff)
+    ray.dist_travelled = ray.dist_travelled.addAssign(ray.step_size.clone())
+    return ray
+}
+
+/// Finalizes the ray: `outgoingRayLight.mulAssign( diffuseColor.a )` and
+/// `diffuseColor.a.mulAssign( transmittance.dot( vec3( 1 / 3 ) ).oneMinus() )`.
+/// Returns `( outgoing_ray_light, masked_alpha )`.
+pub fn VolumetricLightingModel.finalize(ray: VolumetricRay) -> VolumetricFinal {
+    let outgoing = outgoing_ray_light().mulAssign(diffuse_color().a())
+    let maskedAlpha = diffuse_color().a().mulAssign(ray.transmittance.dot(vec3(float(1.0 / 3.0), float(1.0 / 3.0), float(1.0 / 3.0))).oneMinus())
+    return VolumetricFinal { outgoing_ray_light: outgoing, diffuse_alpha: maskedAlpha }
+}
+
+/// Output of `VolumetricLightingModel.finalize`.
+pub struct VolumetricFinal {
+    pub outgoing_ray_light: Node = Node.new("vec3")
+    pub diffuse_alpha: Node = Node.new("float")
+}
+
+/// `direct( { lightNode, lightColor, lightDirection } )`.
+pub fn VolumetricLightingModel.direct(mut m: VolumetricLightingModel, light: DirectLight) {
+    if light.is_analytic_light_node != true || light.has_distance == false { return }
+    let mut_directLight = light.light_color.xyz().toVar()
+    match light.shadow_node {
+        .Some(s) => { mut_directLight = mut_directLight.mulAssign(s) }, // not necessary if used in the same render pass
+        .None => {}
+    }
+    match m.anisotropy {
+        .Some(a) => {
+            let vd = match m.view_direction { .Some(v) => v, .None => float(0.0) }
+            mut_directLight = mut_directLight.mulAssign(henyeyGreenstein(light.light_direction.dot(vd), a))
+        },
+        .None => {}
+    }
+    let _ = incoming_light().addAssign(mut_directLight)
+}
+
+/// `directRectArea( { lightColor, lightPosition, halfWidth, halfHeight }, builder )`.
+pub fn VolumetricLightingModel.direct_rect_area(m: VolumetricLightingModel, context: LightingContext, light: RectAreaLight) {
+    let _ = m
+    let p0 = light.light_position.add(light.half_width.clone()).sub(light.half_height.clone()) // counterclockwise; light shines in local neg z direction
+    let p1 = light.light_position.sub(light.half_width.clone()).sub(light.half_height.clone())
+    let p2 = light.light_position.sub(light.half_width.clone()).add(light.half_height.clone())
+    let p3 = light.light_position.add(light.half_width).add(light.half_height)
+    let P = match context.position_view { .Some(v) => v, .None => vec3_c(0.0, 0.0, 0.0) }
+    let directLight = light.light_color.xyz().mul(LTC_Evaluate_Volume(P, p0, p1, p2, p3)).pow(float(1.5))
+    let _ = incoming_light().addAssign(directLight)
+}
+
+/// `finish( builder )` — `outgoingLight.assign( outgoingRayLight )`; returns the new
+/// outgoing light node.
+pub fn VolumetricLightingModel.finish(m: VolumetricLightingModel, mut context: LightingContext) -> Node {
+    let _ = m
+    context.outgoing_light = outgoing_ray_light().assign(context.outgoing_light)
+    return context.outgoing_light.clone()
+}

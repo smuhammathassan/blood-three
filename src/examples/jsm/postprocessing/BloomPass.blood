@@ -1,0 +1,174 @@
+/// Port of three/examples/jsm/postprocessing/BloomPass.js (three.js r189dev).
+/// Classic separable-gaussian bloom pass (ConvolutionShader + inline CombineShader).
+///
+/// Port notes:
+/// - Embeds `pub pass: Pass`. Uniforms live in `materialCombine.uniforms` and
+///   `materialConvolution.uniforms` (three.js's `combineUniforms` / `convolutionUniforms`
+///   aliases are not duplicated).
+/// - `BloomPass.blurX` / `BloomPass.blurY` static vectors become the functions
+///   `bloom_blur_x()` / `bloom_blur_y()`.
+/// - `kernelSize.toFixed(1)` / `toFixed(0)` in the ConvolutionShader defines are computed
+///   with `bloom_fixed(kernelSize, 1)` / `bloom_fixed(kernelSize, 0)`.
+/// - `if (maskActive) renderer.state.buffers.stencil.setTest(...)` goes through
+///   `hooks.stencil_test` (`StateHooks`, see Pass.blood); a `.None` hook is a no-op.
+/// - The inline `CombineShader` GLSL is kept verbatim in this file.
+namespace three.examples.postprocessing
+
+// ---- CombineShader (inline in BloomPass.js) ----
+pub const BLOOM_COMBINE_SHADER_NAME: str = "CombineShader"
+
+pub const BLOOM_COMBINE_SHADER_VERTEX: str = r####"
+		varying vec2 vUv;
+		void main() {
+			vUv = uv;
+			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+		}"####
+
+pub const BLOOM_COMBINE_SHADER_FRAGMENT: str = r####"
+		uniform float strength;
+		uniform sampler2D tDiffuse;
+		varying vec2 vUv;
+		void main() {
+			vec4 texel = texture2D( tDiffuse, vUv );
+			gl_FragColor = strength * texel;
+		}"####
+
+pub fn bloom_combine_shader_uniforms() -> std.Map<str, three.core.Uniform> {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("tDiffuse", u_tex(0u64))
+    u.insert("strength", u_f64(1.0))
+    return u
+}
+
+/// `BloomPass.blurX = new Vector2( 0.001953125, 0.0 )`.
+pub fn bloom_blur_x() -> three.math.Vector2 {
+    return three.math.Vector2.new(0.001953125, 0.0)
+}
+
+/// `BloomPass.blurY = new Vector2( 0.0, 0.001953125 )`.
+pub fn bloom_blur_y() -> three.math.Vector2 {
+    return three.math.Vector2.new(0.0, 0.001953125)
+}
+
+/// `gauss(x, sigma)`.
+pub fn bloom_gauss(x: f64, sigma: f64) -> f64 {
+    return std.f64.exp(-(x * x) / (2.0 * sigma * sigma))
+}
+
+/// `buildKernel(sigma)`: normalised 1-D gaussian kernel (max 25 taps).
+pub fn bloom_build_kernel(sigma: f64) -> Vec<f64> {
+    let kMaxKernelSize: f64 = 25.0
+    let kernelSize0 = 2.0 * std.f64.ceil(sigma * 3.0) + 1.0
+    let kernelSize: f64 = if kernelSize0 > kMaxKernelSize { kMaxKernelSize } else { kernelSize0 }
+    let halfWidth = (kernelSize - 1.0) * 0.5
+    let values = Vec.new<f64>()
+    let mut_sum = Vec.new<f64>()
+    mut_sum.push(0.0)
+    let n = kernelSize.to_u64()
+    for i in 0..n {
+        let v = bloom_gauss(i.to_f64() - halfWidth, sigma)
+        values.push(v)
+        mut_sum[0] = mut_sum[0] + v
+    }
+    let sum = mut_sum[0]
+    for i in 0..n {
+        values[i] = values[i] / sum
+    }
+    return values
+}
+
+/// JS `Number.prototype.toFixed(digits)` for the small non-negative kernel sizes used here.
+pub fn bloom_fixed(x: f64, digits: u64) -> str {
+    let b = std.text.Builder.new()
+    if digits == 0u64 {
+        b.push_i64(std.f64.floor(x + 0.5).to_i64())
+        return b.to_str()
+    }
+    let scale: f64 = 10.0
+    let r = std.f64.floor(x * scale + 0.5) / scale
+    let ip = std.f64.floor(r)
+    b.push_i64(ip.to_i64())
+    b.push_str(".")
+    b.push_i64(std.f64.floor((r - ip) * scale + 0.5).to_i64())
+    return b.to_str()
+}
+
+pub struct BloomPass {
+    pub pass: Pass = Pass.new(),
+    pub materialCombine: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub materialConvolution: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub _renderTargetX: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub _renderTargetY: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub _fsQuad: FullScreenQuad = FullScreenQuad.new(.None),
+    pub hooks: StateHooks = StateHooks.new(),
+}
+
+/// `new BloomPass(strength = 1, kernelSize = 25, sigma = 4)`.
+pub fn BloomPass.new(strength: f64, kernelSize: f64, sigma: f64) -> BloomPass {
+    let combineUniforms = bloom_combine_shader_uniforms()
+    set_uniform_f64(mut combineUniforms, "strength", strength)
+    let materialCombine = make_shader_material(BLOOM_COMBINE_SHADER_NAME, combineUniforms, BLOOM_COMBINE_SHADER_VERTEX, BLOOM_COMBINE_SHADER_FRAGMENT)
+    materialCombine.material.blending = three.constants.AdditiveBlending
+    materialCombine.material.transparent = true
+    let convolutionUniforms = convolution_shader_uniforms()
+    set_uniform_vec2(mut convolutionUniforms, "uImageIncrement", 0.001953125, 0.0)
+    set_uniform_f64vec(mut convolutionUniforms, "cKernel", bloom_build_kernel(sigma))
+    let materialConvolution = make_shader_material(CONVOLUTION_SHADER_NAME, convolutionUniforms, CONVOLUTION_SHADER_VERTEX, CONVOLUTION_SHADER_FRAGMENT)
+    materialConvolution.defines = convolution_shader_defines()
+    materialConvolution.defines.insert("KERNEL_SIZE_FLOAT", bloom_fixed(kernelSize, 1u64))
+    materialConvolution.defines.insert("KERNEL_SIZE_INT", bloom_fixed(kernelSize, 0u64))
+    let opts = rt_options(.Some(three.constants.HalfFloatType), false, false, .None, .None, .None)
+    let bp = BloomPass {
+        pass: Pass.new(),
+        materialCombine: materialCombine,
+        materialConvolution: materialConvolution,
+        _renderTargetX: three.renderers.WebGLRenderTarget.new(1.0, 1.0, opts),
+        _renderTargetY: three.renderers.WebGLRenderTarget.new(1.0, 1.0, opts),
+        _fsQuad: FullScreenQuad.new(.None),
+        hooks: StateHooks.new()
+    }
+    bp.pass.needsSwap = false
+    return bp
+}
+
+/// `new BloomPass()`.
+pub fn BloomPass.default() -> BloomPass {
+    return BloomPass.new(1.0, 25.0, 4.0)
+}
+
+/// `render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)`.
+pub fn BloomPass.render(mut p: BloomPass, mut renderer: three.renderers.WebGLRenderer, writeBuffer: three.renderers.WebGLRenderTarget, readBuffer: three.renderers.WebGLRenderTarget, maskActive: bool) needs { three.gl.Gl } {
+    if maskActive { p.hooks.stencil_test(mut renderer, false) }
+    p._fsQuad.set_material(.Some(p.materialConvolution))
+    set_uniform_tex(mut p.materialConvolution.uniforms, "tDiffuse", rt_texture(readBuffer))
+    set_uniform_vec2(mut p.materialConvolution.uniforms, "uImageIncrement", 0.001953125, 0.0)
+    renderer.setRenderTarget1(.Some(p._renderTargetX))
+    renderer.clearAll()
+    p._fsQuad.render(mut renderer)
+    set_uniform_tex(mut p.materialConvolution.uniforms, "tDiffuse", rt_texture(p._renderTargetX))
+    set_uniform_vec2(mut p.materialConvolution.uniforms, "uImageIncrement", 0.0, 0.001953125)
+    renderer.setRenderTarget1(.Some(p._renderTargetY))
+    renderer.clearAll()
+    p._fsQuad.render(mut renderer)
+    p._fsQuad.set_material(.Some(p.materialCombine))
+    set_uniform_tex(mut p.materialCombine.uniforms, "tDiffuse", rt_texture(p._renderTargetY))
+    if maskActive { p.hooks.stencil_test(mut renderer, true) }
+    renderer.setRenderTarget1(.Some(readBuffer))
+    if p.pass.clear { renderer.clearAll() }
+    p._fsQuad.render(mut renderer)
+}
+
+/// `setSize(width, height)`.
+pub fn BloomPass.setSize(mut p: BloomPass, width: f64, height: f64) {
+    p._renderTargetX.setSize2(width, height)
+    p._renderTargetY.setSize2(width, height)
+}
+
+/// `dispose()`.
+pub fn BloomPass.dispose(mut p: BloomPass) {
+    p._renderTargetX.dispose()
+    p._renderTargetY.dispose()
+    p.materialCombine.material.dispose()
+    p.materialConvolution.material.dispose()
+    p._fsQuad.dispose()
+}

@@ -1,0 +1,351 @@
+/// Port of three/src/renderers/webgl/WebGLOutput.js (three.js r189dev).
+/// Post-processing / tone-mapping output pass: owns the scene render target (and the
+/// ping-pong targets for effects), the fullscreen triangle mesh and the output shader
+/// defines, and sequences `begin` / effect passes / `end`.
+///
+/// Port notes:
+/// - The GL objects (fullscreen `BufferGeometry`, `RawShaderMaterial`, `Mesh`,
+///   `OrthographicCamera`, render target GL state) are not created. Render targets are
+///   `three.core.RenderTarget` values (CPU descriptors), the output shader defines are
+///   `defines: std.Map<str, str>` (same entries as the JS material.defines), and the
+///   `tDiffuse` texture is `tDiffuse: u64` (opaque texture id).
+/// - `renderer` is modelled by `OutputRenderer` (tone mapping, output color space,
+///   current render target id and size, call counters). `begin` / `end` drive it and
+///   return what the caller must do on the GPU: `begin` returns whether compositing
+///   started (and has already called `setRenderTarget` when needed); `end` returns the
+///   ordered `Vec<OutputPass>` (effect index, read/write buffer) the caller runs before
+///   the final fullscreen draw (`renderer.render(mesh, camera)` → `renderCalls`).
+/// - User effects are `OutputEffect` descriptors (`enabled`, `needsSwap`,
+///   `needsDepthTexture`, `isRenderPass`, `setSize`, `setDepthTexture`) since Blood
+///   cannot store closures; `end` reports which effects would run.
+/// - `performance.now()` is the `time` argument of `end` (milliseconds).
+/// - `_outputColorSpace` / `_outputToneMapping` start as `None` (`hasOutputState`).
+/// - Tone mapping defines map `toneMappingMap` is `toneMappingDefine(id) -> Option<str>`.
+namespace three.webgl
+
+/// `toneMappingMap[toneMapping]` (undefined for NoToneMapping).
+pub fn toneMappingDefine(toneMapping: i64) -> Option<str> {
+    if toneMapping == three.constants.LinearToneMapping { return .Some("LINEAR_TONE_MAPPING") }
+    if toneMapping == three.constants.ReinhardToneMapping { return .Some("REINHARD_TONE_MAPPING") }
+    if toneMapping == three.constants.CineonToneMapping { return .Some("CINEON_TONE_MAPPING") }
+    if toneMapping == three.constants.ACESFilmicToneMapping { return .Some("ACES_FILMIC_TONE_MAPPING") }
+    if toneMapping == three.constants.AgXToneMapping { return .Some("AGX_TONE_MAPPING") }
+    if toneMapping == three.constants.NeutralToneMapping { return .Some("NEUTRAL_TONE_MAPPING") }
+    if toneMapping == three.constants.CustomToneMapping { return .Some("CUSTOM_TONE_MAPPING") }
+    return .None
+}
+
+/// User post-processing effect descriptor (three.js effect object fields read by WebGLOutput).
+@derive(Copy)
+pub struct OutputEffect {
+    pub enabled: bool = true,
+    pub needsSwap: bool = true,
+    pub needsDepthTexture: bool = false,
+    pub isRenderPass: bool = false,
+    /// `effect.setSize` is defined.
+    pub hasSetSize: bool = false,
+    /// `effect.setDepthTexture` is defined.
+    pub hasSetDepthTexture: bool = false,
+}
+
+/// Which target a pass reads / writes.
+@derive(Copy, Eq, Show)
+pub enum OutputBuffer {
+    TargetScene
+    TargetA
+    TargetB
+}
+
+/// One effect pass produced by `end`.
+@derive(Copy)
+pub struct OutputPass {
+    pub effectIndex: u64 = 0,
+    pub readBuffer: OutputBuffer = .TargetScene,
+    pub writeBuffer: OutputBuffer = .TargetA,
+    pub deltaTime: f64 = 0.0,
+}
+
+/// Minimal renderer state used by WebGLOutput.
+pub struct OutputRenderer {
+    pub toneMapping: i64 = three.constants.NoToneMapping,
+    /// `renderer.outputColorSpace` ("srgb", "srgb-linear", …).
+    pub outputColorSpace: str = "srgb",
+    /// Current render target id (0 = canvas / null).
+    pub renderTargetId: u64 = 0,
+    pub renderTargetWidth: f64 = 1.0,
+    pub renderTargetHeight: f64 = 1.0,
+    pub setRenderTargetCalls: u64 = 0,
+    pub renderCalls: u64 = 0,
+}
+
+pub fn OutputRenderer.new() -> OutputRenderer {
+    OutputRenderer {}
+}
+
+/// `renderer.setRenderTarget(target)`.
+pub fn OutputRenderer.setRenderTarget(mut r: OutputRenderer, targetId: u64) {
+    r.renderTargetId = targetId
+    r.setRenderTargetCalls += 1
+}
+
+/// `renderer.render(mesh, camera)`.
+pub fn OutputRenderer.render(mut r: OutputRenderer) {
+    r.renderCalls += 1
+}
+
+/// Build the `targetScene` render target options of `new WebGLOutput(...)`.
+pub fn outputTargetOptions(type: i64, antialias: bool, depth: bool, stencil: bool) -> three.core.RenderTargetOptions {
+    let opts = three.core.RenderTargetOptions.new()
+    opts.type = .Some(type)
+    opts.depthBuffer = depth
+    opts.stencilBuffer = stencil
+    opts.samples = if antialias { 4 } else { 0 }
+    opts.storeMultisampledDepthBuffer = false
+    opts.storeMultisampledStencilBuffer = false
+    opts.resolveDepthBuffer = false
+    opts.resolveStencilBuffer = false
+    return opts
+}
+
+pub struct WebGLOutput {
+    pub type: i64 = three.constants.UnsignedByteType
+    pub depth: bool = false
+    pub stencil: bool = false
+    pub antialias: bool = false
+    pub targetScene: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub targetA: Option<three.core.RenderTarget> = .None
+    pub targetB: Option<three.core.RenderTarget> = .None
+    pub hasDepthTexture: bool = false
+    pub depthTextureFormat: i64 = three.constants.DepthFormat
+    pub depthTextureType: i64 = three.constants.UnsignedIntType
+    pub depthTextureId: u64 = 1
+    pub effects: Vec<OutputEffect> = Vec.new()
+    pub effectSizeCalls: u64 = 0
+    pub effectDepthTextureCalls: u64 = 0
+    pub hasOutputState: bool = false
+    pub outputColorSpace: str = ""
+    pub outputToneMapping: i64 = three.constants.NoToneMapping
+    pub isCompositing: bool = false
+    pub savedToneMapping: i64 = three.constants.NoToneMapping
+    pub savedRenderTargetId: u64 = 0
+    pub hasRenderPass: bool = false
+    pub lastTime: f64 = 0.0
+    pub defines: std.Map<str, str> = std.Map.new()
+    pub tDiffuse: u64 = 0
+    pub materialNeedsUpdate: bool = false
+}
+
+/// `new WebGLOutput(type, width, height, antialias, depth, stencil)`.
+pub fn WebGLOutput.new(type: i64, width: f64, height: f64, antialias: bool, depth: bool, stencil: bool) -> WebGLOutput {
+    let opts = outputTargetOptions(type, antialias, depth, stencil)
+    let targetScene = three.core.RenderTarget.new(width, height, opts)
+    WebGLOutput {
+        type,
+        depth,
+        stencil,
+        antialias,
+        targetScene,
+    }
+}
+
+/// `setSize(width, height)`.
+pub fn WebGLOutput.setSize(mut o: WebGLOutput, width: f64, height: f64) {
+    o.targetScene.setSize2(width, height)
+    match o.targetA.clone() {
+        .Some(a) => {
+            let ac = a.clone()
+            ac.setSize2(width, height)
+            o.targetA = .Some(ac)
+        }
+        .None => {}
+    }
+    match o.targetB.clone() {
+        .Some(b) => {
+            let bc = b.clone()
+            bc.setSize2(width, height)
+            o.targetB = .Some(bc)
+        }
+        .None => {}
+    }
+    for i in 0..o.effects.len() {
+        if o.effects[i].hasSetSize {
+            o.effectSizeCalls += 1
+        }
+    }
+}
+
+/// `setEffects(effects)`.
+pub fn WebGLOutput.setEffects(mut o: WebGLOutput, effects: Vec<OutputEffect>) {
+    o.effects = effects.clone()
+    o.hasRenderPass = o.effects.len() > 0 && o.effects[0].isRenderPass
+    let width = o.targetScene.width
+    let height = o.targetScene.height
+    if o.effects.len() > 0 && o.targetA is .None {
+        let opts = three.core.RenderTargetOptions.new()
+        opts.type = .Some(three.constants.HalfFloatType)
+        opts.depthBuffer = false
+        opts.stencilBuffer = false
+        o.targetA = .Some(three.core.RenderTarget.new(width, height, opts))
+        let opts2 = three.core.RenderTargetOptions.new()
+        opts2.type = .Some(three.constants.HalfFloatType)
+        opts2.depthBuffer = false
+        opts2.stencilBuffer = false
+        o.targetB = .Some(three.core.RenderTarget.new(width, height, opts2))
+    }
+    let needsDepthTexture = false
+    if o.depth {
+        for i in 0..o.effects.len() {
+            if o.effects[i].needsDepthTexture {
+                needsDepthTexture = true
+            }
+        }
+    }
+    if needsDepthTexture != o.hasDepthTexture {
+        if needsDepthTexture && !o.hasDepthTexture {
+            o.hasDepthTexture = true
+            if o.stencil {
+                o.depthTextureFormat = three.constants.DepthStencilFormat
+                o.depthTextureType = three.constants.UnsignedInt248Type
+            } else {
+                o.depthTextureFormat = three.constants.DepthFormat
+                o.depthTextureType = three.constants.UnsignedIntType
+            }
+        }
+        let tsDispose = o.targetScene.clone()
+        tsDispose.dispose()
+        o.targetScene.depth_texture_id = if needsDepthTexture { .Some(o.depthTextureId) } else { .None }
+        o.targetScene.resolveDepthBuffer = needsDepthTexture
+        o.targetScene.storeMultisampledDepthBuffer = needsDepthTexture
+        o.hasDepthTexture = needsDepthTexture
+    }
+    for i in 0..o.effects.len() {
+        let effect = o.effects[i]
+        if effect.hasSetSize {
+            o.effectSizeCalls += 1
+        }
+        if needsDepthTexture && effect.needsDepthTexture && effect.hasSetDepthTexture {
+            o.effectDepthTextureCalls += 1
+        }
+    }
+}
+
+/// `begin(renderer, renderTarget)`.
+pub fn WebGLOutput.begin(mut o: WebGLOutput, mut r: OutputRenderer, hasRenderTarget: bool) -> bool {
+    if o.isCompositing { return false }
+    if r.toneMapping == three.constants.NoToneMapping && o.effects.len() == 0 { return false }
+    o.savedRenderTargetId = r.renderTargetId
+    if hasRenderTarget {
+        let width = r.renderTargetWidth
+        let height = r.renderTargetHeight
+        if o.targetScene.width != width || o.targetScene.height != height {
+            o.setSize(width, height)
+        }
+    }
+    if !o.hasRenderPass {
+        // renderer.setRenderTarget( targetScene )
+        r.setRenderTarget(1)
+    }
+    o.savedToneMapping = r.toneMapping
+    r.toneMapping = three.constants.NoToneMapping
+    return true
+}
+
+/// `hasRenderPass()`.
+pub fn WebGLOutput.hasRenderPass(o: WebGLOutput) -> bool {
+    return o.hasRenderPass
+}
+
+/// `isCompositing()`.
+pub fn WebGLOutput.isCompositing(o: WebGLOutput) -> bool {
+    return o.isCompositing
+}
+
+fn outputBufferTexture(o: WebGLOutput, buf: OutputBuffer) -> u64 {
+    match buf {
+        .TargetScene => return o.targetScene.texture(),
+        .TargetA => {
+            match o.targetA.clone() {
+                .Some(a) => return a.texture(),
+                .None => return 0
+            }
+        }
+        .TargetB => {
+            match o.targetB.clone() {
+                .Some(b) => return b.texture(),
+                .None => return 0
+            }
+        }
+    }
+}
+
+/// `end(renderer)` at `time` (milliseconds, `performance.now()`). Returns the effect
+/// passes the caller must execute, in order, before the final fullscreen draw.
+pub fn WebGLOutput.end(mut o: WebGLOutput, mut r: OutputRenderer, time: f64) -> Vec<OutputPass> {
+    r.toneMapping = o.savedToneMapping
+    o.isCompositing = true
+    let deltaTime = (time - o.lastTime) / 1000.0
+    o.lastTime = time
+
+    let passes = Vec.new<OutputPass>()
+    let readBuffer: OutputBuffer = .TargetScene
+    let writeBuffer: OutputBuffer = .TargetA
+    for i in 0..o.effects.len() {
+        let effect = o.effects[i]
+        if !effect.enabled { continue }
+        passes.push(OutputPass {
+            effectIndex: i,
+            readBuffer,
+            writeBuffer,
+            deltaTime,
+        })
+        if effect.needsSwap {
+            readBuffer = writeBuffer
+            if writeBuffer == .TargetA {
+                writeBuffer = .TargetB
+            } else {
+                writeBuffer = .TargetA
+            }
+        }
+    }
+
+    if !o.hasOutputState || o.outputColorSpace != r.outputColorSpace || o.outputToneMapping != r.toneMapping {
+        o.hasOutputState = true
+        o.outputColorSpace = r.outputColorSpace.clone()
+        o.outputToneMapping = r.toneMapping
+        o.defines = std.Map.new()
+        // ColorManagement.getTransfer( outputColorSpace ) === SRGBTransfer
+        if o.outputColorSpace == "srgb" {
+            o.defines.insert("SRGB_TRANSFER", "")
+        }
+        match toneMappingDefine(o.outputToneMapping) {
+            .Some(name) => { o.defines.insert(name, "") }
+            .None => {}
+        }
+        o.materialNeedsUpdate = true
+    }
+
+    // material.uniforms.tDiffuse.value = readBuffer.texture
+    o.tDiffuse = outputBufferTexture(o, readBuffer)
+    r.setRenderTarget(o.savedRenderTargetId)
+    r.render()
+    o.savedRenderTargetId = 0
+    o.isCompositing = false
+    return passes
+}
+
+/// `dispose()`.
+pub fn WebGLOutput.dispose(mut o: WebGLOutput) {
+    let ts = o.targetScene.clone()
+    ts.dispose()
+    if o.targetA is .Some(a) {
+        let ac = a.clone()
+        ac.dispose()
+    }
+    if o.targetB is .Some(b) {
+        let bc = b.clone()
+        bc.dispose()
+    }
+    o.targetA = .None
+    o.targetB = .None
+    o.hasDepthTexture = false
+}

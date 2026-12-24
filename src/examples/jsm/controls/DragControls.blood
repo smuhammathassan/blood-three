@@ -1,0 +1,424 @@
+/// Port of three/examples/jsm/controls/DragControls.js (three.js r189dev).
+/// Drag / hover / rotate objects with the pointer: raycasts `objects`, picks the
+/// hit object, drags it on the camera-facing plane (PAN) or rotates it (ROTATE).
+///
+/// Port notes / host wiring (no DOM in Blood):
+/// - `controls` embeds the three.extras.Controls base; `controls.object` is the
+///   camera's Object3D (position / quaternion / matrixWorld). The projection inverse
+///   and near/far are copied into fields from the camera at construction
+///   (`new_perspective` / `new_orthographic`) and can be refreshed with
+///   `setProjection`. `raycaster.setFromCamera` (not yet on three.core.Raycaster)
+///   is reproduced locally in `_setFromCamera` exactly as three.js does.
+/// - Blood values are owned, so `objects` is a `Vec<Object3D>` owned by the controls
+///   and a drag mutates the entry in place. `getObject(i)` / `getSelected()` hand
+///   copies back to the host (the host writes the moved object back into its scene).
+///   A hit on a nested child selects the top-level entry of `objects` that contains
+///   it (three.js selects the child, or the Group when `transformGroup` is true);
+///   `transformGroup` is therefore implicit for nested entries.
+/// - `_selected.parent.matrixWorld` is not reachable (no parent pointers); the
+///   parent world matrix defaults to identity and can be set in `parent_matrix_world`
+///   by the host (PAN drag converts the plane point through its inverse).
+/// - DOM listeners become handler methods:
+///     domElement pointermove -> onPointerMove(ev)
+///     domElement pointerdown -> onPointerDown(ev)
+///     domElement pointerup / pointerleave -> onPointerCancel()
+///     domElement contextmenu -> onContextMenu()  (host calls preventDefault)
+///   `ev` is `DragPointerEvent { clientX, clientY, button, pointerType }`.
+///   The host reads `cursor` ("auto" / "pointer" / "move") and applies it to
+///   domElement.style.cursor.
+/// - Events `dragstart` / `drag` / `dragend` / `hoveron` / `hoveroff` are dispatched
+///   through the base dispatcher with `three.core.Event { kind }`; the object the
+///   event refers to is exposed as `event_object_id` (three.js puts `object` on the
+///   event). `getEventObjectId()` returns it.
+/// - `_updatePointer` reads `domElement.getBoundingClientRect()`; here the host sets
+///   the rect with `setDomRect(left, top, width, height)`.
+/// - State constants: `DRAG_STATE_NONE = -1`, `DRAG_STATE_PAN = 0`, `DRAG_STATE_ROTATE = 1`.
+namespace three.examples.controls
+
+pub const DRAG_STATE_NONE: i64 = -1
+pub const DRAG_STATE_PAN: i64 = 0
+pub const DRAG_STATE_ROTATE: i64 = 1
+
+/// Pointer event data the host fills from its DOM event.
+pub struct DragPointerEvent {
+    pub clientX: f64 = 0.0
+    pub clientY: f64 = 0.0
+    pub button: i64 = 0
+    pub pointerType: str = "mouse"
+}
+
+pub struct DragControls {
+    pub controls: three.extras.Controls = three.extras.Controls.new_default(three.core.Object3D.new_default())
+    // --- camera fields ---
+    pub is_perspective: bool = true
+    pub is_orthographic: bool = false
+    pub near: f64 = 0.1
+    pub far: f64 = 2000.0
+    pub projectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    // --- options ---
+    pub objects: Vec<three.core.Object3D> = Vec.new()
+    pub recursive: bool = true
+    pub transformGroup: bool = false
+    pub rotateSpeed: f64 = 1.0
+    pub raycaster: three.core.Raycaster = three.core.Raycaster.new_default()
+    pub mouse_left: i64 = three.constants.MOUSE_PAN
+    pub mouse_middle: i64 = three.constants.MOUSE_PAN
+    pub mouse_right: i64 = three.constants.MOUSE_ROTATE
+    pub touch_one: i64 = three.constants.TOUCH_PAN
+    // --- host DOM data ---
+    pub rect_left: f64 = 0.0
+    pub rect_top: f64 = 0.0
+    pub rect_width: f64 = 1.0
+    pub rect_height: f64 = 1.0
+    pub parent_matrix_world: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Host applies this to `domElement.style.cursor`.
+    pub cursor: str = ""
+    /// `object` field of the last dispatched event.
+    pub event_object_id: u64 = 0
+    // --- internal state ---
+    pub _selected: i64 = -1
+    pub _selected_id: u64 = 0
+    pub _hovered: i64 = -1
+    pub _hovered_id: u64 = 0
+    pub _plane: three.math.Plane = three.math.Plane { normal: three.math.Vector3.new(0.0, 0.0, 1.0), constant: 0.0 }
+    pub _pointer: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _offset: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _diff: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _previousPointer: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _intersection: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _worldPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _inverseMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _up: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _right: three.math.Vector3 = three.math.Vector3.ZERO
+}
+
+/// three.js `new DragControls(objects, perspectiveCamera, domElement = null)`.
+pub fn DragControls.new_perspective(move objects: Vec<three.core.Object3D>, camera: three.cameras.PerspectiveCamera, domElement: Option<str>) -> DragControls {
+    let controls = three.extras.Controls.new(camera.object.clone(), domElement)
+    DragControls {
+        controls: controls,
+        is_perspective: true,
+        is_orthographic: false,
+        near: camera.near,
+        far: camera.far,
+        projectionMatrixInverse: camera.projectionMatrixInverse.clone(),
+        objects: move objects
+    }
+}
+
+/// three.js `new DragControls(objects, orthographicCamera, domElement = null)`.
+pub fn DragControls.new_orthographic(move objects: Vec<three.core.Object3D>, camera: three.cameras.OrthographicCamera, domElement: Option<str>) -> DragControls {
+    let controls = three.extras.Controls.new(camera.object.clone(), domElement)
+    DragControls {
+        controls: controls,
+        is_perspective: false,
+        is_orthographic: true,
+        near: camera.near,
+        far: camera.far,
+        projectionMatrixInverse: camera.projectionMatrixInverse.clone(),
+        objects: move objects
+    }
+}
+
+/// Refresh the camera fields after the camera moved / projection changed.
+pub fn DragControls.setCameraPerspective(mut c: DragControls, camera: three.cameras.PerspectiveCamera) {
+    c.controls.object = camera.object.clone()
+    c.is_perspective = true
+    c.is_orthographic = false
+    c.near = camera.near
+    c.far = camera.far
+    c.projectionMatrixInverse = camera.projectionMatrixInverse.clone()
+}
+
+/// Refresh the camera fields from an OrthographicCamera.
+pub fn DragControls.setCameraOrthographic(mut c: DragControls, camera: three.cameras.OrthographicCamera) {
+    c.controls.object = camera.object.clone()
+    c.is_perspective = false
+    c.is_orthographic = true
+    c.near = camera.near
+    c.far = camera.far
+    c.projectionMatrixInverse = camera.projectionMatrixInverse.clone()
+}
+
+pub fn DragControls.connect(mut c: DragControls, element: str) {
+    three.extras.Controls.connect(mut c.controls, element)
+}
+
+pub fn DragControls.disconnect(c: DragControls) {
+    three.extras.Controls.disconnect(c.controls)
+}
+
+pub fn DragControls.dispose(c: DragControls) {
+    DragControls.disconnect(c)
+}
+
+/// Host: `domElement.getBoundingClientRect()`.
+pub fn DragControls.setDomRect(mut c: DragControls, left: f64, top: f64, width: f64, height: f64) {
+    c.rect_left = left
+    c.rect_top = top
+    c.rect_width = width
+    c.rect_height = height
+}
+
+/// three.js `_updatePointer(event)`.
+pub fn DragControls._updatePointer(mut c: DragControls, clientX: f64, clientY: f64) {
+    c._pointer.x = (clientX - c.rect_left) / c.rect_width * 2.0 - 1.0
+    c._pointer.y = -(clientY - c.rect_top) / c.rect_height * 2.0 + 1.0
+}
+
+/// three.js `_updateState(event)`.
+pub fn DragControls._updateState(mut c: DragControls, button: i64, pointerType: str) {
+    let action: i64 = if pointerType == "touch" {
+        c.touch_one
+    } else if button == 0 {
+        c.mouse_left
+    } else if button == 1 {
+        c.mouse_middle
+    } else if button == 2 {
+        c.mouse_right
+    } else {
+        -100
+    }
+    if action == three.constants.MOUSE_PAN || action == three.constants.TOUCH_PAN {
+        c.controls.state = DRAG_STATE_PAN
+    } else if action == three.constants.MOUSE_ROTATE || action == three.constants.TOUCH_ROTATE {
+        c.controls.state = DRAG_STATE_ROTATE
+    } else {
+        c.controls.state = DRAG_STATE_NONE
+    }
+}
+
+/// Local `raycaster.setFromCamera(pointer, camera)` (see port note).
+pub fn DragControls._setFromCamera(mut c: DragControls, pointer: three.math.Vector2) {
+    if c.is_perspective {
+        let origin = three.math.Vector3.ZERO
+        origin.setFromMatrixPosition(c.controls.object.matrixWorld)
+        c.raycaster.ray.origin.to_copy(origin)
+        let dir = three.math.Vector3.new(pointer.x, pointer.y, 0.5)
+        dir.applyMatrix4(c.projectionMatrixInverse)
+        dir.applyMatrix4(c.controls.object.matrixWorld)
+        dir.sub(origin)
+        dir.normalize()
+        c.raycaster.ray.direction.to_copy(dir)
+    } else if c.is_orthographic {
+        let origin = three.math.Vector3.new(pointer.x, pointer.y, (c.near + c.far) / (c.far - c.near))
+        origin.applyMatrix4(c.projectionMatrixInverse)
+        origin.applyMatrix4(c.controls.object.matrixWorld)
+        c.raycaster.ray.origin.to_copy(origin)
+        let dir = three.math.Vector3.new(0.0, 0.0, -1.0)
+        dir.transformDirection(c.controls.object.matrixWorld)
+        c.raycaster.ray.direction.to_copy(dir)
+    }
+}
+
+/// Camera world direction: Object3D.getWorldDirection negated for cameras (three.js
+/// `Camera.getWorldDirection`), matching `camera.getWorldDirection(_plane.normal)`.
+pub fn DragControls._cameraWorldDirection(mut c: DragControls, mut target: three.math.Vector3) {
+    three.core.Object3D.getWorldDirection(mut c.controls.object, mut target)
+    if c.controls.object.isCamera {
+        target.negate()
+    }
+}
+
+/// Index of the top-level `objects` entry whose subtree contains `object_id`
+/// (replaces three.js's parent-chain `findGroup`; see port note).
+pub fn DragControls._findRootIndex(c: DragControls, object_id: u64) -> i64 {
+    for i in 0..c.objects.len() {
+        if c.objects[i].id == object_id {
+            return i.to_i64()
+        }
+        match three.core.Object3D.getObjectById(c.objects[i], object_id) {
+            .Some(_) => { return i.to_i64() }
+            .None => {}
+        }
+    }
+    return -1
+}
+
+/// three.js `onPointerMove(event)`.
+pub fn DragControls.onPointerMove(mut c: DragControls, event: DragPointerEvent) {
+    if c.controls.enabled == false { return }
+    DragControls._updatePointer(mut c, event.clientX, event.clientY)
+    let pointer = c._pointer.clone()
+    DragControls._setFromCamera(mut c, pointer)
+    if c._selected != -1 {
+        let idx = c._selected.to_u64()
+        if c.controls.state == DRAG_STATE_PAN {
+            let plane = c._plane.clone()
+            match c.raycaster.ray.intersectPlane(plane) {
+                .Some(hit) => {
+                    c._intersection.to_copy(hit)
+                    c._intersection.sub(c._offset)
+                    c._intersection.applyMatrix4(c._inverseMatrix)
+                    let pos = c._intersection.clone()
+                    c.objects[idx].position.to_copy(pos)
+                    c.event_object_id = c.objects[idx].id
+                    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "drag" })
+                }
+                .None => {}
+            }
+        } else if c.controls.state == DRAG_STATE_ROTATE {
+            c._diff.subVectors(c._pointer, c._previousPointer)
+            c._diff.multiplyScalar(c.rotateSpeed)
+            let up = c._up.clone()
+            let dx = c._diff.x
+            let right = c._right.clone()
+            right.normalize()
+            let dy = c._diff.y
+            three.core.Object3D.rotateOnWorldAxis(mut c.objects[idx], up, dx)
+            three.core.Object3D.rotateOnWorldAxis(mut c.objects[idx], right, -dy)
+            c.event_object_id = c.objects[idx].id
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "drag" })
+        }
+        c._previousPointer.to_copy(c._pointer)
+    } else {
+        if event.pointerType == "mouse" || event.pointerType == "pen" {
+            let objs = c.objects.clone()
+            let intersections = three.core.Raycaster.intersectObjects(c.raycaster, objs, c.recursive)
+            if intersections.len() > 0 {
+                let hit_id = intersections[0].object_id
+                let root = DragControls._findRootIndex(c, hit_id)
+                if root != -1 {
+                    let ridx = root.to_u64()
+                    let hit_obj_id = c.objects[ridx].id
+                    // plane from camera world direction and the hit object's world position
+                    let dir = three.math.Vector3.ZERO
+                    DragControls._cameraWorldDirection(mut c, mut dir)
+                    let wp = three.math.Vector3.ZERO
+                    wp.setFromMatrixPosition(c.objects[ridx].matrixWorld)
+                    c._plane.setFromNormalAndCoplanarPoint(dir, wp)
+                    if c._hovered != -1 && c._hovered != root {
+                        let hidx = c._hovered.to_u64()
+                        c.event_object_id = c._hovered_id
+                        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "hoveroff" })
+                        c.cursor = "auto"
+                        c._hovered = -1
+                    }
+                    if c._hovered != root {
+                        c.event_object_id = hit_obj_id
+                        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "hoveron" })
+                        c.cursor = "pointer"
+                        c._hovered = root
+                        c._hovered_id = hit_obj_id
+                    }
+                }
+            } else {
+                if c._hovered != -1 {
+                    c.event_object_id = c._hovered_id
+                    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "hoveroff" })
+                    c.cursor = "auto"
+                    c._hovered = -1
+                }
+            }
+        }
+    }
+    c._previousPointer.to_copy(c._pointer)
+}
+
+/// three.js `onPointerDown(event)`.
+pub fn DragControls.onPointerDown(mut c: DragControls, event: DragPointerEvent) {
+    if c.controls.enabled == false { return }
+    DragControls._updatePointer(mut c, event.clientX, event.clientY)
+    DragControls._updateState(mut c, event.button, event.pointerType)
+    let pointer = c._pointer.clone()
+    DragControls._setFromCamera(mut c, pointer)
+    let objs = c.objects.clone()
+    let intersections = three.core.Raycaster.intersectObjects(c.raycaster, objs, c.recursive)
+    if intersections.len() > 0 {
+        let hit_id = intersections[0].object_id
+        let root = DragControls._findRootIndex(c, hit_id)
+        if root != -1 {
+            let ridx = root.to_u64()
+            c._selected = root
+            c._selected_id = if c.transformGroup { c.objects[ridx].id } else { hit_id }
+            let dir = three.math.Vector3.ZERO
+            DragControls._cameraWorldDirection(mut c, mut dir)
+            let wp = three.math.Vector3.ZERO
+            wp.setFromMatrixPosition(c.objects[ridx].matrixWorld)
+            c._plane.setFromNormalAndCoplanarPoint(dir, wp)
+            let plane = c._plane.clone()
+            match c.raycaster.ray.intersectPlane(plane) {
+                .Some(hit) => {
+                    c._intersection.to_copy(hit)
+                    if c.controls.state == DRAG_STATE_PAN {
+                        c._inverseMatrix.to_copy(c.parent_matrix_world)
+                        c._inverseMatrix.invert()
+                        let wp2 = three.math.Vector3.ZERO
+                        wp2.setFromMatrixPosition(c.objects[ridx].matrixWorld)
+                        c._worldPosition.to_copy(wp2)
+                        c._offset.to_copy(c._intersection)
+                        c._offset.sub(wp2)
+                        c.cursor = "move"
+                        c.event_object_id = c._selected_id
+                        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "dragstart" })
+                    } else if c.controls.state == DRAG_STATE_ROTATE {
+                        c._up.set(0.0, 1.0, 0.0)
+                        c._up.applyQuaternion(c.controls.object.quaternion)
+                        c._up.normalize()
+                        c._right.set(1.0, 0.0, 0.0)
+                        c._right.applyQuaternion(c.controls.object.quaternion)
+                        c._right.normalize()
+                        c.cursor = "move"
+                        c.event_object_id = c._selected_id
+                        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "dragstart" })
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    c._previousPointer.to_copy(c._pointer)
+}
+
+/// three.js `onPointerCancel()` (pointerup / pointerleave).
+pub fn DragControls.onPointerCancel(mut c: DragControls) {
+    if c.controls.enabled == false { return }
+    if c._selected != -1 {
+        c.event_object_id = c._selected_id
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "dragend" })
+        c._selected = -1
+    }
+    c.cursor = if c._hovered != -1 { "pointer" } else { "auto" }
+    c.controls.state = DRAG_STATE_NONE
+}
+
+/// three.js `onContextMenu(event)` (host calls preventDefault() when enabled).
+pub fn DragControls.onContextMenu(c: DragControls) -> bool {
+    c.controls.enabled != false
+}
+
+/// `objects[i]` copy.
+pub fn DragControls.getObject(c: DragControls, index: u64) -> three.core.Object3D {
+    c.objects[index].clone()
+}
+
+/// Number of controlled objects.
+pub fn DragControls.getObjectCount(c: DragControls) -> u64 {
+    c.objects.len()
+}
+
+/// Copy of the currently selected object, if any.
+pub fn DragControls.getSelected(c: DragControls) -> Option<three.core.Object3D> {
+    if c._selected == -1 { return .None }
+    return .Some(c.objects[c._selected.to_u64()].clone())
+}
+
+/// Index of the currently selected object (-1 if none).
+pub fn DragControls.getSelectedIndex(c: DragControls) -> i64 {
+    c._selected
+}
+
+/// `object` of the last dispatched event.
+pub fn DragControls.getEventObjectId(c: DragControls) -> u64 {
+    c.event_object_id
+}
+
+// --- Event forwarding ---
+
+pub fn DragControls.addEventListener(mut c: DragControls, kind: str, listener: fn(three.core.Event)) -> u64 {
+    three.extras.Controls.addEventListener(mut c.controls, kind, listener)
+}
+
+pub fn DragControls.removeEventListener(mut c: DragControls, kind: str, id: u64) {
+    three.extras.Controls.removeEventListener(mut c.controls, kind, id)
+}

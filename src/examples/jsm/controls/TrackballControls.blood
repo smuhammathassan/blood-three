@@ -1,0 +1,739 @@
+/// Port of three/examples/jsm/controls/TrackballControls.js (three.js r189dev).
+/// Trackball camera controls: rotate the camera on a sphere around `target`,
+/// dolly/zoom, pan, roll (multi-touch), with damping and keyboard emulation.
+///
+/// Port notes / host wiring (no DOM in Blood):
+/// - `controls` embeds the three.extras.Controls base (object, domElement, enabled,
+///   dispatcher). Camera-specific state is kept in plain fields on this struct:
+///   `is_perspective` / `is_orthographic`, `zoom`, and the orthographic frustum bounds
+///   `left/right/top/bottom` used by `_panCamera`. Construct with
+///   `new_perspective(camera, domElement)` / `new_orthographic(camera, domElement)`
+///   (they copy `camera.object` and the camera fields into the controls), and copy the
+///   result back with `applyToPerspective(mut camera)` / `applyToOrthographic(mut camera)`
+///   (which also calls `updateProjectionMatrix()` when three.js would have).
+///   `projection_needs_update` records three.js's `object.updateProjectionMatrix()` calls
+///   made inside reset / zoom for the orthographic case.
+/// - DOM listeners become handler methods:
+///     window keydown / keyup -> onKeyDown(code) / onKeyUp()
+///     domElement pointerdown  -> onPointerDown(ev)
+///     document pointermove    -> onPointerMove(ev)
+///     document pointerup, domElement pointercancel -> onPointerUp(ev)
+///     domElement wheel        -> onMouseWheel(deltaY, deltaMode)  (host calls preventDefault)
+///     domElement contextmenu  -> onContextMenu()  (host calls preventDefault)
+///   `ev` is a `TrackballPointerEvent { pointerId, pointerType, pageX, pageY, button }`.
+///   Pointer capture (setPointerCapture / releasePointerCapture) and adding/removing the
+///   document move/up listeners are host duties; this port keeps the same state machine.
+/// - `handleResize()` reads the DOM rect; here the host calls
+///   `setScreen(left, top, width, height)` (page-offset corrected box, as three.js
+///   computes) and sets `dom_client_width` (used only for orthographic panning).
+/// - `keys = ['KeyA','KeyS','KeyD']` (indexed by state ROTATE/ZOOM/PAN) is stored as
+///   `key_rotate` / `key_zoom` / `key_pan`; `mouseButtons` as `mouse_left/middle/right`
+///   holding `three.constants.MOUSE_*` values.
+/// - `_pointers` / `_pointerPositions` are `Vec`s (pointerId keyed) instead of JS
+///   arrays/objects.
+/// - State constants are `TRACKBALL_STATE_*` (i64) instead of the `_STATE` object.
+namespace three.examples.controls
+
+pub const TRACKBALL_STATE_NONE: i64 = -1
+pub const TRACKBALL_STATE_ROTATE: i64 = 0
+pub const TRACKBALL_STATE_ZOOM: i64 = 1
+pub const TRACKBALL_STATE_PAN: i64 = 2
+pub const TRACKBALL_STATE_TOUCH_ROTATE: i64 = 3
+pub const TRACKBALL_STATE_TOUCH_ZOOM_PAN: i64 = 4
+pub const TRACKBALL_EPS: f64 = 0.000001
+
+/// Pointer event data the host fills from its DOM event.
+pub struct TrackballPointerEvent {
+    pub pointerId: i64 = 0
+    pub pointerType: str = "mouse"
+    pub pageX: f64 = 0.0
+    pub pageY: f64 = 0.0
+    pub button: i64 = 0
+}
+
+@derive(Copy)
+pub struct PointerPosition {
+    pub pointerId: i64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+pub struct TrackballControls {
+    pub controls: three.extras.Controls = three.extras.Controls.new_default(three.core.Object3D.new_default())
+    // --- camera fields (see port note) ---
+    pub is_perspective: bool = true
+    pub is_orthographic: bool = false
+    pub zoom: f64 = 1.0
+    pub left: f64 = -1.0
+    pub right: f64 = 1.0
+    pub top: f64 = 1.0
+    pub bottom: f64 = -1.0
+    /// Host: `domElement.clientWidth` (orthographic pan scale).
+    pub dom_client_width: f64 = 1.0
+    pub projection_needs_update: bool = false
+    // --- screen box (handleResize) ---
+    pub screen_left: f64 = 0.0
+    pub screen_top: f64 = 0.0
+    pub screen_width: f64 = 0.0
+    pub screen_height: f64 = 0.0
+    // --- options ---
+    pub rotateSpeed: f64 = 1.0
+    pub zoomSpeed: f64 = 1.2
+    pub panSpeed: f64 = 0.3
+    pub rollSpeed: f64 = 1.0
+    pub noRotate: bool = false
+    pub noZoom: bool = false
+    pub noPan: bool = false
+    pub multiTouchRoll: bool = false
+    pub staticMoving: bool = false
+    pub dynamicDampingFactor: f64 = 0.2
+    pub minDistance: f64 = 0.0
+    pub maxDistance: f64 = std.f64.INFINITY
+    pub minZoom: f64 = 0.0
+    pub maxZoom: f64 = std.f64.INFINITY
+    pub key_rotate: str = "KeyA"
+    pub key_zoom: str = "KeyS"
+    pub key_pan: str = "KeyD"
+    pub mouse_left: i64 = three.constants.MOUSE_ROTATE
+    pub mouse_middle: i64 = three.constants.MOUSE_DOLLY
+    pub mouse_right: i64 = three.constants.MOUSE_PAN
+    pub target: three.math.Vector3 = three.math.Vector3.ZERO
+    pub state: i64 = TRACKBALL_STATE_NONE
+    pub keyState: i64 = TRACKBALL_STATE_NONE
+    // --- internal state ---
+    pub _lastPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _lastUp: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _lastZoom: f64 = 1.0
+    pub _touchZoomDistanceStart: f64 = 0.0
+    pub _touchZoomDistanceEnd: f64 = 0.0
+    pub _touchRollAngle: f64 = 0.0
+    pub _touchRollPointerFirst: i64 = 0
+    pub _touchRollPointerSecond: i64 = 0
+    pub _touchRollPointerValid: bool = false
+    pub _lastAngle: f64 = 0.0
+    pub _lastRollAngle: f64 = 0.0
+    pub _eye: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _movePrev: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _moveCurr: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _lastAxis: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _zoomStart: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _zoomEnd: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _panStart: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _panEnd: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _pointers: Vec<TrackballPointerEvent> = Vec.new()
+    pub _pointerPositions: Vec<PointerPosition> = Vec.new()
+    pub _target0: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _position0: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _up0: three.math.Vector3 = three.math.Vector3.new(0.0, 1.0, 0.0)
+    pub _zoom0: f64 = 1.0
+}
+
+fn tbc_finish_init(mut c: TrackballControls) {
+    c._target0 = c.target.clone()
+    c._position0 = c.controls.object.position.clone()
+    c._up0 = c.controls.object.up.clone()
+    c._zoom0 = c.zoom
+    if c.controls.domElement != .None {
+        TrackballControls.handleResize(c)
+    }
+    TrackballControls.update(mut c)
+}
+
+/// three.js `new TrackballControls(perspectiveCamera, domElement = null)`.
+pub fn TrackballControls.new_perspective(camera: three.cameras.PerspectiveCamera, domElement: Option<str>) -> TrackballControls {
+    let controls = three.extras.Controls.new(camera.object.clone(), domElement)
+    let c = TrackballControls {
+        controls: controls,
+        is_perspective: true,
+        is_orthographic: false,
+        zoom: camera.zoom
+    }
+    tbc_finish_init(mut c)
+    return c
+}
+
+/// three.js `new TrackballControls(orthographicCamera, domElement = null)`.
+pub fn TrackballControls.new_orthographic(camera: three.cameras.OrthographicCamera, domElement: Option<str>) -> TrackballControls {
+    let controls = three.extras.Controls.new(camera.object.clone(), domElement)
+    let c = TrackballControls {
+        controls: controls,
+        is_perspective: false,
+        is_orthographic: true,
+        zoom: camera.zoom,
+        left: camera.left,
+        right: camera.right,
+        top: camera.top,
+        bottom: camera.bottom
+    }
+    tbc_finish_init(mut c)
+    return c
+}
+
+/// three.js `new TrackballControls(object, domElement = null)` for a plain Object3D
+/// (camera type is then inferred from `object.type`).
+pub fn TrackballControls.new(move object: three.core.Object3D, domElement: Option<str>) -> TrackballControls {
+    let isP = object.type == "PerspectiveCamera"
+    let isO = object.type == "OrthographicCamera"
+    let controls = three.extras.Controls.new(move object, domElement)
+    let c = TrackballControls { controls: controls, is_perspective: isP, is_orthographic: isO }
+    tbc_finish_init(mut c)
+    return c
+}
+
+/// Copy the controlled object state + zoom back into a PerspectiveCamera and update
+/// its projection matrix when needed (three.js mutates the camera in place).
+pub fn TrackballControls.applyToPerspective(c: TrackballControls, mut camera: three.cameras.PerspectiveCamera) {
+    camera.object = c.controls.object.clone()
+    camera.zoom = c.zoom
+    if c.projection_needs_update {
+        camera.updateProjectionMatrix()
+    }
+}
+
+/// Copy the controlled object state + zoom back into an OrthographicCamera.
+pub fn TrackballControls.applyToOrthographic(c: TrackballControls, mut camera: three.cameras.OrthographicCamera) {
+    camera.object = c.controls.object.clone()
+    camera.zoom = c.zoom
+    if c.projection_needs_update {
+        camera.updateProjectionMatrix()
+    }
+}
+
+pub fn TrackballControls.connect(mut c: TrackballControls, element: str) {
+    three.extras.Controls.connect(mut c.controls, element)
+}
+
+pub fn TrackballControls.disconnect(c: TrackballControls) {
+    three.extras.Controls.disconnect(c.controls)
+}
+
+pub fn TrackballControls.dispose(c: TrackballControls) {
+    TrackballControls.disconnect(c)
+}
+
+/// Host-side replacement for `handleResize()`: page-offset-corrected DOM box.
+pub fn TrackballControls.setScreen(mut c: TrackballControls, left: f64, top: f64, width: f64, height: f64) {
+    c.screen_left = left
+    c.screen_top = top
+    c.screen_width = width
+    c.screen_height = height
+}
+
+/// three.js `handleResize()` (kept for name parity; uses setScreen values).
+pub fn TrackballControls.handleResize(c: TrackballControls) {}
+
+/// three.js `update()`.
+pub fn TrackballControls.update(mut c: TrackballControls) {
+    c._eye.subVectors(c.controls.object.position, c.target)
+    if !c.noRotate {
+        TrackballControls._rotateCamera(mut c)
+        if c.multiTouchRoll == true {
+            TrackballControls._rollCamera(mut c)
+        }
+    }
+    if !c.noZoom {
+        TrackballControls._zoomCamera(mut c)
+    }
+    if !c.noPan {
+        TrackballControls._panCamera(mut c)
+    }
+    let target = c.target.clone()
+    c.controls.object.position.addVectors(target, c._eye)
+    if c.is_perspective {
+        TrackballControls._checkDistances(mut c)
+        let t = c.target.clone()
+        three.core.Object3D.lookAtVector3(mut c.controls.object, t)
+        let positionChanged = c._lastPosition.distanceToSquared(c.controls.object.position) > TRACKBALL_EPS
+        let rollChanged = c._lastUp.distanceToSquared(c.controls.object.up) > TRACKBALL_EPS
+        if positionChanged || rollChanged {
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+            c._lastPosition.to_copy(c.controls.object.position)
+            c._lastUp.to_copy(c.controls.object.up)
+        }
+    } else if c.is_orthographic {
+        let t = c.target.clone()
+        three.core.Object3D.lookAtVector3(mut c.controls.object, t)
+        let positionChanged = c._lastPosition.distanceToSquared(c.controls.object.position) > TRACKBALL_EPS
+        let rollChanged = c._lastUp.distanceToSquared(c.controls.object.up) > TRACKBALL_EPS
+        let zoomChanged = c._lastZoom != c.zoom
+        if positionChanged || rollChanged || zoomChanged {
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+            c._lastPosition.to_copy(c.controls.object.position)
+            c._lastUp.to_copy(c.controls.object.up)
+            c._lastZoom = c.zoom
+        }
+    }
+}
+
+/// three.js `reset()`.
+pub fn TrackballControls.reset(mut c: TrackballControls) {
+    c.state = TRACKBALL_STATE_NONE
+    c.keyState = TRACKBALL_STATE_NONE
+    c.target.to_copy(c._target0)
+    c.controls.object.position.to_copy(c._position0)
+    c.controls.object.up.to_copy(c._up0)
+    c.zoom = c._zoom0
+    c.projection_needs_update = true
+    c._eye.subVectors(c.controls.object.position, c.target)
+    let t = c.target.clone()
+    three.core.Object3D.lookAtVector3(mut c.controls.object, t)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    c._lastPosition.to_copy(c.controls.object.position)
+    c._lastUp.to_copy(c.controls.object.up)
+    c._lastZoom = c.zoom
+}
+
+/// three.js `_panCamera()`.
+pub fn TrackballControls._panCamera(mut c: TrackballControls) {
+    let mouseChange = three.math.Vector2.ZERO
+    mouseChange.to_copy(c._panEnd)
+    mouseChange.sub(c._panStart)
+    if mouseChange.lengthSq() != 0.0 {
+        if c.is_orthographic {
+            let scale_x = (c.right - c.left) / c.zoom / c.dom_client_width
+            let scale_y = (c.top - c.bottom) / c.zoom / c.dom_client_width
+            mouseChange.x *= scale_x
+            mouseChange.y *= scale_y
+        }
+        mouseChange.multiplyScalar(c._eye.length() * c.panSpeed)
+        let pan = three.math.Vector3.ZERO
+        pan.to_copy(c._eye)
+        let up = c.controls.object.up.clone()
+        pan.cross(up)
+        pan.setLength(mouseChange.x)
+        let objectUp = three.math.Vector3.ZERO
+        objectUp.to_copy(up)
+        objectUp.setLength(mouseChange.y)
+        pan.add(objectUp)
+        c.controls.object.position.add(pan)
+        c.target.add(pan)
+        if c.staticMoving {
+            c._panStart.to_copy(c._panEnd)
+        } else {
+            let d = three.math.Vector2.ZERO
+            d.subVectors(c._panEnd, c._panStart)
+            d.multiplyScalar(c.dynamicDampingFactor)
+            c._panStart.add(d)
+        }
+    }
+}
+
+/// three.js `_rotateCamera()`.
+pub fn TrackballControls._rotateCamera(mut c: TrackballControls) {
+    let moveDirection = three.math.Vector3.new(c._moveCurr.x - c._movePrev.x, c._moveCurr.y - c._movePrev.y, 0.0)
+    let angle = moveDirection.length()
+    if angle != 0.0 {
+        let t = c.target.clone()
+        c._eye.to_copy(c.controls.object.position)
+        c._eye.sub(t)
+        let eyeDirection = c._eye.clone()
+        eyeDirection.normalize()
+        let objectUpDirection = three.math.Vector3.ZERO
+        objectUpDirection.to_copy(c.controls.object.up)
+        objectUpDirection.normalize()
+        let objectSidewaysDirection = three.math.Vector3.ZERO
+        objectSidewaysDirection.crossVectors(objectUpDirection, eyeDirection)
+        objectSidewaysDirection.normalize()
+        objectUpDirection.setLength(c._moveCurr.y - c._movePrev.y)
+        objectSidewaysDirection.setLength(c._moveCurr.x - c._movePrev.x)
+        moveDirection.to_copy(objectUpDirection)
+        moveDirection.add(objectSidewaysDirection)
+        let axis = three.math.Vector3.ZERO
+        let eyeForCross = c._eye.clone()
+        axis.crossVectors(moveDirection, eyeForCross)
+        axis.normalize()
+        angle *= c.rotateSpeed
+        let quaternion = three.math.Quaternion.IDENTITY
+        quaternion.setFromAxisAngle(axis, angle)
+        c._eye.applyQuaternion(quaternion)
+        c.controls.object.up.applyQuaternion(quaternion)
+        c._lastAxis.to_copy(axis)
+        c._lastAngle = angle
+    } else if !c.staticMoving && c._lastAngle != 0.0 {
+        c._lastAngle *= std.f64.sqrt(1.0 - c.dynamicDampingFactor)
+        let t = c.target.clone()
+        c._eye.to_copy(c.controls.object.position)
+        c._eye.sub(t)
+        let quaternion = three.math.Quaternion.IDENTITY
+        quaternion.setFromAxisAngle(c._lastAxis, c._lastAngle)
+        c._eye.applyQuaternion(quaternion)
+        c.controls.object.up.applyQuaternion(quaternion)
+    }
+    c._movePrev.to_copy(c._moveCurr)
+}
+
+/// three.js `_rollCamera()`.
+pub fn TrackballControls._rollCamera(mut c: TrackballControls) {
+    let angle = TrackballControls._getTouchRollAngle(mut c)
+    if angle != 0.0 {
+        c._lastRollAngle = angle * c.rollSpeed
+    } else if !c.staticMoving && c._lastRollAngle != 0.0 {
+        c._lastRollAngle *= std.f64.sqrt(1.0 - c.dynamicDampingFactor)
+    } else {
+        return
+    }
+    let eyeDirection = c._eye.clone()
+    eyeDirection.normalize()
+    let quaternion = three.math.Quaternion.IDENTITY
+    quaternion.setFromAxisAngle(eyeDirection, c._lastRollAngle)
+    c.controls.object.up.applyQuaternion(quaternion)
+}
+
+/// three.js `_getTouchRollAngle()`.
+pub fn TrackballControls._getTouchRollAngle(mut c: TrackballControls) -> f64 {
+    if c._pointers.len() < 2 {
+        c._touchRollPointerValid = false
+        return 0.0
+    }
+    let first = c._pointers[0].clone()
+    let second = c._pointers[1].clone()
+    if first.pointerType != "touch" || second.pointerType != "touch" {
+        c._touchRollPointerValid = false
+        return 0.0
+    }
+    let positionFirst = TrackballControls.findPointerPosition(c, first.pointerId)
+    let positionSecond = TrackballControls.findPointerPosition(c, second.pointerId)
+    let rollAngle = std.f64.atan2(positionSecond.y - positionFirst.y, positionSecond.x - positionFirst.x)
+    if !c._touchRollPointerValid || first.pointerId != c._touchRollPointerFirst || second.pointerId != c._touchRollPointerSecond {
+        c._touchRollPointerValid = true
+        c._touchRollPointerFirst = first.pointerId
+        c._touchRollPointerSecond = second.pointerId
+        c._touchRollAngle = rollAngle
+        return 0.0
+    }
+    let angle = rollAngle - c._touchRollAngle
+    c._touchRollAngle = rollAngle
+    if angle > std.f64.PI {
+        angle -= 2.0 * std.f64.PI
+    } else if angle < -std.f64.PI {
+        angle += 2.0 * std.f64.PI
+    }
+    return angle
+}
+
+/// three.js `_zoomCamera()`.
+pub fn TrackballControls._zoomCamera(mut c: TrackballControls) {
+    let factor: f64 = 1.0
+    if c.state == TRACKBALL_STATE_TOUCH_ZOOM_PAN {
+        factor = c._touchZoomDistanceStart / c._touchZoomDistanceEnd
+        c._touchZoomDistanceStart = c._touchZoomDistanceEnd
+        if c.is_perspective {
+            c._eye.multiplyScalar(factor)
+        } else if c.is_orthographic {
+            c.zoom = three.math.clamp(c.zoom / factor, c.minZoom, c.maxZoom)
+            if c._lastZoom != c.zoom {
+                c.projection_needs_update = true
+            }
+        }
+    } else {
+        factor = 1.0 + (c._zoomEnd.y - c._zoomStart.y) * c.zoomSpeed
+        if factor != 1.0 && factor > 0.0 {
+            if c.is_perspective {
+                c._eye.multiplyScalar(factor)
+            } else if c.is_orthographic {
+                c.zoom = three.math.clamp(c.zoom / factor, c.minZoom, c.maxZoom)
+                if c._lastZoom != c.zoom {
+                    c.projection_needs_update = true
+                }
+            }
+        }
+        if c.staticMoving {
+            c._zoomStart.to_copy(c._zoomEnd)
+        } else {
+            c._zoomStart.y += (c._zoomEnd.y - c._zoomStart.y) * c.dynamicDampingFactor
+        }
+    }
+}
+
+/// three.js `_getMouseOnScreen(pageX, pageY)`.
+pub fn TrackballControls._getMouseOnScreen(c: TrackballControls, pageX: f64, pageY: f64) -> three.math.Vector2 {
+    three.math.Vector2.new(
+        (pageX - c.screen_left) / c.screen_width,
+        (pageY - c.screen_top) / c.screen_height
+    )
+}
+
+/// three.js `_getMouseOnCircle(pageX, pageY)`.
+pub fn TrackballControls._getMouseOnCircle(c: TrackballControls, pageX: f64, pageY: f64) -> three.math.Vector2 {
+    three.math.Vector2.new(
+        ((pageX - c.screen_width * 0.5 - c.screen_left) / (c.screen_width * 0.5)),
+        ((c.screen_height + 2.0 * (c.screen_top - pageY)) / c.screen_width)
+    )
+}
+
+/// Lookup in `_pointerPositions` (pointerId keyed).
+pub fn TrackballControls.findPointerPosition(c: TrackballControls, pointerId: i64) -> three.math.Vector2 {
+    for i in 0..c._pointerPositions.len() {
+        if c._pointerPositions[i].pointerId == pointerId {
+            return three.math.Vector2.new(c._pointerPositions[i].x, c._pointerPositions[i].y)
+        }
+    }
+    return three.math.Vector2.ZERO
+}
+
+/// three.js `_addPointer(event)`.
+pub fn TrackballControls._addPointer(mut c: TrackballControls, event: TrackballPointerEvent) {
+    c._pointers.push(event.clone())
+}
+
+/// three.js `_removePointer(event)`.
+pub fn TrackballControls._removePointer(mut c: TrackballControls, event: TrackballPointerEvent) {
+    let positions: Vec<PointerPosition> = Vec.new()
+    for i in 0..c._pointerPositions.len() {
+        if c._pointerPositions[i].pointerId != event.pointerId {
+            positions.push(c._pointerPositions[i].clone())
+        }
+    }
+    c._pointerPositions = positions
+    let pointers: Vec<TrackballPointerEvent> = Vec.new()
+    for i in 0..c._pointers.len() {
+        if c._pointers[i].pointerId != event.pointerId {
+            pointers.push(c._pointers[i].clone())
+        }
+    }
+    c._pointers = pointers
+}
+
+/// three.js `_trackPointer(event)`.
+pub fn TrackballControls._trackPointer(mut c: TrackballControls, event: TrackballPointerEvent) {
+    for i in 0..c._pointerPositions.len() {
+        if c._pointerPositions[i].pointerId == event.pointerId {
+            c._pointerPositions[i].x = event.pageX
+            c._pointerPositions[i].y = event.pageY
+            return
+        }
+    }
+    c._pointerPositions.push(PointerPosition { pointerId: event.pointerId, x: event.pageX, y: event.pageY })
+}
+
+/// three.js `_getSecondPointerPosition(event)`.
+pub fn TrackballControls._getSecondPointerPosition(c: TrackballControls, event: TrackballPointerEvent) -> three.math.Vector2 {
+    let pid = if event.pointerId == c._pointers[0].pointerId { c._pointers[1].pointerId } else { c._pointers[0].pointerId }
+    return TrackballControls.findPointerPosition(c, pid)
+}
+
+/// three.js `_checkDistances()`.
+pub fn TrackballControls._checkDistances(mut c: TrackballControls) {
+    if !c.noZoom || !c.noPan {
+        if c._eye.lengthSq() > c.maxDistance * c.maxDistance {
+            c._eye.setLength(c.maxDistance)
+            let target = c.target.clone()
+            let eye = c._eye.clone()
+            c.controls.object.position.addVectors(target, eye)
+            c._zoomStart.to_copy(c._zoomEnd)
+        }
+        if c._eye.lengthSq() < c.minDistance * c.minDistance {
+            c._eye.setLength(c.minDistance)
+            let target = c.target.clone()
+            let eye = c._eye.clone()
+            c.controls.object.position.addVectors(target, eye)
+            c._zoomStart.to_copy(c._zoomEnd)
+        }
+    }
+}
+
+// --- pointer handlers ---
+
+/// three.js `onPointerDown(event)`.
+pub fn TrackballControls.onPointerDown(mut c: TrackballControls, event: TrackballPointerEvent) {
+    if c.controls.enabled == false { return }
+    // host: if this is the first pointer, setPointerCapture and add document move/up listeners
+    TrackballControls._addPointer(mut c, event.clone())
+    if event.pointerType == "touch" {
+        TrackballControls.onTouchStart(mut c, event)
+    } else {
+        TrackballControls.onMouseDown(mut c, event)
+    }
+}
+
+/// three.js `onPointerMove(event)`.
+pub fn TrackballControls.onPointerMove(mut c: TrackballControls, event: TrackballPointerEvent) {
+    if c.controls.enabled == false { return }
+    if event.pointerType == "touch" {
+        TrackballControls.onTouchMove(mut c, event)
+    } else {
+        TrackballControls.onMouseMove(mut c, event)
+    }
+}
+
+/// three.js `onPointerUp(event)`.
+pub fn TrackballControls.onPointerUp(mut c: TrackballControls, event: TrackballPointerEvent) {
+    if c.controls.enabled == false { return }
+    if event.pointerType == "touch" {
+        TrackballControls.onTouchEnd(mut c, event)
+    } else {
+        TrackballControls.onMouseUp(mut c)
+    }
+    TrackballControls._removePointer(mut c, event)
+}
+
+/// three.js `onKeyUp()`.
+pub fn TrackballControls.onKeyUp(mut c: TrackballControls) {
+    if c.controls.enabled == false { return }
+    c.keyState = TRACKBALL_STATE_NONE
+}
+
+/// three.js `onKeyDown(event)`.
+pub fn TrackballControls.onKeyDown(mut c: TrackballControls, code: str) {
+    if c.controls.enabled == false { return }
+    if c.keyState != TRACKBALL_STATE_NONE {
+        return
+    } else if code == c.key_rotate && !c.noRotate {
+        c.keyState = TRACKBALL_STATE_ROTATE
+    } else if code == c.key_zoom && !c.noZoom {
+        c.keyState = TRACKBALL_STATE_ZOOM
+    } else if code == c.key_pan && !c.noPan {
+        c.keyState = TRACKBALL_STATE_PAN
+    }
+}
+
+/// three.js `onMouseDown(event)`.
+pub fn TrackballControls.onMouseDown(mut c: TrackballControls, event: TrackballPointerEvent) {
+    let mouseAction: i64 = if event.button == 0 { c.mouse_left } else if event.button == 1 { c.mouse_middle } else if event.button == 2 { c.mouse_right } else { -1 }
+    if mouseAction == three.constants.MOUSE_DOLLY {
+        c.state = TRACKBALL_STATE_ZOOM
+    } else if mouseAction == three.constants.MOUSE_ROTATE {
+        c.state = TRACKBALL_STATE_ROTATE
+    } else if mouseAction == three.constants.MOUSE_PAN {
+        c.state = TRACKBALL_STATE_PAN
+    } else {
+        c.state = TRACKBALL_STATE_NONE
+    }
+    let state = if c.keyState != TRACKBALL_STATE_NONE { c.keyState } else { c.state }
+    if state == TRACKBALL_STATE_ROTATE && !c.noRotate {
+        let p = TrackballControls._getMouseOnCircle(c, event.pageX, event.pageY)
+        c._moveCurr.to_copy(p)
+        c._movePrev.to_copy(c._moveCurr)
+    } else if state == TRACKBALL_STATE_ZOOM && !c.noZoom {
+        let p = TrackballControls._getMouseOnScreen(c, event.pageX, event.pageY)
+        c._zoomStart.to_copy(p)
+        c._zoomEnd.to_copy(c._zoomStart)
+    } else if state == TRACKBALL_STATE_PAN && !c.noPan {
+        let p = TrackballControls._getMouseOnScreen(c, event.pageX, event.pageY)
+        c._panStart.to_copy(p)
+        c._panEnd.to_copy(c._panStart)
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+}
+
+/// three.js `onMouseMove(event)`.
+pub fn TrackballControls.onMouseMove(mut c: TrackballControls, event: TrackballPointerEvent) {
+    let state = if c.keyState != TRACKBALL_STATE_NONE { c.keyState } else { c.state }
+    if state == TRACKBALL_STATE_ROTATE && !c.noRotate {
+        let p = TrackballControls._getMouseOnCircle(c, event.pageX, event.pageY)
+        c._moveCurr.to_copy(p)
+    } else if state == TRACKBALL_STATE_ZOOM && !c.noZoom {
+        let p = TrackballControls._getMouseOnScreen(c, event.pageX, event.pageY)
+        c._zoomEnd.to_copy(p)
+    } else if state == TRACKBALL_STATE_PAN && !c.noPan {
+        let p = TrackballControls._getMouseOnScreen(c, event.pageX, event.pageY)
+        c._panEnd.to_copy(p)
+    }
+}
+
+/// three.js `onMouseUp()`.
+pub fn TrackballControls.onMouseUp(mut c: TrackballControls) {
+    c.state = TRACKBALL_STATE_NONE
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onMouseWheel(event)`: `deltaY` / `deltaMode` from the wheel event.
+pub fn TrackballControls.onMouseWheel(mut c: TrackballControls, deltaY: f64, deltaMode: i64) {
+    if c.controls.enabled == false { return }
+    if c.noZoom == true { return }
+    if deltaMode == 2 {
+        c._zoomStart.y -= deltaY * 0.025
+    } else if deltaMode == 1 {
+        c._zoomStart.y -= deltaY * 0.01
+    } else {
+        c._zoomStart.y -= deltaY * 0.00025
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onContextMenu(event)` (host calls preventDefault() when enabled).
+pub fn TrackballControls.onContextMenu(c: TrackballControls) -> bool {
+    c.controls.enabled != false
+}
+
+/// three.js `onTouchStart(event)`.
+pub fn TrackballControls.onTouchStart(mut c: TrackballControls, event: TrackballPointerEvent) {
+    TrackballControls._trackPointer(mut c, event)
+    let count = c._pointers.len()
+    if count == 1 {
+        c.state = TRACKBALL_STATE_TOUCH_ROTATE
+        let p = TrackballControls._getMouseOnCircle(c, c._pointers[0].pageX, c._pointers[0].pageY)
+        c._moveCurr.to_copy(p)
+        c._movePrev.to_copy(c._moveCurr)
+    } else {
+        c.state = TRACKBALL_STATE_TOUCH_ZOOM_PAN
+        let position = TrackballControls._getSecondPointerPosition(c, event)
+        let dx = event.pageX - position.x
+        let dy = event.pageY - position.y
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        c._touchZoomDistanceEnd = d
+        c._touchZoomDistanceStart = d
+        let x = (event.pageX + position.x) / 2.0
+        let y = (event.pageY + position.y) / 2.0
+        let p = TrackballControls._getMouseOnScreen(c, x, y)
+        c._panStart.to_copy(p)
+        c._panEnd.to_copy(c._panStart)
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+}
+
+/// three.js `onTouchMove(event)`.
+pub fn TrackballControls.onTouchMove(mut c: TrackballControls, event: TrackballPointerEvent) {
+    TrackballControls._trackPointer(mut c, event)
+    let count = c._pointers.len()
+    if count == 1 {
+        let p = TrackballControls._getMouseOnCircle(c, event.pageX, event.pageY)
+        c._moveCurr.to_copy(p)
+    } else {
+        let position = TrackballControls._getSecondPointerPosition(c, event)
+        let dx = event.pageX - position.x
+        let dy = event.pageY - position.y
+        c._touchZoomDistanceEnd = std.f64.sqrt(dx * dx + dy * dy)
+        let x = (event.pageX + position.x) / 2.0
+        let y = (event.pageY + position.y) / 2.0
+        let p = TrackballControls._getMouseOnScreen(c, x, y)
+        c._panEnd.to_copy(p)
+    }
+}
+
+/// three.js `onTouchEnd(event)`.
+pub fn TrackballControls.onTouchEnd(mut c: TrackballControls, event: TrackballPointerEvent) {
+    let count = c._pointers.len()
+    if count == 0 {
+        c.state = TRACKBALL_STATE_NONE
+    } else if count == 1 {
+        c.state = TRACKBALL_STATE_TOUCH_ROTATE
+        let p = TrackballControls._getMouseOnCircle(c, event.pageX, event.pageY)
+        c._moveCurr.to_copy(p)
+        c._movePrev.to_copy(c._moveCurr)
+    } else if count == 2 {
+        c.state = TRACKBALL_STATE_TOUCH_ZOOM_PAN
+        for i in 0..c._pointers.len() {
+            if c._pointers[i].pointerId != event.pointerId {
+                let pid = c._pointers[i].pointerId
+                let position = TrackballControls.findPointerPosition(c, pid)
+                let p = TrackballControls._getMouseOnCircle(c, position.x, position.y)
+                c._moveCurr.to_copy(p)
+                c._movePrev.to_copy(c._moveCurr)
+                break
+            }
+        }
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+// --- Event forwarding ---
+
+pub fn TrackballControls.addEventListener(mut c: TrackballControls, kind: str, listener: fn(three.core.Event)) -> u64 {
+    three.extras.Controls.addEventListener(mut c.controls, kind, listener)
+}
+
+pub fn TrackballControls.removeEventListener(mut c: TrackballControls, kind: str, id: u64) {
+    three.extras.Controls.removeEventListener(mut c.controls, kind, id)
+}

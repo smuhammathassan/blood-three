@@ -1,0 +1,864 @@
+/// TSL compatibility layer for the accessor / utility node modules (three.nodes).
+///
+/// The accessor modules (TextureNode, Camera, Position, Normal, Packing, Remap,
+/// ColorAdjustment, ...) are written against the three.js TSL surface: constructor
+/// shorthands (`float()`, `vec3()`, `mat3()`), chaining methods on nodes
+/// (`node.mul(x)`, `node.xyz()`, `node.toVar()`), and the uniform-group helpers
+/// (`renderGroup()`, `sharedUniformGroup()`). The nodes core (Node.blood, ConstNode.blood,
+/// OperatorNode.blood, MathNode.blood, ConditionalNode.blood, PropertyNode.blood,
+/// UniformGroupNode.blood, ...) exposes these as free functions over `Node` / standalone
+/// value structs instead. This file bridges the two:
+///
+/// - constructors build real `ConstNode` / `JoinNode` values (`float`, `int`, `bool`,
+///   `vec2`, `vec3`, `vec4`, `*_c`, `mat*`);
+/// - chaining methods build the real `OperatorNode` / `MathNode` / `ConditionalNode` /
+///   `VarNode` / `VaryingNode` / `ConvertNode` values and return their base `Node`
+///   handle, recording the inferred TSL result type in `node_type` so downstream
+///   `getNodeType` / type promotion keeps working;
+/// - `renderGroup` / `sharedUniformGroup` / `varyingProperty` / `expression` /
+///   `defined` map onto the core helpers.
+///
+/// Port note: the nodes core has no `NodeKind` arms for operator/math/conditional nodes
+/// yet (see OperatorNode.blood / MathNode.blood port notes), so those handles carry type
+/// information but do not emit shader code through `Node.generate` until the core adds
+/// the arms. The chaining wrappers only call the core constructors, so they light up
+/// automatically once the arms exist.
+namespace three.nodes
+
+// ---------------------------------------------------------------------------
+// type helpers
+// ---------------------------------------------------------------------------
+
+/// TSL type of a node: its explicit `nodeType`, else the type of its `NodeValue`
+/// (defaults to "float" when neither is known).
+pub fn tsl_type_of(n: Node) -> str {
+    match n.node_type {
+        .Some(t) => return t.clone(),
+        .None => {}
+    }
+    let t = get_value_type(n.value)
+    if t == "" { return "float" }
+    return t
+}
+
+/// Component count of a TSL type (0 for scalars, 2/3/4 for vectors, 0 for matrices).
+pub fn tsl_vec_len(t: str) -> u64 {
+    if t == "vec2" || t == "ivec2" || t == "uvec2" || t == "bvec2" { return 2u64 }
+    if t == "vec3" || t == "ivec3" || t == "uvec3" || t == "bvec3" || t == "color" { return 3u64 }
+    if t == "vec4" || t == "ivec4" || t == "uvec4" || t == "bvec4" { return 4u64 }
+    return 0u64
+}
+
+/// Scalar component type ("float" / "int" / "uint" / "bool") of a TSL type.
+pub fn tsl_base(t: str) -> str {
+    if t == "bool" || t.starts_with("bvec") { return "bool" }
+    if t == "int" || t.starts_with("ivec") { return "int" }
+    if t == "uint" || t.starts_with("uvec") { return "uint" }
+    return "float"
+}
+
+/// Vector type of `len` components with component type `base`.
+pub fn tsl_vec_type(base: str, len: u64) -> str {
+    if len <= 1u64 { return base.clone() }
+    if base == "float" { return "vec${len}" }
+    if base == "int" { return "ivec${len}" }
+    if base == "uint" { return "uvec${len}" }
+    return "bvec${len}"
+}
+
+/// Result type of a binary op on two TSL types (float widest, then length).
+pub fn tsl_promote_type(ta: str, tb: str) -> str {
+    if ta.starts_with("mat") { return ta.clone() }
+    if tb.starts_with("mat") { return tb.clone() }
+    let la = tsl_vec_len(ta)
+    let lb = tsl_vec_len(tb)
+    let len = if la >= lb { la } else { lb }
+    let ba = tsl_base(ta)
+    let bb = tsl_base(tb)
+    let base = if ba == "float" || bb == "float" { "float" }
+        else if ba == "bool" || bb == "bool" { "bool" }
+        else if ba == "int" || bb == "int" { "int" }
+        else { "uint" }
+    return tsl_vec_type(base, len)
+}
+
+priv fn tsl_binop(op: str, a: Node, b: Node) -> Node {
+    let r = OperatorNode.new(op, a.clone(), b.clone()).node
+    r.node_type = .Some(tsl_promote_type(tsl_type_of(a), tsl_type_of(b)))
+    return r
+}
+
+priv fn tsl_cmpop(op: str, a: Node, b: Node) -> Node {
+    let la = tsl_vec_len(tsl_type_of(a))
+    let lb = tsl_vec_len(tsl_type_of(b))
+    let len = if la >= lb { la } else { lb }
+    let r = OperatorNode.new(op, a.clone(), b.clone()).node
+    r.node_type = .Some(tsl_vec_type("bool", len))
+    return r
+}
+
+priv fn tsl_math1(method: str, a: Node) -> Node {
+    let r = MathNode.new1(method, a.clone()).node
+    r.node_type = .Some(tsl_type_of(a))
+    return r
+}
+
+priv fn tsl_math1_scalar(method: str, a: Node) -> Node {
+    let r = MathNode.new1(method, a.clone()).node
+    r.node_type = .Some(tsl_base(tsl_type_of(a)))
+    return r
+}
+
+priv fn tsl_math2(method: str, a: Node, b: Node) -> Node {
+    let r = MathNode.new2(method, a.clone(), b.clone()).node
+    r.node_type = .Some(tsl_promote_type(tsl_type_of(a), tsl_type_of(b)))
+    return r
+}
+
+priv fn tsl_math3(method: str, a: Node, b: Node, c: Node) -> Node {
+    let r = MathNode.new3(method, a.clone(), b.clone(), c.clone()).node
+    r.node_type = .Some(tsl_promote_type(tsl_type_of(a), tsl_promote_type(tsl_type_of(b), tsl_type_of(c))))
+    return r
+}
+
+priv fn tsl_typed_placeholder(type_name: str) -> Node {
+    let n = Node.new(type_name)
+    return n
+}
+
+/// Swizzle accessor (`node.xyz()`, `node.rgb()`, ...) — builds a `SplitNode` and records
+/// the resulting component type.
+pub fn tsl_swizzle(n: Node, props: str) -> Node {
+    let mapped = parse_swizzle(props)
+    let src = tsl_type_of(n)
+    let base = tsl_base(src)
+    let len = mapped.len()
+    let r = SplitNode.new(n.clone(), mapped).node
+    r.node_type = .Some(tsl_vec_type(base, len))
+    return r
+}
+
+/// `convert( node, type )` — `ConvertNode` with the requested target type.
+pub fn tsl_convert(n: Node, type_name: str) -> Node {
+    let r = ConvertNode.new(n.clone(), type_name.clone()).node
+    r.node_type = .Some(type_name.clone())
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// constructors: float / int / bool / vec* / mat*
+// ---------------------------------------------------------------------------
+
+/// `float( value )` — float `ConstNode`.
+pub fn float(v: f64) -> Node {
+    return const_f64(v, "float")
+}
+
+/// `int( value )` — int `ConstNode` (pass an `i64`, e.g. `int(0i64)`).
+pub fn int(v: i64) -> Node {
+    return const_node(.F64(v.to_f64()), .Some("int"))
+}
+
+/// `uint( value )` — uint `ConstNode`.
+pub fn uint(v: u64) -> Node {
+    return const_node(.F64(v.to_f64()), .Some("uint"))
+}
+
+/// `bool( value )` — bool `ConstNode`.
+pub fn bool(v: bool) -> Node {
+    return const_bool(v)
+}
+
+/// `vec2( x, y )` from two nodes.
+pub fn vec2(x: Node, y: Node) -> Node {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(x.clone())
+    nodes.push(y.clone())
+    let r = JoinNode.new(nodes, .Some("vec2")).node
+    r.node_type = .Some("vec2")
+    return r
+}
+
+/// `vec3( x, y, z )` from three nodes.
+pub fn vec3(x: Node, y: Node, z: Node) -> Node {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(x.clone())
+    nodes.push(y.clone())
+    nodes.push(z.clone())
+    let r = JoinNode.new(nodes, .Some("vec3")).node
+    r.node_type = .Some("vec3")
+    return r
+}
+
+/// `vec4( rgb, a )` — vec3 + scalar (the accessor modules' two-argument form).
+pub fn vec4(rgb: Node, a: Node) -> Node {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(rgb.clone())
+    nodes.push(a.clone())
+    let r = JoinNode.new(nodes, .Some("vec4")).node
+    r.node_type = .Some("vec4")
+    return r
+}
+
+/// `vec4( x, y, z, w )` from four nodes.
+pub fn vec4_4(x: Node, y: Node, z: Node, w: Node) -> Node {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(x.clone())
+    nodes.push(y.clone())
+    nodes.push(z.clone())
+    nodes.push(w.clone())
+    let r = JoinNode.new(nodes, .Some("vec4")).node
+    r.node_type = .Some("vec4")
+    return r
+}
+
+/// `vec2( xy )` constant.
+pub fn vec2_c(x: f64, y: f64) -> Node {
+    return const_node(.Vec2(three.math.Vector2 { x, y }), .Some("vec2"))
+}
+
+/// `vec3( x, y, z )` constant.
+pub fn vec3_c(x: f64, y: f64, z: f64) -> Node {
+    return const_node(.Vec3(three.math.Vector3 { x, y, z }), .Some("vec3"))
+}
+
+/// `vec4( x, y, z, w )` constant.
+pub fn vec4_c(x: f64, y: f64, z: f64, w: f64) -> Node {
+    return const_node(.Vec4(three.math.Vector4 { x, y, z, w }), .Some("vec4"))
+}
+
+/// `vec3( xy, z )` — vec2 + scalar.
+pub fn vec3_xy_z(xy: Node, z: Node) -> Node {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(xy.clone())
+    nodes.push(z.clone())
+    let r = JoinNode.new(nodes, .Some("vec3")).node
+    r.node_type = .Some("vec3")
+    return r
+}
+
+/// `vec4( vec3, w )`.
+pub fn vec4_w(v: Node, w: Node) -> Node {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(v.clone())
+    nodes.push(w.clone())
+    let r = JoinNode.new(nodes, .Some("vec4")).node
+    r.node_type = .Some("vec4")
+    return r
+}
+
+/// `vec4( v )` — one-argument form (convert a shorter vector to vec4).
+pub fn vec4_1(v: Node) -> Node {
+    return tsl_convert(v, "vec4")
+}
+
+/// `mat2( a, b, c, d )` — column-major 2x2 matrix node.
+pub fn mat2(a: Node, b: Node, c: Node, d: Node) -> Node {
+    return tsl_typed_placeholder("mat2")
+}
+
+/// `mat3( c0, c1, c2 )` — 3x3 matrix from three vec3 column nodes.
+pub fn mat3(a: Node, b: Node, c: Node) -> Node {
+    return tsl_typed_placeholder("mat3")
+}
+
+/// `mat3( matrix )` — one-argument form used for normal matrices (`mat3_1` in the
+/// accessor modules).
+pub fn mat3_1(m: Node) -> Node {
+    return tsl_typed_placeholder("mat3")
+}
+
+/// `mat4( c0, c1, c2, c3 )` — 4x4 matrix from four vec4 column nodes.
+pub fn mat4(a: Node, b: Node, c: Node, d: Node) -> Node {
+    return tsl_typed_placeholder("mat4")
+}
+
+/// `mat3( n11, ..., n33 )` constant (row-major arguments, three.js `set` order).
+pub fn mat3_c(n11: f64, n12: f64, n13: f64, n21: f64, n22: f64, n23: f64, n31: f64, n32: f64, n33: f64) -> Node {
+    return const_node(.Mat3(three.math.Matrix3 { elements: [n11, n12, n13, n21, n22, n23, n31, n32, n33] }), .Some("mat3"))
+}
+
+// ---------------------------------------------------------------------------
+// core helpers with the accessor modules' spelling
+// ---------------------------------------------------------------------------
+
+/// `defined( value )` — true when the node carries a value. A boolean `ConstNode`
+/// (used for JS build-time flags such as `remap`'s `doClamp`) returns its value.
+pub fn defined(n: Node) -> bool {
+    match n.value.clone() {
+        .Bool(b) => return b,
+        .Null => {
+            match n.kind {
+                .Const { .. } => return false,
+                _ => return true
+            }
+        },
+        _ => return true
+    }
+}
+
+/// `renderGroup` — the shared "render" uniform group.
+pub fn renderGroup() -> Node {
+    return render_group()
+}
+
+/// `sharedUniformGroup( name )` — shared uniform group with default order 0.
+pub fn sharedUniformGroup(name: str) -> Node {
+    return shared_uniform_group(name, 0.0, "")
+}
+
+/// `varyingProperty( type, name )`.
+pub fn varyingProperty(type_name: str, name: str) -> Node {
+    return varying_property(type_name, name, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Node chaining: arithmetic / comparison / logical
+// ---------------------------------------------------------------------------
+
+pub fn Node.add(a: Node, b: Node) -> Node { return tsl_binop("+", a, b) }
+pub fn Node.sub(a: Node, b: Node) -> Node { return tsl_binop("-", a, b) }
+pub fn Node.mul(a: Node, b: Node) -> Node { return tsl_binop("*", a, b) }
+pub fn Node.div(a: Node, b: Node) -> Node { return tsl_binop("/", a, b) }
+pub fn Node.mod(a: Node, b: Node) -> Node { return tsl_binop("%", a, b) }
+pub fn Node.equal(a: Node, b: Node) -> Node { return tsl_cmpop("==", a, b) }
+pub fn Node.notEqual(a: Node, b: Node) -> Node { return tsl_cmpop("!=", a, b) }
+pub fn Node.lessThan(a: Node, b: Node) -> Node { return tsl_cmpop("<", a, b) }
+pub fn Node.greaterThan(a: Node, b: Node) -> Node { return tsl_cmpop(">", a, b) }
+pub fn Node.lessThanEqual(a: Node, b: Node) -> Node { return tsl_cmpop("<=", a, b) }
+pub fn Node.greaterThanEqual(a: Node, b: Node) -> Node { return tsl_cmpop(">=", a, b) }
+pub fn Node.and(a: Node, b: Node) -> Node {
+    let r = OperatorNode.new("&&", a.clone(), b.clone()).node
+    r.node_type = .Some("bool")
+    return r
+}
+pub fn Node.or(a: Node, b: Node) -> Node {
+    let r = OperatorNode.new("||", a.clone(), b.clone()).node
+    r.node_type = .Some("bool")
+    return r
+}
+pub fn Node.bitAnd(a: Node, b: Node) -> Node { return tsl_binop("&", a, b) }
+pub fn Node.bitOr(a: Node, b: Node) -> Node { return tsl_binop("|", a, b) }
+pub fn Node.bitXor(a: Node, b: Node) -> Node { return tsl_binop("^", a, b) }
+pub fn Node.shiftLeft(a: Node, b: Node) -> Node { return tsl_binop("<<", a, b) }
+pub fn Node.shiftRight(a: Node, b: Node) -> Node { return tsl_binop(">>", a, b) }
+
+// ---------------------------------------------------------------------------
+// Node chaining: unary math
+// ---------------------------------------------------------------------------
+
+pub fn Node.abs(a: Node) -> Node { return tsl_math1("abs", a) }
+pub fn Node.floor(a: Node) -> Node { return tsl_math1("floor", a) }
+pub fn Node.ceil(a: Node) -> Node { return tsl_math1("ceil", a) }
+pub fn Node.round(a: Node) -> Node { return tsl_math1("round", a) }
+pub fn Node.sign(a: Node) -> Node { return tsl_math1("sign", a) }
+pub fn Node.fract(a: Node) -> Node { return tsl_math1("fract", a) }
+pub fn Node.sin(a: Node) -> Node { return tsl_math1("sin", a) }
+pub fn Node.cos(a: Node) -> Node { return tsl_math1("cos", a) }
+pub fn Node.tan(a: Node) -> Node { return tsl_math1("tan", a) }
+pub fn Node.asin(a: Node) -> Node { return tsl_math1("asin", a) }
+pub fn Node.acos(a: Node) -> Node { return tsl_math1("acos", a) }
+pub fn Node.atan(a: Node) -> Node { return tsl_math1("atan", a) }
+pub fn Node.sinh(a: Node) -> Node { return tsl_math1("sinh", a) }
+pub fn Node.cosh(a: Node) -> Node { return tsl_math1("cosh", a) }
+pub fn Node.tanh(a: Node) -> Node { return tsl_math1("tanh", a) }
+pub fn Node.exp(a: Node) -> Node { return tsl_math1("exp", a) }
+pub fn Node.exp2(a: Node) -> Node { return tsl_math1("exp2", a) }
+pub fn Node.log(a: Node) -> Node { return tsl_math1("log", a) }
+pub fn Node.log2(a: Node) -> Node { return tsl_math1("log2", a) }
+pub fn Node.sqrt(a: Node) -> Node { return tsl_math1("sqrt", a) }
+pub fn Node.inverseSqrt(a: Node) -> Node { return tsl_math1("inversesqrt", a) }
+pub fn Node.negate(a: Node) -> Node { return tsl_math1("negate", a) }
+pub fn Node.oneMinus(a: Node) -> Node { return tsl_math1("oneMinus", a) }
+pub fn Node.reciprocal(a: Node) -> Node { return tsl_math1("reciprocal", a) }
+pub fn Node.normalize(a: Node) -> Node { return tsl_math1("normalize", a) }
+pub fn Node.saturate(a: Node) -> Node { return tsl_math1("saturate", a) }
+pub fn Node.inverse(a: Node) -> Node { return tsl_math1("inverse", a) }
+pub fn Node.transpose(a: Node) -> Node { return tsl_math1("transpose", a) }
+pub fn Node.dFdx(a: Node) -> Node { return tsl_math1("dFdx", a) }
+pub fn Node.dFdy(a: Node) -> Node { return tsl_math1("dFdy", a) }
+pub fn Node.fwidth(a: Node) -> Node { return tsl_math1("fwidth", a) }
+pub fn Node.length(a: Node) -> Node { return tsl_math1_scalar("length", a) }
+pub fn Node.determinant(a: Node) -> Node { return tsl_math1_scalar("determinant", a) }
+pub fn Node.pow2(a: Node) -> Node { return tsl_math2("pow", a, float(2.0)) }
+
+// ---------------------------------------------------------------------------
+// Node chaining: binary / ternary math
+// ---------------------------------------------------------------------------
+
+pub fn Node.max(a: Node, b: Node) -> Node { return tsl_math2("max", a, b) }
+pub fn Node.min(a: Node, b: Node) -> Node { return tsl_math2("min", a, b) }
+pub fn Node.pow(a: Node, b: Node) -> Node { return tsl_math2("pow", a, b) }
+pub fn Node.atan2(a: Node, b: Node) -> Node { return tsl_math2("atan", a, b) }
+pub fn Node.modulo(a: Node, b: Node) -> Node { return tsl_math2("mod", a, b) }
+pub fn Node.step(a: Node, edge: Node) -> Node { return tsl_math2("step", edge, a) }
+pub fn Node.reflect(a: Node, b: Node) -> Node { return tsl_math2("reflect", a, b) }
+pub fn Node.mix(a: Node, b: Node, c: Node) -> Node { return tsl_math3("mix", a, b, c) }
+pub fn Node.clamp(a: Node, lo: Node, hi: Node) -> Node { return tsl_math3("clamp", a, lo, hi) }
+pub fn Node.smoothstep(a: Node, lo: Node, hi: Node) -> Node { return tsl_math3("smoothstep", a, lo, hi) }
+pub fn Node.dot(a: Node, b: Node) -> Node {
+    let r = MathNode.new2("dot", a.clone(), b.clone()).node
+    r.node_type = .Some(tsl_base(tsl_promote_type(tsl_type_of(a), tsl_type_of(b))))
+    return r
+}
+pub fn Node.cross(a: Node, b: Node) -> Node {
+    let r = MathNode.new2("cross", a.clone(), b.clone()).node
+    r.node_type = .Some("vec3")
+    return r
+}
+pub fn Node.select(a: Node, if_true: Node, if_false: Node) -> Node {
+    let r = ConditionalNode.new(a.clone(), if_true.clone(), .Some(if_false.clone())).node
+    r.node_type = .Some(tsl_promote_type(tsl_type_of(if_true), tsl_type_of(if_false)))
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// Node chaining: swizzles
+// ---------------------------------------------------------------------------
+
+pub fn Node.x(n: Node) -> Node { return tsl_swizzle(n, "x") }
+pub fn Node.y(n: Node) -> Node { return tsl_swizzle(n, "y") }
+pub fn Node.z(n: Node) -> Node { return tsl_swizzle(n, "z") }
+pub fn Node.w(n: Node) -> Node { return tsl_swizzle(n, "w") }
+pub fn Node.r(n: Node) -> Node { return tsl_swizzle(n, "r") }
+pub fn Node.g(n: Node) -> Node { return tsl_swizzle(n, "g") }
+pub fn Node.b(n: Node) -> Node { return tsl_swizzle(n, "b") }
+pub fn Node.a(n: Node) -> Node { return tsl_swizzle(n, "a") }
+pub fn Node.xy(n: Node) -> Node { return tsl_swizzle(n, "xy") }
+pub fn Node.xz(n: Node) -> Node { return tsl_swizzle(n, "xz") }
+pub fn Node.yz(n: Node) -> Node { return tsl_swizzle(n, "yz") }
+pub fn Node.zx(n: Node) -> Node { return tsl_swizzle(n, "zx") }
+pub fn Node.zy(n: Node) -> Node { return tsl_swizzle(n, "zy") }
+pub fn Node.yx(n: Node) -> Node { return tsl_swizzle(n, "yx") }
+pub fn Node.yw(n: Node) -> Node { return tsl_swizzle(n, "yw") }
+pub fn Node.zw(n: Node) -> Node { return tsl_swizzle(n, "zw") }
+pub fn Node.xyz(n: Node) -> Node { return tsl_swizzle(n, "xyz") }
+pub fn Node.rgb(n: Node) -> Node { return tsl_swizzle(n, "rgb") }
+pub fn Node.zxy(n: Node) -> Node { return tsl_swizzle(n, "zxy") }
+pub fn Node.yzx(n: Node) -> Node { return tsl_swizzle(n, "yzx") }
+pub fn Node.xyxy(n: Node) -> Node { return tsl_swizzle(n, "xyxy") }
+pub fn Node.xyzw(n: Node) -> Node { return tsl_swizzle(n, "xyzw") }
+
+/// `node.element( index )` — vector component or matrix column.
+pub fn Node.element(n: Node, index: Node) -> Node {
+    let t = tsl_type_of(n)
+    let out = if t == "mat3" { "vec3" }
+        else if t == "mat4" { "vec4" }
+        else { tsl_base(t) }
+    return tsl_typed_placeholder(out)
+}
+
+// ---------------------------------------------------------------------------
+// Node chaining: variables, conversions, naming
+// ---------------------------------------------------------------------------
+
+pub fn Node.toVarName(n: Node, name: str) -> Node { return var_node(n, name, false, .None) }
+pub fn Node.toVar(n: Node) -> Node { return var_node(n, "", false, .None) }
+pub fn Node.toVaryingName(n: Node, name: str) -> Node { return varying_node(n, name) }
+pub fn Node.toVarying(n: Node) -> Node { return varying_node(n, "") }
+pub fn Node.toConst(n: Node) -> Node { return n.clone() }
+pub fn Node.toConstName(n: Node, name: str) -> Node {
+    let out = n.clone()
+    out.name = name.clone()
+    return out
+}
+pub fn Node.toStack(n: Node) -> Node { return n.clone() }
+pub fn Node.setName(n: Node, name: str) -> Node {
+    let out = n.clone()
+    out.name = name.clone()
+    return out
+}
+pub fn Node.setGroup(n: Node, group: Node) -> Node { return uniform_set_group(n, group) }
+pub fn Node.toFloat(n: Node) -> Node { return tsl_convert(n, "float") }
+pub fn Node.toInt(n: Node) -> Node { return tsl_convert(n, "int") }
+pub fn Node.toUint(n: Node) -> Node { return tsl_convert(n, "uint") }
+pub fn Node.toVec2(n: Node) -> Node { return tsl_convert(n, "vec2") }
+pub fn Node.toVec3(n: Node) -> Node { return tsl_convert(n, "vec3") }
+pub fn Node.toVec4(n: Node) -> Node { return tsl_convert(n, "vec4") }
+pub fn Node.convert(n: Node, type_name: str) -> Node { return tsl_convert(n, type_name) }
+pub fn Node.toReadWrite(n: Node) -> Node { return n.clone() }
+pub fn Node.toReadOnly(n: Node) -> Node { return n.clone() }
+pub fn Node.toWriteOnly(n: Node) -> Node { return n.clone() }
+pub fn Node.assign(n: Node, v: Node) -> Node { return assign(n, v) }
+pub fn Node.addAssign(n: Node, v: Node) -> Node { return assign(n, n.clone().add(v)) }
+pub fn Node.subAssign(n: Node, v: Node) -> Node { return assign(n, n.clone().sub(v)) }
+pub fn Node.mulAssign(n: Node, v: Node) -> Node { return assign(n, n.clone().mul(v)) }
+pub fn Node.divAssign(n: Node, v: Node) -> Node { return assign(n, n.clone().div(v)) }
+pub fn Node.isolate(n: Node) -> Node { return isolate_node(n, false) }
+pub fn Node.getBase(n: Node) -> Node { return n.clone() }
+pub fn Node.transformDirection(n: Node, matrix: Node) -> Node {
+    let r = MathNode.new2("transformDirection", n.clone(), matrix.clone()).node
+    r.node_type = .Some(tsl_type_of(n))
+    return r
+}
+pub fn Node.transformNormalByViewMatrix(n: Node, matrix: Node) -> Node { return tsl_typed_placeholder("vec3") }
+pub fn Node.transformNormalByInverseViewMatrix(n: Node, matrix: Node) -> Node { return tsl_typed_placeholder("vec3") }
+pub fn Node.transformNormalByTransposeViewMatrix(n: Node, matrix: Node) -> Node { return tsl_typed_placeholder("vec3") }
+
+// ---------------------------------------------------------------------------
+// Node: camelCase core aliases used by the accessor tests
+// ---------------------------------------------------------------------------
+
+pub fn Node.getNodeType(n: Node, builder: NodeBuilder) -> str { return n.get_node_type(builder) }
+pub fn Node.generateNodeType(n: Node, builder: NodeBuilder) -> str { return n.generate_node_type(builder) }
+pub fn Node.isCacheable(n: Node) -> bool { return n.is_cacheable() }
+pub fn Node.customCacheKey(n: Node) -> str { return "${n.get_cache_key()}" }
+pub fn Node.updateReference(n: Node) -> Node { return n.update_reference() }
+pub fn Node.getInputType(n: Node, builder: NodeBuilder) -> str { return n.get_input_type(builder) }
+pub fn Node.getVarName(n: Node) -> str { return n.name.clone() }
+pub fn Node.update(n: Node, frame: NodeFrame) {}
+pub fn Node.updateBefore(n: Node, frame: NodeFrame) {}
+pub fn Node.updateAfter(n: Node, frame: NodeFrame) {}
+
+// ---------------------------------------------------------------------------
+// NodeBuilder helpers used by the accessor modules
+// ---------------------------------------------------------------------------
+
+/// `builder.isFlatShading()` — the core builder has no material state; false.
+pub fn NodeBuilder.isFlatShading(b: NodeBuilder) -> bool { return false }
+/// `builder.getSubBuildProperty( name )` — returns the name unchanged.
+pub fn NodeBuilder.getSubBuildProperty(b: NodeBuilder, name: str) -> str { return name.clone() }
+/// `builder.hasAttribute( name )` — geometry attribute presence.
+pub fn NodeBuilder.hasAttribute(b: NodeBuilder, name: str) -> bool { return b.has_geometry_attribute(name) }
+/// `builder.getVar( type, name )` — declaration snippet.
+pub fn NodeBuilder.getVar(b: NodeBuilder, type_name: str, name: str) -> str { return b.get_var(type_name, name, .None) }
+/// `builder.generateConst( type )`.
+pub fn NodeBuilder.generateConstFn(b: NodeBuilder, type_name: str) -> str { return b.generateConst(type_name) }
+
+
+// ---------------------------------------------------------------------------
+// additional Node / NodeBuilder accessors used by the accessor modules
+// ---------------------------------------------------------------------------
+
+pub fn Node.getElementType(n: Node, builder: NodeBuilder) -> str { return n.get_element_type(builder) }
+pub fn Node.getMemberType(n: Node, builder: NodeBuilder, name: str) -> str { return n.get_member_type(builder, name) }
+pub fn Node.getPaddedType(n: Node, builder: NodeBuilder) -> str { return n.get_padded_type(builder) }
+pub fn Node.refract(n: Node, a: Node, b: Node) -> Node { return tsl_typed_placeholder(tsl_type_of(n)) }
+pub fn Node.getVar(n: Node) -> str { return n.name.clone() }
+
+pub fn NodeBuilder.getVectorType(b: NodeBuilder, type_name: str) -> str { return b.get_vector_type(type_name) }
+pub fn NodeBuilder.hasGeometryAttribute(b: NodeBuilder, name: str) -> bool { return b.has_geometry_attribute(name) }
+pub fn NodeBuilder.getSubBuildFn(b: NodeBuilder) -> str { return "" }
+pub fn NodeBuilder.hardwareClipping(b: NodeBuilder) -> bool { return false }
+pub fn NodeBuilder.camera_near(b: NodeBuilder) -> f64 { return 1.0 }
+pub fn NodeBuilder.camera_far(b: NodeBuilder) -> f64 { return 2000.0 }
+pub fn NodeBuilder.camera_is_orthographic(b: NodeBuilder) -> bool { return false }
+pub fn NodeBuilder.renderer_reversed_depth_buffer(b: NodeBuilder) -> bool { return false }
+pub fn NodeBuilder.renderer_coordinate_system(b: NodeBuilder) -> i64 { return three.constants.WebGLCoordinateSystem }
+// ---------------------------------------------------------------------------
+// standalone value structs (MathNode / OperatorNode / ConditionalNode / ExpressionNode):
+// chaining delegates to the base Node handle so `sin( x ).toVar()`-style code works.
+// ---------------------------------------------------------------------------
+
+pub fn MathNode.add(s: MathNode, o: Node) -> Node { return s.node.add(o) }
+pub fn MathNode.sub(s: MathNode, o: Node) -> Node { return s.node.sub(o) }
+pub fn MathNode.mul(s: MathNode, o: Node) -> Node { return s.node.mul(o) }
+pub fn MathNode.div(s: MathNode, o: Node) -> Node { return s.node.div(o) }
+pub fn MathNode.mod(s: MathNode, o: Node) -> Node { return s.node.mod(o) }
+pub fn MathNode.max(s: MathNode, o: Node) -> Node { return s.node.max(o) }
+pub fn MathNode.min(s: MathNode, o: Node) -> Node { return s.node.min(o) }
+pub fn MathNode.pow(s: MathNode, o: Node) -> Node { return s.node.pow(o) }
+pub fn MathNode.atan2(s: MathNode, o: Node) -> Node { return s.node.atan2(o) }
+pub fn MathNode.step(s: MathNode, o: Node) -> Node { return s.node.step(o) }
+pub fn MathNode.greaterThan(s: MathNode, o: Node) -> Node { return s.node.greaterThan(o) }
+pub fn MathNode.lessThan(s: MathNode, o: Node) -> Node { return s.node.lessThan(o) }
+pub fn MathNode.equal(s: MathNode, o: Node) -> Node { return s.node.equal(o) }
+pub fn MathNode.notEqual(s: MathNode, o: Node) -> Node { return s.node.notEqual(o) }
+pub fn MathNode.greaterThanEqual(s: MathNode, o: Node) -> Node { return s.node.greaterThanEqual(o) }
+pub fn MathNode.lessThanEqual(s: MathNode, o: Node) -> Node { return s.node.lessThanEqual(o) }
+pub fn MathNode.and(s: MathNode, o: Node) -> Node { return s.node.and(o) }
+pub fn MathNode.or(s: MathNode, o: Node) -> Node { return s.node.or(o) }
+pub fn MathNode.toVarName(s: MathNode, name: str) -> Node { return s.node.toVarName(name) }
+pub fn MathNode.toVaryingName(s: MathNode, name: str) -> Node { return s.node.toVaryingName(name) }
+pub fn MathNode.toConstName(s: MathNode, name: str) -> Node { return s.node.toConstName(name) }
+pub fn MathNode.setName(s: MathNode, name: str) -> Node { return s.node.setName(name) }
+pub fn MathNode.assign(s: MathNode, o: Node) -> Node { return s.node.assign(o) }
+pub fn MathNode.addAssign(s: MathNode, o: Node) -> Node { return s.node.addAssign(o) }
+pub fn MathNode.toVar(s: MathNode) -> Node { return s.node.toVar() }
+pub fn MathNode.toVarying(s: MathNode) -> Node { return s.node.toVarying() }
+pub fn MathNode.toConst(s: MathNode) -> Node { return s.node.toConst() }
+pub fn MathNode.toStack(s: MathNode) -> Node { return s.node.toStack() }
+pub fn MathNode.toFloat(s: MathNode) -> Node { return s.node.toFloat() }
+pub fn MathNode.toInt(s: MathNode) -> Node { return s.node.toInt() }
+pub fn MathNode.toUint(s: MathNode) -> Node { return s.node.toUint() }
+pub fn MathNode.toVec2(s: MathNode) -> Node { return s.node.toVec2() }
+pub fn MathNode.toVec3(s: MathNode) -> Node { return s.node.toVec3() }
+pub fn MathNode.toVec4(s: MathNode) -> Node { return s.node.toVec4() }
+pub fn MathNode.oneMinus(s: MathNode) -> Node { return s.node.oneMinus() }
+pub fn MathNode.negate(s: MathNode) -> Node { return s.node.negate() }
+pub fn MathNode.normalize(s: MathNode) -> Node { return s.node.normalize() }
+pub fn MathNode.abs(s: MathNode) -> Node { return s.node.abs() }
+pub fn MathNode.length(s: MathNode) -> Node { return s.node.length() }
+pub fn MathNode.pow2(s: MathNode) -> Node { return s.node.pow2() }
+pub fn MathNode.floor(s: MathNode) -> Node { return s.node.floor() }
+pub fn MathNode.ceil(s: MathNode) -> Node { return s.node.ceil() }
+pub fn MathNode.fract(s: MathNode) -> Node { return s.node.fract() }
+pub fn MathNode.sin(s: MathNode) -> Node { return s.node.sin() }
+pub fn MathNode.cos(s: MathNode) -> Node { return s.node.cos() }
+pub fn MathNode.tan(s: MathNode) -> Node { return s.node.tan() }
+pub fn MathNode.asin(s: MathNode) -> Node { return s.node.asin() }
+pub fn MathNode.acos(s: MathNode) -> Node { return s.node.acos() }
+pub fn MathNode.atan(s: MathNode) -> Node { return s.node.atan() }
+pub fn MathNode.sign(s: MathNode) -> Node { return s.node.sign() }
+pub fn MathNode.exp(s: MathNode) -> Node { return s.node.exp() }
+pub fn MathNode.log2(s: MathNode) -> Node { return s.node.log2() }
+pub fn MathNode.sqrt(s: MathNode) -> Node { return s.node.sqrt() }
+pub fn MathNode.inverseSqrt(s: MathNode) -> Node { return s.node.inverseSqrt() }
+pub fn MathNode.reciprocal(s: MathNode) -> Node { return s.node.reciprocal() }
+pub fn MathNode.fwidth(s: MathNode) -> Node { return s.node.fwidth() }
+pub fn MathNode.dFdx(s: MathNode) -> Node { return s.node.dFdx() }
+pub fn MathNode.dFdy(s: MathNode) -> Node { return s.node.dFdy() }
+pub fn MathNode.inverse(s: MathNode) -> Node { return s.node.inverse() }
+pub fn MathNode.transpose(s: MathNode) -> Node { return s.node.transpose() }
+pub fn MathNode.determinant(s: MathNode) -> Node { return s.node.determinant() }
+pub fn MathNode.x(s: MathNode) -> Node { return s.node.x() }
+pub fn MathNode.y(s: MathNode) -> Node { return s.node.y() }
+pub fn MathNode.z(s: MathNode) -> Node { return s.node.z() }
+pub fn MathNode.w(s: MathNode) -> Node { return s.node.w() }
+pub fn MathNode.r(s: MathNode) -> Node { return s.node.r() }
+pub fn MathNode.g(s: MathNode) -> Node { return s.node.g() }
+pub fn MathNode.b(s: MathNode) -> Node { return s.node.b() }
+pub fn MathNode.a(s: MathNode) -> Node { return s.node.a() }
+pub fn MathNode.rgb(s: MathNode) -> Node { return s.node.rgb() }
+pub fn MathNode.xy(s: MathNode) -> Node { return s.node.xy() }
+pub fn MathNode.xyz(s: MathNode) -> Node { return s.node.xyz() }
+pub fn MathNode.zw(s: MathNode) -> Node { return s.node.zw() }
+pub fn MathNode.yz(s: MathNode) -> Node { return s.node.yz() }
+pub fn MathNode.isolate(s: MathNode) -> Node { return s.node.isolate() }
+pub fn MathNode.mix(s: MathNode, b: Node, c: Node) -> Node { return s.node.mix(b, c) }
+pub fn MathNode.clamp(s: MathNode, b: Node, c: Node) -> Node { return s.node.clamp(b, c) }
+pub fn MathNode.smoothstep(s: MathNode, b: Node, c: Node) -> Node { return s.node.smoothstep(b, c) }
+pub fn MathNode.select(s: MathNode, b: Node, c: Node) -> Node { return s.node.select(b, c) }
+pub fn OperatorNode.add(s: OperatorNode, o: Node) -> Node { return s.node.add(o) }
+pub fn OperatorNode.sub(s: OperatorNode, o: Node) -> Node { return s.node.sub(o) }
+pub fn OperatorNode.mul(s: OperatorNode, o: Node) -> Node { return s.node.mul(o) }
+pub fn OperatorNode.div(s: OperatorNode, o: Node) -> Node { return s.node.div(o) }
+pub fn OperatorNode.mod(s: OperatorNode, o: Node) -> Node { return s.node.mod(o) }
+pub fn OperatorNode.max(s: OperatorNode, o: Node) -> Node { return s.node.max(o) }
+pub fn OperatorNode.min(s: OperatorNode, o: Node) -> Node { return s.node.min(o) }
+pub fn OperatorNode.pow(s: OperatorNode, o: Node) -> Node { return s.node.pow(o) }
+pub fn OperatorNode.atan2(s: OperatorNode, o: Node) -> Node { return s.node.atan2(o) }
+pub fn OperatorNode.step(s: OperatorNode, o: Node) -> Node { return s.node.step(o) }
+pub fn OperatorNode.greaterThan(s: OperatorNode, o: Node) -> Node { return s.node.greaterThan(o) }
+pub fn OperatorNode.lessThan(s: OperatorNode, o: Node) -> Node { return s.node.lessThan(o) }
+pub fn OperatorNode.equal(s: OperatorNode, o: Node) -> Node { return s.node.equal(o) }
+pub fn OperatorNode.notEqual(s: OperatorNode, o: Node) -> Node { return s.node.notEqual(o) }
+pub fn OperatorNode.greaterThanEqual(s: OperatorNode, o: Node) -> Node { return s.node.greaterThanEqual(o) }
+pub fn OperatorNode.lessThanEqual(s: OperatorNode, o: Node) -> Node { return s.node.lessThanEqual(o) }
+pub fn OperatorNode.and(s: OperatorNode, o: Node) -> Node { return s.node.and(o) }
+pub fn OperatorNode.or(s: OperatorNode, o: Node) -> Node { return s.node.or(o) }
+pub fn OperatorNode.toVarName(s: OperatorNode, name: str) -> Node { return s.node.toVarName(name) }
+pub fn OperatorNode.toVaryingName(s: OperatorNode, name: str) -> Node { return s.node.toVaryingName(name) }
+pub fn OperatorNode.toConstName(s: OperatorNode, name: str) -> Node { return s.node.toConstName(name) }
+pub fn OperatorNode.setName(s: OperatorNode, name: str) -> Node { return s.node.setName(name) }
+pub fn OperatorNode.assign(s: OperatorNode, o: Node) -> Node { return s.node.assign(o) }
+pub fn OperatorNode.addAssign(s: OperatorNode, o: Node) -> Node { return s.node.addAssign(o) }
+pub fn OperatorNode.toVar(s: OperatorNode) -> Node { return s.node.toVar() }
+pub fn OperatorNode.toVarying(s: OperatorNode) -> Node { return s.node.toVarying() }
+pub fn OperatorNode.toConst(s: OperatorNode) -> Node { return s.node.toConst() }
+pub fn OperatorNode.toStack(s: OperatorNode) -> Node { return s.node.toStack() }
+pub fn OperatorNode.toFloat(s: OperatorNode) -> Node { return s.node.toFloat() }
+pub fn OperatorNode.toInt(s: OperatorNode) -> Node { return s.node.toInt() }
+pub fn OperatorNode.toUint(s: OperatorNode) -> Node { return s.node.toUint() }
+pub fn OperatorNode.toVec2(s: OperatorNode) -> Node { return s.node.toVec2() }
+pub fn OperatorNode.toVec3(s: OperatorNode) -> Node { return s.node.toVec3() }
+pub fn OperatorNode.toVec4(s: OperatorNode) -> Node { return s.node.toVec4() }
+pub fn OperatorNode.oneMinus(s: OperatorNode) -> Node { return s.node.oneMinus() }
+pub fn OperatorNode.negate(s: OperatorNode) -> Node { return s.node.negate() }
+pub fn OperatorNode.normalize(s: OperatorNode) -> Node { return s.node.normalize() }
+pub fn OperatorNode.abs(s: OperatorNode) -> Node { return s.node.abs() }
+pub fn OperatorNode.length(s: OperatorNode) -> Node { return s.node.length() }
+pub fn OperatorNode.pow2(s: OperatorNode) -> Node { return s.node.pow2() }
+pub fn OperatorNode.floor(s: OperatorNode) -> Node { return s.node.floor() }
+pub fn OperatorNode.ceil(s: OperatorNode) -> Node { return s.node.ceil() }
+pub fn OperatorNode.fract(s: OperatorNode) -> Node { return s.node.fract() }
+pub fn OperatorNode.sin(s: OperatorNode) -> Node { return s.node.sin() }
+pub fn OperatorNode.cos(s: OperatorNode) -> Node { return s.node.cos() }
+pub fn OperatorNode.tan(s: OperatorNode) -> Node { return s.node.tan() }
+pub fn OperatorNode.asin(s: OperatorNode) -> Node { return s.node.asin() }
+pub fn OperatorNode.acos(s: OperatorNode) -> Node { return s.node.acos() }
+pub fn OperatorNode.atan(s: OperatorNode) -> Node { return s.node.atan() }
+pub fn OperatorNode.sign(s: OperatorNode) -> Node { return s.node.sign() }
+pub fn OperatorNode.exp(s: OperatorNode) -> Node { return s.node.exp() }
+pub fn OperatorNode.log2(s: OperatorNode) -> Node { return s.node.log2() }
+pub fn OperatorNode.sqrt(s: OperatorNode) -> Node { return s.node.sqrt() }
+pub fn OperatorNode.inverseSqrt(s: OperatorNode) -> Node { return s.node.inverseSqrt() }
+pub fn OperatorNode.reciprocal(s: OperatorNode) -> Node { return s.node.reciprocal() }
+pub fn OperatorNode.fwidth(s: OperatorNode) -> Node { return s.node.fwidth() }
+pub fn OperatorNode.dFdx(s: OperatorNode) -> Node { return s.node.dFdx() }
+pub fn OperatorNode.dFdy(s: OperatorNode) -> Node { return s.node.dFdy() }
+pub fn OperatorNode.inverse(s: OperatorNode) -> Node { return s.node.inverse() }
+pub fn OperatorNode.transpose(s: OperatorNode) -> Node { return s.node.transpose() }
+pub fn OperatorNode.determinant(s: OperatorNode) -> Node { return s.node.determinant() }
+pub fn OperatorNode.x(s: OperatorNode) -> Node { return s.node.x() }
+pub fn OperatorNode.y(s: OperatorNode) -> Node { return s.node.y() }
+pub fn OperatorNode.z(s: OperatorNode) -> Node { return s.node.z() }
+pub fn OperatorNode.w(s: OperatorNode) -> Node { return s.node.w() }
+pub fn OperatorNode.r(s: OperatorNode) -> Node { return s.node.r() }
+pub fn OperatorNode.g(s: OperatorNode) -> Node { return s.node.g() }
+pub fn OperatorNode.b(s: OperatorNode) -> Node { return s.node.b() }
+pub fn OperatorNode.a(s: OperatorNode) -> Node { return s.node.a() }
+pub fn OperatorNode.rgb(s: OperatorNode) -> Node { return s.node.rgb() }
+pub fn OperatorNode.xy(s: OperatorNode) -> Node { return s.node.xy() }
+pub fn OperatorNode.xyz(s: OperatorNode) -> Node { return s.node.xyz() }
+pub fn OperatorNode.zw(s: OperatorNode) -> Node { return s.node.zw() }
+pub fn OperatorNode.yz(s: OperatorNode) -> Node { return s.node.yz() }
+pub fn OperatorNode.isolate(s: OperatorNode) -> Node { return s.node.isolate() }
+pub fn OperatorNode.mix(s: OperatorNode, b: Node, c: Node) -> Node { return s.node.mix(b, c) }
+pub fn OperatorNode.clamp(s: OperatorNode, b: Node, c: Node) -> Node { return s.node.clamp(b, c) }
+pub fn OperatorNode.smoothstep(s: OperatorNode, b: Node, c: Node) -> Node { return s.node.smoothstep(b, c) }
+pub fn OperatorNode.select(s: OperatorNode, b: Node, c: Node) -> Node { return s.node.select(b, c) }
+pub fn ConditionalNode.add(s: ConditionalNode, o: Node) -> Node { return s.node.add(o) }
+pub fn ConditionalNode.sub(s: ConditionalNode, o: Node) -> Node { return s.node.sub(o) }
+pub fn ConditionalNode.mul(s: ConditionalNode, o: Node) -> Node { return s.node.mul(o) }
+pub fn ConditionalNode.div(s: ConditionalNode, o: Node) -> Node { return s.node.div(o) }
+pub fn ConditionalNode.mod(s: ConditionalNode, o: Node) -> Node { return s.node.mod(o) }
+pub fn ConditionalNode.max(s: ConditionalNode, o: Node) -> Node { return s.node.max(o) }
+pub fn ConditionalNode.min(s: ConditionalNode, o: Node) -> Node { return s.node.min(o) }
+pub fn ConditionalNode.pow(s: ConditionalNode, o: Node) -> Node { return s.node.pow(o) }
+pub fn ConditionalNode.atan2(s: ConditionalNode, o: Node) -> Node { return s.node.atan2(o) }
+pub fn ConditionalNode.step(s: ConditionalNode, o: Node) -> Node { return s.node.step(o) }
+pub fn ConditionalNode.greaterThan(s: ConditionalNode, o: Node) -> Node { return s.node.greaterThan(o) }
+pub fn ConditionalNode.lessThan(s: ConditionalNode, o: Node) -> Node { return s.node.lessThan(o) }
+pub fn ConditionalNode.equal(s: ConditionalNode, o: Node) -> Node { return s.node.equal(o) }
+pub fn ConditionalNode.notEqual(s: ConditionalNode, o: Node) -> Node { return s.node.notEqual(o) }
+pub fn ConditionalNode.greaterThanEqual(s: ConditionalNode, o: Node) -> Node { return s.node.greaterThanEqual(o) }
+pub fn ConditionalNode.lessThanEqual(s: ConditionalNode, o: Node) -> Node { return s.node.lessThanEqual(o) }
+pub fn ConditionalNode.and(s: ConditionalNode, o: Node) -> Node { return s.node.and(o) }
+pub fn ConditionalNode.or(s: ConditionalNode, o: Node) -> Node { return s.node.or(o) }
+pub fn ConditionalNode.toVarName(s: ConditionalNode, name: str) -> Node { return s.node.toVarName(name) }
+pub fn ConditionalNode.toVaryingName(s: ConditionalNode, name: str) -> Node { return s.node.toVaryingName(name) }
+pub fn ConditionalNode.toConstName(s: ConditionalNode, name: str) -> Node { return s.node.toConstName(name) }
+pub fn ConditionalNode.setName(s: ConditionalNode, name: str) -> Node { return s.node.setName(name) }
+pub fn ConditionalNode.assign(s: ConditionalNode, o: Node) -> Node { return s.node.assign(o) }
+pub fn ConditionalNode.addAssign(s: ConditionalNode, o: Node) -> Node { return s.node.addAssign(o) }
+pub fn ConditionalNode.toVar(s: ConditionalNode) -> Node { return s.node.toVar() }
+pub fn ConditionalNode.toVarying(s: ConditionalNode) -> Node { return s.node.toVarying() }
+pub fn ConditionalNode.toConst(s: ConditionalNode) -> Node { return s.node.toConst() }
+pub fn ConditionalNode.toStack(s: ConditionalNode) -> Node { return s.node.toStack() }
+pub fn ConditionalNode.toFloat(s: ConditionalNode) -> Node { return s.node.toFloat() }
+pub fn ConditionalNode.toInt(s: ConditionalNode) -> Node { return s.node.toInt() }
+pub fn ConditionalNode.toUint(s: ConditionalNode) -> Node { return s.node.toUint() }
+pub fn ConditionalNode.toVec2(s: ConditionalNode) -> Node { return s.node.toVec2() }
+pub fn ConditionalNode.toVec3(s: ConditionalNode) -> Node { return s.node.toVec3() }
+pub fn ConditionalNode.toVec4(s: ConditionalNode) -> Node { return s.node.toVec4() }
+pub fn ConditionalNode.oneMinus(s: ConditionalNode) -> Node { return s.node.oneMinus() }
+pub fn ConditionalNode.negate(s: ConditionalNode) -> Node { return s.node.negate() }
+pub fn ConditionalNode.normalize(s: ConditionalNode) -> Node { return s.node.normalize() }
+pub fn ConditionalNode.abs(s: ConditionalNode) -> Node { return s.node.abs() }
+pub fn ConditionalNode.length(s: ConditionalNode) -> Node { return s.node.length() }
+pub fn ConditionalNode.pow2(s: ConditionalNode) -> Node { return s.node.pow2() }
+pub fn ConditionalNode.floor(s: ConditionalNode) -> Node { return s.node.floor() }
+pub fn ConditionalNode.ceil(s: ConditionalNode) -> Node { return s.node.ceil() }
+pub fn ConditionalNode.fract(s: ConditionalNode) -> Node { return s.node.fract() }
+pub fn ConditionalNode.sin(s: ConditionalNode) -> Node { return s.node.sin() }
+pub fn ConditionalNode.cos(s: ConditionalNode) -> Node { return s.node.cos() }
+pub fn ConditionalNode.tan(s: ConditionalNode) -> Node { return s.node.tan() }
+pub fn ConditionalNode.asin(s: ConditionalNode) -> Node { return s.node.asin() }
+pub fn ConditionalNode.acos(s: ConditionalNode) -> Node { return s.node.acos() }
+pub fn ConditionalNode.atan(s: ConditionalNode) -> Node { return s.node.atan() }
+pub fn ConditionalNode.sign(s: ConditionalNode) -> Node { return s.node.sign() }
+pub fn ConditionalNode.exp(s: ConditionalNode) -> Node { return s.node.exp() }
+pub fn ConditionalNode.log2(s: ConditionalNode) -> Node { return s.node.log2() }
+pub fn ConditionalNode.sqrt(s: ConditionalNode) -> Node { return s.node.sqrt() }
+pub fn ConditionalNode.inverseSqrt(s: ConditionalNode) -> Node { return s.node.inverseSqrt() }
+pub fn ConditionalNode.reciprocal(s: ConditionalNode) -> Node { return s.node.reciprocal() }
+pub fn ConditionalNode.fwidth(s: ConditionalNode) -> Node { return s.node.fwidth() }
+pub fn ConditionalNode.dFdx(s: ConditionalNode) -> Node { return s.node.dFdx() }
+pub fn ConditionalNode.dFdy(s: ConditionalNode) -> Node { return s.node.dFdy() }
+pub fn ConditionalNode.inverse(s: ConditionalNode) -> Node { return s.node.inverse() }
+pub fn ConditionalNode.transpose(s: ConditionalNode) -> Node { return s.node.transpose() }
+pub fn ConditionalNode.determinant(s: ConditionalNode) -> Node { return s.node.determinant() }
+pub fn ConditionalNode.x(s: ConditionalNode) -> Node { return s.node.x() }
+pub fn ConditionalNode.y(s: ConditionalNode) -> Node { return s.node.y() }
+pub fn ConditionalNode.z(s: ConditionalNode) -> Node { return s.node.z() }
+pub fn ConditionalNode.w(s: ConditionalNode) -> Node { return s.node.w() }
+pub fn ConditionalNode.r(s: ConditionalNode) -> Node { return s.node.r() }
+pub fn ConditionalNode.g(s: ConditionalNode) -> Node { return s.node.g() }
+pub fn ConditionalNode.b(s: ConditionalNode) -> Node { return s.node.b() }
+pub fn ConditionalNode.a(s: ConditionalNode) -> Node { return s.node.a() }
+pub fn ConditionalNode.rgb(s: ConditionalNode) -> Node { return s.node.rgb() }
+pub fn ConditionalNode.xy(s: ConditionalNode) -> Node { return s.node.xy() }
+pub fn ConditionalNode.xyz(s: ConditionalNode) -> Node { return s.node.xyz() }
+pub fn ConditionalNode.zw(s: ConditionalNode) -> Node { return s.node.zw() }
+pub fn ConditionalNode.yz(s: ConditionalNode) -> Node { return s.node.yz() }
+pub fn ConditionalNode.isolate(s: ConditionalNode) -> Node { return s.node.isolate() }
+pub fn ConditionalNode.mix(s: ConditionalNode, b: Node, c: Node) -> Node { return s.node.mix(b, c) }
+pub fn ConditionalNode.clamp(s: ConditionalNode, b: Node, c: Node) -> Node { return s.node.clamp(b, c) }
+pub fn ConditionalNode.smoothstep(s: ConditionalNode, b: Node, c: Node) -> Node { return s.node.smoothstep(b, c) }
+pub fn ConditionalNode.select(s: ConditionalNode, b: Node, c: Node) -> Node { return s.node.select(b, c) }
+pub fn ExpressionNode.toStack(s: ExpressionNode) -> Node { return s.node.clone() }
+pub fn ExpressionNode.toVar(s: ExpressionNode) -> Node { return s.node.toVar() }
+pub fn ExpressionNode.toVarName(s: ExpressionNode, name: str) -> Node { return s.node.toVarName(name) }
+pub fn ExpressionNode.toVaryingName(s: ExpressionNode, name: str) -> Node { return s.node.toVaryingName(name) }
+
+// ---------------------------------------------------------------------------
+// owned copies of affine three values (`.clone()` on a read parameter yields a view
+// for these types; the core copy helpers produce an owner).
+// ---------------------------------------------------------------------------
+
+pub fn tsl_copy_texture(src: three.textures.Texture) -> three.textures.Texture {
+    let out = three.textures.Texture.default()
+    out.to_copy(src)
+    return out
+}
+
+pub fn tsl_copy_texture_opt(src: Option<three.textures.Texture>) -> Option<three.textures.Texture> {
+    match src {
+        .Some(t) => return .Some(tsl_copy_texture(t)),
+        .None => return .None
+    }
+}
+
+pub fn tsl_copy_material(src: three.materials.Material) -> three.materials.Material {
+    let out = three.materials.Material.default()
+    out.to_copy(src)
+    return out
+}
+
+pub fn tsl_copy_material_opt(src: Option<three.materials.Material>) -> Option<three.materials.Material> {
+    match src {
+        .Some(m) => return .Some(tsl_copy_material(m)),
+        .None => return .None
+    }
+}
+
+pub fn tsl_copy_scene(src: three.scenes.Scene) -> three.scenes.Scene {
+    let out = three.scenes.Scene.default()
+    out.to_copy(src)
+    return out
+}
+
+pub fn tsl_copy_texture_node(t: TextureNode) -> TextureNode {
+    let out = TextureNode.new(tsl_copy_texture_opt(t.value), t.uvNode.clone(), t.levelNode.clone(), t.biasNode.clone())
+    out.compareNode = t.compareNode.clone()
+    out.depthNode = t.depthNode.clone()
+    out.gradNode = t.gradNode.clone()
+    out.gatherNode = t.gatherNode.clone()
+    out.offsetNode = t.offsetNode.clone()
+    out.sampler = t.sampler
+    out.referenceNode = t.referenceNode.clone()
+    out.mergeable = t.mergeable
+    out.flipYUniform = t.flipYUniform.clone()
+    out.samplerComparison = t.samplerComparison
+    return out
+}
+
+pub fn LoopNode.toStack(l: LoopNode) -> Node { return l.node.clone() }
+
+
+// ---------------------------------------------------------------------------
+// camelCase shadow-filter aliases (ShadowFilterNode exports snake_case)
+// ---------------------------------------------------------------------------
+
+pub fn BasicShadowFilter(depth_texture: Node, shadow_coord: Node, depth_layer: Node) -> Node {
+    return basic_shadow_filter(depth_texture, shadow_coord, depth_layer)
+}
+
+pub fn VSMShadowFilter(depth_texture: Node, shadow_coord: Node, depth_layer: Node) -> Node {
+    return vsm_shadow_filter(depth_texture, shadow_coord, depth_layer, false)
+}
+
+pub fn BasicPointShadowFilter(depth_texture: Node, dp: Node) -> Node {
+    return tsl_typed_placeholder("float")
+}

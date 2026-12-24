@@ -1,0 +1,1918 @@
+/// Port of three/examples/jsm/controls/ArcballControls.js (three.js r189dev).
+/// Arcball / trackball camera controls: quaternion arcball rotation, pan, zoom/scale,
+/// FOV zoom, focus animation and rotation inertia, built on the camera matrix state
+/// (`_cameraMatrixState`) and a gizmo matrix state (`_gizmoMatrixState`).
+///
+/// Port notes / host wiring (no DOM in Blood):
+/// - `controls` embeds the three.extras.Controls base. Camera-specific state lives in
+///   fields on this struct (`is_perspective` / `is_orthographic`, `fov`, `zoom`, `near`,
+///   `far`, `aspect`, `left/right/top/bottom`, `projectionMatrix`,
+///   `projectionMatrixInverse`, `matrixWorldInverse`) and is filled by
+///   `new_perspective(camera, domElement)` / `new_orthographic(camera, domElement)`
+///   (or `setCameraPerspective` / `setCameraOrthographic`). Copy the state back to the
+///   camera wrapper with `applyToPerspective(mut camera)` / `applyToOrthographic(mut camera)`.
+///   Every three.js `object.updateProjectionMatrix()` is done on the internal camera
+///   fields by `_updateProjectionMatrix()`.
+/// - GIZMOS: three.js builds a `Group` with three `Line` ellipses (EllipseCurve +
+///   BufferGeometry + LineBasicMaterial) and adds it to `scene`. Blood has no DOM and
+///   the visual gizmo is a render concern, so `_gizmos` is a plain `three.core.Object3D`
+///   that only carries the gizmo frame (position / quaternion / scale / matrix); the
+///   ellipse geometry is NOT created. `makeGizmos` / `setTbRadius` / `update` keep the
+///   exact matrix math (`_gizmoMatrixState0`, `_gizmoMatrixState`, zoom scaling) so a
+///   host can draw a circle of radius `_tbRadius` around `_gizmos.position` with
+///   orientation `_gizmos.quaternion`. `activateGizmos` only flips a flag
+///   (`gizmos_active`); the host can map it to material opacity 1.0 / 0.6.
+///   `enableGrid` / `drawGrid` / `disposeGrid` are omitted (need GridHelper + scene).
+/// - The `scene` field is omitted; `onDoubleTap` (focus) needs `unprojectOnObj` which
+///   raycasts `scene.children`, so it is replaced by `double_tap_hook: Option<fn(f64, f64)>`
+///   (receives clientX / clientY; the host raycasts its scene and calls `focus(point, size, 1)`
+///   or `startFocusAnim(point)`).
+/// - `requestAnimationFrame` loops become host-driven steps:
+///   `onSinglePanEnd(now)` sets `_anim_active` + `_anim_rotation_axis` / `_anim_w0`
+///   when three.js would schedule a rotation-inertia frame; the host calls
+///   `stepRotationAnim(now)` each frame while `_anim_active`. Focus animation:
+///   `startFocusAnim(point, now)` + `stepFocusAnim(now, point)`.
+///   `performance.now()` values are passed in by the host as `now` (milliseconds).
+/// - DOM listeners become handler methods:
+///     domElement pointerdown -> onPointerDown(ev, now)
+///     window pointermove    -> onPointerMove(ev, now)
+///     window pointerup      -> onPointerUp(ev, now)
+///     domElement pointercancel -> onPointerCancel()
+///     domElement wheel      -> onWheel(deltaY, deltaX, ctrlKey, shiftKey, metaKey, clientX, clientY)
+///                              (returns true when three.js calls preventDefault())
+///     domElement contextmenu-> onContextMenu()  (returns true when preventDefault())
+///     window resize         -> onWindowResize()  (updates _tbRadius; no geometry to rebuild)
+///   `ev` is `ArcballPointerEvent { pointerId, pointerType, clientX, clientY, button,
+///   isPrimary, timeStamp, ctrlKey, shiftKey, metaKey }`.
+///   `_devPxRatio` defaults to 1.0 (host sets `window.devicePixelRatio`).
+/// - `getCursorNDC` / `getCursorPosition` read the canvas rect; host sets it with
+///   `setDomRect(left, top, width, height)` (canvasRect.bottom = top + height).
+/// - `mouseActions` is `Vec<ArcballMouseAction { operation: str, mouse: i64, key: str, state: i64 }>`
+///   with `mouse = -1` standing for `'WHEEL'` and `key = ""` for `null`.
+/// - `copyState` / `pasteState` / `setStateFromJSON` use the clipboard / JSON and are
+///   omitted (`saveState` / `reset` are kept).
+/// - `STATE` / `INPUT` Symbols become i64 constants `ARCBALL_STATE_*` / `ARCBALL_INPUT_*`.
+namespace three.examples.controls
+
+pub const ARCBALL_STATE_IDLE: i64 = 0
+pub const ARCBALL_STATE_ROTATE: i64 = 1
+pub const ARCBALL_STATE_PAN: i64 = 2
+pub const ARCBALL_STATE_SCALE: i64 = 3
+pub const ARCBALL_STATE_FOV: i64 = 4
+pub const ARCBALL_STATE_FOCUS: i64 = 5
+pub const ARCBALL_STATE_ZROTATE: i64 = 6
+pub const ARCBALL_STATE_TOUCH_MULTI: i64 = 7
+pub const ARCBALL_STATE_ANIMATION_FOCUS: i64 = 8
+pub const ARCBALL_STATE_ANIMATION_ROTATE: i64 = 9
+
+pub const ARCBALL_INPUT_NONE: i64 = 0
+pub const ARCBALL_INPUT_ONE_FINGER: i64 = 1
+pub const ARCBALL_INPUT_ONE_FINGER_SWITCHED: i64 = 2
+pub const ARCBALL_INPUT_TWO_FINGER: i64 = 3
+pub const ARCBALL_INPUT_MULT_FINGER: i64 = 4
+pub const ARCBALL_INPUT_CURSOR: i64 = 5
+
+pub const ARCBALL_EPS: f64 = 0.000001
+pub const ARCBALL_MOUSE_WHEEL: i64 = -1
+
+/// Pointer event data the host fills from its DOM event.
+pub struct ArcballPointerEvent {
+    pub pointerId: i64 = 0
+    pub pointerType: str = "mouse"
+    pub clientX: f64 = 0.0
+    pub clientY: f64 = 0.0
+    pub button: i64 = 0
+    pub isPrimary: bool = false
+    pub timeStamp: f64 = 0.0
+    pub ctrlKey: bool = false
+    pub shiftKey: bool = false
+    pub metaKey: bool = false
+}
+
+/// `mouseActions[i] = { operation, mouse, key, state }`.
+pub struct ArcballMouseAction {
+    pub operation: str = ""
+    pub mouse: i64 = 0
+    pub key: str = ""
+    pub state: i64 = ARCBALL_STATE_IDLE
+}
+
+/// `_transformation = { camera, gizmos }` (an Option<Matrix4> each).
+pub struct ArcballTransformation {
+    pub camera: Option<three.math.Matrix4> = .None
+    pub gizmos: Option<three.math.Matrix4> = .None
+}
+
+pub struct ArcballControls {
+    pub controls: three.extras.Controls = three.extras.Controls.new_default(three.core.Object3D.new_default())
+    // --- camera fields (see port note) ---
+    pub is_perspective: bool = true
+    pub is_orthographic: bool = false
+    pub fov: f64 = 50.0
+    pub zoom: f64 = 1.0
+    pub near: f64 = 0.1
+    pub far: f64 = 2000.0
+    pub aspect: f64 = 1.0
+    pub left: f64 = -1.0
+    pub right: f64 = 1.0
+    pub top: f64 = 1.0
+    pub bottom: f64 = -1.0
+    pub projectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub projectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub matrixWorldInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    // --- options ---
+    pub target: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _currentTarget: three.math.Vector3 = three.math.Vector3.ZERO
+    pub radiusFactor: f64 = 0.67
+    pub mouseActions: Vec<ArcballMouseAction> = Vec.new()
+    pub _mouseOp: str = ""
+    pub _v2_1: three.math.Vector2 = three.math.Vector2.ZERO
+    pub _v3_1: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _v3_2: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _m4_1: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _m4_2: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _quat: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _translationMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _rotationMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _scaleMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _rotationAxis: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 1.0)
+    pub _cameraMatrixState: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _cameraProjectionState: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _fovState: f64 = 1.0
+    pub _upState: three.math.Vector3 = three.math.Vector3.new(0.0, 1.0, 0.0)
+    pub _zoomState: f64 = 1.0
+    pub _nearPos: f64 = 0.0
+    pub _farPos: f64 = 0.0
+    pub _gizmoMatrixState: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _up0: three.math.Vector3 = three.math.Vector3.new(0.0, 1.0, 0.0)
+    pub _zoom0: f64 = 1.0
+    pub _fov0: f64 = 0.0
+    pub _initialNear: f64 = 0.0
+    pub _nearPos0: f64 = 0.0
+    pub _initialFar: f64 = 0.0
+    pub _farPos0: f64 = 0.0
+    pub _cameraMatrixState0: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _gizmoMatrixState0: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _target0: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _button: i64 = -1
+    pub _touchStart: Vec<ArcballPointerEvent> = Vec.new()
+    pub _touchCurrent: Vec<ArcballPointerEvent> = Vec.new()
+    pub _input: i64 = ARCBALL_INPUT_NONE
+    pub _switchSensibility: f64 = 32.0
+    pub _startFingerDistance: f64 = 0.0
+    pub _currentFingerDistance: f64 = 0.0
+    pub _startFingerRotation: f64 = 0.0
+    pub _currentFingerRotation: f64 = 0.0
+    pub _devPxRatio: f64 = 1.0
+    pub _downValid: bool = true
+    pub _nclicks: i64 = 0
+    pub _downEvents: Vec<ArcballPointerEvent> = Vec.new()
+    pub _downStart: f64 = 0.0
+    pub _clickStart: f64 = 0.0
+    pub _maxDownTime: f64 = 250.0
+    pub _maxInterval: f64 = 300.0
+    pub _posThreshold: f64 = 24.0
+    pub _movementThreshold: f64 = 24.0
+    pub _currentCursorPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _startCursorPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    /// `_gizmos` frame (no ellipse geometry, see port note).
+    pub _gizmos: three.core.Object3D = three.core.Object3D.new_default()
+    pub _gizmoPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _curvePts: i64 = 128
+    pub _timeStart: f64 = -1.0
+    pub _timePrev: f64 = 0.0
+    pub _timeCurrent: f64 = 0.0
+    pub _anglePrev: f64 = 0.0
+    pub _angleCurrent: f64 = 0.0
+    pub _cursorPosPrev: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _cursorPosCurr: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _wPrev: f64 = 0.0
+    pub _wCurr: f64 = 0.0
+    pub focusAnimationTime: f64 = 500.0
+    pub adjustNearFar: bool = false
+    pub scaleFactor: f64 = 1.1
+    pub dampingFactor: f64 = 25.0
+    pub wMax: f64 = 20.0
+    pub enableAnimations: bool = true
+    pub enableGrid: bool = false
+    pub cursorZoom: bool = false
+    pub minFov: f64 = 5.0
+    pub maxFov: f64 = 90.0
+    pub rotateSpeed: f64 = 1.0
+    pub enablePan: bool = true
+    pub enableRotate: bool = true
+    pub enableZoom: bool = true
+    pub enableGizmos: bool = true
+    pub enableFocus: bool = true
+    pub minDistance: f64 = 0.0
+    pub maxDistance: f64 = std.f64.INFINITY
+    pub minZoom: f64 = 0.0
+    pub maxZoom: f64 = std.f64.INFINITY
+    pub _tbRadius: f64 = 1.0
+    pub _state: i64 = ARCBALL_STATE_IDLE
+    pub gizmos_active: bool = false
+    pub _transformation: ArcballTransformation = ArcballTransformation {}
+    // --- host-driven animation state (replaces requestAnimationFrame) ---
+    pub _anim_active: bool = false
+    pub _anim_rotation_axis: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 1.0)
+    pub _anim_w0: f64 = 0.0
+    pub _focus_point: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _anim_focus_now: f64 = 0.0
+    // --- host DOM data ---
+    pub dom_rect_left: f64 = 0.0
+    pub dom_rect_top: f64 = 0.0
+    pub dom_rect_width: f64 = 1.0
+    pub dom_rect_height: f64 = 1.0
+    pub _center_x: f64 = 0.0
+    pub _center_y: f64 = 0.0
+    /// Host hook replacing `onDoubleTap` (needs scene raycasting, see port note).
+    pub double_tap_hook: Option<fn(f64, f64)> = .None
+}
+
+fn arcball_update_projection_matrix(mut c: ArcballControls) {
+    if c.is_perspective {
+        let p = three.cameras.PerspectiveCamera.new(c.fov, c.aspect, c.near, c.far)
+        p.zoom = c.zoom
+        p.updateProjectionMatrix()
+        c.projectionMatrix = p.projectionMatrix.clone()
+        c.projectionMatrixInverse = p.projectionMatrixInverse.clone()
+    } else if c.is_orthographic {
+        let o = three.cameras.OrthographicCamera.new(c.left, c.right, c.top, c.bottom, c.near, c.far)
+        o.zoom = c.zoom
+        o.updateProjectionMatrix()
+        c.projectionMatrix = o.projectionMatrix.clone()
+        c.projectionMatrixInverse = o.projectionMatrixInverse.clone()
+    }
+}
+
+fn arcball_world_direction(mut c: ArcballControls, mut target: three.math.Vector3) {
+    three.core.Object3D.getWorldDirection(mut c.controls.object, mut target)
+    if c.controls.object.isCamera {
+        target.negate()
+    }
+}
+
+fn arcball_init(mut c: ArcballControls) {
+    ArcballControls.initializeMouseActions(mut c)
+    ArcballControls.setCamera(mut c)
+}
+
+/// three.js `new ArcballControls(perspectiveCamera, domElement = null, scene = null)`.
+pub fn ArcballControls.new_perspective(camera: three.cameras.PerspectiveCamera, domElement: Option<str>) -> ArcballControls {
+    let controls = three.extras.Controls.new(camera.object.clone(), domElement)
+    let c = ArcballControls {
+        controls: controls,
+        is_perspective: true,
+        is_orthographic: false,
+        fov: camera.fov,
+        zoom: camera.zoom,
+        near: camera.near,
+        far: camera.far,
+        aspect: camera.aspect,
+        projectionMatrix: camera.projectionMatrix.clone(),
+        projectionMatrixInverse: camera.projectionMatrixInverse.clone(),
+        matrixWorldInverse: camera.matrixWorldInverse.clone()
+    }
+    arcball_init(mut c)
+    return c
+}
+
+/// three.js `new ArcballControls(orthographicCamera, domElement = null, scene = null)`.
+pub fn ArcballControls.new_orthographic(camera: three.cameras.OrthographicCamera, domElement: Option<str>) -> ArcballControls {
+    let controls = three.extras.Controls.new(camera.object.clone(), domElement)
+    let c = ArcballControls {
+        controls: controls,
+        is_perspective: false,
+        is_orthographic: true,
+        zoom: camera.zoom,
+        near: camera.near,
+        far: camera.far,
+        left: camera.left,
+        right: camera.right,
+        top: camera.top,
+        bottom: camera.bottom,
+        projectionMatrix: camera.projectionMatrix.clone(),
+        projectionMatrixInverse: camera.projectionMatrixInverse.clone(),
+        matrixWorldInverse: camera.matrixWorldInverse.clone()
+    }
+    arcball_init(mut c)
+    return c
+}
+
+/// Copy the controlled state back into a PerspectiveCamera.
+pub fn ArcballControls.applyToPerspective(c: ArcballControls, mut camera: three.cameras.PerspectiveCamera) {
+    camera.object = c.controls.object.clone()
+    camera.fov = c.fov
+    camera.zoom = c.zoom
+    camera.near = c.near
+    camera.far = c.far
+    camera.aspect = c.aspect
+    camera.projectionMatrix = c.projectionMatrix.clone()
+    camera.projectionMatrixInverse = c.projectionMatrixInverse.clone()
+    camera.matrixWorldInverse = c.matrixWorldInverse.clone()
+}
+
+/// Copy the controlled state back into an OrthographicCamera.
+pub fn ArcballControls.applyToOrthographic(c: ArcballControls, mut camera: three.cameras.OrthographicCamera) {
+    camera.object = c.controls.object.clone()
+    camera.zoom = c.zoom
+    camera.near = c.near
+    camera.far = c.far
+    camera.left = c.left
+    camera.right = c.right
+    camera.top = c.top
+    camera.bottom = c.bottom
+    camera.projectionMatrix = c.projectionMatrix.clone()
+    camera.projectionMatrixInverse = c.projectionMatrixInverse.clone()
+    camera.matrixWorldInverse = c.matrixWorldInverse.clone()
+}
+
+/// Host: `canvas.getBoundingClientRect()`.
+pub fn ArcballControls.setDomRect(mut c: ArcballControls, left: f64, top: f64, width: f64, height: f64) {
+    c.dom_rect_left = left
+    c.dom_rect_top = top
+    c.dom_rect_width = width
+    c.dom_rect_height = height
+}
+
+pub fn ArcballControls.connect(mut c: ArcballControls, element: str) {
+    three.extras.Controls.connect(mut c.controls, element)
+}
+
+pub fn ArcballControls.disconnect(c: ArcballControls) {
+    three.extras.Controls.disconnect(c.controls)
+}
+
+pub fn ArcballControls.dispose(c: ArcballControls) {
+    ArcballControls.disconnect(c)
+}
+
+/// three.js `setCamera(camera)`.
+pub fn ArcballControls.setCamera(mut c: ArcballControls) {
+    let t = c.target.clone()
+    three.core.Object3D.lookAtVector3(mut c.controls.object, t)
+    three.core.Object3D.updateMatrix(mut c.controls.object)
+    if c.is_perspective {
+        c._fov0 = c.fov
+        c._fovState = c.fov
+    }
+    c._cameraMatrixState0.to_copy(c.controls.object.matrix)
+    c._cameraMatrixState.to_copy(c._cameraMatrixState0)
+    c._cameraProjectionState.to_copy(c.projectionMatrix)
+    c._zoom0 = c.zoom
+    c._zoomState = c._zoom0
+    c._initialNear = c.near
+    c._nearPos0 = c.controls.object.position.distanceTo(c.target) - c.near
+    c._nearPos = c._initialNear
+    c._initialFar = c.far
+    c._farPos0 = c.controls.object.position.distanceTo(c.target) - c.far
+    c._farPos = c._initialFar
+    c._up0.to_copy(c.controls.object.up)
+    c._upState.to_copy(c.controls.object.up)
+    arcball_update_projection_matrix(mut c)
+    c._tbRadius = ArcballControls.calculateTbRadius(c)
+    ArcballControls.makeGizmos(mut c, c.target.clone(), c._tbRadius)
+}
+
+/// three.js `setGizmosVisible(value)`.
+pub fn ArcballControls.setGizmosVisible(mut c: ArcballControls, value: bool) {
+    c._gizmos.visible = value
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+}
+
+/// three.js `setTbRadius(value)` (visual ellipse rebuild omitted, see port note).
+pub fn ArcballControls.setTbRadius(mut c: ArcballControls, value: f64) {
+    c.radiusFactor = value
+    c._tbRadius = ArcballControls.calculateTbRadius(c)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+}
+
+/// three.js `makeGizmos(tbCenter, tbRadius)` (matrix part only, see port note).
+pub fn ArcballControls.makeGizmos(mut c: ArcballControls, tbCenter: three.math.Vector3, tbRadius: f64) {
+    let center = tbCenter
+    c._gizmoMatrixState0.identity()
+    c._gizmoMatrixState0.setPosition(center.x, center.y, center.z)
+    c._gizmoMatrixState.to_copy(c._gizmoMatrixState0)
+    if c.zoom != 1.0 {
+        let size = 1.0 / c.zoom
+        c._scaleMatrix.makeScale(size, size, size)
+        c._translationMatrix.makeTranslation(-center.x, -center.y, -center.z)
+        c._gizmoMatrixState.premultiply(c._translationMatrix)
+        c._gizmoMatrixState.premultiply(c._scaleMatrix)
+        c._translationMatrix.makeTranslation(center.x, center.y, center.z)
+        c._gizmoMatrixState.premultiply(c._translationMatrix)
+    }
+    let gp = three.math.Vector3.ZERO
+    let gq = three.math.Quaternion.IDENTITY
+    let gs = three.math.Vector3.ONE
+    c._gizmoMatrixState.decompose(mut gp, mut gq, mut gs)
+    c._gizmos.position.to_copy(gp)
+    c._gizmos.quaternion.to_copy(gq)
+    c._gizmos.scale.to_copy(gs)
+    c._gizmoPosition.to_copy(gp)
+}
+
+/// three.js `pan(p0, p1, adjust = false)`.
+pub fn ArcballControls.pan(mut c: ArcballControls, p0: three.math.Vector3, p1: three.math.Vector3, adjust: bool) -> ArcballTransformation {
+    let movement = three.math.Vector3.ZERO
+    movement.to_copy(p0)
+    movement.sub(p1)
+    if c.is_orthographic {
+        movement.multiplyScalar(1.0 / c.zoom)
+    } else if c.is_perspective && adjust {
+        let v1 = three.math.Vector3.ZERO
+        v1.setFromMatrixPosition(c._cameraMatrixState0)
+        let v2 = three.math.Vector3.ZERO
+        v2.setFromMatrixPosition(c._gizmoMatrixState0)
+        let distanceFactor = v1.distanceTo(v2) / c.controls.object.position.distanceTo(c._gizmos.position)
+        movement.multiplyScalar(1.0 / distanceFactor)
+    }
+    c._v3_1.set(movement.x, movement.y, 0.0)
+    c._v3_1.applyQuaternion(c.controls.object.quaternion)
+    c._m4_1.makeTranslation(c._v3_1.x, c._v3_1.y, c._v3_1.z)
+    ArcballControls.setTransformationMatrices(mut c, .Some(c._m4_1.clone()), .Some(c._m4_1.clone()))
+    return c._transformation.clone()
+}
+
+/// three.js `reset()`.
+pub fn ArcballControls.reset(mut c: ArcballControls) {
+    c.target.to_copy(c._target0)
+    c.zoom = c._zoom0
+    if c.is_perspective {
+        c.fov = c._fov0
+    }
+    c.near = c._nearPos
+    c.far = c._farPos
+    c._cameraMatrixState.to_copy(c._cameraMatrixState0)
+    let p = three.math.Vector3.ZERO
+    let q = three.math.Quaternion.IDENTITY
+    let s = three.math.Vector3.ONE
+    c._cameraMatrixState.decompose(mut p, mut q, mut s)
+    c.controls.object.position.to_copy(p)
+    c.controls.object.quaternion.to_copy(q)
+    c.controls.object.scale.to_copy(s)
+    c.controls.object.up.to_copy(c._up0)
+    three.core.Object3D.updateMatrix(mut c.controls.object)
+    arcball_update_projection_matrix(mut c)
+    c._gizmoMatrixState.to_copy(c._gizmoMatrixState0)
+    let gp = three.math.Vector3.ZERO
+    let gq = three.math.Quaternion.IDENTITY
+    let gs = three.math.Vector3.ONE
+    c._gizmoMatrixState0.decompose(mut gp, mut gq, mut gs)
+    c._gizmos.position.to_copy(gp)
+    c._gizmos.quaternion.to_copy(gq)
+    c._gizmos.scale.to_copy(gs)
+    three.core.Object3D.updateMatrix(mut c._gizmos)
+    c._tbRadius = ArcballControls.calculateTbRadius(c)
+    let gpos = c._gizmos.position.clone()
+    ArcballControls.makeGizmos(mut c, gpos, c._tbRadius)
+    let gpos2 = c._gizmos.position.clone()
+    three.core.Object3D.lookAtVector3(mut c.controls.object, gpos2)
+    ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+}
+
+/// three.js `rotate(axis, angle)`.
+pub fn ArcballControls.rotate(mut c: ArcballControls, axis: three.math.Vector3, angle: f64) -> ArcballTransformation {
+    let point = c._gizmos.position.clone()
+    c._translationMatrix.makeTranslation(-point.x, -point.y, -point.z)
+    c._rotationMatrix.makeRotationAxis(axis, -angle)
+    c._m4_1.makeTranslation(point.x, point.y, point.z)
+    c._m4_1.multiply(c._rotationMatrix)
+    c._m4_1.multiply(c._translationMatrix)
+    ArcballControls.setTransformationMatrices(mut c, .Some(c._m4_1.clone()), .None)
+    return c._transformation.clone()
+}
+
+/// three.js `saveState()`.
+pub fn ArcballControls.saveState(mut c: ArcballControls) {
+    three.core.Object3D.updateMatrix(mut c.controls.object)
+    three.core.Object3D.updateMatrix(mut c._gizmos)
+    c._target0.to_copy(c.target)
+    c._cameraMatrixState0.to_copy(c.controls.object.matrix)
+    c._gizmoMatrixState0.to_copy(c._gizmos.matrix)
+    c._nearPos = c.near
+    c._farPos = c.far
+    c._zoom0 = c.zoom
+    c._up0.to_copy(c.controls.object.up)
+    if c.is_perspective {
+        c._fov0 = c.fov
+    }
+}
+
+/// three.js `scale(size, point, scaleGizmos = true)`.
+pub fn ArcballControls.scale(mut c: ArcballControls, size: f64, point: three.math.Vector3, scaleGizmos: bool) -> ArcballTransformation {
+    let scalePointTemp = point.clone()
+    let sizeInverse: f64 = 1.0 / size
+    if c.is_orthographic {
+        c.zoom = c._zoomState
+        c.zoom *= size
+        if c.zoom > c.maxZoom {
+            c.zoom = c.maxZoom
+            sizeInverse = c._zoomState / c.maxZoom
+        } else if c.zoom < c.minZoom {
+            c.zoom = c.minZoom
+            sizeInverse = c._zoomState / c.minZoom
+        }
+        arcball_update_projection_matrix(mut c)
+        c._v3_1.setFromMatrixPosition(c._gizmoMatrixState)
+        c._scaleMatrix.makeScale(sizeInverse, sizeInverse, sizeInverse)
+        c._translationMatrix.makeTranslation(-c._v3_1.x, -c._v3_1.y, -c._v3_1.z)
+        c._m4_2.makeTranslation(c._v3_1.x, c._v3_1.y, c._v3_1.z)
+        c._m4_2.multiply(c._scaleMatrix)
+        c._m4_2.multiply(c._translationMatrix)
+        scalePointTemp.sub(c._v3_1)
+        let amount = three.math.Vector3.ZERO
+        amount.to_copy(scalePointTemp)
+        amount.multiplyScalar(sizeInverse)
+        scalePointTemp.sub(amount)
+        c._m4_1.makeTranslation(scalePointTemp.x, scalePointTemp.y, scalePointTemp.z)
+        c._m4_2.premultiply(c._m4_1)
+        ArcballControls.setTransformationMatrices(mut c, .Some(c._m4_1.clone()), .Some(c._m4_2.clone()))
+        return c._transformation.clone()
+    } else if c.is_perspective {
+        c._v3_1.setFromMatrixPosition(c._cameraMatrixState)
+        c._v3_2.setFromMatrixPosition(c._gizmoMatrixState)
+        let distance = c._v3_1.distanceTo(scalePointTemp)
+        let amount = distance - (distance * sizeInverse)
+        let newDistance = distance - amount
+        if newDistance < c.minDistance {
+            sizeInverse = c.minDistance / distance
+            amount = distance - (distance * sizeInverse)
+        } else if newDistance > c.maxDistance {
+            sizeInverse = c.maxDistance / distance
+            amount = distance - (distance * sizeInverse)
+        }
+        let offset = three.math.Vector3.ZERO
+        offset.to_copy(scalePointTemp)
+        offset.sub(c._v3_1)
+        offset.normalize()
+        offset.multiplyScalar(amount)
+        c._m4_1.makeTranslation(offset.x, offset.y, offset.z)
+        if scaleGizmos {
+            let pos = c._v3_2.clone()
+            distance = pos.distanceTo(scalePointTemp)
+            amount = distance - (distance * sizeInverse)
+            offset.to_copy(scalePointTemp)
+            offset.sub(c._v3_2)
+            offset.normalize()
+            offset.multiplyScalar(amount)
+            c._translationMatrix.makeTranslation(pos.x, pos.y, pos.z)
+            c._scaleMatrix.makeScale(sizeInverse, sizeInverse, sizeInverse)
+            c._m4_2.makeTranslation(offset.x, offset.y, offset.z)
+            c._m4_2.multiply(c._translationMatrix)
+            c._m4_2.multiply(c._scaleMatrix)
+            c._translationMatrix.makeTranslation(-pos.x, -pos.y, -pos.z)
+            c._m4_2.multiply(c._translationMatrix)
+            ArcballControls.setTransformationMatrices(mut c, .Some(c._m4_1.clone()), .Some(c._m4_2.clone()))
+        } else {
+            ArcballControls.setTransformationMatrices(mut c, .Some(c._m4_1.clone()), .None)
+        }
+        return c._transformation.clone()
+    }
+    ArcballControls.setTransformationMatrices(mut c, .None, .None)
+    return c._transformation.clone()
+}
+
+/// three.js `setFov(value)`.
+pub fn ArcballControls.setFov(mut c: ArcballControls, value: f64) {
+    if c.is_perspective {
+        c.fov = three.math.clamp(value, c.minFov, c.maxFov)
+        arcball_update_projection_matrix(mut c)
+    }
+}
+
+/// three.js `setTransformationMatrices(camera = null, gizmos = null)`.
+pub fn ArcballControls.setTransformationMatrices(mut c: ArcballControls, camera: Option<three.math.Matrix4>, gizmos: Option<three.math.Matrix4>) {
+    match camera {
+        .Some(cm) => {
+            match c._transformation.camera {
+                .Some(existing) => {
+                    let m = existing
+                    m.to_copy(cm)
+                    c._transformation.camera = .Some(m)
+                }
+                .None => { c._transformation.camera = .Some(cm.clone()) }
+            }
+        }
+        .None => { c._transformation.camera = .None }
+    }
+    match gizmos {
+        .Some(gm) => {
+            match c._transformation.gizmos {
+                .Some(existing) => {
+                    let m = existing
+                    m.to_copy(gm)
+                    c._transformation.gizmos = .Some(m)
+                }
+                .None => { c._transformation.gizmos = .Some(gm.clone()) }
+            }
+        }
+        .None => { c._transformation.gizmos = .None }
+    }
+}
+
+/// three.js `zRotate(point, angle)`.
+pub fn ArcballControls.zRotate(mut c: ArcballControls, point: three.math.Vector3, angle: f64) -> ArcballTransformation {
+    c._rotationMatrix.makeRotationAxis(c._rotationAxis, angle)
+    c._translationMatrix.makeTranslation(-point.x, -point.y, -point.z)
+    c._m4_1.makeTranslation(point.x, point.y, point.z)
+    c._m4_1.multiply(c._rotationMatrix)
+    c._m4_1.multiply(c._translationMatrix)
+    c._v3_1.setFromMatrixPosition(c._gizmoMatrixState)
+    c._v3_1.sub(point)
+    c._v3_2.to_copy(c._v3_1)
+    c._v3_2.applyAxisAngle(c._rotationAxis, angle)
+    c._v3_2.sub(c._v3_1)
+    c._m4_2.makeTranslation(c._v3_2.x, c._v3_2.y, c._v3_2.z)
+    ArcballControls.setTransformationMatrices(mut c, .Some(c._m4_1.clone()), .Some(c._m4_2.clone()))
+    return c._transformation.clone()
+}
+
+/// three.js `unprojectOnTbSurface(camera, cursorX, cursorY, canvas, tbRadius)`.
+pub fn ArcballControls.unprojectOnTbSurface(mut c: ArcballControls, cursorX: f64, cursorY: f64, tbRadius: f64) -> three.math.Vector3 {
+    if c.is_orthographic {
+        c._v2_1.to_copy(ArcballControls.getCursorPosition(c, cursorX, cursorY))
+        c._v3_1.set(c._v2_1.x, c._v2_1.y, 0.0)
+        let x2 = std.f64.pow(c._v2_1.x, 2.0)
+        let y2 = std.f64.pow(c._v2_1.y, 2.0)
+        let r2 = std.f64.pow(c._tbRadius, 2.0)
+        if x2 + y2 <= r2 * 0.5 {
+            c._v3_1.setZ(std.f64.sqrt(r2 - (x2 + y2)))
+        } else {
+            c._v3_1.setZ((r2 * 0.5) / std.f64.sqrt(x2 + y2))
+        }
+        return c._v3_1.clone()
+    } else if c.is_perspective {
+        c._v2_1.to_copy(ArcballControls.getCursorNDC(c, cursorX, cursorY))
+        c._v3_1.set(c._v2_1.x, c._v2_1.y, -1.0)
+        c._v3_1.applyMatrix4(c.projectionMatrixInverse)
+        let rayDir = c._v3_1.clone()
+        rayDir.normalize()
+        let cameraGizmoDistance = c.controls.object.position.distanceTo(c._gizmos.position)
+        let radius2 = std.f64.pow(tbRadius, 2.0)
+        let h = c._v3_1.z
+        let l = std.f64.sqrt(std.f64.pow(c._v3_1.x, 2.0) + std.f64.pow(c._v3_1.y, 2.0))
+        if l == 0.0 {
+            rayDir.set(c._v3_1.x, c._v3_1.y, tbRadius)
+            return rayDir
+        }
+        let m = h / l
+        let q = cameraGizmoDistance
+        let a0 = std.f64.pow(m, 2.0) + 1.0
+        let b0 = 2.0 * m * q
+        let c0 = std.f64.pow(q, 2.0) - radius2
+        let delta0 = std.f64.pow(b0, 2.0) - (4.0 * a0 * c0)
+        if delta0 >= 0.0 {
+            c._v2_1.setX((-b0 - std.f64.sqrt(delta0)) / (2.0 * a0))
+            c._v2_1.setY(m * c._v2_1.x + q)
+            let angle = three.math.RAD2DEG * c._v2_1.angle()
+            if angle >= 45.0 {
+                let rayLength = std.f64.sqrt(std.f64.pow(c._v2_1.x, 2.0) + std.f64.pow(cameraGizmoDistance - c._v2_1.y, 2.0))
+                rayDir.multiplyScalar(rayLength)
+                rayDir.z += cameraGizmoDistance
+                return rayDir
+            }
+        }
+        let a1 = m
+        let b1 = q
+        let c1 = -radius2 * 0.5
+        let delta1 = std.f64.pow(b1, 2.0) - (4.0 * a1 * c1)
+        c._v2_1.setX((-b1 - std.f64.sqrt(delta1)) / (2.0 * a1))
+        c._v2_1.setY(m * c._v2_1.x + q)
+        let rayLength = std.f64.sqrt(std.f64.pow(c._v2_1.x, 2.0) + std.f64.pow(cameraGizmoDistance - c._v2_1.y, 2.0))
+        rayDir.multiplyScalar(rayLength)
+        rayDir.z += cameraGizmoDistance
+        return rayDir
+    }
+    return three.math.Vector3.ZERO
+}
+
+/// three.js `unprojectOnTbPlane(camera, cursorX, cursorY, canvas, initialDistance = false)`.
+pub fn ArcballControls.unprojectOnTbPlane(mut c: ArcballControls, cursorX: f64, cursorY: f64, initialDistance: bool) -> three.math.Vector3 {
+    if c.is_orthographic {
+        c._v2_1.to_copy(ArcballControls.getCursorPosition(c, cursorX, cursorY))
+        c._v3_1.set(c._v2_1.x, c._v2_1.y, 0.0)
+        return c._v3_1.clone()
+    } else if c.is_perspective {
+        c._v2_1.to_copy(ArcballControls.getCursorNDC(c, cursorX, cursorY))
+        c._v3_1.set(c._v2_1.x, c._v2_1.y, -1.0)
+        c._v3_1.applyMatrix4(c.projectionMatrixInverse)
+        let rayDir = c._v3_1.clone()
+        rayDir.normalize()
+        let h = c._v3_1.z
+        let l = std.f64.sqrt(std.f64.pow(c._v3_1.x, 2.0) + std.f64.pow(c._v3_1.y, 2.0))
+        let cameraGizmoDistance: f64 = if initialDistance {
+            let a = three.math.Vector3.ZERO
+            a.setFromMatrixPosition(c._cameraMatrixState0)
+            let b = three.math.Vector3.ZERO
+            b.setFromMatrixPosition(c._gizmoMatrixState0)
+            a.distanceTo(b)
+        } else {
+            c.controls.object.position.distanceTo(c._gizmos.position)
+        }
+        if l == 0.0 {
+            rayDir.set(0.0, 0.0, 0.0)
+            return rayDir
+        }
+        let m = h / l
+        let q = cameraGizmoDistance
+        let x = -q / m
+        let rayLength = std.f64.sqrt(std.f64.pow(q, 2.0) + std.f64.pow(x, 2.0))
+        rayDir.multiplyScalar(rayLength)
+        rayDir.z = 0.0
+        return rayDir
+    }
+    return three.math.Vector3.ZERO
+}
+
+/// three.js `updateMatrixState()`.
+pub fn ArcballControls.updateMatrixState(mut c: ArcballControls) {
+    c._cameraMatrixState.to_copy(c.controls.object.matrix)
+    c._gizmoMatrixState.to_copy(c._gizmos.matrix)
+    if c.is_orthographic {
+        c._cameraProjectionState.to_copy(c.projectionMatrix)
+        arcball_update_projection_matrix(mut c)
+        c._zoomState = c.zoom
+    } else if c.is_perspective {
+        c._fovState = c.fov
+    }
+}
+
+/// three.js `updateTbState(newState, updateMatrices)`.
+pub fn ArcballControls.updateTbState(mut c: ArcballControls, newState: i64, updateMatrices: bool) {
+    c._state = newState
+    if updateMatrices {
+        ArcballControls.updateMatrixState(mut c)
+    }
+}
+
+/// three.js `update()`.
+pub fn ArcballControls.update(mut c: ArcballControls) {
+    if !c.target.equals(c._currentTarget) {
+        c._gizmos.position.to_copy(c.target)
+        c._tbRadius = ArcballControls.calculateTbRadius(c)
+        let t = c.target.clone()
+        ArcballControls.makeGizmos(mut c, t, c._tbRadius)
+        c._currentTarget.to_copy(c.target)
+    }
+    if c.is_orthographic {
+        if c.zoom > c.maxZoom || c.zoom < c.minZoom {
+            let newZoom = three.math.clamp(c.zoom, c.minZoom, c.maxZoom)
+            let gpos = c._gizmos.position.clone()
+            let tr = ArcballControls.scale(mut c, newZoom / c.zoom, gpos, true)
+            ArcballControls.applyTransformMatrix(mut c, tr)
+        }
+    } else if c.is_perspective {
+        let distance = c.controls.object.position.distanceTo(c._gizmos.position)
+        if distance > c.maxDistance + ARCBALL_EPS || distance < c.minDistance - ARCBALL_EPS {
+            let newDistance = three.math.clamp(distance, c.minDistance, c.maxDistance)
+            let gpos = c._gizmos.position.clone()
+            let tr = ArcballControls.scale(mut c, newDistance / distance, gpos, true)
+            ArcballControls.applyTransformMatrix(mut c, tr)
+            ArcballControls.updateMatrixState(mut c)
+        }
+        if c.fov < c.minFov || c.fov > c.maxFov {
+            c.fov = three.math.clamp(c.fov, c.minFov, c.maxFov)
+            arcball_update_projection_matrix(mut c)
+        }
+        c._tbRadius = ArcballControls.calculateTbRadius(c)
+    }
+    let gpos = c._gizmos.position.clone()
+    three.core.Object3D.lookAtVector3(mut c.controls.object, gpos)
+}
+
+// --- math helpers ---
+
+/// three.js `calculateAngularSpeed(p0, p1, t0, t1)`.
+pub fn ArcballControls.calculateAngularSpeed(c: ArcballControls, p0: f64, p1: f64, t0: f64, t1: f64) -> f64 {
+    let s = p1 - p0
+    let t = (t1 - t0) / 1000.0
+    if t == 0.0 { return 0.0 }
+    return s / t
+}
+
+/// three.js `calculatePointersDistance(p0, p1)`.
+pub fn ArcballControls.calculatePointersDistance(c: ArcballControls, p0: ArcballPointerEvent, p1: ArcballPointerEvent) -> f64 {
+    return std.f64.sqrt(std.f64.pow(p1.clientX - p0.clientX, 2.0) + std.f64.pow(p1.clientY - p0.clientY, 2.0))
+}
+
+/// three.js `calculateRotationAxis(vec1, vec2)`.
+pub fn ArcballControls.calculateRotationAxis(mut c: ArcballControls, vec1: three.math.Vector3, vec2: three.math.Vector3) -> three.math.Vector3 {
+    c._rotationMatrix.extractRotation(c._cameraMatrixState)
+    c._quat.setFromRotationMatrix(c._rotationMatrix)
+    c._rotationAxis.crossVectors(vec1, vec2)
+    c._rotationAxis.applyQuaternion(c._quat)
+    c._rotationAxis.normalize()
+    return c._rotationAxis.clone()
+}
+
+/// three.js `calculateTbRadius(camera)`.
+pub fn ArcballControls.calculateTbRadius(c: ArcballControls) -> f64 {
+    let distance = c.controls.object.position.distanceTo(c._gizmos.position)
+    if c.is_perspective {
+        let halfFovV = three.math.DEG2RAD * c.fov * 0.5
+        let halfFovH = std.f64.atan(c.aspect * std.f64.tan(halfFovV))
+        return std.f64.tan(std.f64.min(halfFovV, halfFovH)) * distance * c.radiusFactor
+    } else if c.is_orthographic {
+        return std.f64.min(c.top, c.right) * c.radiusFactor
+    }
+    return 0.0
+}
+
+/// three.js `focus(point, size, amount = 1)`.
+pub fn ArcballControls.focus(mut c: ArcballControls, point: three.math.Vector3, size: f64, amount: f64) {
+    let offset = three.math.Vector3.ZERO
+    offset.to_copy(point)
+    offset.sub(c._gizmos.position)
+    offset.multiplyScalar(amount)
+    c._translationMatrix.makeTranslation(offset.x, offset.y, offset.z)
+    let gizmoTemp = c._gizmoMatrixState.clone()
+    c._gizmoMatrixState.premultiply(c._translationMatrix)
+    let gp = three.math.Vector3.ZERO
+    let gq = three.math.Quaternion.IDENTITY
+    let gs = three.math.Vector3.ONE
+    c._gizmoMatrixState.decompose(mut gp, mut gq, mut gs)
+    c._gizmos.position.to_copy(gp)
+    c._gizmos.quaternion.to_copy(gq)
+    c._gizmos.scale.to_copy(gs)
+    let camTemp = c._cameraMatrixState.clone()
+    c._cameraMatrixState.premultiply(c._translationMatrix)
+    let cp = three.math.Vector3.ZERO
+    let cq = three.math.Quaternion.IDENTITY
+    let cs = three.math.Vector3.ONE
+    c._cameraMatrixState.decompose(mut cp, mut cq, mut cs)
+    c.controls.object.position.to_copy(cp)
+    c.controls.object.quaternion.to_copy(cq)
+    c.controls.object.scale.to_copy(cs)
+    if c.enableZoom {
+        let gpos = c._gizmos.position.clone()
+        let tr = ArcballControls.scale(mut c, size, gpos, true)
+        ArcballControls.applyTransformMatrix(mut c, tr)
+    }
+    c._gizmoMatrixState.to_copy(gizmoTemp)
+    c._cameraMatrixState.to_copy(camTemp)
+}
+
+/// three.js `easeOutCubic(t)`.
+pub fn ArcballControls.easeOutCubic(c: ArcballControls, t: f64) -> f64 {
+    return 1.0 - std.f64.pow(1.0 - t, 3.0)
+}
+
+/// three.js `activateGizmos(isActive)` (sets a flag; host maps it to opacity, see port note).
+pub fn ArcballControls.activateGizmos(mut c: ArcballControls, isActive: bool) {
+    c.gizmos_active = isActive
+}
+
+/// three.js `getCursorNDC(cursorX, cursorY, canvas)` (uses `setDomRect`).
+pub fn ArcballControls.getCursorNDC(c: ArcballControls, cursorX: f64, cursorY: f64) -> three.math.Vector2 {
+    return three.math.Vector2.new(
+        ((cursorX - c.dom_rect_left) / c.dom_rect_width) * 2.0 - 1.0,
+        (((c.dom_rect_top + c.dom_rect_height) - cursorY) / c.dom_rect_height) * 2.0 - 1.0
+    )
+}
+
+/// three.js `getCursorPosition(cursorX, cursorY, canvas)`.
+pub fn ArcballControls.getCursorPosition(c: ArcballControls, cursorX: f64, cursorY: f64) -> three.math.Vector2 {
+    let v = ArcballControls.getCursorNDC(c, cursorX, cursorY)
+    v.x *= (c.right - c.left) * 0.5
+    v.y *= (c.top - c.bottom) * 0.5
+    return v
+}
+
+/// three.js `applyTransformMatrix(transformation)`.
+pub fn ArcballControls.applyTransformMatrix(mut c: ArcballControls, transformation: ArcballTransformation) {
+    match transformation.camera {
+        .Some(cm) => {
+            c._m4_1.to_copy(c._cameraMatrixState)
+            c._m4_1.premultiply(cm)
+            let p = three.math.Vector3.ZERO
+            let q = three.math.Quaternion.IDENTITY
+            let s = three.math.Vector3.ONE
+            c._m4_1.decompose(mut p, mut q, mut s)
+            c.controls.object.position.to_copy(p)
+            c.controls.object.quaternion.to_copy(q)
+            c.controls.object.scale.to_copy(s)
+            three.core.Object3D.updateMatrix(mut c.controls.object)
+            if c._state == ARCBALL_STATE_ROTATE || c._state == ARCBALL_STATE_ZROTATE || c._state == ARCBALL_STATE_ANIMATION_ROTATE {
+                c.controls.object.up.to_copy(c._upState)
+                c.controls.object.up.applyQuaternion(c.controls.object.quaternion)
+            }
+        }
+        .None => {}
+    }
+    match transformation.gizmos {
+        .Some(gm) => {
+            c._m4_1.to_copy(c._gizmoMatrixState)
+            c._m4_1.premultiply(gm)
+            let p = three.math.Vector3.ZERO
+            let q = three.math.Quaternion.IDENTITY
+            let s = three.math.Vector3.ONE
+            c._m4_1.decompose(mut p, mut q, mut s)
+            c._gizmos.position.to_copy(p)
+            c._gizmos.quaternion.to_copy(q)
+            c._gizmos.scale.to_copy(s)
+            three.core.Object3D.updateMatrix(mut c._gizmos)
+        }
+        .None => {}
+    }
+    if c._state == ARCBALL_STATE_SCALE || c._state == ARCBALL_STATE_FOCUS || c._state == ARCBALL_STATE_ANIMATION_FOCUS {
+        c._tbRadius = ArcballControls.calculateTbRadius(c)
+        if c.adjustNearFar {
+            // simplified: gizmo group carries no geometry in Blood, so the bounding
+            // sphere is radius 0 at the gizmo position (see port note).
+            let cameraDistance = c.controls.object.position.distanceTo(c._gizmos.position)
+            let center = c._gizmos.position.clone()
+            let radius = 0.0
+            let adjustedNearPosition = std.f64.max(c._nearPos0, radius + center.length())
+            let regularNearPosition = cameraDistance - c._initialNear
+            let minNearPos = std.f64.min(adjustedNearPosition, regularNearPosition)
+            c.near = cameraDistance - minNearPos
+            let adjustedFarPosition = std.f64.min(c._farPos0, -radius + center.length())
+            let regularFarPosition = cameraDistance - c._initialFar
+            let minFarPos = std.f64.min(adjustedFarPosition, regularFarPosition)
+            c.far = cameraDistance - minFarPos
+            arcball_update_projection_matrix(mut c)
+        } else {
+            let update = false
+            if c.near != c._initialNear {
+                c.near = c._initialNear
+                update = true
+            }
+            if c.far != c._initialFar {
+                c.far = c._initialFar
+                update = true
+            }
+            if update {
+                arcball_update_projection_matrix(mut c)
+            }
+        }
+    }
+}
+
+// --- mouse actions ---
+
+/// three.js `compareMouseAction(action1, action2)`.
+pub fn ArcballControls.compareMouseAction(c: ArcballControls, action1: ArcballMouseAction, action2: ArcballMouseAction) -> bool {
+    if action1.operation == action2.operation {
+        return action1.mouse == action2.mouse && action1.key == action2.key
+    }
+    return false
+}
+
+/// three.js `setMouseAction(operation, mouse, key = null)`. `mouse = -1` is 'WHEEL';
+/// `key = ""` is null; `key` is "CTRL" or "SHIFT".
+pub fn ArcballControls.setMouseAction(mut c: ArcballControls, operation: str, mouse: i64, key: str) -> bool {
+    let opOk = operation == "PAN" || operation == "ROTATE" || operation == "ZOOM" || operation == "FOV"
+    let mouseOk = mouse == 0 || mouse == 1 || mouse == 2 || mouse == ARCBALL_MOUSE_WHEEL
+    let keyOk = key == "CTRL" || key == "SHIFT" || key == ""
+    if !opOk || !mouseOk || !keyOk {
+        return false
+    }
+    if mouse == ARCBALL_MOUSE_WHEEL {
+        if operation != "ZOOM" && operation != "FOV" {
+            return false
+        }
+    }
+    let state: i64 = if operation == "PAN" {
+        ARCBALL_STATE_PAN
+    } else if operation == "ROTATE" {
+        ARCBALL_STATE_ROTATE
+    } else if operation == "ZOOM" {
+        ARCBALL_STATE_SCALE
+    } else {
+        ARCBALL_STATE_FOV
+    }
+    let action = ArcballMouseAction { operation: operation.clone(), mouse: mouse, key: key.clone(), state: state }
+    for i in 0..c.mouseActions.len() {
+        if c.mouseActions[i].mouse == action.mouse && c.mouseActions[i].key == action.key {
+            c.mouseActions[i] = action
+            return true
+        }
+    }
+    c.mouseActions.push(action)
+    return true
+}
+
+/// three.js `unsetMouseAction(mouse, key = null)`.
+pub fn ArcballControls.unsetMouseAction(mut c: ArcballControls, mouse: i64, key: str) -> bool {
+    let kept: Vec<ArcballMouseAction> = Vec.new()
+    let found = false
+    for i in 0..c.mouseActions.len() {
+        if !found && c.mouseActions[i].mouse == mouse && c.mouseActions[i].key == key {
+            found = true
+        } else {
+            kept.push(c.mouseActions[i].clone())
+        }
+    }
+    c.mouseActions = kept
+    return found
+}
+
+/// three.js `getOpFromAction(mouse, key)` ("" when none).
+pub fn ArcballControls.getOpFromAction(c: ArcballControls, mouse: i64, key: str) -> str {
+    for i in 0..c.mouseActions.len() {
+        if c.mouseActions[i].mouse == mouse && c.mouseActions[i].key == key {
+            return c.mouseActions[i].operation.clone()
+        }
+    }
+    if key != "" {
+        for i in 0..c.mouseActions.len() {
+            if c.mouseActions[i].mouse == mouse && c.mouseActions[i].key == "" {
+                return c.mouseActions[i].operation.clone()
+            }
+        }
+    }
+    return ""
+}
+
+/// three.js `getOpStateFromAction(mouse, key)` (ARCBALL_STATE_IDLE when none).
+pub fn ArcballControls.getOpStateFromAction(c: ArcballControls, mouse: i64, key: str) -> i64 {
+    for i in 0..c.mouseActions.len() {
+        if c.mouseActions[i].mouse == mouse && c.mouseActions[i].key == key {
+            return c.mouseActions[i].state
+        }
+    }
+    if key != "" {
+        for i in 0..c.mouseActions.len() {
+            if c.mouseActions[i].mouse == mouse && c.mouseActions[i].key == "" {
+                return c.mouseActions[i].state
+            }
+        }
+    }
+    return -1
+}
+
+/// three.js `getAngle(p1, p2)` (degrees).
+pub fn ArcballControls.getAngle(c: ArcballControls, p1: ArcballPointerEvent, p2: ArcballPointerEvent) -> f64 {
+    return std.f64.atan2(p2.clientY - p1.clientY, p2.clientX - p1.clientX) * 180.0 / std.f64.PI
+}
+
+/// three.js `initializeMouseActions()`.
+pub fn ArcballControls.initializeMouseActions(mut c: ArcballControls) {
+    ArcballControls.setMouseAction(mut c, "PAN", 0, "CTRL")
+    ArcballControls.setMouseAction(mut c, "PAN", 2, "")
+    ArcballControls.setMouseAction(mut c, "ROTATE", 0, "")
+    ArcballControls.setMouseAction(mut c, "ZOOM", ARCBALL_MOUSE_WHEEL, "")
+    ArcballControls.setMouseAction(mut c, "ZOOM", 1, "")
+    ArcballControls.setMouseAction(mut c, "FOV", ARCBALL_MOUSE_WHEEL, "SHIFT")
+    let _r = ArcballControls.setMouseAction(mut c, "FOV", 1, "SHIFT")
+}
+
+/// three.js `setCenter(clientX, clientY)`.
+pub fn ArcballControls.setCenter(mut c: ArcballControls, clientX: f64, clientY: f64) {
+    c._center_x = clientX
+    c._center_y = clientY
+}
+
+/// three.js `updateTouchEvent(event)`.
+pub fn ArcballControls.updateTouchEvent(mut c: ArcballControls, event: ArcballPointerEvent) {
+    for i in 0..c._touchCurrent.len() {
+        if c._touchCurrent[i].pointerId == event.pointerId {
+            c._touchCurrent[i] = event.clone()
+            break
+        }
+    }
+}
+
+// --- interaction handlers (cursor + touch math) ---
+
+/// three.js `onSinglePanStart(event, operation)`: `operation` is "PAN" / "ROTATE" /
+/// "FOV" / "ZOOM". `now` is performance.now() in ms.
+pub fn ArcballControls.onSinglePanStart(mut c: ArcballControls, clientX: f64, clientY: f64, operation: str, now: f64) {
+    if c.controls.enabled == false { return }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+    ArcballControls.setCenter(mut c, clientX, clientY)
+    let cx = c._center_x
+    let cy = c._center_y
+    if operation == "PAN" {
+        if !c.enablePan { return }
+        if c._anim_active {
+            c._anim_active = false
+            c._timeStart = -1.0
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_PAN, true)
+        let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, false)
+        c._startCursorPosition.to_copy(p)
+    } else if operation == "ROTATE" {
+        if !c.enableRotate { return }
+        if c._anim_active {
+            c._anim_active = false
+            c._timeStart = -1.0
+        }
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_ROTATE, true)
+        let p = ArcballControls.unprojectOnTbSurface(mut c, cx, cy, c._tbRadius)
+        c._startCursorPosition.to_copy(p)
+        ArcballControls.activateGizmos(mut c, true)
+        if c.enableAnimations {
+            c._timePrev = now
+            c._timeCurrent = now
+            c._angleCurrent = 0.0
+            c._anglePrev = 0.0
+            c._cursorPosPrev.to_copy(c._startCursorPosition)
+            c._cursorPosCurr.to_copy(c._cursorPosPrev)
+            c._wCurr = 0.0
+            c._wPrev = c._wCurr
+        }
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    } else if operation == "FOV" {
+        if !c.is_perspective || !c.enableZoom { return }
+        if c._anim_active {
+            c._anim_active = false
+            c._timeStart = -1.0
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_FOV, true)
+        let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+        c._startCursorPosition.setY(ndc.y * 0.5)
+        c._currentCursorPosition.to_copy(c._startCursorPosition)
+    } else if operation == "ZOOM" {
+        if !c.enableZoom { return }
+        if c._anim_active {
+            c._anim_active = false
+            c._timeStart = -1.0
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_SCALE, true)
+        let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+        c._startCursorPosition.setY(ndc.y * 0.5)
+        c._currentCursorPosition.to_copy(c._startCursorPosition)
+    }
+}
+
+/// three.js `onSinglePanMove(event, opState)`.
+pub fn ArcballControls.onSinglePanMove(mut c: ArcballControls, clientX: f64, clientY: f64, opState: i64, now: f64) {
+    if c.controls.enabled == false { return }
+    let restart = opState != c._state
+    ArcballControls.setCenter(mut c, clientX, clientY)
+    let cx = c._center_x
+    let cy = c._center_y
+    if opState == ARCBALL_STATE_PAN {
+        if c.enablePan {
+            if restart {
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+                ArcballControls.updateTbState(mut c, opState, true)
+                let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, false)
+                c._startCursorPosition.to_copy(p)
+                ArcballControls.activateGizmos(mut c, false)
+            } else {
+                let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, false)
+                c._currentCursorPosition.to_copy(p)
+                let start = c._startCursorPosition.clone()
+                let cur = c._currentCursorPosition.clone()
+                let tr = ArcballControls.pan(mut c, start, cur, false)
+                ArcballControls.applyTransformMatrix(mut c, tr)
+            }
+        }
+    } else if opState == ARCBALL_STATE_ROTATE {
+        if c.enableRotate {
+            if restart {
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+                ArcballControls.updateTbState(mut c, opState, true)
+                let p = ArcballControls.unprojectOnTbSurface(mut c, cx, cy, c._tbRadius)
+                c._startCursorPosition.to_copy(p)
+                ArcballControls.activateGizmos(mut c, true)
+            } else {
+                let p = ArcballControls.unprojectOnTbSurface(mut c, cx, cy, c._tbRadius)
+                c._currentCursorPosition.to_copy(p)
+                let distance = c._startCursorPosition.distanceTo(c._currentCursorPosition)
+                let angle = c._startCursorPosition.angleTo(c._currentCursorPosition)
+                let amount = std.f64.max(distance / c._tbRadius, angle) * c.rotateSpeed
+                let start = c._startCursorPosition.clone()
+                let cur = c._currentCursorPosition.clone()
+                let axis = ArcballControls.calculateRotationAxis(mut c, start, cur)
+                let tr = ArcballControls.rotate(mut c, axis, amount)
+                ArcballControls.applyTransformMatrix(mut c, tr)
+                if c.enableAnimations {
+                    c._timePrev = c._timeCurrent
+                    c._timeCurrent = now
+                    c._anglePrev = c._angleCurrent
+                    c._angleCurrent = amount
+                    c._cursorPosPrev.to_copy(c._cursorPosCurr)
+                    c._cursorPosCurr.to_copy(c._currentCursorPosition)
+                    c._wPrev = c._wCurr
+                    c._wCurr = ArcballControls.calculateAngularSpeed(c, c._anglePrev, c._angleCurrent, c._timePrev, c._timeCurrent)
+                }
+            }
+        }
+    } else if opState == ARCBALL_STATE_SCALE {
+        if c.enableZoom {
+            if restart {
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+                ArcballControls.updateTbState(mut c, opState, true)
+                let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+                c._startCursorPosition.setY(ndc.y * 0.5)
+                c._currentCursorPosition.to_copy(c._startCursorPosition)
+                ArcballControls.activateGizmos(mut c, false)
+            } else {
+                let screenNotches = 8.0
+                let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+                c._currentCursorPosition.setY(ndc.y * 0.5)
+                let movement = c._currentCursorPosition.y - c._startCursorPosition.y
+                let size: f64 = if movement < 0.0 {
+                    1.0 / std.f64.pow(c.scaleFactor, -movement * screenNotches)
+                } else if movement > 0.0 {
+                    std.f64.pow(c.scaleFactor, movement * screenNotches)
+                } else {
+                    1.0
+                }
+                c._v3_1.setFromMatrixPosition(c._gizmoMatrixState)
+                let p = c._v3_1.clone()
+                let tr = ArcballControls.scale(mut c, size, p, true)
+                ArcballControls.applyTransformMatrix(mut c, tr)
+            }
+        }
+    } else if opState == ARCBALL_STATE_FOV {
+        if c.enableZoom && c.is_perspective {
+            if restart {
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+                ArcballControls.updateTbState(mut c, opState, true)
+                let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+                c._startCursorPosition.setY(ndc.y * 0.5)
+                c._currentCursorPosition.to_copy(c._startCursorPosition)
+                ArcballControls.activateGizmos(mut c, false)
+            } else {
+                let screenNotches = 8.0
+                let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+                c._currentCursorPosition.setY(ndc.y * 0.5)
+                let movement = c._currentCursorPosition.y - c._startCursorPosition.y
+                let mutSize: f64 = 1.0
+                if movement < 0.0 {
+                    mutSize = 1.0 / std.f64.pow(c.scaleFactor, -movement * screenNotches)
+                } else if movement > 0.0 {
+                    mutSize = std.f64.pow(c.scaleFactor, movement * screenNotches)
+                }
+                c._v3_1.setFromMatrixPosition(c._cameraMatrixState)
+                let x = c._v3_1.distanceTo(c._gizmos.position)
+                let xNew0 = x / mutSize
+                let xNew = three.math.clamp(xNew0, c.minDistance, c.maxDistance)
+                let y = x * std.f64.tan(three.math.DEG2RAD * c._fovState * 0.5)
+                let newFov0 = three.math.RAD2DEG * (std.f64.atan(y / xNew) * 2.0)
+                let newFov = three.math.clamp(newFov0, c.minFov, c.maxFov)
+                let newDistance = y / std.f64.tan(three.math.DEG2RAD * (newFov / 2.0))
+                mutSize = x / newDistance
+                c._v3_2.setFromMatrixPosition(c._gizmoMatrixState)
+                ArcballControls.setFov(mut c, newFov)
+                let p = c._v3_2.clone()
+                let tr = ArcballControls.scale(mut c, mutSize, p, false)
+                ArcballControls.applyTransformMatrix(mut c, tr)
+                let offset = three.math.Vector3.ZERO
+                offset.to_copy(c._gizmos.position)
+                offset.sub(c.controls.object.position)
+                offset.normalize()
+                offset.multiplyScalar(newDistance / x)
+                c._m4_1.makeTranslation(offset.x, offset.y, offset.z)
+            }
+        }
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+}
+
+/// three.js `onSinglePanEnd()`: starts rotation inertia when `now - _timeCurrent < 120`
+/// (the host then calls `stepRotationAnim(now)` per frame while `_anim_active`).
+pub fn ArcballControls.onSinglePanEnd(mut c: ArcballControls, now: f64) {
+    if c._state == ARCBALL_STATE_ROTATE {
+        if !c.enableRotate { return }
+        if c.enableAnimations {
+            let deltaTime = now - c._timeCurrent
+            if deltaTime < 120.0 {
+                let w = std.f64.abs((c._wPrev + c._wCurr) / 2.0)
+                ArcballControls.updateTbState(mut c, ARCBALL_STATE_ANIMATION_ROTATE, true)
+                let prev = c._cursorPosPrev.clone()
+                let curr = c._cursorPosCurr.clone()
+                let axis = ArcballControls.calculateRotationAxis(mut c, prev, curr)
+                c._anim_rotation_axis.to_copy(axis)
+                c._anim_w0 = std.f64.min(w, c.wMax)
+                c._anim_active = true
+            } else {
+                ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+                ArcballControls.activateGizmos(mut c, false)
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+            }
+        } else {
+            ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+    } else if c._state == ARCBALL_STATE_PAN || c._state == ARCBALL_STATE_IDLE {
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+        ArcballControls.activateGizmos(mut c, false)
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onRotationAnim(time, rotationAxis, w0)` as a host-driven per-frame step.
+pub fn ArcballControls.stepRotationAnim(mut c: ArcballControls, time: f64) {
+    if c._timeStart == -1.0 {
+        c._anglePrev = 0.0
+        c._angleCurrent = 0.0
+        c._timeStart = time
+    }
+    if c._state == ARCBALL_STATE_ANIMATION_ROTATE {
+        let deltaTime = (time - c._timeStart) / 1000.0
+        let w = c._anim_w0 + (-c.dampingFactor) * deltaTime
+        if w > 0.0 {
+            c._angleCurrent = 0.5 * (-c.dampingFactor) * std.f64.pow(deltaTime, 2.0) + c._anim_w0 * deltaTime
+            let axis = c._anim_rotation_axis.clone()
+            let angle = c._angleCurrent
+            let tr = ArcballControls.rotate(mut c, axis, angle)
+            ArcballControls.applyTransformMatrix(mut c, tr)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        } else {
+            c._anim_active = false
+            c._timeStart = -1.0
+            ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+    } else {
+        c._anim_active = false
+        c._timeStart = -1.0
+        if c._state != ARCBALL_STATE_ROTATE {
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+    }
+}
+
+/// three.js `onDoubleTap(event)` (scene raycast replaced by `double_tap_hook`).
+pub fn ArcballControls.onDoubleTap(mut c: ArcballControls, clientX: f64, clientY: f64) {
+    if c.controls.enabled && c.enablePan && c.enableFocus {
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+        ArcballControls.setCenter(mut c, clientX, clientY)
+        match c.double_tap_hook {
+            .Some(h) => h(c._center_x, c._center_y),
+            .None => {}
+        }
+    }
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onFocusAnim(time, point, cameraMatrix, gizmoMatrix)` as host-driven steps.
+/// Start with `startFocusAnim(point, now)`; then call `stepFocusAnim(now, point)` per frame.
+pub fn ArcballControls.startFocusAnim(mut c: ArcballControls, point: three.math.Vector3, now: f64) {
+    c._timeStart = -1.0
+    c._focus_point = point.clone()
+    ArcballControls.updateTbState(mut c, ARCBALL_STATE_ANIMATION_FOCUS, true)
+    c._anim_active = true
+    c._anim_focus_now = now
+}
+
+/// One frame of the focus animation (see `startFocusAnim`).
+pub fn ArcballControls.stepFocusAnim(mut c: ArcballControls, time: f64) {
+    if c._timeStart == -1.0 {
+        c._timeStart = time
+    }
+    if c._state == ARCBALL_STATE_ANIMATION_FOCUS {
+        let deltaTime = time - c._timeStart
+        let animTime = deltaTime / c.focusAnimationTime
+        if animTime >= 1.0 {
+            let gp = three.math.Vector3.ZERO
+            let gq = three.math.Quaternion.IDENTITY
+            let gs = three.math.Vector3.ONE
+            c._gizmoMatrixState.decompose(mut gp, mut gq, mut gs)
+            c._gizmos.position.to_copy(gp)
+            c._gizmos.quaternion.to_copy(gq)
+            c._gizmos.scale.to_copy(gs)
+            let p = c._focus_point.clone()
+            ArcballControls.focus(mut c, p, c.scaleFactor, 1.0)
+            c._timeStart = -1.0
+            c._anim_active = false
+            ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+            ArcballControls.activateGizmos(mut c, false)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        } else {
+            let amount = ArcballControls.easeOutCubic(c, animTime)
+            let size = (1.0 - amount) + (c.scaleFactor * amount)
+            let gp = three.math.Vector3.ZERO
+            let gq = three.math.Quaternion.IDENTITY
+            let gs = three.math.Vector3.ONE
+            c._gizmoMatrixState.decompose(mut gp, mut gq, mut gs)
+            c._gizmos.position.to_copy(gp)
+            c._gizmos.quaternion.to_copy(gq)
+            c._gizmos.scale.to_copy(gs)
+            let p = c._focus_point.clone()
+            ArcballControls.focus(mut c, p, size, amount)
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+        }
+    } else {
+        c._anim_active = false
+        c._timeStart = -1.0
+    }
+}
+
+/// three.js `onDoublePanStart()` (two-finger pan).
+pub fn ArcballControls.onDoublePanStart(mut c: ArcballControls) {
+    if c.controls.enabled && c.enablePan && c._touchCurrent.len() >= 2 {
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_PAN, true)
+        ArcballControls.setCenter(mut c, (c._touchCurrent[0].clientX + c._touchCurrent[1].clientX) / 2.0, (c._touchCurrent[0].clientY + c._touchCurrent[1].clientY) / 2.0)
+        let cx = c._center_x
+        let cy = c._center_y
+        let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, true)
+        c._startCursorPosition.to_copy(p)
+        c._currentCursorPosition.to_copy(c._startCursorPosition)
+        ArcballControls.activateGizmos(mut c, false)
+    }
+}
+
+/// three.js `onDoublePanMove()`.
+pub fn ArcballControls.onDoublePanMove(mut c: ArcballControls) {
+    if c.controls.enabled && c.enablePan && c._touchCurrent.len() >= 2 {
+        ArcballControls.setCenter(mut c, (c._touchCurrent[0].clientX + c._touchCurrent[1].clientX) / 2.0, (c._touchCurrent[0].clientY + c._touchCurrent[1].clientY) / 2.0)
+        if c._state != ARCBALL_STATE_PAN {
+            ArcballControls.updateTbState(mut c, ARCBALL_STATE_PAN, true)
+            c._startCursorPosition.to_copy(c._currentCursorPosition)
+        }
+        let cx = c._center_x
+        let cy = c._center_y
+        let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, true)
+        c._currentCursorPosition.to_copy(p)
+        let start = c._startCursorPosition.clone()
+        let cur = c._currentCursorPosition.clone()
+        let tr = ArcballControls.pan(mut c, start, cur, true)
+        ArcballControls.applyTransformMatrix(mut c, tr)
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    }
+}
+
+/// three.js `onDoublePanEnd()`.
+pub fn ArcballControls.onDoublePanEnd(mut c: ArcballControls) {
+    ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onRotateStart()` (two-finger twist around the camera view axis).
+pub fn ArcballControls.onRotateStart(mut c: ArcballControls) {
+    if c.controls.enabled && c.enableRotate && c._touchCurrent.len() >= 2 && c._touchStart.len() >= 2 {
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_ZROTATE, true)
+        c._startFingerRotation = ArcballControls.getAngle(c, c._touchCurrent[1], c._touchCurrent[0]) + ArcballControls.getAngle(c, c._touchStart[1], c._touchStart[0])
+        c._currentFingerRotation = c._startFingerRotation
+        let dir = three.math.Vector3.ZERO
+        arcball_world_direction(mut c, mut dir)
+        c._rotationAxis.to_copy(dir)
+        if !c.enablePan && !c.enableZoom {
+            ArcballControls.activateGizmos(mut c, true)
+        }
+    }
+}
+
+/// three.js `onRotateMove()`.
+pub fn ArcballControls.onRotateMove(mut c: ArcballControls) {
+    if c.controls.enabled && c.enableRotate && c._touchCurrent.len() >= 2 && c._touchStart.len() >= 2 {
+        ArcballControls.setCenter(mut c, (c._touchCurrent[0].clientX + c._touchCurrent[1].clientX) / 2.0, (c._touchCurrent[0].clientY + c._touchCurrent[1].clientY) / 2.0)
+        let cx = c._center_x
+        let cy = c._center_y
+        if c._state != ARCBALL_STATE_ZROTATE {
+            ArcballControls.updateTbState(mut c, ARCBALL_STATE_ZROTATE, true)
+            c._startFingerRotation = c._currentFingerRotation
+        }
+        c._currentFingerRotation = ArcballControls.getAngle(c, c._touchCurrent[1], c._touchCurrent[0]) + ArcballControls.getAngle(c, c._touchStart[1], c._touchStart[0])
+        let rotationPoint = three.math.Vector3.ZERO
+        if !c.enablePan {
+            rotationPoint.setFromMatrixPosition(c._gizmoMatrixState)
+        } else {
+            c._v3_2.setFromMatrixPosition(c._gizmoMatrixState)
+            let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, false)
+            p.applyQuaternion(c.controls.object.quaternion)
+            p.multiplyScalar(1.0 / c.zoom)
+            let v32 = c._v3_2.clone()
+            p.add(v32)
+            rotationPoint.to_copy(p)
+        }
+        let amount = three.math.DEG2RAD * (c._startFingerRotation - c._currentFingerRotation)
+        let tr = ArcballControls.zRotate(mut c, rotationPoint, amount)
+        ArcballControls.applyTransformMatrix(mut c, tr)
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    }
+}
+
+/// three.js `onRotateEnd()`.
+pub fn ArcballControls.onRotateEnd(mut c: ArcballControls) {
+    ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+    ArcballControls.activateGizmos(mut c, false)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onPinchStart()`.
+pub fn ArcballControls.onPinchStart(mut c: ArcballControls) {
+    if c.controls.enabled && c.enableZoom && c._touchCurrent.len() >= 2 {
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_SCALE, true)
+        let d = ArcballControls.calculatePointersDistance(c, c._touchCurrent[0], c._touchCurrent[1])
+        c._startFingerDistance = d
+        c._currentFingerDistance = d
+        ArcballControls.activateGizmos(mut c, false)
+    }
+}
+
+/// three.js `onPinchMove()`.
+pub fn ArcballControls.onPinchMove(mut c: ArcballControls) {
+    if c.controls.enabled && c.enableZoom && c._touchCurrent.len() >= 2 {
+        ArcballControls.setCenter(mut c, (c._touchCurrent[0].clientX + c._touchCurrent[1].clientX) / 2.0, (c._touchCurrent[0].clientY + c._touchCurrent[1].clientY) / 2.0)
+        let cx = c._center_x
+        let cy = c._center_y
+        let minDistance = 12.0
+        if c._state != ARCBALL_STATE_SCALE {
+            c._startFingerDistance = c._currentFingerDistance
+            ArcballControls.updateTbState(mut c, ARCBALL_STATE_SCALE, true)
+        }
+        let d = ArcballControls.calculatePointersDistance(c, c._touchCurrent[0], c._touchCurrent[1])
+        c._currentFingerDistance = std.f64.max(d, minDistance * c._devPxRatio)
+        let amount = c._currentFingerDistance / c._startFingerDistance
+        let scalePoint = three.math.Vector3.ZERO
+        if !c.enablePan {
+            scalePoint.to_copy(c._gizmos.position)
+        } else {
+            if c.is_orthographic {
+                let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, false)
+                p.applyQuaternion(c.controls.object.quaternion)
+                p.multiplyScalar(1.0 / c.zoom)
+                let gp = c._gizmos.position.clone()
+                p.add(gp)
+                scalePoint.to_copy(p)
+            } else if c.is_perspective {
+                let p = ArcballControls.unprojectOnTbPlane(mut c, cx, cy, false)
+                p.applyQuaternion(c.controls.object.quaternion)
+                let gp = c._gizmos.position.clone()
+                p.add(gp)
+                scalePoint.to_copy(p)
+            }
+        }
+        let tr = ArcballControls.scale(mut c, amount, scalePoint, true)
+        ArcballControls.applyTransformMatrix(mut c, tr)
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    }
+}
+
+/// three.js `onPinchEnd()`.
+pub fn ArcballControls.onPinchEnd(mut c: ArcballControls) {
+    ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onTriplePanStart(event)`.
+pub fn ArcballControls.onTriplePanStart(mut c: ArcballControls) {
+    if c.controls.enabled && c.enableZoom && c._touchCurrent.len() >= 1 {
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+        ArcballControls.updateTbState(mut c, ARCBALL_STATE_SCALE, true)
+        let clientX = 0.0
+        let clientY = 0.0
+        let nFingers = c._touchCurrent.len()
+        for i in 0..nFingers {
+            clientX += c._touchCurrent[i].clientX
+            clientY += c._touchCurrent[i].clientY
+        }
+        ArcballControls.setCenter(mut c, clientX / nFingers.to_f64(), clientY / nFingers.to_f64())
+        let cx = c._center_x
+        let cy = c._center_y
+        let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+        c._startCursorPosition.setY(ndc.y * 0.5)
+        c._currentCursorPosition.to_copy(c._startCursorPosition)
+    }
+}
+
+/// three.js `onTriplePanMove()` (three-finger FOV zoom).
+pub fn ArcballControls.onTriplePanMove(mut c: ArcballControls) {
+    if c.controls.enabled && c.enableZoom && c._touchCurrent.len() >= 1 {
+        let clientX = 0.0
+        let clientY = 0.0
+        let nFingers = c._touchCurrent.len()
+        for i in 0..nFingers {
+            clientX += c._touchCurrent[i].clientX
+            clientY += c._touchCurrent[i].clientY
+        }
+        ArcballControls.setCenter(mut c, clientX / nFingers.to_f64(), clientY / nFingers.to_f64())
+        let cx = c._center_x
+        let cy = c._center_y
+        let screenNotches = 8.0
+        let ndc = ArcballControls.getCursorNDC(c, cx, cy)
+        c._currentCursorPosition.setY(ndc.y * 0.5)
+        let movement = c._currentCursorPosition.y - c._startCursorPosition.y
+        let mutSize: f64 = 1.0
+        if movement < 0.0 {
+            mutSize = 1.0 / std.f64.pow(c.scaleFactor, -movement * screenNotches)
+        } else if movement > 0.0 {
+            mutSize = std.f64.pow(c.scaleFactor, movement * screenNotches)
+        }
+        c._v3_1.setFromMatrixPosition(c._cameraMatrixState)
+        let x = c._v3_1.distanceTo(c._gizmos.position)
+        let xNew0 = x / mutSize
+        let xNew = three.math.clamp(xNew0, c.minDistance, c.maxDistance)
+        let y = x * std.f64.tan(three.math.DEG2RAD * c._fovState * 0.5)
+        let newFov0 = three.math.RAD2DEG * (std.f64.atan(y / xNew) * 2.0)
+        let newFov = three.math.clamp(newFov0, c.minFov, c.maxFov)
+        let newDistance = y / std.f64.tan(three.math.DEG2RAD * (newFov / 2.0))
+        mutSize = x / newDistance
+        c._v3_2.setFromMatrixPosition(c._gizmoMatrixState)
+        ArcballControls.setFov(mut c, newFov)
+        let p = c._v3_2.clone()
+        let tr = ArcballControls.scale(mut c, mutSize, p, false)
+        ArcballControls.applyTransformMatrix(mut c, tr)
+        three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+    }
+}
+
+/// three.js `onTriplePanEnd()`.
+pub fn ArcballControls.onTriplePanEnd(mut c: ArcballControls) {
+    ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+}
+
+/// three.js `onWheel(event)`: returns true when three.js calls `preventDefault()`.
+pub fn ArcballControls.onWheel(mut c: ArcballControls, deltaY: f64, deltaX: f64, ctrlKey: bool, shiftKey: bool, metaKey: bool, clientX: f64, clientY: f64) -> bool {
+    if c.controls.enabled && c.enableZoom {
+        let modifier: str = if ctrlKey || metaKey {
+            "CTRL"
+        } else if shiftKey {
+            "SHIFT"
+        } else {
+            ""
+        }
+        let mouseOp = ArcballControls.getOpFromAction(c, ARCBALL_MOUSE_WHEEL, modifier)
+        if mouseOp != "" {
+            three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "start" })
+            let notchDeltaY = 125.0
+            let sgn = deltaY / notchDeltaY
+            let size: f64 = if sgn > 0.0 {
+                1.0 / c.scaleFactor
+            } else if sgn < 0.0 {
+                c.scaleFactor
+            } else {
+                1.0
+            }
+            if mouseOp == "ZOOM" {
+                ArcballControls.updateTbState(mut c, ARCBALL_STATE_SCALE, true)
+                if sgn > 0.0 {
+                    size = 1.0 / std.f64.pow(c.scaleFactor, sgn)
+                } else if sgn < 0.0 {
+                    size = std.f64.pow(c.scaleFactor, -sgn)
+                }
+                if c.cursorZoom && c.enablePan {
+                    let scalePoint = three.math.Vector3.ZERO
+                    if c.is_orthographic {
+                        let p = ArcballControls.unprojectOnTbPlane(mut c, clientX, clientY, false)
+                        p.applyQuaternion(c.controls.object.quaternion)
+                        p.multiplyScalar(1.0 / c.zoom)
+                        let gp = c._gizmos.position.clone()
+                        p.add(gp)
+                        scalePoint.to_copy(p)
+                    } else if c.is_perspective {
+                        let p = ArcballControls.unprojectOnTbPlane(mut c, clientX, clientY, false)
+                        p.applyQuaternion(c.controls.object.quaternion)
+                        let gp = c._gizmos.position.clone()
+                        p.add(gp)
+                        scalePoint.to_copy(p)
+                    }
+                    let tr = ArcballControls.scale(mut c, size, scalePoint, true)
+                    ArcballControls.applyTransformMatrix(mut c, tr)
+                } else {
+                    let gp = c._gizmos.position.clone()
+                    let tr = ArcballControls.scale(mut c, size, gp, true)
+                    ArcballControls.applyTransformMatrix(mut c, tr)
+                }
+                ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+            } else if mouseOp == "FOV" {
+                if c.is_perspective {
+                    ArcballControls.updateTbState(mut c, ARCBALL_STATE_FOV, true)
+                    if deltaX != 0.0 {
+                        let sgnX = deltaX / notchDeltaY
+                        size = 1.0
+                        if sgnX > 0.0 {
+                            size = 1.0 / std.f64.pow(c.scaleFactor, sgnX)
+                        } else if sgnX < 0.0 {
+                            size = std.f64.pow(c.scaleFactor, -sgnX)
+                        }
+                    }
+                    c._v3_1.setFromMatrixPosition(c._cameraMatrixState)
+                    let x = c._v3_1.distanceTo(c._gizmos.position)
+                    let xNew0 = x / size
+                    let xNew = three.math.clamp(xNew0, c.minDistance, c.maxDistance)
+                    let y = x * std.f64.tan(three.math.DEG2RAD * c.fov * 0.5)
+                    let newFov0 = three.math.RAD2DEG * (std.f64.atan(y / xNew) * 2.0)
+                    let newFov = if newFov0 > c.maxFov {
+                        c.maxFov
+                    } else if newFov0 < c.minFov {
+                        c.minFov
+                    } else {
+                        newFov0
+                    }
+                    let newDistance = y / std.f64.tan(three.math.DEG2RAD * (newFov / 2.0))
+                    let size2 = x / newDistance
+                    ArcballControls.setFov(mut c, newFov)
+                    let gp = c._gizmos.position.clone()
+                    let tr = ArcballControls.scale(mut c, size2, gp, false)
+                    ArcballControls.applyTransformMatrix(mut c, tr)
+                }
+                ArcballControls.updateTbState(mut c, ARCBALL_STATE_IDLE, false)
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+                three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "end" })
+            }
+            return true
+        }
+    }
+    return false
+}
+
+/// three.js `onContextMenu(event)`: returns true when three.js calls `preventDefault()`
+/// (a mouse action is bound to button 2).
+pub fn ArcballControls.onContextMenu(c: ArcballControls) -> bool {
+    if c.controls.enabled == false { return false }
+    for i in 0..c.mouseActions.len() {
+        if c.mouseActions[i].mouse == 2 {
+            return true
+        }
+    }
+    return false
+}
+
+/// three.js `onPointerCancel()`.
+pub fn ArcballControls.onPointerCancel(mut c: ArcballControls) {
+    c._touchStart.clear()
+    c._touchCurrent.clear()
+    c._input = ARCBALL_INPUT_NONE
+}
+
+/// three.js `onPointerDown(event, now)`: pointer state machine (cursor + touch).
+pub fn ArcballControls.onPointerDown(mut c: ArcballControls, event: ArcballPointerEvent, now: f64) {
+    if event.button == 0 && event.isPrimary {
+        c._downValid = true
+        c._downEvents.push(event.clone())
+        c._downStart = now
+    } else {
+        c._downValid = false
+    }
+    if event.pointerType == "touch" && c._input != ARCBALL_INPUT_CURSOR {
+        c._touchStart.push(event.clone())
+        c._touchCurrent.push(event.clone())
+        if c._input == ARCBALL_INPUT_NONE {
+            c._input = ARCBALL_INPUT_ONE_FINGER
+            ArcballControls.onSinglePanStart(mut c, event.clientX, event.clientY, "ROTATE", now)
+        } else if c._input == ARCBALL_INPUT_ONE_FINGER || c._input == ARCBALL_INPUT_ONE_FINGER_SWITCHED {
+            c._input = ARCBALL_INPUT_TWO_FINGER
+            ArcballControls.onRotateStart(mut c)
+            ArcballControls.onPinchStart(mut c)
+            ArcballControls.onDoublePanStart(mut c)
+        } else if c._input == ARCBALL_INPUT_TWO_FINGER {
+            c._input = ARCBALL_INPUT_MULT_FINGER
+            ArcballControls.onTriplePanStart(mut c)
+        }
+    } else if event.pointerType != "touch" && c._input == ARCBALL_INPUT_NONE {
+        let modifier: str = if event.ctrlKey || event.metaKey {
+            "CTRL"
+        } else if event.shiftKey {
+            "SHIFT"
+        } else {
+            ""
+        }
+        let op = ArcballControls.getOpFromAction(c, event.button, modifier)
+        c._mouseOp = op
+        if c._mouseOp != "" {
+            c._input = ARCBALL_INPUT_CURSOR
+            c._button = event.button
+            let mop = c._mouseOp.clone()
+            ArcballControls.onSinglePanStart(mut c, event.clientX, event.clientY, mop, now)
+        }
+    }
+}
+
+/// three.js `onPointerMove(event, now)`.
+pub fn ArcballControls.onPointerMove(mut c: ArcballControls, event: ArcballPointerEvent, now: f64) {
+    if event.pointerType == "touch" && c._input != ARCBALL_INPUT_CURSOR {
+        if c._input == ARCBALL_INPUT_ONE_FINGER {
+            ArcballControls.updateTouchEvent(mut c, event)
+            ArcballControls.onSinglePanMove(mut c, event.clientX, event.clientY, ARCBALL_STATE_ROTATE, now)
+        } else if c._input == ARCBALL_INPUT_ONE_FINGER_SWITCHED {
+            let movement = ArcballControls.calculatePointersDistance(c, c._touchCurrent[0], event) * c._devPxRatio
+            if movement >= c._switchSensibility {
+                c._input = ARCBALL_INPUT_ONE_FINGER
+                ArcballControls.updateTouchEvent(mut c, event)
+                ArcballControls.onSinglePanStart(mut c, event.clientX, event.clientY, "ROTATE", now)
+            }
+        } else if c._input == ARCBALL_INPUT_TWO_FINGER {
+            ArcballControls.updateTouchEvent(mut c, event)
+            ArcballControls.onRotateMove(mut c)
+            ArcballControls.onPinchMove(mut c)
+            ArcballControls.onDoublePanMove(mut c)
+        } else if c._input == ARCBALL_INPUT_MULT_FINGER {
+            ArcballControls.updateTouchEvent(mut c, event)
+            ArcballControls.onTriplePanMove(mut c)
+        }
+    } else if event.pointerType != "touch" && c._input == ARCBALL_INPUT_CURSOR {
+        let modifier: str = if event.ctrlKey || event.metaKey {
+            "CTRL"
+        } else if event.shiftKey {
+            "SHIFT"
+        } else {
+            ""
+        }
+        let mouseOpState = ArcballControls.getOpStateFromAction(c, c._button, modifier)
+        if mouseOpState != -1 {
+            ArcballControls.onSinglePanMove(mut c, event.clientX, event.clientY, mouseOpState, now)
+        }
+    }
+    if c._downValid && c._downEvents.len() > 0 {
+        let last = c._downEvents[c._downEvents.len() - 1].clone()
+        let movement = ArcballControls.calculatePointersDistance(c, last, event) * c._devPxRatio
+        if movement > c._movementThreshold {
+            c._downValid = false
+        }
+    }
+}
+
+/// three.js `onPointerUp(event, now)`.
+pub fn ArcballControls.onPointerUp(mut c: ArcballControls, event: ArcballPointerEvent, now: f64) {
+    if event.pointerType == "touch" && c._input != ARCBALL_INPUT_CURSOR {
+        let nTouch = c._touchCurrent.len()
+        for i in 0..nTouch {
+            if c._touchCurrent[i].pointerId == event.pointerId {
+                let removed1 = c._touchCurrent.remove(i) ?? ArcballPointerEvent {}
+                if i < c._touchStart.len() {
+                    let removed2 = c._touchStart.remove(i) ?? ArcballPointerEvent {}
+                }
+                break
+            }
+        }
+        if c._input == ARCBALL_INPUT_ONE_FINGER || c._input == ARCBALL_INPUT_ONE_FINGER_SWITCHED {
+            c._input = ARCBALL_INPUT_NONE
+            ArcballControls.onSinglePanEnd(mut c, now)
+        } else if c._input == ARCBALL_INPUT_TWO_FINGER {
+            ArcballControls.onDoublePanEnd(mut c)
+            ArcballControls.onPinchEnd(mut c)
+            ArcballControls.onRotateEnd(mut c)
+            c._input = ARCBALL_INPUT_ONE_FINGER_SWITCHED
+        } else if c._input == ARCBALL_INPUT_MULT_FINGER {
+            if c._touchCurrent.len() == 0 {
+                c._input = ARCBALL_INPUT_NONE
+                ArcballControls.onTriplePanEnd(mut c)
+            }
+        }
+    } else if event.pointerType != "touch" && c._input == ARCBALL_INPUT_CURSOR {
+        c._input = ARCBALL_INPUT_NONE
+        ArcballControls.onSinglePanEnd(mut c, now)
+        c._button = -1
+    }
+    if event.isPrimary {
+        if c._downValid && c._downEvents.len() > 0 {
+            let last = c._downEvents[c._downEvents.len() - 1].clone()
+            let downTime = event.timeStamp - last.timeStamp
+            if downTime <= c._maxDownTime {
+                if c._nclicks == 0 {
+                    c._nclicks = 1
+                    c._clickStart = now
+                } else {
+                    let clickInterval = event.timeStamp - c._clickStart
+                    let movement: f64 = if c._downEvents.len() >= 2 {
+                        ArcballControls.calculatePointersDistance(c, c._downEvents[1], c._downEvents[0]) * c._devPxRatio
+                    } else {
+                        0.0
+                    }
+                    if clickInterval <= c._maxInterval && movement <= c._posThreshold {
+                        c._nclicks = 0
+                        c._downEvents.clear()
+                        ArcballControls.onDoubleTap(mut c, event.clientX, event.clientY)
+                    } else {
+                        c._nclicks = 1
+                        let removed0 = c._downEvents.remove(0u64) ?? ArcballPointerEvent {}
+                        c._clickStart = now
+                    }
+                }
+            } else {
+                c._downValid = false
+                c._nclicks = 0
+                c._downEvents.clear()
+            }
+        } else {
+            c._nclicks = 0
+            c._downEvents.clear()
+        }
+    }
+}
+
+/// three.js `onWindowResize()` (no ellipse geometry to rebuild; see port note).
+pub fn ArcballControls.onWindowResize(mut c: ArcballControls) {
+    c._tbRadius = ArcballControls.calculateTbRadius(c)
+    three.extras.Controls.dispatchEvent(mut c.controls, three.core.Event { kind: "change" })
+}
+
+// --- Event forwarding ---
+
+pub fn ArcballControls.addEventListener(mut c: ArcballControls, kind: str, listener: fn(three.core.Event)) -> u64 {
+    three.extras.Controls.addEventListener(mut c.controls, kind, listener)
+}
+
+pub fn ArcballControls.removeEventListener(mut c: ArcballControls, kind: str, id: u64) {
+    three.extras.Controls.removeEventListener(mut c.controls, kind, id)
+}

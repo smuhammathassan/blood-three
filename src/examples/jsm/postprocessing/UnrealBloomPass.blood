@@ -1,0 +1,393 @@
+/// Port of three/examples/jsm/postprocessing/UnrealBloomPass.js (three.js r189dev).
+/// Multi-mip Unreal-style bloom: bright-pass, separable gaussian blur per mip, composite
+/// and additive blend.
+///
+/// Port notes:
+/// - Embeds `pub pass: Pass`. Each shader material owns its uniforms map
+///   (`materialHighPassFilter.uniforms`, `separableBlurMaterials[i].uniforms`,
+///   `compositeMaterial.uniforms`, `blendMaterial.uniforms`); three.js's `highPassUniforms`
+///   / `copyUniforms` aliases are not duplicated.
+/// - `resolution` is a `three.math.Vector2` copy of the constructor argument.
+/// - `bloomTintColors` is `Vec<three.math.Vector3>` (5 entries); the composite uniform
+///   `bloomTintColors` is a flat `.F64Vec` of 15 numbers rebuilt on every render
+///   (`unreal_bloom_tint_values`).
+/// - `bloomFactors` uniform is `.F64Vec([1.0, 0.8, 0.6, 0.4, 0.2])`; array uniforms are
+///   `.F64Vec`.
+/// - `renderTargets*.texture.name` / `generateMipmaps = false`: names are not stored on
+///   `RenderTarget` textures (opaque ids); `generateMipmaps` is false by default in the
+///   port's RenderTargetOptions.
+/// - `_basic = new MeshBasicMaterial()` (with `map = readBuffer.texture`) is the material
+///   three.js uses to copy the read buffer to the screen. `MeshBasicMaterial` is not a
+///   `ShaderMaterial` and cannot be drawn by `FullScreenQuad` here, so the screen copy uses
+///   `_basicCopyMaterial` (CopyShader, `tDiffuse` = read buffer texture). `_basic` and
+///   `_basic_map_id` are kept for state parity.
+/// - `if (maskActive) renderer.state.buffers.stencil.setTest(...)` goes through
+///   `hooks.stencil_test` (`StateHooks`); a `.None` hook is a no-op.
+/// - `UnrealBloomPass.BlurDirectionX/Y` become `unreal_bloom_blur_direction_x()` / `_y()`.
+namespace three.examples.postprocessing
+
+/// `UnrealBloomPass.BlurDirectionX = new Vector2( 1.0, 0.0 )`.
+pub fn unreal_bloom_blur_direction_x() -> three.math.Vector2 {
+    return three.math.Vector2.new(1.0, 0.0)
+}
+
+/// `UnrealBloomPass.BlurDirectionY = new Vector2( 0.0, 1.0 )`.
+pub fn unreal_bloom_blur_direction_y() -> three.math.Vector2 {
+    return three.math.Vector2.new(0.0, 1.0)
+}
+
+/// Flatten `bloomTintColors` (`Vector3[]`) into the `.F64Vec` uniform payload.
+pub fn unreal_bloom_tint_values(colors: Vec<three.math.Vector3>) -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    for i in 0..colors.len() {
+        xs.push(colors[i].x)
+        xs.push(colors[i].y)
+        xs.push(colors[i].z)
+    }
+    return xs
+}
+
+/// Default `bloomFactors` uniform payload.
+pub fn unreal_bloom_factors() -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    xs.push(1.0)
+    xs.push(0.8)
+    xs.push(0.6)
+    xs.push(0.4)
+    xs.push(0.2)
+    return xs
+}
+
+pub const UNREAL_BLOOM_BLUR_VERTEX: str = r####"
+				varying vec2 vUv;
+				void main() {
+					vUv = uv;
+					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+				}"####
+
+pub const UNREAL_BLOOM_BLUR_FRAGMENT: str = r####"
+				#include <common>
+				varying vec2 vUv;
+				uniform sampler2D colorTexture;
+				uniform vec2 invSize;
+				uniform vec2 direction;
+				uniform float centerWeight;
+				uniform float gaussianOffsets[KERNEL_PAIRS];
+				uniform float gaussianWeights[KERNEL_PAIRS];
+				void main() {
+					vec3 diffuseSum = texture2D( colorTexture, vUv ).rgb * centerWeight;
+					for ( int i = 0; i < KERNEL_PAIRS; i ++ ) {
+						vec2 uvOffset = direction * invSize * gaussianOffsets[ i ];
+						vec3 sample1 = texture2D( colorTexture, vUv + uvOffset ).rgb;
+						vec3 sample2 = texture2D( colorTexture, vUv - uvOffset ).rgb;
+						diffuseSum += ( sample1 + sample2 ) * gaussianWeights[ i ];
+					}
+					gl_FragColor = vec4( diffuseSum, 1.0 );
+				}"####
+
+pub const UNREAL_BLOOM_COMPOSITE_VERTEX: str = r####"
+				varying vec2 vUv;
+				void main() {
+					vUv = uv;
+					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+				}"####
+
+pub const UNREAL_BLOOM_COMPOSITE_FRAGMENT: str = r####"
+				varying vec2 vUv;
+				uniform sampler2D blurTexture1;
+				uniform sampler2D blurTexture2;
+				uniform sampler2D blurTexture3;
+				uniform sampler2D blurTexture4;
+				uniform sampler2D blurTexture5;
+				uniform float bloomStrength;
+				uniform float bloomRadius;
+				uniform float bloomFactors[NUM_MIPS];
+				uniform vec3 bloomTintColors[NUM_MIPS];
+				float lerpBloomFactor( const in float factor ) {
+					float mirrorFactor = 1.2 - factor;
+					return mix( factor, mirrorFactor, bloomRadius );
+				}
+				void main() {
+					vec3 bloom = 3.0 * bloomStrength * (
+						lerpBloomFactor( bloomFactors[ 0 ] ) * bloomTintColors[ 0 ] * texture2D( blurTexture1, vUv ).rgb +
+						lerpBloomFactor( bloomFactors[ 1 ] ) * bloomTintColors[ 1 ] * texture2D( blurTexture2, vUv ).rgb +
+						lerpBloomFactor( bloomFactors[ 2 ] ) * bloomTintColors[ 2 ] * texture2D( blurTexture3, vUv ).rgb +
+						lerpBloomFactor( bloomFactors[ 3 ] ) * bloomTintColors[ 3 ] * texture2D( blurTexture4, vUv ).rgb +
+						lerpBloomFactor( bloomFactors[ 4 ] ) * bloomTintColors[ 4 ] * texture2D( blurTexture5, vUv ).rgb
+					);
+					float bloomAlpha = max( bloom.r, max( bloom.g, bloom.b ) );
+					gl_FragColor = vec4( bloom, bloomAlpha );
+				}"####
+
+pub struct UnrealBloomPass {
+    pub pass: Pass = Pass.new(),
+    pub strength: f64 = 1.0,
+    pub radius: f64 = 0.0,
+    pub threshold: f64 = 0.0,
+    pub resolution: three.math.Vector2 = three.math.Vector2.new(256.0, 256.0),
+    pub clearColor: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+    pub renderTargetsHorizontal: Vec<three.renderers.WebGLRenderTarget> = Vec.new(),
+    pub renderTargetsVertical: Vec<three.renderers.WebGLRenderTarget> = Vec.new(),
+    pub nMips: u64 = 5u64,
+    pub renderTargetBright: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
+    pub materialHighPassFilter: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub separableBlurMaterials: Vec<three.materials.ShaderMaterial> = Vec.new(),
+    pub compositeMaterial: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub bloomTintColors: Vec<three.math.Vector3> = Vec.new(),
+    pub blendMaterial: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub _basic: three.materials.MeshBasicMaterial = three.materials.MeshBasicMaterial.new(),
+    pub _basic_map_id: u64 = 0u64,
+    pub _basicCopyMaterial: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new(),
+    pub _oldClearColor: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+    pub _oldClearAlpha: f64 = 1.0,
+    pub _fsQuad: FullScreenQuad = FullScreenQuad.new(.None),
+    pub hooks: StateHooks = StateHooks.new(),
+}
+
+/// `_getSeparableBlurMaterial(kernelRadius)`.
+pub fn UnrealBloomPass._getSeparableBlurMaterial(kernelRadius: f64) -> three.materials.ShaderMaterial {
+    let coefficients = Vec.new<f64>()
+    let sigma = kernelRadius / 3.0
+    let kr = kernelRadius.to_u64()
+    for i in 0..kr {
+        let ii = i.to_f64()
+        coefficients.push(0.39894 * std.f64.exp(-0.5 * ii * ii / (sigma * sigma)) / sigma)
+    }
+    let offsets = Vec.new<f64>()
+    let weights = Vec.new<f64>()
+    let i: u64 = 1u64
+    while i < kr {
+        let wa = coefficients[i]
+        let wb = if i + 1u64 < kr { coefficients[i + 1u64] } else { 0.0 }
+        let w = wa + wb
+        offsets.push((i.to_f64() * wa + (i + 1u64).to_f64() * wb) / w)
+        weights.push(w)
+        i += 2u64
+    }
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("colorTexture", u_tex(0u64))
+    u.insert("invSize", u_vec2(0.5, 0.5))
+    u.insert("direction", u_vec2(0.5, 0.5))
+    u.insert("centerWeight", u_f64(coefficients[0u64]))
+    u.insert("gaussianOffsets", u_f64vec(offsets))
+    u.insert("gaussianWeights", u_f64vec(weights))
+    let m = make_shader_material("", u, UNREAL_BLOOM_BLUR_VERTEX, UNREAL_BLOOM_BLUR_FRAGMENT)
+    let b = std.text.Builder.new()
+    b.push_u64(offsets.len())
+    m.defines.insert("KERNEL_PAIRS", b.to_str())
+    return m
+}
+
+/// `_getCompositeMaterial(nMips)`.
+pub fn UnrealBloomPass._getCompositeMaterial(nMips: u64) -> three.materials.ShaderMaterial {
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("blurTexture1", u_tex(0u64))
+    u.insert("blurTexture2", u_tex(0u64))
+    u.insert("blurTexture3", u_tex(0u64))
+    u.insert("blurTexture4", u_tex(0u64))
+    u.insert("blurTexture5", u_tex(0u64))
+    u.insert("bloomStrength", u_f64(1.0))
+    u.insert("bloomFactors", u_f64vec(Vec.new<f64>()))
+    u.insert("bloomTintColors", u_f64vec(Vec.new<f64>()))
+    u.insert("bloomRadius", u_f64(0.0))
+    let m = make_shader_material("", u, UNREAL_BLOOM_COMPOSITE_VERTEX, UNREAL_BLOOM_COMPOSITE_FRAGMENT)
+    let b = std.text.Builder.new()
+    b.push_u64(nMips)
+    m.defines.insert("NUM_MIPS", b.to_str())
+    return m
+}
+
+/// `new UnrealBloomPass(resolution, strength = 1, radius, threshold)`.
+/// `resolution` is `.None` for the three.js default 256 x 256.
+pub fn UnrealBloomPass.new(resolution: Option<three.math.Vector2>, strength: f64, radius: f64, threshold: f64) -> UnrealBloomPass {
+    let res = if resolution is .Some(r) { three.math.Vector2.new(r.x, r.y) } else { three.math.Vector2.new(256.0, 256.0) }
+    let ub = UnrealBloomPass {
+        pass: Pass.new(),
+        strength: strength,
+        radius: radius,
+        threshold: threshold,
+        resolution: res,
+        clearColor: three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+        renderTargetsHorizontal: Vec.new(),
+        renderTargetsVertical: Vec.new(),
+        nMips: 5u64,
+        separableBlurMaterials: Vec.new(),
+        bloomTintColors: Vec.new(),
+        _fsQuad: FullScreenQuad.new(.None),
+        hooks: StateHooks.new()
+    }
+    ub.pass.needsSwap = false
+    let opts = rt_options(.Some(three.constants.HalfFloatType), false, false, .None, .None, .None)
+    let resx0 = std.f64.floor(ub.resolution.x / 2.0 + 0.5)
+    let resy0 = std.f64.floor(ub.resolution.y / 2.0 + 0.5)
+    ub.renderTargetBright = three.renderers.WebGLRenderTarget.new(resx0, resy0, opts)
+    let resx = Vec.new<f64>()
+    let resy = Vec.new<f64>()
+    resx.push(resx0)
+    resy.push(resy0)
+    for i in 0..ub.nMips {
+        ub.renderTargetsHorizontal.push(three.renderers.WebGLRenderTarget.new(resx[0], resy[0], opts))
+        ub.renderTargetsVertical.push(three.renderers.WebGLRenderTarget.new(resx[0], resy[0], opts))
+        resx[0] = std.f64.floor(resx[0] / 2.0 + 0.5)
+        resy[0] = std.f64.floor(resy[0] / 2.0 + 0.5)
+    }
+    let hp = luminosity_high_pass_shader_uniforms()
+    set_uniform_f64(mut hp, "luminosityThreshold", threshold)
+    set_uniform_f64(mut hp, "smoothWidth", 0.01)
+    ub.materialHighPassFilter = make_shader_material("", hp, LUMINOSITY_HIGH_PASS_SHADER_VERTEX, LUMINOSITY_HIGH_PASS_SHADER_FRAGMENT)
+    let kernelSizeArray = Vec.new<f64>()
+    kernelSizeArray.push(6.0)
+    kernelSizeArray.push(10.0)
+    kernelSizeArray.push(14.0)
+    kernelSizeArray.push(18.0)
+    kernelSizeArray.push(22.0)
+    let rx = Vec.new<f64>()
+    let ry = Vec.new<f64>()
+    rx.push(std.f64.floor(ub.resolution.x / 2.0 + 0.5))
+    ry.push(std.f64.floor(ub.resolution.y / 2.0 + 0.5))
+    for i in 0..ub.nMips {
+        let m = UnrealBloomPass._getSeparableBlurMaterial(kernelSizeArray[i])
+        set_uniform_vec2(mut m.uniforms, "invSize", 1.0 / rx[0], 1.0 / ry[0])
+        ub.separableBlurMaterials.push(m)
+        rx[0] = std.f64.floor(rx[0] / 2.0 + 0.5)
+        ry[0] = std.f64.floor(ry[0] / 2.0 + 0.5)
+    }
+    let cm = UnrealBloomPass._getCompositeMaterial(ub.nMips)
+    set_uniform_tex(mut cm.uniforms, "blurTexture1", rt_texture(ub.renderTargetsVertical[0u64]))
+    set_uniform_tex(mut cm.uniforms, "blurTexture2", rt_texture(ub.renderTargetsVertical[1u64]))
+    set_uniform_tex(mut cm.uniforms, "blurTexture3", rt_texture(ub.renderTargetsVertical[2u64]))
+    set_uniform_tex(mut cm.uniforms, "blurTexture4", rt_texture(ub.renderTargetsVertical[3u64]))
+    set_uniform_tex(mut cm.uniforms, "blurTexture5", rt_texture(ub.renderTargetsVertical[4u64]))
+    set_uniform_f64(mut cm.uniforms, "bloomStrength", strength)
+    set_uniform_f64(mut cm.uniforms, "bloomRadius", 0.1)
+    set_uniform_f64vec(mut cm.uniforms, "bloomFactors", unreal_bloom_factors())
+    ub.compositeMaterial = cm
+    let tints = Vec.new<three.math.Vector3>()
+    for i in 0..5u64 {
+        tints.push(three.math.Vector3.new(1.0, 1.0, 1.0))
+    }
+    ub.bloomTintColors = tints
+    set_uniform_f64vec(mut ub.compositeMaterial.uniforms, "bloomTintColors", unreal_bloom_tint_values(tints))
+    let blend = make_shader_material(COPY_SHADER_NAME, copy_shader_uniforms(), COPY_SHADER_VERTEX, COPY_SHADER_FRAGMENT)
+    blend.material.premultipliedAlpha = true
+    blend.material.blending = three.constants.AdditiveBlending
+    blend.material.depthTest = false
+    blend.material.depthWrite = false
+    blend.material.transparent = true
+    ub.blendMaterial = blend
+    ub._basic = three.materials.MeshBasicMaterial.new()
+    ub._basicCopyMaterial = make_shader_material(COPY_SHADER_NAME, copy_shader_uniforms(), COPY_SHADER_VERTEX, COPY_SHADER_FRAGMENT)
+    ub._basicCopyMaterial.material.depthTest = false
+    ub._basicCopyMaterial.material.depthWrite = false
+    return ub
+}
+
+/// `new UnrealBloomPass(new Vector2(256, 256), 1, 0, 0)`-style default (resolution `.None`,
+/// strength 1, radius 0, threshold 0).
+pub fn UnrealBloomPass.default() -> UnrealBloomPass {
+    return UnrealBloomPass.new(.None, 1.0, 0.0, 0.0)
+}
+
+/// `dispose()`.
+pub fn UnrealBloomPass.dispose(mut p: UnrealBloomPass) {
+    for i in 0..p.renderTargetsHorizontal.len() {
+        p.renderTargetsHorizontal[i].dispose()
+    }
+    for i in 0..p.renderTargetsVertical.len() {
+        p.renderTargetsVertical[i].dispose()
+    }
+    p.renderTargetBright.dispose()
+    for i in 0..p.separableBlurMaterials.len() {
+        p.separableBlurMaterials[i].material.dispose()
+    }
+    p.materialHighPassFilter.material.dispose()
+    p.compositeMaterial.material.dispose()
+    p.blendMaterial.material.dispose()
+    p._basic.material.dispose()
+    p._basicCopyMaterial.material.dispose()
+    p._fsQuad.dispose()
+}
+
+/// `setSize(width, height)`.
+pub fn UnrealBloomPass.setSize(mut p: UnrealBloomPass, width: f64, height: f64) {
+    let rx = Vec.new<f64>()
+    let ry = Vec.new<f64>()
+    rx.push(std.f64.floor(width / 2.0 + 0.5))
+    ry.push(std.f64.floor(height / 2.0 + 0.5))
+    p.renderTargetBright.setSize2(rx[0], ry[0])
+    for i in 0..p.nMips {
+        p.renderTargetsHorizontal[i].setSize2(rx[0], ry[0])
+        p.renderTargetsVertical[i].setSize2(rx[0], ry[0])
+        let m = p.separableBlurMaterials[i]
+        set_uniform_vec2(mut m.uniforms, "invSize", 1.0 / rx[0], 1.0 / ry[0])
+        p.separableBlurMaterials[i] = m
+        rx[0] = std.f64.floor(rx[0] / 2.0 + 0.5)
+        ry[0] = std.f64.floor(ry[0] / 2.0 + 0.5)
+    }
+}
+
+/// `render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)`.
+pub fn UnrealBloomPass.render(mut p: UnrealBloomPass, mut renderer: three.renderers.WebGLRenderer, writeBuffer: three.renderers.WebGLRenderTarget, readBuffer: three.renderers.WebGLRenderTarget, maskActive: bool) needs { three.gl.Gl } {
+    renderer.getClearColor(mut p._oldClearColor)
+    p._oldClearAlpha = renderer.getClearAlpha()
+    let oldAutoClear = renderer.autoClear
+    renderer.autoClear = false
+    renderer.setClearColor(p.clearColor, 0.0)
+    if maskActive { p.hooks.stencil_test(mut renderer, false) }
+    if p.pass.renderToScreen {
+        p._basic.map = .None
+        p._basic_map_id = rt_texture(readBuffer)
+        set_uniform_tex(mut p._basicCopyMaterial.uniforms, "tDiffuse", rt_texture(readBuffer))
+        p._fsQuad.set_material(.Some(p._basicCopyMaterial))
+        renderer.setRenderTarget1(.None)
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+    }
+    set_uniform_tex(mut p.materialHighPassFilter.uniforms, "tDiffuse", rt_texture(readBuffer))
+    set_uniform_f64(mut p.materialHighPassFilter.uniforms, "luminosityThreshold", p.threshold)
+    p._fsQuad.set_material(.Some(p.materialHighPassFilter))
+    renderer.setRenderTarget1(.Some(p.renderTargetBright))
+    renderer.clearAll()
+    p._fsQuad.render(mut renderer)
+    let inputIndex = Vec.new<u64>()
+    inputIndex.push(0u64) // 0 = bright target, i+1 = renderTargetsVertical[i]
+    for i in 0..p.nMips {
+        let m = p.separableBlurMaterials[i]
+        p._fsQuad.set_material(.Some(m))
+        let inputTex = if inputIndex[0] == 0u64 { rt_texture(p.renderTargetBright) } else { rt_texture(p.renderTargetsVertical[inputIndex[0] - 1u64]) }
+        set_uniform_tex(mut m.uniforms, "colorTexture", inputTex)
+        set_uniform_vec2(mut m.uniforms, "direction", 1.0, 0.0)
+        p.separableBlurMaterials[i] = m
+        renderer.setRenderTarget1(.Some(p.renderTargetsHorizontal[i]))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        let m2 = p.separableBlurMaterials[i]
+        set_uniform_tex(mut m2.uniforms, "colorTexture", rt_texture(p.renderTargetsHorizontal[i]))
+        set_uniform_vec2(mut m2.uniforms, "direction", 0.0, 1.0)
+        p.separableBlurMaterials[i] = m2
+        p._fsQuad.set_material(.Some(m2))
+        renderer.setRenderTarget1(.Some(p.renderTargetsVertical[i]))
+        renderer.clearAll()
+        p._fsQuad.render(mut renderer)
+        inputIndex[0] = i + 1u64
+    }
+    p._fsQuad.set_material(.Some(p.compositeMaterial))
+    set_uniform_f64(mut p.compositeMaterial.uniforms, "bloomStrength", p.strength)
+    set_uniform_f64(mut p.compositeMaterial.uniforms, "bloomRadius", p.radius)
+    set_uniform_f64vec(mut p.compositeMaterial.uniforms, "bloomTintColors", unreal_bloom_tint_values(p.bloomTintColors))
+    renderer.setRenderTarget1(.Some(p.renderTargetsHorizontal[0u64]))
+    renderer.clearAll()
+    p._fsQuad.render(mut renderer)
+    p._fsQuad.set_material(.Some(p.blendMaterial))
+    set_uniform_tex(mut p.blendMaterial.uniforms, "tDiffuse", rt_texture(p.renderTargetsHorizontal[0u64]))
+    if maskActive { p.hooks.stencil_test(mut renderer, true) }
+    if p.pass.renderToScreen {
+        renderer.setRenderTarget1(.None)
+        p._fsQuad.render(mut renderer)
+    } else {
+        renderer.setRenderTarget1(.Some(readBuffer))
+        p._fsQuad.render(mut renderer)
+    }
+    renderer.setClearColor(p._oldClearColor, p._oldClearAlpha)
+    renderer.autoClear = oldAutoClear
+}

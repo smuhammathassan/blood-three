@@ -1,0 +1,958 @@
+/// Port of the FBX tree / binary parser half of
+/// three/examples/jsm/loaders/FBXLoader.js (three.js r189dev): `FBXValue`, `FBXNode`
+/// (the JS `Object.create(null)` node bags), `BinaryReader`, `BinaryParser`, and the
+/// module-level helpers (`isFbxFormatBinary`, `getFbxVersion`, `generateTransform`, …).
+///
+/// Port notes / deviations:
+/// - three.js stores FBX nodes as untyped JS objects (`node.Vertices.a`,
+///   `node.Lcl_Translation.value`, `fbxTree.Objects.Model[id]`). Here a node is
+///   `FBXNode` with three bags: `values` (single-property sub-nodes and direct
+///   property values), `children` (sub-nodes grouped by name, in file order; id-keyed
+///   maps like `Objects.Geometry` are just children lists searched by `id`), and
+///   `props` (the `Properties70/P` records with `type/type2/flag/value`).
+/// - `FBXValue` covers the JS property types: bool, number (f64), string, ArrayBuffer
+///   (`Bytes`), and typed arrays (`F64Arr`, `I64Arr`, `BoolArr`).
+/// - Zlib-compressed property arrays (`encoding == 1`) are inflated with
+///   `std.compress.deflate.inflate_zlib` (three.js uses `fflate.unzlibSync`).
+/// - `TextParser` (ASCII FBX) is not ported: `parse_fbx_buffer` reports the same
+///   "FBX version not supported" / "Unknown format" errors for ASCII input; binary
+///   FBX >= 6400 is fully supported.
+namespace three.examples.loaders
+
+pub const FBX_BINARY_MAGIC: str = "Kaydara FBX Binary  \0"
+
+pub enum FBXValue {
+    Null
+    Bool(bool)
+    F64(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    F64Arr(Vec<f64>)
+    I64Arr(Vec<i64>)
+    BoolArr(Vec<bool>)
+}
+
+pub fn FBXValue.as_f64(v: FBXValue) -> Option<f64> {
+    match v {
+        .F64(x) => .Some(x)
+        _ => .None
+    }
+}
+
+pub fn FBXValue.as_str(v: FBXValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn FBXValue.as_bool(v: FBXValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn FBXValue.as_f64_arr(v: FBXValue) -> Option<Vec<f64>> {
+    match v {
+        .F64Arr(a) => .Some(a.clone())
+        .I64Arr(a) => {
+            let out = Vec.with_capacity<f64>(a.len())
+            let i: u64 = 0u64
+            while i < a.len() {
+                out.push(a[i].to_f64())
+                i += 1u64
+            }
+            return .Some(out)
+        }
+        _ => .None
+    }
+}
+
+pub fn FBXValue.as_bytes(v: FBXValue) -> Option<Vec<u8>> {
+    match v {
+        .Bytes(b) => .Some(b.clone())
+        _ => .None
+    }
+}
+
+/// `Properties70/P` record: `{ type, type2, flag, value }`.
+pub struct FBXProp {
+    pub prop_type: str = ""
+    pub type2: str = ""
+    pub flag: str = ""
+    pub value: FBXValue = .Null
+}
+
+pub struct FBXConnection {
+    pub from_id: f64 = 0.0
+    pub to_id: f64 = 0.0
+    pub relationship: Option<str> = .None
+}
+
+pub struct FBXNode {
+    pub name: str = ""
+    pub id: Option<f64> = .None
+    pub attrName: str = ""
+    pub attrType: str = ""
+    pub singleProperty: bool = false
+    pub propertyList: Vec<FBXValue> = Vec.new()
+    pub props: std.Map<str, FBXProp> = std.Map.new()
+    pub values: std.Map<str, FBXValue> = std.Map.new()
+    pub children: std.Map<str, Vec<FBXNode>> = std.Map.new()
+    pub connections: Vec<FBXConnection> = Vec.new()
+}
+
+pub fn FBXNode.new(name: str) -> FBXNode {
+    FBXNode { name: name.clone() }
+}
+
+/// First child node called `name` (`node[name]` when it is a single node).
+pub fn FBXNode.child(n: FBXNode, name: str) -> Option<FBXNode> {
+    if n.children.contains(name) {
+        let list = n.children.get(name) ?? Vec.new<FBXNode>()
+        if list.len() > 0u64 { return .Some(list[0].clone()) }
+    }
+    return .None
+}
+
+/// All child nodes called `name` (`node[name]` when it is an id-keyed map).
+pub fn FBXNode.children_named(n: FBXNode, name: str) -> Vec<FBXNode> {
+    if n.children.contains(name) {
+        return n.children.get_cloned(name) ?? Vec.new<FBXNode>()
+    }
+    return Vec.new<FBXNode>()
+}
+
+/// Child node called `name` whose `id == id` (`Objects.Geometry[id]`).
+pub fn FBXNode.child_by_id(n: FBXNode, name: str, id: f64) -> Option<FBXNode> {
+    if n.children.contains(name) {
+        let list = n.children.get(name) ?? Vec.new<FBXNode>()
+        let i: u64 = 0u64
+        while i < list.len() {
+            if list[i].id is .Some(v) {
+                if v == id { return .Some(list[i].clone()) }
+            }
+            i += 1u64
+        }
+    }
+    return .None
+}
+
+/// `name in node` for a FBX node (children, direct values or P-properties).
+pub fn FBXNode.has(n: FBXNode, name: str) -> bool {
+    if n.children.contains(name) { return true }
+    if n.values.contains(name) { return true }
+    if n.props.contains(name) { return true }
+    return false
+}
+
+/// `node[name].value` for a P-property.
+pub fn FBXNode.prop(n: FBXNode, name: str) -> Option<FBXProp> {
+    if n.props.contains(name) { return n.props.get_cloned(name) }
+    return .None
+}
+
+/// `node[name].value` for a P-property (the common `X.value` read).
+pub fn FBXNode.prop_value(n: FBXNode, name: str) -> Option<FBXValue> {
+    match n.prop(name) {
+        .Some(p) => return .Some(p.value.clone())
+        .None => return .None
+    }
+}
+
+/// `node[name]` as a value: direct value, P-property value, or the `.a` of a
+/// single-property array child node.
+pub fn FBXNode.value(n: FBXNode, name: str) -> Option<FBXValue> {
+    if n.values.contains(name) {
+        return n.values.get_cloned(name)
+    }
+    if n.props.contains(name) {
+        let p = n.props.get(name) ?? FBXProp {}
+        return .Some(p.value.clone())
+    }
+    if n.children.contains(name) {
+        let list = n.children.get(name) ?? Vec.new<FBXNode>()
+        if list.len() > 0u64 && list[0].values.contains("a") {
+            return list[0].values.get_cloned("a")
+        }
+    }
+    return .None
+}
+
+/// `node[name].a` as a numeric array (F64Arr or I64Arr widened).
+pub fn FBXNode.array(n: FBXNode, name: str) -> Option<Vec<f64>> {
+    match n.value(name) {
+        .Some(v) => return v.as_f64_arr()
+        .None => return .None
+    }
+}
+
+/// `node[name].value` / `parseFloat(node[name])` as a number.
+pub fn FBXNode.num(n: FBXNode, name: str, fallback: f64) -> f64 {
+    match n.value(name) {
+        .Some(v) => {
+            match v {
+                .F64(x) => return x
+                .I64Arr(a) => {
+                    if a.len() > 0u64 { return a[0].to_f64() }
+                    return fallback
+                }
+                .F64Arr(a) => {
+                    if a.len() > 0u64 { return a[0] }
+                    return fallback
+                }
+                .Str(s) => return parse_float(s)
+                _ => return fallback
+            }
+        }
+        .None => return fallback
+    }
+}
+
+/// `node[name]` as a string.
+pub fn FBXNode.string(n: FBXNode, name: str) -> Option<str> {
+    match n.value(name) {
+        .Some(v) => return v.as_str()
+        .None => return .None
+    }
+}
+
+/// `node[name].type` of a P-property.
+pub fn FBXNode.prop_type(n: FBXNode, name: str) -> str {
+    match n.prop(name) {
+        .Some(p) => return p.prop_type.clone()
+        .None => return ""
+    }
+}
+
+pub struct FBXTree {
+    pub nodes: std.Map<str, FBXNode> = std.Map.new()
+}
+
+pub fn FBXTree.root(t: FBXTree, name: str) -> Option<FBXNode> {
+    if t.nodes.contains(name) { return t.nodes.get_cloned(name) }
+    return .None
+}
+
+// ---------------------------------------------------------------------------
+// BinaryReader
+// ---------------------------------------------------------------------------
+
+pub struct BinaryReader {
+    pub data: Vec<u8> = Vec.new()
+    pub offset: u64 = 0u64
+    pub littleEndian: bool = true
+}
+
+pub fn BinaryReader.new(buffer: [u8]) -> BinaryReader {
+    let d = Vec.with_capacity<u8>(buffer.len())
+    let i: u64 = 0u64
+    while i < buffer.len() {
+        d.push(buffer[i])
+        i += 1u64
+    }
+    BinaryReader { data: d, offset: 0u64, littleEndian: true }
+}
+
+pub fn BinaryReader.getOffset(r: BinaryReader) -> u64 { return r.offset }
+pub fn BinaryReader.size(r: BinaryReader) -> u64 { return r.data.len() }
+pub fn BinaryReader.skip(mut r: BinaryReader, length: u64) { r.offset += length }
+
+pub fn BinaryReader.getUint8(mut r: BinaryReader) -> u8 {
+    if r.offset >= r.data.len() { return 0u8 }
+    let v = r.data[r.offset]
+    r.offset += 1u64
+    return v
+}
+
+pub fn BinaryReader.getBoolean(mut r: BinaryReader) -> bool {
+    return (r.getUint8() & 1u8) == 1u8
+}
+
+pub fn BinaryReader.getInt16(mut r: BinaryReader) -> i16 {
+    if r.offset + 2u64 > r.data.len() { r.offset += 2u64; return 0i16 }
+    let v = if r.littleEndian {
+        read_u16_le(r.data, r.offset).to_i16()
+    } else {
+        read_u16_be(r.data, r.offset).to_i16()
+    }
+    r.offset += 2u64
+    return v
+}
+
+pub fn BinaryReader.getInt32(mut r: BinaryReader) -> i32 {
+    if r.offset + 4u64 > r.data.len() { r.offset += 4u64; return 0i32 }
+    let v = if r.littleEndian {
+        read_i32_le(r.data, r.offset)
+    } else {
+        read_i32_be(r.data, r.offset)
+    }
+    r.offset += 4u64
+    return v
+}
+
+pub fn BinaryReader.getUint32(mut r: BinaryReader) -> u32 {
+    if r.offset + 4u64 > r.data.len() { r.offset += 4u64; return 0u32 }
+    let v = if r.littleEndian {
+        read_u32_le(r.data, r.offset)
+    } else {
+        read_u32_be(r.data, r.offset)
+    }
+    r.offset += 4u64
+    return v
+}
+
+/// JS `getInt64()`: returns a f64 (JS number).
+pub fn BinaryReader.getInt64(mut r: BinaryReader) -> f64 {
+    let low: u32 = 0u32
+    let high: u32 = 0u32
+    if r.littleEndian {
+        low = r.getUint32()
+        high = r.getUint32()
+    } else {
+        high = r.getUint32()
+        low = r.getUint32()
+    }
+    if (high & 0x80000000u32) != 0u32 {
+        let h = (~high) & 0xFFFFFFFFu32
+        let l0 = (~low) & 0xFFFFFFFFu32
+        let mut_h = h
+        let mut_l = l0
+        if mut_l == 0xFFFFFFFFu32 { mut_h = (mut_h + 1u32) & 0xFFFFFFFFu32 }
+        mut_l = (mut_l + 1u32) & 0xFFFFFFFFu32
+        return -(mut_h.to_f64() * 4294967296.0 + mut_l.to_f64())
+    }
+    return high.to_f64() * 4294967296.0 + low.to_f64()
+}
+
+pub fn BinaryReader.getUint64(mut r: BinaryReader) -> u64 {
+    let low: u32 = 0u32
+    let high: u32 = 0u32
+    if r.littleEndian {
+        low = r.getUint32()
+        high = r.getUint32()
+    } else {
+        high = r.getUint32()
+        low = r.getUint32()
+    }
+    return high.to_u64() * 4294967296u64 + low.to_u64()
+}
+
+pub fn BinaryReader.getFloat32(mut r: BinaryReader) -> f64 {
+    if r.offset + 4u64 > r.data.len() { r.offset += 4u64; return 0.0 }
+    let bits = if r.littleEndian {
+        read_u32_le(r.data, r.offset)
+    } else {
+        read_u32_be(r.data, r.offset)
+    }
+    r.offset += 4u64
+    return std.f32.from_bits(bits).to_f64()
+}
+
+pub fn BinaryReader.getFloat64(mut r: BinaryReader) -> f64 {
+    if r.offset + 8u64 > r.data.len() { r.offset += 8u64; return 0.0 }
+    let v = if r.littleEndian {
+        read_f64_le(r.data, r.offset)
+    } else {
+        read_f64_be(r.data, r.offset)
+    }
+    r.offset += 8u64
+    return v
+}
+
+pub fn BinaryReader.getArrayBuffer(mut r: BinaryReader, size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(size)
+    let i: u64 = 0u64
+    while i < size {
+        let at = r.offset + i
+        if at < r.data.len() {
+            out.push(r.data[at])
+        } else {
+            out.push(0u8)
+        }
+        i += 1u64
+    }
+    r.offset += size
+    return out
+}
+
+pub fn BinaryReader.getString(mut r: BinaryReader, size: u64) -> str {
+    let start = r.offset
+    let bs = std.bytes.Bytes.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size {
+        let at = start + i
+        if at < r.data.len() {
+            let c = r.data[at]
+            if c == 0u8 { break }
+            bs.push_byte(c)
+        }
+        i += 1u64
+    }
+    r.skip(size)
+    return bs.to_str() ?? ""
+}
+
+pub fn BinaryReader.getBooleanArray(mut r: BinaryReader, size: u64) -> Vec<bool> {
+    let a = Vec.with_capacity<bool>(size)
+    let i: u64 = 0u64
+    while i < size {
+        a.push(r.getBoolean())
+        i += 1u64
+    }
+    return a
+}
+
+pub fn BinaryReader.getInt32Array(mut r: BinaryReader, size: u64) -> Vec<f64> {
+    let a = Vec.with_capacity<f64>(size)
+    let i: u64 = 0u64
+    while i < size {
+        a.push(r.getInt32().to_f64())
+        i += 1u64
+    }
+    return a
+}
+
+pub fn BinaryReader.getInt64Array(mut r: BinaryReader, size: u64) -> Vec<f64> {
+    let a = Vec.with_capacity<f64>(size)
+    let i: u64 = 0u64
+    while i < size {
+        a.push(r.getInt64())
+        i += 1u64
+    }
+    return a
+}
+
+pub fn BinaryReader.getFloat32Array(mut r: BinaryReader, size: u64) -> Vec<f64> {
+    let a = Vec.with_capacity<f64>(size)
+    let i: u64 = 0u64
+    while i < size {
+        a.push(r.getFloat32())
+        i += 1u64
+    }
+    return a
+}
+
+pub fn BinaryReader.getFloat64Array(mut r: BinaryReader, size: u64) -> Vec<f64> {
+    let a = Vec.with_capacity<f64>(size)
+    let i: u64 = 0u64
+    while i < size {
+        a.push(r.getFloat64())
+        i += 1u64
+    }
+    return a
+}
+
+// ---------------------------------------------------------------------------
+// BinaryParser
+// ---------------------------------------------------------------------------
+
+fn fbx_inflate_zlib(compressed: [u8], expected: u64) -> Option<Vec<u8>> {
+    let cap = if expected > 0u64 { expected } else { 1u64 }
+    let opts = std.compress.deflate.Options {
+        max_out: cap + 64u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: cap
+    }
+    let r = try std.compress.deflate.inflate_zlib(compressed, opts)
+    match r {
+        .Ok(v) => return .Some(v)
+        .Err(_) => return .None
+    }
+}
+
+fn fbx_reader_from_vec(data: Vec<u8>) -> BinaryReader {
+    return BinaryReader { data, offset: 0u64, littleEndian: true }
+}
+
+fn fbx_parse_property(mut reader: BinaryReader) -> Result<FBXValue, str> {
+    let t = reader.getString(1u64)
+    if t == "C" {
+        return .Ok(.Bool(reader.getBoolean()))
+    } else if t == "D" {
+        return .Ok(.F64(reader.getFloat64()))
+    } else if t == "F" {
+        return .Ok(.F64(reader.getFloat32()))
+    } else if t == "I" {
+        return .Ok(.F64(reader.getInt32().to_f64()))
+    } else if t == "L" {
+        return .Ok(.F64(reader.getInt64()))
+    } else if t == "R" {
+        let length = reader.getUint32().to_u64()
+        return .Ok(.Bytes(reader.getArrayBuffer(length)))
+    } else if t == "S" {
+        let length = reader.getUint32().to_u64()
+        return .Ok(.Str(reader.getString(length)))
+    } else if t == "Y" {
+        return .Ok(.F64(reader.getInt16().to_f64()))
+    } else if t == "b" || t == "c" || t == "d" || t == "f" || t == "i" || t == "l" {
+        let arrayLength = reader.getUint32().to_u64()
+        let encoding = reader.getUint32()
+        let compressedLength = reader.getUint32().to_u64()
+        if encoding == 0u32 {
+            if t == "b" || t == "c" {
+                return .Ok(.BoolArr(reader.getBooleanArray(arrayLength)))
+            } else if t == "d" {
+                return .Ok(.F64Arr(reader.getFloat64Array(arrayLength)))
+            } else if t == "f" {
+                return .Ok(.F64Arr(reader.getFloat32Array(arrayLength)))
+            } else if t == "i" {
+                return .Ok(.I64Arr(reader.getInt32Array(arrayLength).iter().map(|v| v.to_i64()).collect()))
+            } else {
+                return .Ok(.I64Arr(reader.getInt64Array(arrayLength).iter().map(|v| v.to_i64()).collect()))
+            }
+        }
+        let elementSize: u64 = if t == "b" || t == "c" {
+            1u64
+        } else if t == "f" || t == "i" {
+            4u64
+        } else {
+            8u64
+        }
+        let compressed = reader.getArrayBuffer(compressedLength)
+        let inflated = fbx_inflate_zlib(compressed, arrayLength * elementSize)
+        if inflated is .None {
+            return .Err("THREE.FBXLoader: failed to inflate compressed array property.")
+        }
+        let data = inflated ?? Vec.new<u8>()
+        let reader2 = fbx_reader_from_vec(data)
+        if t == "b" || t == "c" {
+            return .Ok(.BoolArr(reader2.getBooleanArray(arrayLength)))
+        } else if t == "d" {
+            return .Ok(.F64Arr(reader2.getFloat64Array(arrayLength)))
+        } else if t == "f" {
+            return .Ok(.F64Arr(reader2.getFloat32Array(arrayLength)))
+        } else if t == "i" {
+            return .Ok(.I64Arr(reader2.getInt32Array(arrayLength).iter().map(|v| v.to_i64()).collect()))
+        } else {
+            return .Ok(.I64Arr(reader2.getInt64Array(arrayLength).iter().map(|v| v.to_i64()).collect()))
+        }
+    }
+    return .Err("THREE.FBXLoader: Unknown property type ${t}")
+}
+
+fn fbx_value_is_array(v: FBXValue) -> bool {
+    match v {
+        .F64Arr(_) => true
+        .I64Arr(_) => true
+        .BoolArr(_) => true
+        _ => false
+    }
+}
+
+fn fbx_node_push_child(mut node: FBXNode, name: str, sub: FBXNode) {
+    if node.children.contains(name) {
+        let list = node.children.get(name) ?? Vec.new<FBXNode>()
+        list.push(sub)
+        node.children.insert(name.clone(), move list)
+    } else {
+        let list = Vec.new<FBXNode>()
+        list.push(sub)
+        node.children.insert(name.clone(), move list)
+    }
+}
+
+fn fbx_str_replace_prefix_lcl(s: str) -> str {
+    if s.len() >= 4u64 && s[0u64..4u64] == "Lcl " {
+        let b = std.text.Builder.new()
+        b.push_str("Lcl_")
+        b.push_str(s[4u64..s.len()])
+        return b.to_str()
+    }
+    return s.clone()
+}
+
+fn fbx_parse_sub_node(name: str, mut node: FBXNode, sub: FBXNode) {
+    if sub.singleProperty {
+        if sub.propertyList.len() > 0u64 {
+            let value = sub.propertyList[0].clone()
+            if fbx_value_is_array(value) {
+                let s2 = sub.clone()
+                s2.values.insert("a", move value)
+                fbx_node_push_child(mut node, sub.name.clone(), s2)
+            } else {
+                node.values.insert(sub.name.clone(), move value)
+            }
+        }
+        return
+    }
+    if name == "Connections" && sub.name == "C" {
+        let from_id: f64 = if sub.propertyList.len() > 1u64 { sub.propertyList[1].as_f64() ?? 0.0 } else { 0.0 }
+        let to_id: f64 = if sub.propertyList.len() > 2u64 { sub.propertyList[2].as_f64() ?? 0.0 } else { 0.0 }
+        let rel: Option<str> = if sub.propertyList.len() > 3u64 { sub.propertyList[3].as_str() } else { .None }
+        node.connections.push(FBXConnection { from_id, to_id, relationship: rel })
+        return
+    }
+    if sub.name == "Properties70" {
+        let keys = sub.props.keys()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k = keys[i].clone()
+            if sub.props.contains(k) {
+                let p = sub.props.get_cloned(k) ?? FBXProp {}
+                node.props.insert(k.clone(), p)
+            }
+            i += 1u64
+        }
+        let vkeys = sub.values.keys()
+        let j: u64 = 0u64
+        while j < vkeys.len() {
+            let k = vkeys[j].clone()
+            if sub.values.contains(k) {
+                let v = sub.values.get_cloned(k) ?? .Null
+                node.values.insert(k.clone(), move v)
+            }
+            j += 1u64
+        }
+        return
+    }
+    if name == "Properties70" && sub.name == "P" {
+        if sub.propertyList.len() < 4u64 {
+            return
+        }
+        let innerPropName = fbx_str_replace_prefix_lcl(sub.propertyList[0].as_str() ?? "")
+        let innerPropType1 = fbx_str_replace_prefix_lcl(sub.propertyList[1].as_str() ?? "")
+        let innerPropType2 = sub.propertyList[2].as_str() ?? ""
+        let innerPropFlag = sub.propertyList[3].as_str() ?? ""
+        let is_vec = innerPropType1 == "Color" || innerPropType1 == "ColorRGB" || innerPropType1 == "Vector" || innerPropType1 == "Vector3D" || (innerPropType1.len() >= 4u64 && innerPropType1[0u64..4u64] == "Lcl_")
+        let innerPropValue: FBXValue = if is_vec {
+            let v = Vec.with_capacity<f64>(3u64)
+            let mut_i: u64 = 0u64
+            while mut_i < 3u64 {
+                let idx = 4u64 + mut_i
+                if idx < sub.propertyList.len() {
+                    v.push(sub.propertyList[idx].as_f64() ?? 0.0)
+                } else {
+                    v.push(0.0)
+                }
+                mut_i += 1u64
+            }
+            .F64Arr(v)
+        } else if sub.propertyList.len() > 4u64 {
+            sub.propertyList[4].clone()
+        } else {
+            .Null
+        }
+        node.props.insert(innerPropName.clone(), FBXProp {
+            prop_type: innerPropType1,
+            type2: innerPropType2,
+            flag: innerPropFlag,
+            value: innerPropValue
+        })
+        return
+    }
+    if !node.has(sub.name.clone()) {
+        fbx_node_push_child(mut node, sub.name.clone(), sub)
+    } else if sub.name == "PoseNode" {
+        fbx_node_push_child(mut node, sub.name.clone(), sub)
+    } else if sub.id is .Some(sid) {
+        let existing = node.children_named(sub.name.clone())
+        let mut_found = false
+        let i: u64 = 0u64
+        while i < existing.len() {
+            if existing[i].id is .Some(eid) {
+                if eid == sid { mut_found = true }
+            }
+            i += 1u64
+        }
+        if !mut_found {
+            fbx_node_push_child(mut node, sub.name.clone(), sub)
+        }
+    }
+}
+
+fn fbx_parse_node(mut reader: BinaryReader, version: u32) -> Result<Option<FBXNode>, str> {
+    let endOffset: u64 = if version >= 7500u32 { reader.getUint64() } else { reader.getUint32().to_u64() }
+    let numProperties: u64 = if version >= 7500u32 { reader.getUint64() } else { reader.getUint32().to_u64() }
+    if version >= 7500u32 {
+        reader.getUint64()
+    } else {
+        reader.getUint32()
+    }
+    let nameLen = reader.getUint8().to_u64()
+    let name = reader.getString(nameLen)
+    if endOffset == 0u64 { return .Ok(.None) }
+    let propertyList = Vec.with_capacity<FBXValue>(numProperties)
+    let i: u64 = 0u64
+    while i < numProperties {
+        match fbx_parse_property(mut reader) {
+            .Ok(p) => propertyList.push(p)
+            .Err(e) => return .Err(e)
+        }
+        i += 1u64
+    }
+    let node = FBXNode.new(name.clone())
+    node.propertyList = move propertyList
+    let id_v: FBXValue = if node.propertyList.len() > 0u64 { node.propertyList[0].clone() } else { .Str("") }
+    let attrName: str = if node.propertyList.len() > 1u64 { node.propertyList[1].as_str() ?? "" } else { "" }
+    let attrType: str = if node.propertyList.len() > 2u64 { node.propertyList[2].as_str() ?? "" } else { "" }
+    node.singleProperty = (numProperties == 1u64 && reader.getOffset() == endOffset)
+    while endOffset > reader.getOffset() {
+        match fbx_parse_node(mut reader, version) {
+            .Ok(sub) => {
+                if sub is .Some(sn) {
+                    fbx_parse_sub_node(name.clone(), mut node, sn)
+                }
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    match id_v {
+        .F64(x) => node.id = .Some(x)
+        _ => {}
+    }
+    if attrName.len() > 0u64 { node.attrName = attrName }
+    if attrType.len() > 0u64 { node.attrType = attrType }
+    return .Ok(.Some(node))
+}
+
+fn fbx_end_of_content(reader: BinaryReader) -> bool {
+    let sz = reader.size()
+    if sz % 16u64 == 0u64 {
+        return ((reader.getOffset() + 160u64 + 16u64) & (~15u64)) >= sz
+    }
+    return reader.getOffset() + 160u64 + 16u64 >= sz
+}
+
+/// `new BinaryParser().parse(buffer)` -> the FBX tree.
+pub fn parse_binary_fbx(buffer: [u8]) -> Result<FBXTree, str> {
+    let mut_reader = BinaryReader.new(buffer)
+    mut_reader.skip(23u64)
+    let version = mut_reader.getUint32()
+    if version < 6400u32 {
+        return .Err("THREE.FBXLoader: FBX version not supported, FileVersion: ${version}")
+    }
+    let tree = FBXTree {}
+    while !fbx_end_of_content(mut_reader) {
+        match fbx_parse_node(mut_reader, version) {
+            .Ok(maybe) => {
+                if maybe is .Some(node) {
+                    tree.nodes.insert(node.name.clone(), node)
+                }
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    return .Ok(tree)
+}
+
+// ---------------------------------------------------------------------------
+// Module helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_fbx_format_binary(buffer: [u8]) -> bool {
+    let m = str_to_bytes(FBX_BINARY_MAGIC)
+    if buffer.len() < m.len() { return false }
+    let i: u64 = 0u64
+    while i < m.len() {
+        if buffer[i] != m[i] { return false }
+        i += 1u64
+    }
+    return true
+}
+
+/// Port of `isFbxFormatASCII` (true when the Kaydara\FBX\Binary\\ marker is absent).
+pub fn is_fbx_format_ascii(text: str) -> bool {
+    let correct = "Kaydara\\FBX\\Binary\\\\"
+    let n = correct.len()
+    if text.len() < n { return true }
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) != correct.byte(i) { return true }
+        i += 1u64
+    }
+    return false
+}
+
+/// `/FBXVersion: (\d+)/` -> version (None when not found).
+pub fn get_fbx_version(text: str) -> Option<f64> {
+    let key = "FBXVersion: "
+    match find(text, key) {
+        .Some(at) => {
+            let start = at + key.len()
+            let mut_e = start
+            while mut_e < text.len() && is_digit(text.byte(mut_e)) { mut_e += 1u64 }
+            if mut_e == start { return .None }
+            return .Some(parse_float(text[start..mut_e]))
+        }
+        .None => return .None
+    }
+}
+
+pub fn convert_fbx_time_to_seconds(time: f64) -> f64 {
+    return time / 46186158000.0
+}
+
+/// `parseNumberArray(value)`: `value.split(',').map(parseFloat)`.
+pub fn parse_number_array(value: str) -> Vec<f64> {
+    let parts = split_char(value, 44u8)
+    let out = Vec.with_capacity<f64>(parts.len())
+    let i: u64 = 0u64
+    while i < parts.len() {
+        out.push(parse_float(parts[i]))
+        i += 1u64
+    }
+    return out
+}
+
+pub fn get_euler_order(order: f64) -> str {
+    let o: u64 = if order == 0.0 { 0u64 } else { order.to_u64() }
+    let enums: [str; 6] = ["ZYX", "YZX", "XZY", "ZXY", "YXZ", "XYZ"]
+    if o == 6u64 {
+        return "ZYX"
+    }
+    if o >= 6u64 { return "ZYX" }
+    return enums[o].clone()
+}
+
+/// The `transformData` object collected by `getTransformData` / `parseMeshGeometry`.
+pub struct FBXTransformData {
+    pub inheritType: f64 = 0.0
+    pub eulerOrder: str = "ZYX"
+    pub translation: Option<Vec<f64>> = .None
+    pub preRotation: Option<Vec<f64>> = .None
+    pub rotation: Option<Vec<f64>> = .None
+    pub postRotation: Option<Vec<f64>> = .None
+    pub scale: Option<Vec<f64>> = .None
+    pub scalingOffset: Option<Vec<f64>> = .None
+    pub scalingPivot: Option<Vec<f64>> = .None
+    pub rotationOffset: Option<Vec<f64>> = .None
+    pub rotationPivot: Option<Vec<f64>> = .None
+    pub parentMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub parentMatrixWorld: Option<three.math.Matrix4> = .None
+}
+
+fn fbx_vec3_from(arr: [f64]) -> three.math.Vector3 {
+    if arr.len() < 3u64 { return three.math.Vector3.ZERO }
+    return three.math.Vector3.new(arr[0], arr[1], arr[2])
+}
+
+fn fbx_euler_from_deg(arr: [f64], order: str) -> three.math.Euler {
+    let e = three.math.Euler { x: 0.0, y: 0.0, z: 0.0, order: order.clone() }
+    if arr.len() >= 3u64 {
+        e.set(three.math.degToRad(arr[0]), three.math.degToRad(arr[1]), three.math.degToRad(arr[2]), order)
+    }
+    return e
+}
+
+/// Port of `generateTransform(transformData)`.
+pub fn generate_transform(td: FBXTransformData) -> three.math.Matrix4 {
+    let lTranslationM = three.math.Matrix4.new()
+    let lPreRotationM = three.math.Matrix4.new()
+    let lRotationM = three.math.Matrix4.new()
+    let lPostRotationM = three.math.Matrix4.new()
+    let lScalingM = three.math.Matrix4.new()
+    let lScalingPivotM = three.math.Matrix4.new()
+    let lScalingOffsetM = three.math.Matrix4.new()
+    let lRotationOffsetM = three.math.Matrix4.new()
+    let lRotationPivotM = three.math.Matrix4.new()
+    let lParentGX = three.math.Matrix4.new()
+    let lParentLX = three.math.Matrix4.new()
+    let lGlobalT = three.math.Matrix4.new()
+    let inheritType = td.inheritType
+    if td.translation is .Some(tr) {
+        let v = fbx_vec3_from(tr)
+        lTranslationM.setPosition(v.x, v.y, v.z)
+    }
+    let defaultEulerOrder = get_euler_order(0.0)
+    if td.preRotation is .Some(pr) {
+        let e = fbx_euler_from_deg(pr, defaultEulerOrder)
+        lPreRotationM.makeRotationFromEuler(e)
+    }
+    if td.rotation is .Some(ro) {
+        let order = if td.eulerOrder.len() > 0u64 { td.eulerOrder.clone() } else { defaultEulerOrder.clone() }
+        let e = fbx_euler_from_deg(ro, order)
+        lRotationM.makeRotationFromEuler(e)
+    }
+    if td.postRotation is .Some(po) {
+        let e = fbx_euler_from_deg(po, defaultEulerOrder)
+        lPostRotationM.makeRotationFromEuler(e)
+        lPostRotationM.invert()
+    }
+    if td.scale is .Some(sc) {
+        let v = fbx_vec3_from(sc)
+        lScalingM.scale(v)
+    }
+    if td.scalingOffset is .Some(so) {
+        let v = fbx_vec3_from(so)
+        lScalingOffsetM.setPosition(v.x, v.y, v.z)
+    }
+    if td.scalingPivot is .Some(sp) {
+        let v = fbx_vec3_from(sp)
+        lScalingPivotM.setPosition(v.x, v.y, v.z)
+    }
+    if td.rotationOffset is .Some(ro) {
+        let v = fbx_vec3_from(ro)
+        lRotationOffsetM.setPosition(v.x, v.y, v.z)
+    }
+    if td.rotationPivot is .Some(rp) {
+        let v = fbx_vec3_from(rp)
+        lRotationPivotM.setPosition(v.x, v.y, v.z)
+    }
+    if td.parentMatrixWorld is .Some(pmw) {
+        lParentLX.to_copy(td.parentMatrix)
+        lParentGX.to_copy(pmw)
+    }
+    let lLRM = lPreRotationM.clone()
+    lLRM.multiply(lRotationM)
+    lLRM.multiply(lPostRotationM)
+    let lParentGRM = three.math.Matrix4.new()
+    lParentGRM.extractRotation(lParentGX)
+    let lParentTM = three.math.Matrix4.new()
+    lParentTM.copyPosition(lParentGX)
+    let lParentGRSM = lParentTM.clone()
+    lParentGRSM.invert()
+    lParentGRSM.multiply(lParentGX)
+    let lParentGSM = lParentGRM.clone()
+    lParentGSM.invert()
+    lParentGSM.multiply(lParentGRSM)
+    let lLSM = lScalingM.clone()
+    let lGlobalRS = three.math.Matrix4.new()
+    if inheritType == 0.0 {
+        lGlobalRS.to_copy(lParentGRM)
+        lGlobalRS.multiply(lLRM)
+        lGlobalRS.multiply(lParentGSM)
+        lGlobalRS.multiply(lLSM)
+    } else if inheritType == 1.0 {
+        lGlobalRS.to_copy(lParentGRM)
+        lGlobalRS.multiply(lParentGSM)
+        lGlobalRS.multiply(lLRM)
+        lGlobalRS.multiply(lLSM)
+    } else {
+        let lParentLSM = three.math.Matrix4.new()
+        lParentLSM.scale(three.math.Vector3.new(0.0, 0.0, 0.0).setFromMatrixScale(lParentLX))
+        let lParentLSM_inv = lParentLSM.clone()
+        lParentLSM_inv.invert()
+        let lParentGSM_noLocal = lParentGSM.clone()
+        lParentGSM_noLocal.multiply(lParentLSM_inv)
+        lGlobalRS.to_copy(lParentGRM)
+        lGlobalRS.multiply(lLRM)
+        lGlobalRS.multiply(lParentGSM_noLocal)
+        lGlobalRS.multiply(lLSM)
+    }
+    let lRotationPivotM_inv = lRotationPivotM.clone()
+    lRotationPivotM_inv.invert()
+    let lScalingPivotM_inv = lScalingPivotM.clone()
+    lScalingPivotM_inv.invert()
+    let lTransform = lTranslationM.clone()
+    lTransform.multiply(lRotationOffsetM)
+    lTransform.multiply(lRotationPivotM)
+    lTransform.multiply(lPreRotationM)
+    lTransform.multiply(lRotationM)
+    lTransform.multiply(lPostRotationM)
+    lTransform.multiply(lRotationPivotM_inv)
+    lTransform.multiply(lScalingOffsetM)
+    lTransform.multiply(lScalingPivotM)
+    lTransform.multiply(lScalingM)
+    lTransform.multiply(lScalingPivotM_inv)
+    let lLocalTWithAllPivotAndOffsetInfo = three.math.Matrix4.new()
+    lLocalTWithAllPivotAndOffsetInfo.copyPosition(lTransform)
+    let lGlobalTranslation = lParentGX.clone()
+    lGlobalTranslation.multiply(lLocalTWithAllPivotAndOffsetInfo)
+    lGlobalT.copyPosition(lGlobalTranslation)
+    let lTransform2 = lGlobalT.clone()
+    lTransform2.multiply(lGlobalRS)
+    lTransform2.premultiply(lParentGX.clone().invert())
+    return lTransform2
+}

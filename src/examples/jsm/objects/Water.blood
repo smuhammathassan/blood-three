@@ -1,0 +1,399 @@
+/// Port of three/examples/jsm/objects/Water.js (three.js r189dev).
+/// Reflective Water: Mesh + ShaderMaterial (mirror shader) + reflection-camera math and
+/// a render-target pass hook.
+///
+/// Port notes:
+/// - No inheritance: `mesh` is the embedded `three.objects.Mesh` (geometry from `new`),
+///   `shader` is the `ShaderMaterial`; `mesh.material` is a copy of `shader.material`
+///   (call `Water.syncMaterial` after base-material edits; uniforms live in
+///   `shader.uniforms`).
+/// - `onBeforeRender(renderer, scene, camera)` is a function-pointer hook
+///   `onBeforeRender: Option<fn(u64, u64, u64, mut Water)>`. Contract (`WaterRenderer`):
+///   the hook calls `Water.updateReflection(w, cameraMatrixWorld, cameraProjectionMatrix,
+///   cameraFar)`; when it returns true it sets `w.mesh.object.visible = false`, saves the
+///   renderer state, renders `scene` with `w.mirrorCamera` into `w.renderTarget`, restores
+///   state and `visible = true`. `updateReflection` performs all the pure math and writes
+///   `textureMatrix`, `mirrorCamera`, `eye` and their uniforms.
+/// - `waterNormals` / `normalSampler` is an opaque texture id (`u64`, 0 = null).
+///   `mirrorSampler` is the render-target texture id (0 placeholder, bind
+///   `renderTarget.target.textures[0]` in the host).
+/// - Uniforms: `normalSampler`/`mirrorSampler` null -> `.I64(0)`; colors are
+///   `.F64Vec([r,g,b])`; `textureMatrix` is `.F64Vec` of 16 elements; `fog`/`lights`
+///   uniform blocks come from `three.shaders.UniformsLib`.
+/// - GLSL strings are byte-identical to the JS template literal contents.
+namespace three.examples.objects
+
+pub const Water_mirrorShader_vertexShader: str = r##"
+				uniform mat4 textureMatrix;
+
+				varying vec4 mirrorCoord;
+				varying vec4 worldPosition;
+
+				#include <common>
+				#include <fog_pars_vertex>
+				#include <shadowmap_pars_vertex>
+				#include <logdepthbuf_pars_vertex>
+
+				void main() {
+					mirrorCoord = modelMatrix * vec4( position, 1.0 );
+					worldPosition = mirrorCoord.xyzw;
+					mirrorCoord = textureMatrix * mirrorCoord;
+					vec4 mvPosition =  modelViewMatrix * vec4( position, 1.0 );
+					gl_Position = projectionMatrix * mvPosition;
+
+				#include <beginnormal_vertex>
+				#include <defaultnormal_vertex>
+				#include <logdepthbuf_vertex>
+				#include <fog_vertex>
+				#include <shadowmap_vertex>
+			}"##
+
+pub const Water_mirrorShader_fragmentShader: str = r##"
+				uniform sampler2D mirrorSampler;
+				uniform float alpha;
+				uniform float time;
+				uniform float size;
+				uniform float distortionScale;
+				uniform sampler2D normalSampler;
+				uniform vec3 sunColor;
+				uniform vec3 sunDirection;
+				uniform vec3 eye;
+				uniform vec3 waterColor;
+
+				varying vec4 mirrorCoord;
+				varying vec4 worldPosition;
+
+				vec4 getNoise( vec2 uv ) {
+					vec2 uv0 = uv * ( 1.0 / 103.0 ) + time * vec2( 1.0 / 17.0, 1.0 / 29.0 );
+					vec2 uv1 = uv * ( 1.0 / 107.0 ) - time * vec2( - 1.0 / 19.0, 1.0 / 31.0 );
+					vec2 uv2 = uv * vec2( 1.0 / 8907.0, 1.0 / 9803.0 ) + time * vec2( 1.0 / 101.0, 1.0 / 97.0 );
+					vec2 uv3 = uv * vec2( 1.0 / 1091.0, 1.0 / 1027.0 ) - time * vec2( 1.0 / 109.0, - 1.0 / 113.0 );
+					vec4 noise = texture2D( normalSampler, uv0 ) +
+						texture2D( normalSampler, uv1 ) +
+						texture2D( normalSampler, uv2 ) +
+						texture2D( normalSampler, uv3 );
+					return noise * 0.5 - 1.0;
+				}
+
+				void sunLight( const vec3 surfaceNormal, const vec3 eyeDirection, float shiny, float spec, float diffuse, inout vec3 diffuseColor, inout vec3 specularColor ) {
+					vec3 reflection = reflect( - sunDirection, surfaceNormal );
+					float direction = max( 0.0, dot( eyeDirection, reflection ) );
+					specularColor += pow( direction, shiny ) * sunColor * spec;
+					diffuseColor += max( dot( sunDirection, surfaceNormal ), 0.0 ) * sunColor * diffuse;
+				}
+
+				#include <common>
+				#include <packing>
+				#include <bsdfs>
+				#include <fog_pars_fragment>
+				#include <logdepthbuf_pars_fragment>
+				#include <lights_pars_begin>
+				#include <shadowmap_pars_fragment>
+				#include <shadowmask_pars_fragment>
+
+				void main() {
+
+					#include <logdepthbuf_fragment>
+					vec4 noise = getNoise( worldPosition.xz * size );
+					vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );
+
+					vec3 diffuseLight = vec3(0.0);
+					vec3 specularLight = vec3(0.0);
+
+					vec3 worldToEye = eye - worldPosition.xyz;
+					float invDistance = inversesqrt( dot( worldToEye, worldToEye ) );
+					vec3 eyeDirection = worldToEye * invDistance;
+					sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5, diffuseLight, specularLight );
+
+					vec2 viewRight = vec2( viewMatrix[ 0 ][ 0 ], viewMatrix[ 2 ][ 0 ] );
+					vec2 normalTilt = vec2(
+						surfaceNormal.x * viewRight.x + surfaceNormal.z * viewRight.y,
+						surfaceNormal.z * viewRight.x - surfaceNormal.x * viewRight.y
+					);
+					vec2 distortion = - normalTilt * ( 0.001 + invDistance ) * distortionScale;
+					vec3 reflectionSample = vec3( texture2D( mirrorSampler, mirrorCoord.xy / mirrorCoord.w + distortion ) );
+
+					float theta = max( dot( eyeDirection, surfaceNormal ), 0.0 );
+					float oneMinusTheta = 1.0 - theta;
+					float oneMinusTheta2 = oneMinusTheta * oneMinusTheta;
+					float reflectance = 0.02 + 0.98 * ( oneMinusTheta2 * oneMinusTheta2 * oneMinusTheta );
+					vec3 scatter = theta * waterColor;
+					float shadowMask = getShadowMask();
+					vec3 albedo = mix( ( diffuseLight * 0.3 + scatter ) * shadowMask, reflectionSample + specularLight * shadowMask, reflectance );
+					vec3 outgoingLight = albedo;
+					gl_FragColor = vec4( outgoingLight, alpha );
+
+					#include <tonemapping_fragment>
+					#include <colorspace_fragment>
+					#include <fog_fragment>	
+				}"##
+
+fn water_mat4_vec(m: three.math.Matrix4) -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        xs.push(m.elements[i])
+        i += 1u64
+    }
+    return xs
+}
+
+fn water_color_vec(c: three.math.Color) -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    xs.push(c.r)
+    xs.push(c.g)
+    xs.push(c.b)
+    return xs
+}
+
+fn water_vec3_vec(v: three.math.Vector3) -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    xs.push(v.x)
+    xs.push(v.y)
+    xs.push(v.z)
+    return xs
+}
+
+fn water_set_uniform(mut uniforms: std.Map<str, three.core.Uniform>, name: str, move value: three.core.UniformValue) {
+    let u = uniforms.get(name) ?? three.core.Uniform.new(name.clone(), .F64(0.0))
+    u.value = value
+    uniforms.insert(name.clone(), u)
+}
+
+fn water_sign(x: f64) -> f64 {
+    if x > 0.0 { return 1.0 }
+    if x < 0.0 { return -1.0 }
+    return 0.0
+}
+
+/// `UniformsUtils.merge([UniformsLib.fog, UniformsLib.lights, { ...mirror uniforms }])`.
+pub fn Water_mirrorShader_uniforms() -> std.Map<str, three.core.Uniform> {
+    let own = std.Map.new<str, three.core.Uniform>()
+    own.insert("normalSampler", three.examples.shaders.shaderUniformNull("normalSampler"))
+    own.insert("mirrorSampler", three.examples.shaders.shaderUniformNull("mirrorSampler"))
+    own.insert("alpha", three.examples.shaders.shaderUniformF64("alpha", 1.0))
+    own.insert("time", three.examples.shaders.shaderUniformF64("time", 0.0))
+    own.insert("size", three.examples.shaders.shaderUniformF64("size", 1.0))
+    own.insert("distortionScale", three.examples.shaders.shaderUniformF64("distortionScale", 20.0))
+    own.insert("textureMatrix", three.examples.shaders.shaderUniformMat4Identity("textureMatrix"))
+    own.insert("sunColor", three.examples.shaders.shaderUniformColorHex("sunColor", 8355711u64))
+    own.insert("sunDirection", three.examples.shaders.shaderUniformVec3("sunDirection", 0.70707, 0.70707, 0.0))
+    own.insert("eye", three.examples.shaders.shaderUniformVec3("eye", 0.0, 0.0, 0.0))
+    own.insert("waterColor", three.examples.shaders.shaderUniformColorHex("waterColor", 5592405u64))
+    let blocks = Vec.new<std.Map<str, three.core.Uniform>>()
+    blocks.push(three.shaders.UniformsLib.fog())
+    blocks.push(three.shaders.UniformsLib.lights())
+    blocks.push(own)
+    return three.shaders.mergeUniforms(blocks)
+}
+
+/// `mirrorShader` descriptor (`name: 'MirrorShader'`).
+pub fn Water_mirrorShader() -> three.examples.shaders.ShaderEntry {
+    return three.examples.shaders.ShaderEntry.new("MirrorShader", Water_mirrorShader_uniforms(), Water_mirrorShader_vertexShader, Water_mirrorShader_fragmentShader)
+}
+
+/// Constructor options of `Water` (`Water~Options`). Colors default to
+/// `sunColor = 0xffffff`, `waterColor = 0x7F7F7F` when `.None`.
+pub struct WaterOptions {
+    pub textureWidth: f64 = 512.0
+    pub textureHeight: f64 = 512.0
+    pub clipBias: f64 = 0.0
+    pub alpha: f64 = 1.0
+    pub time: f64 = 0.0
+    pub waterNormals: Option<u64> = .None
+    pub sunDirection: three.math.Vector3 = three.math.Vector3 { x: 0.70707, y: 0.70707, z: 0.0 }
+    pub sunColor: Option<three.math.Color> = .None
+    pub waterColor: Option<three.math.Color> = .None
+    pub eye: three.math.Vector3 = three.math.Vector3.ZERO
+    pub distortionScale: f64 = 20.0
+    pub side: i64 = three.constants.FrontSide
+    pub fog: bool = false
+}
+
+pub struct Water {
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub shader: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new()
+    pub renderTarget: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default()
+    pub textureMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub mirrorCamera: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera.default()
+    pub eye: three.math.Vector3 = three.math.Vector3.ZERO
+    pub clipBias: f64 = 0.0
+    pub normalSampler: u64 = 0u64
+    /// `onBeforeRender(renderer, scene, camera, mut water)` (see the `WaterRenderer`
+    /// contract in the file header).
+    pub onBeforeRender: Option<fn(u64, u64, u64, mut Water)> = .None
+}
+
+/// `new Water(geometry, options)`.
+pub fn Water.new(move geometry: three.core.BufferGeometry, options: WaterOptions) -> Water {
+    let sunColor = options.sunColor ?? {
+        let c = three.math.Color.new(0.0, 0.0, 0.0)
+        c.setHexSrgb(16777215.0)
+        c
+    }
+    let waterColor = options.waterColor ?? {
+        let c = three.math.Color.new(0.0, 0.0, 0.0)
+        c.setHexSrgb(8355711.0)
+        c
+    }
+    let ro = three.core.RenderTargetOptions.new()
+    ro.type = .Some(three.constants.HalfFloatType)
+    let rt = three.renderers.WebGLRenderTarget.new(options.textureWidth, options.textureHeight, ro)
+
+    let sm = three.materials.ShaderMaterial.new()
+    sm.material.name = "MirrorShader"
+    sm.uniforms = three.shaders.cloneUniforms(Water_mirrorShader_uniforms())
+    sm.vertexShader = Water_mirrorShader_vertexShader.clone()
+    sm.fragmentShader = Water_mirrorShader_fragmentShader.clone()
+    sm.material.transparent = options.alpha < 1.0
+    sm.lights = true
+    sm.material.side = options.side
+    sm.fog = options.fog
+
+    water_set_uniform(mut sm.uniforms, "mirrorSampler", .I64(0))
+    water_set_uniform(mut sm.uniforms, "textureMatrix", .F64Vec(water_mat4_vec(three.math.Matrix4.IDENTITY)))
+    water_set_uniform(mut sm.uniforms, "alpha", .F64(options.alpha))
+    water_set_uniform(mut sm.uniforms, "time", .F64(options.time))
+    water_set_uniform(mut sm.uniforms, "normalSampler", .I64((options.waterNormals ?? 0u64).to_i64()))
+    water_set_uniform(mut sm.uniforms, "sunColor", .F64Vec(water_color_vec(sunColor)))
+    water_set_uniform(mut sm.uniforms, "waterColor", .F64Vec(water_color_vec(waterColor)))
+    water_set_uniform(mut sm.uniforms, "sunDirection", .F64Vec(water_vec3_vec(options.sunDirection)))
+    water_set_uniform(mut sm.uniforms, "distortionScale", .F64(options.distortionScale))
+    water_set_uniform(mut sm.uniforms, "eye", .F64Vec(water_vec3_vec(options.eye)))
+
+    let m = three.objects.Mesh.new(geometry, sm.material.clone())
+    m.object.type = "Water"
+    return Water {
+        mesh: m,
+        shader: sm,
+        renderTarget: rt,
+        textureMatrix: three.math.Matrix4.IDENTITY,
+        mirrorCamera: three.cameras.PerspectiveCamera.default(),
+        eye: options.eye.clone(),
+        clipBias: options.clipBias,
+        normalSampler: options.waterNormals ?? 0u64,
+        onBeforeRender: .None
+    }
+}
+
+/// Sync `mesh.material` from `shader.material` (base-material fields only).
+pub fn Water.syncMaterial(mut w: Water) {
+    w.mesh.material = w.shader.material.clone()
+}
+
+/// Sets one uniform value in `w.shader.uniforms`.
+pub fn Water.setUniform(mut w: Water, name: str, move value: three.core.UniformValue) {
+    water_set_uniform(mut w.shader.uniforms, name, value)
+}
+
+/// Reads one uniform value (`null`/missing -> `.I64(0)`).
+pub fn Water.getUniform(w: Water, name: str) -> three.core.UniformValue {
+    let u = w.shader.uniforms.get(name) ?? three.core.Uniform.new(name.clone(), .I64(0))
+    return u.value.clone()
+}
+
+/// three.js `dispose()`: disposes the render target and the shader material.
+pub fn Water.dispose(mut w: Water) {
+    w.renderTarget.dispose()
+    w.shader.material.dispose()
+}
+
+/// Pure reflection math of `onBeforeRender` (all state updates except the renderer
+/// calls). Returns false when the mirror is facing away (no render needed). On true,
+/// `w.textureMatrix`, `w.mirrorCamera` and `w.eye` are updated and the `eye` /
+/// `textureMatrix` uniforms are written.
+pub fn Water.updateReflection(
+    mut w: Water,
+    cameraMatrixWorld: three.math.Matrix4,
+    cameraProjectionMatrix: three.math.Matrix4,
+    cameraFar: f64
+) -> bool {
+    let mirrorMatrixWorld = w.mesh.object.matrixWorld.clone()
+    let mirrorWorldPosition = three.math.Vector3.zero()
+    let cameraWorldPosition = three.math.Vector3.zero()
+    mirrorWorldPosition.setFromMatrixPosition(mirrorMatrixWorld)
+    cameraWorldPosition.setFromMatrixPosition(cameraMatrixWorld)
+
+    let rotationMatrix = three.math.Matrix4.IDENTITY
+    rotationMatrix.extractRotation(mirrorMatrixWorld)
+
+    let normal = three.math.Vector3.new(0.0, 0.0, 1.0)
+    normal.applyMatrix4(rotationMatrix)
+
+    let view = three.math.Vector3.zero()
+    view.subVectors(mirrorWorldPosition, cameraWorldPosition)
+
+    // Avoid rendering when mirror is facing away
+    if view.dot(normal) > 0.0 { return false }
+
+    view.reflect(normal)
+    view.negate()
+    view.add(mirrorWorldPosition)
+
+    rotationMatrix.extractRotation(cameraMatrixWorld)
+
+    let lookAtPosition = three.math.Vector3.new(0.0, 0.0, -1.0)
+    lookAtPosition.applyMatrix4(rotationMatrix)
+    lookAtPosition.add(cameraWorldPosition)
+
+    let target = three.math.Vector3.zero()
+    target.subVectors(mirrorWorldPosition, lookAtPosition)
+    target.reflect(normal)
+    target.negate()
+    target.add(mirrorWorldPosition)
+
+    let up = three.math.Vector3.new(0.0, 1.0, 0.0)
+    up.applyMatrix4(rotationMatrix)
+    up.reflect(normal)
+
+    let mc = w.mirrorCamera
+    mc.object.position.set(view.x, view.y, view.z)
+    mc.object.up.set(up.x, up.y, up.z)
+    three.core.Object3D.lookAtVector3(mut mc.object, target)
+    mc.far = cameraFar
+    three.cameras.PerspectiveCamera.updateMatrixWorld(mut mc, true)
+    mc.projectionMatrix.to_copy(cameraProjectionMatrix)
+
+    // Update the texture matrix
+    let tm = w.textureMatrix
+    tm.set(
+        0.5, 0.0, 0.0, 0.5,
+        0.0, 0.5, 0.0, 0.5,
+        0.0, 0.0, 0.5, 0.5,
+        0.0, 0.0, 0.0, 1.0
+    )
+    tm.multiply(mc.projectionMatrix)
+    tm.multiply(mc.matrixWorldInverse)
+    w.textureMatrix = tm
+
+    // Oblique near-plane clipping (Lengyel)
+    let mirrorPlane = three.math.Plane.new(three.math.Vector3.ZERO, 0.0)
+    mirrorPlane.setFromNormalAndCoplanarPoint(normal, mirrorWorldPosition)
+    mirrorPlane.applyMatrix4Default(mc.matrixWorldInverse)
+
+    let clipPlane = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    clipPlane.set(mirrorPlane.normal.x, mirrorPlane.normal.y, mirrorPlane.normal.z, mirrorPlane.constant)
+
+    let proj = mc.projectionMatrix
+    let q = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    q.x = (water_sign(clipPlane.x) + proj.elements[8]) / proj.elements[0]
+    q.y = (water_sign(clipPlane.y) + proj.elements[9]) / proj.elements[5]
+    q.z = -1.0
+    q.w = (1.0 + proj.elements[10]) / proj.elements[14]
+
+    // Calculate the scaled plane vector
+    clipPlane.multiplyScalar(2.0 / clipPlane.dot(q))
+
+    // Replacing the third row of the projection matrix
+    proj.elements[2] = clipPlane.x
+    proj.elements[6] = clipPlane.y
+    proj.elements[10] = clipPlane.z + 1.0 - w.clipBias
+    proj.elements[14] = clipPlane.w
+    mc.projectionMatrix = proj
+
+    w.eye.setFromMatrixPosition(cameraMatrixWorld)
+    water_set_uniform(mut w.shader.uniforms, "eye", .F64Vec(water_vec3_vec(w.eye)))
+    water_set_uniform(mut w.shader.uniforms, "textureMatrix", .F64Vec(water_mat4_vec(w.textureMatrix)))
+    w.mirrorCamera = mc
+    return true
+}

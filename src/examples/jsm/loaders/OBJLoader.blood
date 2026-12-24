@@ -1,0 +1,713 @@
+/// Port of three/examples/jsm/loaders/OBJLoader.js (three.js r189dev).
+/// Wavefront `.obj` loader: vertices/normals/uvs/vertex colours, faces (triangulated
+/// fan), lines, points, objects/groups (`o`/`g`), material libraries and `usemtl`.
+///
+/// Port notes:
+/// - No RegExp: the `o`/`g`, `mtllib`, `usemtl`, `usemap` prefixes and the whitespace
+///   splits are handled by small scanners (`LoaderUtil`).
+/// - `parse(text)` returns `OBJResult { container: Group, materialLibraries }` because
+///   three.js hangs `container.materialLibraries` off the Group and Blood `Group` only
+///   wraps `Object3D`.
+/// - `MaterialCreator` comes from the MTLLoader port (`three.examples.loaders.MaterialCreator`);
+///   `setMaterials(creator)` accepts it directly.
+/// - Multi-material objects add draw groups with `materialIndex = mi` like three.js, but
+///   a Blood `Mesh` holds one material, so the first created material is attached and
+///   the remaining ones are returned in `OBJResult.materials` (per-object order).
+/// - The `state.materials` cache stores an `OBJMaterialSlot` enum (Phong / Line / Points).
+/// - `load(url, onLoad, host)` takes a host callback instead of fetch.
+namespace three.examples.loaders
+
+pub enum OBJMaterialSlot {
+    Phong(three.materials.MeshPhongMaterial)
+    Line(three.materials.LineBasicMaterial)
+    Points(three.materials.PointsMaterial)
+}
+
+pub struct OBJResult {
+    pub container: three.objects.Group = three.objects.Group.new()
+    pub materialLibraries: Vec<str> = Vec.new()
+    pub materials: Vec<three.materials.Material> = Vec.new()
+}
+
+pub struct ObjGeometry {
+    pub vertices: Vec<f64> = Vec.new()
+    pub normals: Vec<f64> = Vec.new()
+    pub colors: Vec<f64> = Vec.new()
+    pub uvs: Vec<f64> = Vec.new()
+    pub hasUVIndices: bool = false
+    pub type_: str = ""
+}
+
+pub struct ObjMaterial {
+    pub index: i64 = 0
+    pub name: str = ""
+    pub mtllib: str = ""
+    pub smooth: bool = true
+    pub groupStart: i64 = 0
+    pub groupEnd: i64 = -1
+    pub groupCount: i64 = -1
+    pub inherited: bool = false
+}
+
+pub struct ObjObject {
+    pub name: str = ""
+    pub fromDeclaration: bool = true
+    pub geometry: ObjGeometry = ObjGeometry {}
+    pub materials: Vec<ObjMaterial> = Vec.new()
+    pub smooth: bool = true
+}
+
+pub struct ObjState {
+    pub objects: Vec<ObjObject> = Vec.new()
+    pub object: i64 = -1
+    pub vertices: Vec<f64> = Vec.new()
+    pub normals: Vec<f64> = Vec.new()
+    pub colors: Vec<f64> = Vec.new()
+    pub uvs: Vec<f64> = Vec.new()
+    pub materials: std.Map<str, OBJMaterialSlot> = std.Map.new()
+    pub materialLibraries: Vec<str> = Vec.new()
+}
+
+pub struct OBJLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub materials: Option<MaterialCreator> = .None
+}
+
+/// `new OBJLoader(manager)`.
+pub fn OBJLoader.new(manager: three.loaders.LoadingManager) -> OBJLoader {
+    OBJLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+/// `new OBJLoader()`.
+pub fn OBJLoader.default() -> OBJLoader { OBJLoader {} }
+
+pub fn OBJLoader.setPath(mut l: OBJLoader, path: str) { l.loader.setPath(path) }
+pub fn OBJLoader.setResourcePath(mut l: OBJLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn OBJLoader.setCrossOrigin(mut l: OBJLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn OBJLoader.setWithCredentials(mut l: OBJLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn OBJLoader.setRequestHeader(mut l: OBJLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn OBJLoader.setPriority(mut l: OBJLoader, value: str) { l.loader.setPriority(value) }
+pub fn OBJLoader.setCache(mut l: OBJLoader, value: str) { l.loader.setCache(value) }
+
+/// `setMaterials(materials)`.
+pub fn OBJLoader.setMaterials(mut l: OBJLoader, value: Option<MaterialCreator>) {
+    l.materials = value
+}
+
+/// `load(url, onLoad, host)`.
+pub fn OBJLoader.load(
+    mut l: OBJLoader,
+    url: str,
+    onLoad: Option<fn(OBJResult)>,
+    host: Option<fn(str) -> Option<str>>
+) -> Option<OBJResult> {
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(text) {
+            let r = OBJLoader.parse(l, text)
+            if onLoad is .Some(cb) { cb(r.clone()) }
+            l.loader.manager.itemEnd(resolved)
+            return .Some(r)
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .None
+}
+
+fn obj_cur_object(mut state: ObjState) -> ObjObject {
+    if state.object < 0i64 { return ObjObject {} }
+    return state.objects[state.object.to_u64()].clone()
+}
+
+fn obj_set_object(mut state: ObjState, obj: ObjObject) {
+    if state.object < 0i64 { return }
+    state.objects[state.object.to_u64()] = obj
+}
+
+fn obj_current_material(state: ObjState) -> Option<ObjMaterial> {
+    let obj = obj_cur_object(state)
+    if obj.materials.len() == 0u64 { return .None }
+    return .Some(obj.materials[obj.materials.len() - 1u64])
+}
+
+/// `_finalize(end)`: closes the current material group and prunes empty groups.
+fn obj_finalize(mut state: ObjState, end: bool) -> Option<ObjMaterial> {
+    let obj = obj_cur_object(mut state)
+    let mut_last: Option<ObjMaterial> = .None
+    if obj.materials.len() > 0u64 {
+        let li = obj.materials.len() - 1u64
+        let mut_m = obj.materials[li]
+        mut_last = .Some(mut_m)
+        if mut_m.groupEnd == -1i64 {
+            mut_m.groupEnd = (obj.geometry.vertices.len() / 3u64).to_i64()
+            mut_m.groupCount = mut_m.groupEnd - mut_m.groupStart
+            mut_m.inherited = false
+            obj.materials[li] = mut_m
+            mut_last = .Some(mut_m)
+        }
+    }
+    if end && obj.materials.len() > 1u64 {
+        let mut_mi = obj.materials.len().to_i64() - 1i64
+        while mut_mi >= 0i64 {
+            let ui = mut_mi.to_u64()
+            if obj.materials[ui].groupCount <= 0i64 {
+                let kept = Vec.new<ObjMaterial>()
+                for k in 0..obj.materials.len() {
+                    if k != ui { kept.push(obj.materials[k].clone()) }
+                }
+                obj.materials = kept
+            }
+            mut_mi -= 1i64
+        }
+    }
+    if end && obj.materials.len() == 0u64 {
+        let m = ObjMaterial { index: 0, name: "", mtllib: "", smooth: obj.smooth, groupStart: 0, groupEnd: -1, groupCount: -1, inherited: false }
+        obj.materials.push(m)
+    }
+    obj_set_object(mut state, obj)
+    return mut_last
+}
+
+/// `startObject(name, fromDeclaration)`.
+fn obj_start_object(mut state: ObjState, name: str, fromDeclaration: bool) {
+    if state.object >= 0i64 {
+        let cur = obj_cur_object(state)
+        if cur.fromDeclaration == false {
+            cur.name = name.clone()
+            cur.fromDeclaration = fromDeclaration
+            obj_set_object(mut state, cur)
+            return
+        }
+    }
+    let previousMaterial = obj_current_material(state)
+    if state.object >= 0i64 {
+        let _prev = obj_finalize(mut state, true)
+    }
+    let newObj = ObjObject { name: name.clone(), fromDeclaration, geometry: ObjGeometry {}, materials: Vec.new(), smooth: true }
+    state.objects.push(newObj)
+    state.object = (state.objects.len() - 1u64).to_i64()
+    if previousMaterial is .Some(pm) {
+        if pm.name.len() > 0u64 {
+            let declared = ObjMaterial {
+                index: 0,
+                name: pm.name.clone(),
+                mtllib: pm.mtllib.clone(),
+                smooth: pm.smooth,
+                groupStart: 0,
+                groupEnd: -1,
+                groupCount: -1,
+                inherited: true
+            }
+            let obj = obj_cur_object(mut state)
+            obj.materials.push(declared)
+            obj_set_object(mut state, obj)
+        }
+    }
+}
+
+/// `startMaterial(name, libraries)`.
+fn obj_start_material(mut state: ObjState, name: str) {
+    let previous = obj_finalize(mut state, false)
+    let mut_obj = obj_cur_object(mut state)
+    if previous is .Some(prev) {
+        if prev.inherited || prev.groupCount <= 0i64 {
+            if prev.index >= 0i64 && prev.index.to_u64() < mut_obj.materials.len() {
+                let kept = Vec.new<ObjMaterial>()
+                for k in 0..mut_obj.materials.len() {
+                    if k != prev.index.to_u64() { kept.push(mut_obj.materials[k].clone()) }
+                }
+                mut_obj.materials = kept
+            }
+        }
+    }
+    let lib = if state.materialLibraries.len() > 0u64 { state.materialLibraries[state.materialLibraries.len() - 1u64].clone() } else { "" }
+    let material = ObjMaterial {
+        index: mut_obj.materials.len().to_i64(),
+        name: name.clone(),
+        mtllib: lib,
+        smooth: if previous is .Some(prev) { prev.smooth } else { mut_obj.smooth },
+        groupStart: if previous is .Some(prev) { prev.groupEnd } else { 0 },
+        groupEnd: -1,
+        groupCount: -1,
+        inherited: false
+    }
+    mut_obj.materials.push(material)
+    obj_set_object(mut state, mut_obj)
+}
+
+fn obj_parse_vertex_index(value: str, len: u64) -> i64 {
+    let index = parse_int(value)
+    let len3 = (len / 3u64).to_i64()
+    return if index >= 0i64 { index - 1i64 } else { index + len3 }
+}
+
+fn obj_parse_uv_index(value: str, len: u64) -> i64 {
+    let index = parse_int(value)
+    let len2 = (len / 2u64).to_i64()
+    return if index >= 0i64 { index - 1i64 } else { index + len2 }
+}
+
+fn obj_push_vertex(mut state: ObjState, a: i64) {
+    let src = state.vertices
+    let obj = obj_cur_object(mut state)
+    let i0 = if a < 0i64 { 0u64 } else { a.to_u64() }
+    if i0 + 2u64 < src.len() {
+        obj.geometry.vertices.push(src[i0])
+        obj.geometry.vertices.push(src[i0 + 1u64])
+        obj.geometry.vertices.push(src[i0 + 2u64])
+    } else {
+        obj.geometry.vertices.push(0.0)
+        obj.geometry.vertices.push(0.0)
+        obj.geometry.vertices.push(0.0)
+    }
+    obj_set_object(mut state, obj)
+}
+
+fn obj_add_vertex(mut state: ObjState, a: i64, b: i64, c: i64) {
+    obj_push_vertex(mut state, a)
+    obj_push_vertex(mut state, b)
+    obj_push_vertex(mut state, c)
+}
+
+fn obj_add_normal(mut state: ObjState, a: i64, b: i64, c: i64) {
+    let src = state.normals
+    let obj = obj_cur_object(mut state)
+    let ia = if a < 0i64 { 0u64 } else { a.to_u64() }
+    let ib = if b < 0i64 { 0u64 } else { b.to_u64() }
+    let ic = if c < 0i64 { 0u64 } else { c.to_u64() }
+    if ia + 2u64 < src.len() { obj.geometry.normals.push(src[ia]); obj.geometry.normals.push(src[ia + 1u64]); obj.geometry.normals.push(src[ia + 2u64]) }
+    if ib + 2u64 < src.len() { obj.geometry.normals.push(src[ib]); obj.geometry.normals.push(src[ib + 1u64]); obj.geometry.normals.push(src[ib + 2u64]) }
+    if ic + 2u64 < src.len() { obj.geometry.normals.push(src[ic]); obj.geometry.normals.push(src[ic + 1u64]); obj.geometry.normals.push(src[ic + 2u64]) }
+    obj_set_object(mut state, obj)
+}
+
+fn obj_add_face_normal(mut state: ObjState, a: i64, b: i64, c: i64) {
+    let src = state.vertices
+    let ia = if a < 0i64 { 0u64 } else { a.to_u64() }
+    let ib = if b < 0i64 { 0u64 } else { b.to_u64() }
+    let ic = if c < 0i64 { 0u64 } else { c.to_u64() }
+    let vA = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let vB = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let vC = three.math.Vector3.new(0.0, 0.0, 0.0)
+    if ia + 2u64 < src.len() { vA.set(src[ia], src[ia + 1u64], src[ia + 2u64]) }
+    if ib + 2u64 < src.len() { vB.set(src[ib], src[ib + 1u64], src[ib + 2u64]) }
+    if ic + 2u64 < src.len() { vC.set(src[ic], src[ic + 1u64], src[ic + 2u64]) }
+    let cb = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let ab = three.math.Vector3.new(0.0, 0.0, 0.0)
+    cb.subVectors(vC, vB)
+    ab.subVectors(vA, vB)
+    cb.cross(ab)
+    cb.normalize()
+    let obj = obj_cur_object(mut state)
+    obj.geometry.normals.push(cb.x)
+    obj.geometry.normals.push(cb.y)
+    obj.geometry.normals.push(cb.z)
+    obj.geometry.normals.push(cb.x)
+    obj.geometry.normals.push(cb.y)
+    obj.geometry.normals.push(cb.z)
+    obj.geometry.normals.push(cb.x)
+    obj.geometry.normals.push(cb.y)
+    obj.geometry.normals.push(cb.z)
+    obj_set_object(mut state, obj)
+}
+
+fn obj_add_color(mut state: ObjState, a: i64, b: i64, c: i64) {
+    let src = state.colors
+    let obj = obj_cur_object(mut state)
+    let ia = if a < 0i64 { 0u64 } else { a.to_u64() }
+    let ib = if b < 0i64 { 0u64 } else { b.to_u64() }
+    let ic = if c < 0i64 { 0u64 } else { c.to_u64() }
+    if ia < src.len() && !src[ia].is_nan() {
+        obj.geometry.colors.push(src[ia]); obj.geometry.colors.push(src[ia + 1u64]); obj.geometry.colors.push(src[ia + 2u64])
+    }
+    if ib < src.len() && !src[ib].is_nan() {
+        obj.geometry.colors.push(src[ib]); obj.geometry.colors.push(src[ib + 1u64]); obj.geometry.colors.push(src[ib + 2u64])
+    }
+    if ic < src.len() && !src[ic].is_nan() {
+        obj.geometry.colors.push(src[ic]); obj.geometry.colors.push(src[ic + 1u64]); obj.geometry.colors.push(src[ic + 2u64])
+    }
+    obj_set_object(mut state, obj)
+}
+
+fn obj_add_uv(mut state: ObjState, a: i64, b: i64, c: i64) {
+    let src = state.uvs
+    let obj = obj_cur_object(mut state)
+    let ia = if a < 0i64 { 0u64 } else { a.to_u64() }
+    let ib = if b < 0i64 { 0u64 } else { b.to_u64() }
+    let ic = if c < 0i64 { 0u64 } else { c.to_u64() }
+    if ia + 1u64 < src.len() { obj.geometry.uvs.push(src[ia]); obj.geometry.uvs.push(src[ia + 1u64]) }
+    if ib + 1u64 < src.len() { obj.geometry.uvs.push(src[ib]); obj.geometry.uvs.push(src[ib + 1u64]) }
+    if ic + 1u64 < src.len() { obj.geometry.uvs.push(src[ic]); obj.geometry.uvs.push(src[ic + 1u64]) }
+    obj_set_object(mut state, obj)
+}
+
+fn obj_add_default_uv(mut state: ObjState) {
+    let obj = obj_cur_object(mut state)
+    obj.geometry.uvs.push(0.0)
+    obj.geometry.uvs.push(0.0)
+    obj.geometry.uvs.push(0.0)
+    obj.geometry.uvs.push(0.0)
+    obj.geometry.uvs.push(0.0)
+    obj.geometry.uvs.push(0.0)
+    obj_set_object(mut state, obj)
+}
+
+fn obj_add_uv_line(mut state: ObjState, a: i64) {
+    let src = state.uvs
+    let obj = obj_cur_object(mut state)
+    let ia = if a < 0i64 { 0u64 } else { a.to_u64() }
+    if ia + 1u64 < src.len() {
+        obj.geometry.uvs.push(src[ia])
+        obj.geometry.uvs.push(src[ia + 1u64])
+    }
+    obj_set_object(mut state, obj)
+}
+
+/// `addFace(a, b, c, ua, ub, uc, na, nb, nc)` (strings; empty = absent).
+fn obj_add_face(
+    mut state: ObjState,
+    a: str, b: str, c: str,
+    ua: str, ub: str, uc: str,
+    na: str, nb: str, nc: str
+) {
+    let vLen = state.vertices.len()
+    let mut_ia = obj_parse_vertex_index(a, vLen)
+    let mut_ib = obj_parse_vertex_index(b, vLen)
+    let mut_ic = obj_parse_vertex_index(c, vLen)
+    obj_add_vertex(mut state, mut_ia, mut_ib, mut_ic)
+    obj_add_color(mut state, mut_ia, mut_ib, mut_ic)
+    if na.len() > 0u64 {
+        let nLen = state.normals.len()
+        mut_ia = obj_parse_vertex_index(na, nLen)
+        mut_ib = obj_parse_vertex_index(nb, nLen)
+        mut_ic = obj_parse_vertex_index(nc, nLen)
+        obj_add_normal(mut state, mut_ia, mut_ib, mut_ic)
+    } else {
+        obj_add_face_normal(mut state, mut_ia, mut_ib, mut_ic)
+    }
+    if ua.len() > 0u64 {
+        let uvLen = state.uvs.len()
+        mut_ia = obj_parse_uv_index(ua, uvLen)
+        mut_ib = obj_parse_uv_index(ub, uvLen)
+        mut_ic = obj_parse_uv_index(uc, uvLen)
+        obj_add_uv(mut state, mut_ia, mut_ib, mut_ic)
+        let obj = obj_cur_object(mut state)
+        obj.geometry.hasUVIndices = true
+        obj_set_object(mut state, obj)
+    } else {
+        obj_add_default_uv(mut state)
+    }
+}
+
+fn obj_add_point_geometry(mut state: ObjState, vertices: [str]) {
+    let mut_obj = obj_cur_object(mut state)
+    mut_obj.geometry.type_ = "Points".clone()
+    obj_set_object(mut state, mut_obj)
+    let vLen = state.vertices.len()
+    for vi in 0..vertices.len() {
+        let index = obj_parse_vertex_index(vertices[vi], vLen)
+        obj_push_vertex(mut state, index)
+        obj_add_color(mut state, index, index, index)
+    }
+}
+
+fn obj_add_line_geometry(mut state: ObjState, vertices: [str], uvs: [str]) {
+    let mut_obj = obj_cur_object(mut state)
+    mut_obj.geometry.type_ = "Line".clone()
+    obj_set_object(mut state, mut_obj)
+    let vLen = state.vertices.len()
+    if vertices.len() >= 2u64 {
+        for vi in 0..vertices.len() - 1u64 {
+            obj_push_vertex(mut state, obj_parse_vertex_index(vertices[vi], vLen))
+            obj_push_vertex(mut state, obj_parse_vertex_index(vertices[vi + 1u64], vLen))
+        }
+    }
+    let uvLen = state.uvs.len()
+    if uvs.len() >= 2u64 {
+        for uvi in 0..uvs.len() - 1u64 {
+            obj_add_uv_line(mut state, obj_parse_uv_index(uvs[uvi], uvLen))
+            obj_add_uv_line(mut state, obj_parse_uv_index(uvs[uvi + 1u64], uvLen))
+        }
+    }
+}
+
+/// Splits a face vertex token `v/vt/vn` into its parts (empty string when absent).
+fn obj_split_face_vertex(vertex: str) -> [str; 3] {
+    let parts = split_char(vertex, 47u8)
+    let out: [str; 3] = ["", "", ""]
+    if parts.len() > 0u64 { out[0] = parts[0].clone() }
+    if parts.len() > 1u64 { out[1] = parts[1].clone() }
+    if parts.len() > 2u64 { out[2] = parts[2].clone() }
+    return out
+}
+
+fn obj_is_object_line(line: str) -> bool {
+    if line.len() == 0u64 { return false }
+    let c = line.byte(0u64)
+    if c != 111u8 && c != 103u8 { return false } // 'o' or 'g'
+    if line.len() == 1u64 { return true }
+    return is_ws(line.byte(1u64))
+}
+
+fn obj_make_line_material(src: three.materials.Material, color: three.math.Color) -> three.materials.Material {
+    let lbm = three.materials.LineBasicMaterial.new()
+    lbm.material.to_copy(src)
+    lbm.material.type = "LineBasicMaterial".clone()
+    lbm.color.copyFrom(color)
+    return lbm.material
+}
+
+fn obj_make_points_material(src: three.materials.Material, color: three.math.Color, map: Option<three.textures.Texture>) -> three.materials.Material {
+    let pm = three.materials.PointsMaterial.new()
+    pm.material.to_copy(src)
+    pm.material.type = "PointsMaterial".clone()
+    pm.color.copyFrom(color)
+    pm.map = map
+    return pm.material
+}
+
+/// `parse(text)`.
+pub fn OBJLoader.parse(l: OBJLoader, text: str) -> OBJResult {
+    let state = ObjState {}
+    let mut_src = text.clone()
+    if find(mut_src, "\r\n") is .Some(_) {
+        mut_src = mut_src.replace("\r\n", "\n")
+    }
+    if find(mut_src, "\\\n") is .Some(_) {
+        mut_src = mut_src.replace("\\\n", "")
+    }
+    let lines = split_char(mut_src, 10u8)
+    let color = three.math.Color.new(1.0, 1.0, 1.0)
+    // ParserState() starts with an empty object.
+    obj_start_object(mut state, "", false)
+    for i in 0..lines.len() {
+        let line = trim_start(lines[i])
+        if line.len() == 0u64 { continue }
+        let lineFirstChar = line.byte(0u64)
+        if lineFirstChar == 35u8 { continue } // '#'
+        if lineFirstChar == 118u8 { // 'v'
+            let data = split_ws(line)
+            if data.len() > 0u64 && data[0] == "v" {
+                let x = if data.len() > 1u64 { parse_float(data[1]) } else { std.f64.NAN }
+                let y = if data.len() > 2u64 { parse_float(data[2]) } else { std.f64.NAN }
+                let z = if data.len() > 3u64 { parse_float(data[3]) } else { std.f64.NAN }
+                state.vertices.push(x)
+                state.vertices.push(y)
+                state.vertices.push(z)
+                if data.len() >= 7u64 {
+                    color.setRGB(parse_float(data[4]), parse_float(data[5]), parse_float(data[6]), .Srgb)
+                    state.colors.push(color.r)
+                    state.colors.push(color.g)
+                    state.colors.push(color.b)
+                } else {
+                    state.colors.push(std.f64.NAN)
+                    state.colors.push(std.f64.NAN)
+                    state.colors.push(std.f64.NAN)
+                }
+            } else if data.len() > 0u64 && data[0] == "vn" {
+                let x = if data.len() > 1u64 { parse_float(data[1]) } else { std.f64.NAN }
+                let y = if data.len() > 2u64 { parse_float(data[2]) } else { std.f64.NAN }
+                let z = if data.len() > 3u64 { parse_float(data[3]) } else { std.f64.NAN }
+                state.normals.push(x)
+                state.normals.push(y)
+                state.normals.push(z)
+            } else if data.len() > 0u64 && data[0] == "vt" {
+                let u = if data.len() > 1u64 { parse_float(data[1]) } else { std.f64.NAN }
+                let v = if data.len() > 2u64 { parse_float(data[2]) } else { std.f64.NAN }
+                state.uvs.push(u)
+                state.uvs.push(v)
+            }
+        } else if lineFirstChar == 102u8 { // 'f'
+            let lineData = trim(line[1u64..line.len()].clone())
+            let vertexData = split_ws(lineData)
+            let faceVertices = Vec.new<[str; 3]>()
+            for j in 0..vertexData.len() {
+                if vertexData[j].len() > 0u64 {
+                    faceVertices.push(obj_split_face_vertex(vertexData[j]))
+                }
+            }
+            if faceVertices.len() >= 3u64 {
+                let v1 = faceVertices[0]
+                for j in 1..faceVertices.len() - 1u64 {
+                    let v2 = faceVertices[j]
+                    let v3 = faceVertices[j + 1u64]
+                    obj_add_face(
+                        mut state,
+                        v1[0].clone(), v2[0].clone(), v3[0].clone(),
+                        v1[1].clone(), v2[1].clone(), v3[1].clone(),
+                        v1[2].clone(), v2[2].clone(), v3[2].clone()
+                    )
+                }
+            }
+        } else if lineFirstChar == 108u8 { // 'l'
+            let lineParts = split_ws(trim(line[1u64..line.len()].clone()))
+            let mut_lineVertices = Vec.new<str>()
+            let lineUVs = Vec.new<str>()
+            if find(line, "/") is .None {
+                for k in 0..lineParts.len() { mut_lineVertices.push(lineParts[k].clone()) }
+            } else {
+                for li in 0..lineParts.len() {
+                    let parts = split_char(lineParts[li], 47u8)
+                    if parts.len() > 0u64 && parts[0].len() > 0u64 { mut_lineVertices.push(parts[0].clone()) }
+                    if parts.len() > 1u64 && parts[1].len() > 0u64 { lineUVs.push(parts[1].clone()) }
+                }
+            }
+            obj_add_line_geometry(mut state, mut_lineVertices, lineUVs)
+        } else if lineFirstChar == 112u8 { // 'p'
+            let lineData = trim(line[1u64..line.len()].clone())
+            let pointData = split_ws(lineData)
+            obj_add_point_geometry(mut state, pointData)
+        } else if obj_is_object_line(line) {
+            let name = trim(line[1u64..line.len()].clone())
+            obj_start_object(mut state, name, true)
+        } else if line.starts_with("usemtl ") {
+            obj_start_material(mut state, trim(line[7u64..line.len()].clone()))
+        } else if line.starts_with("mtllib ") {
+            state.materialLibraries.push(trim(line[7u64..line.len()].clone()))
+        } else if line.starts_with("usemap ") {
+            // warn only: rendering identifiers are not supported
+        } else if lineFirstChar == 115u8 { // 's'
+            let result = split_char(line, 32u8)
+            let mut_obj = obj_cur_object(mut state)
+            if result.len() > 1u64 {
+                let value = to_lower(trim(result[1]))
+                mut_obj.smooth = value != "0" && value != "off"
+            } else {
+                mut_obj.smooth = true
+            }
+            let smooth = mut_obj.smooth
+            if mut_obj.materials.len() > 0u64 {
+                let li = mut_obj.materials.len() - 1u64
+                mut_obj.materials[li].smooth = smooth
+            }
+            obj_set_object(mut state, mut_obj)
+        }
+    }
+    let _fin = obj_finalize(mut state, true)
+    let result = OBJResult {}
+    let container = result.container
+    result.materialLibraries = state.materialLibraries.clone()
+    let hasPrimitives = !(state.objects.len() == 1u64 && state.objects[0].geometry.vertices.len() == 0u64)
+    if hasPrimitives {
+        for i in 0..state.objects.len() {
+            let object = state.objects[i]
+            let geometry = object.geometry
+            let materials = object.materials
+            let isLine = geometry.type_ == "Line"
+            let isPoints = geometry.type_ == "Points"
+            let mut_hasVertexColors = false
+            if geometry.vertices.len() == 0u64 { continue }
+            let buffergeometry = three.core.BufferGeometry.new()
+            buffergeometry.setAttribute("position", three.core.BufferAttribute.new(.F64(geometry.vertices.clone()), 3u64, false))
+            if geometry.normals.len() > 0u64 {
+                buffergeometry.setAttribute("normal", three.core.BufferAttribute.new(.F64(geometry.normals.clone()), 3u64, false))
+            }
+            if geometry.colors.len() > 0u64 {
+                mut_hasVertexColors = true
+                buffergeometry.setAttribute("color", three.core.BufferAttribute.new(.F64(geometry.colors.clone()), 3u64, false))
+            }
+            if geometry.hasUVIndices {
+                buffergeometry.setAttribute("uv", three.core.BufferAttribute.new(.F64(geometry.uvs.clone()), 2u64, false))
+            }
+            let createdMaterials = Vec.new<three.materials.Material>()
+            for mi in 0..materials.len() {
+                let sourceMaterial = materials[mi]
+                let materialHash = "${sourceMaterial.name}_${sourceMaterial.smooth}_${mut_hasVertexColors}"
+                let mut_found: Option<three.materials.Material> = .None
+                if state.materials.lookup(materialHash) is .Some(slot) {
+                    let s = slot
+                    if s is .Phong(p) { mut_found = .Some(p.material) }
+                    else if s is .Line(lb) { mut_found = .Some(lb.material) }
+                    else if s is .Points(pm) { mut_found = .Some(pm.material) }
+                }
+                if l.materials is .Some(c0) {
+                    let creator = c0
+                    let created = MaterialCreator.create(mut creator, sourceMaterial.name)
+                    if created is .Some(phong) {
+                        let mat = phong.material
+                        if isLine && mat.type != "LineBasicMaterial" {
+                            mut_found = .Some(obj_make_line_material(mat, phong.color))
+                        } else if isPoints && mat.type != "PointsMaterial" {
+                            mut_found = .Some(obj_make_points_material(mat, phong.color, phong.map))
+                        } else {
+                            mut_found = .Some(mat)
+                        }
+                    }
+                }
+                if mut_found is .None {
+                    if isLine {
+                        let lbm = three.materials.LineBasicMaterial.new()
+                        let m = lbm.material
+                        m.name = sourceMaterial.name.clone()
+                        m.flatShading = !sourceMaterial.smooth
+                        m.vertexColors = mut_hasVertexColors
+                        mut_found = .Some(m)
+                        state.materials.insert(materialHash, .Line(lbm))
+                    } else if isPoints {
+                        let pm = three.materials.PointsMaterial.new()
+                        pm.size = 1.0
+                        pm.sizeAttenuation = false
+                        pm.material.name = sourceMaterial.name.clone()
+                        pm.material.flatShading = !sourceMaterial.smooth
+                        pm.material.vertexColors = mut_hasVertexColors
+                        mut_found = .Some(pm.material)
+                        state.materials.insert(materialHash, .Points(pm))
+                    } else {
+                        let ph = three.materials.MeshPhongMaterial.new()
+                        ph.material.name = sourceMaterial.name.clone()
+                        ph.material.flatShading = !sourceMaterial.smooth
+                        ph.material.vertexColors = mut_hasVertexColors
+                        mut_found = .Some(ph.material)
+                        state.materials.insert(materialHash, .Phong(ph))
+                    }
+                }
+                if mut_found is .Some(m) { createdMaterials.push(m) }
+            }
+            let mut_meshObject: Option<three.core.Object3D> = .None
+            if createdMaterials.len() > 1u64 {
+                for mi in 0..materials.len() {
+                    let sourceMaterial = materials[mi]
+                    let gs = if sourceMaterial.groupStart < 0i64 { 0u64 } else { sourceMaterial.groupStart.to_u64() }
+                    let gc = if sourceMaterial.groupCount < 0i64 { 0u64 } else { sourceMaterial.groupCount.to_u64() }
+                    buffergeometry.addGroup(gs, gc, .Some(mi))
+                }
+            }
+            let firstMat = if createdMaterials.len() > 0u64 { createdMaterials[0].clone() } else { three.materials.Material.new() }
+            if isLine {
+                let ls = three.objects.LineSegments.new(buffergeometry, firstMat)
+                ls.line.object.name = object.name.clone()
+                mut_meshObject = .Some(ls.line.object)
+            } else if isPoints {
+                let pts = three.objects.Points.new(buffergeometry, firstMat)
+                pts.object.name = object.name.clone()
+                mut_meshObject = .Some(pts.object)
+            } else {
+                let mesh = three.objects.Mesh.new(buffergeometry, firstMat)
+                mesh.object.name = object.name.clone()
+                mut_meshObject = .Some(mesh.object)
+            }
+            for ci in 0..createdMaterials.len() { result.materials.push(createdMaterials[ci].clone()) }
+            if mut_meshObject is .Some(mo) { container.object.add(mo) }
+        }
+    } else {
+        if state.vertices.len() > 0u64 {
+            let pm = three.materials.PointsMaterial.new()
+            pm.size = 1.0
+            pm.sizeAttenuation = false
+            let buffergeometry = three.core.BufferGeometry.new()
+            buffergeometry.setAttribute("position", three.core.BufferAttribute.new(.F64(state.vertices.clone()), 3u64, false))
+            if state.colors.len() > 0u64 && !state.colors[0u64].is_nan() {
+                buffergeometry.setAttribute("color", three.core.BufferAttribute.new(.F64(state.colors.clone()), 3u64, false))
+                pm.material.vertexColors = true
+            }
+            let points = three.objects.Points.new(buffergeometry, pm.material)
+            container.object.add(points.object)
+        }
+    }
+    result.container = container
+    return result
+}
