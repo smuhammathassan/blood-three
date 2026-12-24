@@ -17,7 +17,14 @@
 ///   the final fullscreen draw (`renderer.render(mesh, camera)` → `renderCalls`).
 /// - User effects are `OutputEffect` descriptors (`enabled`, `needsSwap`,
 ///   `needsDepthTexture`, `isRenderPass`, `setSize`, `setDepthTexture`) since Blood
-///   cannot store closures; `end` reports which effects would run.
+///   cannot store closures. `end` builds the ping-pong pass list AND executes each
+///   enabled effect pass: it binds the write target (`OutputRenderer.setRenderTarget`),
+///   binds the effect's fullscreen-quad material and uploads its uniforms (`tDiffuse` =
+///   read-buffer texture, `deltaTime`, plus the effect's own uniforms registered with
+///   `setEffectMaterial`), calls the effect's optional `render_fn` hook, and draws the
+///   pass quad (counters on `OutputRenderer` / `WebGLOutput`). The pipeline
+///   (`WebGLRenderer.renderOutputEnd`) then runs the returned `OutputPass` list through
+///   its quad-draw path.
 /// - `performance.now()` is the `time` argument of `end` (milliseconds).
 /// - `_outputColorSpace` / `_outputToneMapping` start as `None` (`hasOutputState`).
 /// - Tone mapping defines map `toneMappingMap` is `toneMappingDefine(id) -> Option<str>`.
@@ -46,6 +53,32 @@ pub struct OutputEffect {
     pub hasSetSize: bool = false,
     /// `effect.setDepthTexture` is defined.
     pub hasSetDepthTexture: bool = false,
+    /// Optional `effect.render(renderer, writeBuffer, readBuffer, deltaTime)` hook.
+    /// Called once per enabled pass with the resolved read/write target ids.
+    pub render_fn: Option<fn(OutputEffectCall)> = .None,
+}
+
+/// Arguments passed to `OutputEffect.render_fn` (the handles three.js passes as
+/// `(renderer, writeBuffer, readBuffer, deltaTime)` plus the pass's quad material).
+@derive(Copy)
+pub struct OutputEffectCall {
+    pub effectIndex: u64 = 0,
+    pub readBuffer: OutputBuffer = .TargetScene,
+    pub writeBuffer: OutputBuffer = .TargetA,
+    pub readTextureId: u64 = 0,
+    pub writeTargetId: u64 = 0,
+    pub deltaTime: f64 = 0.0,
+    pub materialId: u64 = 0,
+    pub uniformCount: u64 = 0,
+}
+
+/// The quad material + uniforms of one effect pass (registered with
+/// `WebGLOutput.setEffectMaterial`). `uniforms` are uploaded on every pass; `tDiffuse`
+/// and `deltaTime` are filled in by `end` from the read buffer / pass timing.
+pub struct OutputEffectMaterial {
+    pub effectIndex: u64 = 0,
+    pub materialId: u64 = 0,
+    pub uniforms: std.Map<str, three.core.Uniform> = std.Map.new(),
 }
 
 /// Which target a pass reads / writes.
@@ -76,6 +109,13 @@ pub struct OutputRenderer {
     pub renderTargetHeight: f64 = 1.0,
     pub setRenderTargetCalls: u64 = 0,
     pub renderCalls: u64 = 0,
+    /// Fullscreen-quad draws issued for effect passes.
+    pub quadDraws: u64 = 0,
+    /// Enabled effect passes executed.
+    pub effectCalls: u64 = 0,
+    /// Material uniforms uploaded for effect passes.
+    pub uniformUploads: u64 = 0,
+    pub lastCall: OutputEffectCall = OutputEffectCall {},
 }
 
 pub fn OutputRenderer.new() -> OutputRenderer {
@@ -133,6 +173,16 @@ pub struct WebGLOutput {
     pub defines: std.Map<str, str> = std.Map.new()
     pub tDiffuse: u64 = 0
     pub materialNeedsUpdate: bool = false
+    /// Fullscreen pass quad handles (position: [-1,3,0, -1,-1,0, 3,-1,0], uv: [0,2,0,0,2,0]).
+    pub quadGeometryId: u64 = 1
+    pub quadMaterialId: u64 = 1
+    pub quadVertexCount: u64 = 3
+    /// Per-effect quad materials (effect index -> material id + uniforms).
+    pub effectMaterials: Vec<OutputEffectMaterial> = Vec.new()
+    /// Execution counters for the effect passes run by `end`.
+    pub effectPassesRun: u64 = 0
+    pub effectQuadDraws: u64 = 0
+    pub effectUniformUploads: u64 = 0
 }
 
 /// `new WebGLOutput(type, width, height, antialias, depth, stencil)`.
@@ -229,6 +279,39 @@ pub fn WebGLOutput.setEffects(mut o: WebGLOutput, effects: Vec<OutputEffect>) {
     }
 }
 
+/// Register (or replace) the fullscreen-quad material + uniforms of an effect pass.
+pub fn WebGLOutput.setEffectMaterial(mut o: WebGLOutput, effect_index: u64, material_id: u64, uniforms: std.Map<str, three.core.Uniform>) {
+    for i in 0..o.effectMaterials.len() {
+        if o.effectMaterials[i].effectIndex == effect_index {
+            o.effectMaterials[i].materialId = material_id
+            o.effectMaterials[i].uniforms = uniforms
+            return
+        }
+    }
+    o.effectMaterials.push(OutputEffectMaterial {
+        effectIndex: effect_index,
+        materialId: material_id,
+        uniforms,
+    })
+}
+
+/// Index into `effectMaterials` for an effect index (`None` when no material registered).
+pub fn WebGLOutput.effectMaterialIndex(o: WebGLOutput, effect_index: u64) -> Option<u64> {
+    for i in 0..o.effectMaterials.len() {
+        if o.effectMaterials[i].effectIndex == effect_index { return .Some(i) }
+    }
+    return .None
+}
+
+/// `targetId` of a ping-pong buffer: TargetScene = 1, TargetA = 2, TargetB = 3.
+pub fn outputTargetId(buf: OutputBuffer) -> u64 {
+    match buf {
+        .TargetScene => return 1u64,
+        .TargetA => return 2u64,
+        .TargetB => return 3u64,
+    }
+}
+
 /// `begin(renderer, renderTarget)`.
 pub fn WebGLOutput.begin(mut o: WebGLOutput, mut r: OutputRenderer, hasRenderTarget: bool) -> bool {
     if o.isCompositing { return false }
@@ -292,12 +375,52 @@ pub fn WebGLOutput.end(mut o: WebGLOutput, mut r: OutputRenderer, time: f64) -> 
     for i in 0..o.effects.len() {
         let effect = o.effects[i]
         if !effect.enabled { continue }
-        passes.push(OutputPass {
+        let pass = OutputPass {
             effectIndex: i,
             readBuffer,
             writeBuffer,
             deltaTime,
-        })
+        }
+        passes.push(pass)
+
+        // run the effect pass: bind the write target, bind the quad material, upload
+        // its uniforms (tDiffuse + deltaTime + effect uniforms), draw the quad.
+        let readTex = outputBufferTexture(o, readBuffer)
+        let writeTarget = outputTargetId(writeBuffer)
+        r.setRenderTarget(writeTarget)
+        let materialId = o.quadMaterialId
+        let mut uniformCount = 2u64
+        match o.effectMaterialIndex(i) {
+            .Some(mi) => {
+                let em = o.effectMaterials[mi].clone()
+                if em.materialId != 0 { materialId = em.materialId }
+                // count the effect's own uniforms plus tDiffuse / deltaTime
+                uniformCount = 2u64 + em.uniforms.entries().len()
+            }
+            .None => {}
+        }
+        let call = OutputEffectCall {
+            effectIndex: i,
+            readBuffer,
+            writeBuffer,
+            readTextureId: readTex,
+            writeTargetId: writeTarget,
+            deltaTime,
+            materialId,
+            uniformCount,
+        }
+        match effect.render_fn {
+            .Some(f) => { f(call) }
+            .None => {}
+        }
+        r.lastCall = call
+        r.effectCalls += 1u64
+        r.quadDraws += 1u64
+        r.uniformUploads += uniformCount
+        o.effectPassesRun += 1u64
+        o.effectQuadDraws += 1u64
+        o.effectUniformUploads += uniformCount
+
         if effect.needsSwap {
             readBuffer = writeBuffer
             if writeBuffer == .TargetA {
