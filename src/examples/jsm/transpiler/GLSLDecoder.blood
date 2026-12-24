@@ -1,0 +1,302 @@
+/// Port of three/examples/jsm/transpiler/GLSLDecoder.js (three.js r189dev).
+/// GLSL -> AST decoder.
+///
+/// Port status: PARTIAL.
+/// - PORTED (pure): the tokenizer (`Tokenizer`/`Token`/`TokenParserList`), i.e.
+///   `tokenizeGLSL(source) -> Vec<GLSLToken>` with the exact JS token rules
+///   (whitespace skip, newline and comment "tag" tokens attached to the next token,
+///   numbers incl. hex/exponent suffixes, single/double-quoted strings with escapes,
+///   dotted literals, longest-match operators), plus `getFunctionName` (the
+///   `inversesqrt -> inverseSqrt` GLSL-to-TSL table) and `getGroupDelta`.
+/// - NOT PORTED (documented gap): the preprocessor (`preprocess`, `expandMacros`,
+///   `extractMacroArgs`, `evaluateCondition`), the recursive-descent parser
+///   (`parseExpressionFromTokens` with its 15 precedence levels,
+///   `parseAccessorElementsFromTokens`, `parseFunctionParametersFromTokens`,
+///   `parseFunction`, `parseVariables*`, `parseUniform/Varying/StructDefinition`,
+///   `parseReturn/While/DoWhile/For/Switch/SwitchCases/If/Block`) and the polyfill
+///   table machinery (`addPolyfill`). They need string-building/stateful decoder
+///   objects and are left for a follow-up; the AST types they build exist in
+///   AST.blood and the Linker can process hand-built ASTs today.
+/// - `samplers`, `samplersCube`, `samplers3D` are exposed as `const` arrays.
+namespace three.examples.transpiler
+
+pub const GLSL_UNARY_OPERATORS: [str; 6] = ["+", "-", "~", "!", "++", "--"]
+pub const GLSL_ARITHMETIC_OPERATORS: [str; 8] = ["*", "/", "%", "+", "-", "<<", ">>"]
+pub const GLSL_ASSOCIATIVITY_RIGHT_TO_LEFT: [str; 16] = ["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>=", ",", "?", ":", "^^", "||"]
+pub const GLSL_SAMPLERS: [str; 9] = ["sampler1D", "sampler2D", "sampler2DArray", "sampler2DShadow", "sampler2DArrayShadow", "isampler2D", "isampler2DArray", "usampler2D", "usampler2DArray"]
+pub const GLSL_SAMPLERS_CUBE: [str; 4] = ["samplerCube", "samplerCubeShadow", "usamplerCube", "isamplerCube"]
+pub const GLSL_SAMPLERS_3D: [str; 3] = ["sampler3D", "isampler3D", "usampler3D"]
+
+/// Operator list in the order the JS builds `operatorsRegExp` (longest first).
+pub const GLSL_OPERATORS: [str; 45] = [
+    "<<=", ">>=", "++", "--", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "^^", "^=", "|=",
+    "<=", ">=", "==", "!=", "&&", "||",
+    "(", ")", "[", "]", "{", "}",
+    ".", ",", ";", "!", "=", "~", "*", "/", "%", "+", "-", "<", ">", "&", "^", "|", "?", ":", "#"
+]
+
+/// `getFunctionName(str)`: `glslToTSL[str] || str`.
+pub fn getFunctionName(str: str) -> str {
+    if str == "inversesqrt" {
+        return "inverseSqrt"
+    }
+    return str.clone()
+}
+
+/// `getGroupDelta(str)`: +1 for an opening bracket, -1 for a closing one, else 0.
+pub fn getGroupDelta(str: str) -> i64 {
+    if str == "(" || str == "[" || str == "{" {
+        return 1i64
+    }
+    if str == ")" || str == "]" || str == "}" {
+        return -1i64
+    }
+    return 0i64
+}
+
+/// `Token.LINE/COMMENT/NUMBER/STRING/LITERAL/OPERATOR`.
+pub enum GLSLTokenType {
+    Line
+    Comment
+    Number
+    String
+    Literal
+    Operator
+}
+
+pub struct GLSLToken {
+    pub kind: GLSLTokenType = .Operator
+    /// token text: full match, except strings where it is the inner value (regex group 2)
+    pub str: str = ""
+    pub pos: u64 = 0u64
+    pub isTag: bool = false
+    /// tag tokens (newlines / comments) that preceded this token
+    pub tags: Vec<GLSLToken> = Vec.new<GLSLToken>()
+}
+
+/// `token.isNumber` / `isString` / `isLiteral` / `isOperator`.
+pub fn GLSLToken.isNumber(t: GLSLToken) -> bool {
+    return match t.kind { .Number => true, _ => false }
+}
+
+pub fn GLSLToken.isString(t: GLSLToken) -> bool {
+    return match t.kind { .String => true, _ => false }
+}
+
+pub fn GLSLToken.isLiteral(t: GLSLToken) -> bool {
+    return match t.kind { .Literal => true, _ => false }
+}
+
+pub fn GLSLToken.isOperator(t: GLSLToken) -> bool {
+    return match t.kind { .Operator => true, _ => false }
+}
+
+/// `token.endPos`.
+pub fn GLSLToken.endPos(t: GLSLToken) -> u64 {
+    return t.pos + t.str.len()
+}
+
+priv fn gd_is_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn gd_is_digit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8
+}
+
+priv fn gd_is_hex(b: u8) -> bool {
+    return gd_is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn gd_is_word(b: u8) -> bool {
+    return gd_is_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn gd_is_alpha(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// `spaceRegExp = /^((\t| )\n*)+/`: skip runs of tab/space (each followed by any newlines).
+priv fn gd_skip_space(s: str, posIn: u64) -> u64 {
+    let pos = posIn
+    let guard: u64 = 0
+    while guard < s.len() {
+        guard += 1u64
+        if pos >= s.len() {
+            return pos
+        }
+        let b = s.byte(pos)
+        if b == 32u8 || b == 9u8 {
+            pos += 1u64
+            while pos < s.len() && s.byte(pos) == 10u8 {
+                pos += 1u64
+            }
+        } else {
+            return pos
+        }
+    }
+    return pos
+}
+
+/// Match the next raw token at `pos` (after space skip). Returns the token and the
+/// consumed length via `out_len`; kind `.Line` etc. as in TokenParserList order.
+priv fn gd_next_token(s: str, posIn: u64) -> Option<GLSLToken> {
+    let pos = gd_skip_space(s, posIn)
+    if pos >= s.len() {
+        return .None
+    }
+    let n = s.len()
+    let b = s.byte(pos)
+    // 1. lineRegExp /^\n+/
+    if b == 10u8 {
+        let e = pos
+        while e < n && s.byte(e) == 10u8 {
+            e += 1u64
+        }
+        return .Some(GLSLToken { kind: .Line, str: s[pos..e].clone(), pos: pos, isTag: true })
+    }
+    // 2. commentRegExp /^\/\*[\s\S]*?\*\//
+    if b == 47u8 && pos + 1u64 < n && s.byte(pos + 1u64) == 42u8 {
+        let i = pos + 2u64
+        while i + 1u64 < n {
+            if s.byte(i) == 42u8 && s.byte(i + 1u64) == 47u8 {
+                return .Some(GLSLToken { kind: .Comment, str: s[pos..i + 2u64].clone(), pos: pos, isTag: true })
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    // 3. inlineCommentRegExp /^\/\/.*?(?=\n|$)/
+    if b == 47u8 && pos + 1u64 < n && s.byte(pos + 1u64) == 47u8 {
+        let e = pos + 2u64
+        while e < n && s.byte(e) != 10u8 {
+            e += 1u64
+        }
+        return .Some(GLSLToken { kind: .Comment, str: s[pos..e].clone(), pos: pos, isTag: true })
+    }
+    // 4. numberRegExp /^((0x\w+)|(\.?\d+\.?\d*((e-?\d+)|\w)?))/
+    if (b == 48u8 && pos + 2u64 < n && s.byte(pos + 1u64) == 120u8 && gd_is_word(s.byte(pos + 2u64))) {
+        let e = pos + 2u64
+        while e < n && gd_is_word(s.byte(e)) {
+            e += 1u64
+        }
+        return .Some(GLSLToken { kind: .Number, str: s[pos..e].clone(), pos: pos })
+    }
+    if gd_is_digit(b) || (b == 46u8 && pos + 1u64 < n && gd_is_digit(s.byte(pos + 1u64))) {
+        let mut_pos = pos
+        if s.byte(mut_pos) == 46u8 {
+            mut_pos += 1u64
+        }
+        while mut_pos < n && gd_is_digit(s.byte(mut_pos)) {
+            mut_pos += 1u64
+        }
+        if mut_pos < n && s.byte(mut_pos) == 46u8 {
+            mut_pos += 1u64
+            while mut_pos < n && gd_is_digit(s.byte(mut_pos)) {
+                mut_pos += 1u64
+            }
+        }
+        // ((e-?\d+)|\w)?
+        if mut_pos < n && s.byte(mut_pos) == 101u8 {
+            let j = mut_pos + 1u64
+            let k = if j < n && s.byte(j) == 45u8 { j + 1u64 } else { j }
+            if k < n && gd_is_digit(s.byte(k)) {
+                let e2 = k
+                while e2 < n && gd_is_digit(s.byte(e2)) {
+                    e2 += 1u64
+                }
+                mut_pos = e2
+            } else {
+                mut_pos += 1u64
+            }
+        } else if mut_pos < n && gd_is_word(s.byte(mut_pos)) {
+            mut_pos += 1u64
+        }
+        return .Some(GLSLToken { kind: .Number, str: s[pos..mut_pos].clone(), pos: pos })
+    }
+    // 5/6. strings
+    if b == 34u8 || b == 39u8 {
+        let quote = b
+        let i = pos + 1u64
+        while i < n {
+            let c = s.byte(i)
+            if c == 92u8 {
+                i += 2u64
+                continue
+            }
+            if c == quote {
+                return .Some(GLSLToken { kind: .String, str: s[pos + 1u64..i].clone(), pos: pos })
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    // 7. literalRegExp /^[A-Za-z](\w|\.)*/
+    if gd_is_alpha(b) {
+        let e = pos + 1u64
+        while e < n && (gd_is_word(s.byte(e)) || s.byte(e) == 46u8) {
+            e += 1u64
+        }
+        return .Some(GLSLToken { kind: .Literal, str: s[pos..e].clone(), pos: pos })
+    }
+    // 8. operators (longest match, list order)
+    let i: u64 = 0
+    while i < GLSL_OPERATORS.len() {
+        let op = GLSL_OPERATORS[i]
+        if pos + op.len() <= n && s[pos..pos + op.len()] == op {
+            return .Some(GLSLToken { kind: .Operator, str: op.clone(), pos: pos })
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// `readToken()`: returns the next non-tag token (with accumulated tags) and the
+/// position after it; trailing tags at end of input yield `.None`.
+priv fn gd_read_token(s: str, posIn: u64) -> Option<ReadTokenResult> {
+    let pos = posIn
+    let tags = Vec.new<GLSLToken>()
+    let guard: u64 = 0
+    while guard < s.len() + 1u64 {
+        guard += 1u64
+        match gd_next_token(s, pos) {
+            .None => { return .None },
+            .Some(t) => {
+                let next = t.pos + t.str.len()
+                if t.isTag {
+                    tags.push(t.clone())
+                    pos = next
+                    continue
+                }
+                let tok = t.clone()
+                tok.tags = tags.clone()
+                return .Some(ReadTokenResult { token: tok, nextPos: next })
+            }
+        }
+    }
+    return .None
+}
+
+pub struct ReadTokenResult {
+    pub token: GLSLToken = GLSLToken {}
+    pub nextPos: u64 = 0u64
+}
+
+/// `Tokenizer.tokenize()` + `readToken()`: consecutive tag tokens (newlines and
+/// comments) are attached to the next non-tag token's `tags`; trailing tags are dropped.
+pub fn tokenizeGLSL(source: str) -> Vec<GLSLToken> {
+    let tokens = Vec.new<GLSLToken>()
+    let pos = 0u64
+    let guard: u64 = 0
+    while guard < source.len() + 1u64 {
+        guard += 1u64
+        match gd_read_token(source, pos) {
+            .None => { return tokens },
+            .Some(r) => {
+                tokens.push(r.token.clone())
+                pos = r.nextPos
+            }
+        }
+    }
+    return tokens
+}

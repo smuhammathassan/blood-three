@@ -1,0 +1,507 @@
+/// Port of three/examples/jsm/loaders/NRRDLoader.js (three.js r189dev).
+/// NRRD (Nearly Raw Raster Data) volume loader: header fields, raw / ascii / hex /
+/// gzip encodings and typed voxel data -> `three.examples.misc.Volume`.
+///
+/// Port notes:
+/// - `parse(data: [u8]) -> Result<NRRDResult, str>` where
+///   `NRRDResult { volume, header }` (three.js attaches `headerObject` to
+///   `volume.header`; Blood's `Volume` has no header field, so it is returned alongside
+///   and `volume.dataType` mirrors `header.type`).
+/// - `Volume.matrix` / `inverseMatrix` in Blood's Volume are `Matrix3` (3x3 linear part);
+///   three.js builds a `Matrix4` from the same vectors, so only the upper-left 3x3 of
+///   `transition * ijk_to_transition` is stored here.
+/// - gzip data is inflated with `std.compress.deflate.inflate_zlib` after stripping the
+///   10-byte gzip header and 8-byte trailer (single-member gzip).
+/// - `complex` type maps to `VolumeData.F64`.
+/// - `parseDataAsText` scans whitespace-separated numbers (ascii decimal or hex).
+/// - `setSegmentation` is a plain field assignment (`l.segmentation = true`).
+namespace three.examples.loaders
+
+pub struct NRRDHeader {
+    pub isNrrd: bool = false
+    pub type_: str = ""
+    pub endian: str = ""
+    pub encoding: str = ""
+    pub dim: i64 = 0i64
+    pub sizes: Vec<u64> = Vec.new()
+    pub space: str = ""
+    pub space_origin: Vec<f64> = Vec.new()
+    pub vectors: Vec<[f64; 3]> = Vec.new()
+    pub spacings: Vec<f64> = Vec.new()
+    pub extra: std.Map<str, str> = std.Map.new()
+}
+
+pub struct NRRDResult {
+    pub volume: three.examples.misc.Volume = three.examples.misc.Volume.empty()
+    pub header: NRRDHeader = NRRDHeader {}
+}
+
+pub struct NRRDLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub segmentation: bool = false
+}
+
+/// `new NRRDLoader(manager)`.
+pub fn NRRDLoader.new(manager: three.loaders.LoadingManager) -> NRRDLoader {
+    NRRDLoader { loader: three.loaders.Loader.new(manager), segmentation: false }
+}
+
+/// `new NRRDLoader()`.
+pub fn NRRDLoader.default() -> NRRDLoader { NRRDLoader {} }
+
+pub fn NRRDLoader.setPath(mut l: NRRDLoader, path: str) { l.loader.setPath(path) }
+pub fn NRRDLoader.setResourcePath(mut l: NRRDLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn NRRDLoader.setCrossOrigin(mut l: NRRDLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn NRRDLoader.setWithCredentials(mut l: NRRDLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn NRRDLoader.setRequestHeader(mut l: NRRDLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn NRRDLoader.setPriority(mut l: NRRDLoader, value: str) { l.loader.setPriority(value) }
+pub fn NRRDLoader.setCache(mut l: NRRDLoader, value: str) { l.loader.setCache(value) }
+
+/// `setSegmentation(segmentation)`.
+pub fn NRRDLoader.setSegmentation(mut l: NRRDLoader, value: bool) { l.segmentation = value }
+
+/// `load(url, onLoad, host)`: binary payload -> `NRRDResult`.
+pub fn NRRDLoader.load(
+    mut l: NRRDLoader,
+    url: str,
+    onLoad: Option<fn(NRRDResult)>,
+    host: Option<fn(str) -> Option<Vec<u8>>>
+) -> Option<NRRDResult> {
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(bytes) {
+            match NRRDLoader.parse(l, bytes) {
+                .Ok(r) => {
+                    if onLoad is .Some(cb) { cb(r.clone()) }
+                    l.loader.manager.itemEnd(resolved)
+                    return .Some(r)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .None
+}
+
+fn nrrd_is_ws(c: u8) -> bool {
+    return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn nrrd_split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        while mut_i < n && nrrd_is_ws(s.byte(mut_i)) { mut_i += 1u64 }
+        let start = mut_i
+        while mut_i < n && !nrrd_is_ws(s.byte(mut_i)) { mut_i += 1u64 }
+        if mut_i > start { out.push(s[start..mut_i].clone()) }
+    }
+    return out
+}
+
+fn nrrd_has_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 48u8 && c <= 57u8 { return true }
+    }
+    return false
+}
+
+fn nrrd_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let mut_i = start
+    let stop = if end < data.len() { end } else { data.len() }
+    while mut_i < stop {
+        out.push(data[mut_i])
+        mut_i += 1u64
+    }
+    return out
+}
+
+/// `_parseChars(array, start, end)`.
+pub fn NRRDLoader.parseChars(data: [u8], start: u64, end: u64) -> str {
+    return std.text.from_utf8(nrrd_slice(data, start, end)) ?? ""
+}
+
+/// `parseHeader(header)`: fills an `NRRDHeader`; returns `Err` for the three.js throws.
+pub fn NRRDLoader.parseHeader(h: NRRDHeader, header: str) -> Result<NRRDHeader, str> {
+    let lines = header.split("\n")
+    for li in 0..lines.len() {
+        let raw = lines[li].trim()
+        if raw.len() == 0u64 { continue }
+        if raw.byte(0u64) == 35u8 { continue } // '#'
+        if raw.len() >= 4u64 && raw.byte(0u64) == 78u8 && raw.byte(1u64) == 82u8 && raw.byte(2u64) == 82u8 && raw.byte(3u64) == 68u8 && nrrd_has_digit(raw) {
+            h.isNrrd = true
+            continue
+        }
+        // /^(.*):(.*)/ : first colon
+        let mut_colon: i64 = -1i64
+        for k in 0..raw.len() {
+            if raw.byte(k) == 58u8 { mut_colon = k.to_i64(); break }
+        }
+        if mut_colon < 0i64 { continue }
+        let field = raw[0u64..mut_colon.to_u64()].trim()
+        let value = raw[mut_colon.to_u64() + 1u64..].trim()
+        if field == "type" {
+            h.type_ = value.clone()
+        } else if field == "endian" {
+            h.endian = value.clone()
+        } else if field == "encoding" {
+            h.encoding = value.clone()
+        } else if field == "dimension" {
+            h.dim = (std.num.parse_f64(value) ?? 0.0).to_i64()
+        } else if field == "sizes" {
+            let toks = nrrd_split_ws(value)
+            let out = Vec.new<u64>()
+            for i in 0..toks.len() { out.push((std.num.parse_f64(toks[i]) ?? 0.0).to_u64()) }
+            h.sizes = move out
+        } else if field == "space" {
+            h.space = value.clone()
+        } else if field == "space origin" {
+            let origin = Vec.new<f64>()
+            let toks = nrrd_split_ws(value)
+            for i in 0..toks.len() {
+                let mut_t = toks[i].clone()
+                if mut_t.len() > 0u64 && mut_t.byte(0u64) == 40u8 { mut_t = mut_t[1u64..].clone() }
+                let ln = mut_t.len()
+                if ln > 0u64 && mut_t.byte(ln - 1u64) == 41u8 { mut_t = mut_t[0u64..ln - 1u64].clone() }
+                origin.push(std.num.parse_f64(mut_t) ?? 0.0)
+            }
+            h.space_origin = origin
+        } else if field == "space directions" {
+            let vecs = Vec.new<[f64; 3]>()
+            let mut_i: u64 = 0u64
+            let n = value.len()
+            while mut_i < n {
+                if value.byte(mut_i) == 40u8 {
+                    let start = mut_i + 1u64
+                    while mut_i < n && value.byte(mut_i) != 41u8 { mut_i += 1u64 }
+                    let inner = value[start..mut_i].clone()
+                    let comps = nrrd_split_ws(inner.replace(",", " "))
+                    let mut_v: [f64; 3] = [0.0, 0.0, 0.0]
+                    for k in 0..3u64 {
+                        if k < comps.len() {
+                            if comps[k] != "nan" && comps[k] != "NaN" {
+                                mut_v[k] = std.num.parse_f64(comps[k]) ?? 0.0
+                            }
+                        }
+                    }
+                    vecs.push(mut_v)
+                }
+                mut_i += 1u64
+            }
+            h.vectors = vecs
+        } else if field == "spacings" {
+            let toks = nrrd_split_ws(value)
+            let out = Vec.new<f64>()
+            for i in 0..toks.len() { out.push(std.num.parse_f64(toks[i]) ?? std.f64.NAN) }
+            h.spacings = out
+        } else {
+            h.extra.insert(field.clone(), value.clone())
+        }
+    }
+    if !h.isNrrd {
+        return .Err("THREE.NRRDLoader: Not an NRRD file")
+    }
+    if h.encoding == "bz2" || h.encoding == "bzip2" {
+        return .Err("THREE.NRRDLoader: Bzip is not supported")
+    }
+    if h.vectors.len() == 0u64 {
+        h.vectors.push([1.0, 0.0, 0.0])
+        h.vectors.push([0.0, 1.0, 0.0])
+        h.vectors.push([0.0, 0.0, 1.0])
+        if h.spacings.len() > 0u64 {
+            for i in 0..3u64 {
+                if i < h.spacings.len() && !std.f64.is_nan(h.spacings[i]) {
+                    for j in 0..3u64 { h.vectors[i][j] *= h.spacings[i] }
+                }
+            }
+        }
+    }
+    return .Ok(h)
+}
+
+/// Storage kind selected by the NRRD `type` field.
+fn nrrd_type_kind(type_: str) -> u64 {
+    // 0 U8, 1 I8, 2 I16, 3 U16, 4 I32, 5 U32, 6 F32, 7 F64
+    if type_ == "uchar" || type_ == "unsigned char" || type_ == "uint8" || type_ == "uint8_t" { return 0u64 }
+    if type_ == "signed char" || type_ == "int8" || type_ == "int8_t" { return 1u64 }
+    if type_ == "short" || type_ == "short int" || type_ == "signed short" || type_ == "signed short int" || type_ == "int16" || type_ == "int16_t" { return 2u64 }
+    if type_ == "ushort" || type_ == "unsigned short" || type_ == "unsigned short int" || type_ == "uint16" || type_ == "uint16_t" { return 3u64 }
+    if type_ == "int" || type_ == "signed int" || type_ == "int32" || type_ == "int32_t" { return 4u64 }
+    if type_ == "uint" || type_ == "unsigned int" || type_ == "uint32" || type_ == "uint32_t" { return 5u64 }
+    if type_ == "float" { return 6u64 }
+    if type_ == "double" || type_ == "complex" { return 7u64 }
+    return 99u64
+}
+
+fn nrrd_is_float_kind(kind: u64) -> bool { return kind == 6u64 || kind == 7u64 }
+
+fn nrrd_read_le(data: [u8], off: u64, width: u64) -> u64 {
+    let mut_v: u64 = 0u64
+    let mut_k: u64 = 0u64
+    while mut_k < width {
+        let b = if off + mut_k < data.len() { data[off + mut_k].to_u64() } else { 0u64 }
+        mut_v |= b << (8u64 * mut_k)
+        mut_k += 1u64
+    }
+    return mut_v
+}
+
+/// Converts raw bytes into a `VolumeData` of the given kind (little-endian).
+fn nrrd_bytes_to_volume_data(kind: u64, data: [u8]) -> three.examples.misc.VolumeData {
+    let count = data.len()
+    if kind == 0u64 { return .U8(data) }
+    if kind == 1u64 {
+        let out = Vec.new<i8>()
+        for i in 0..count { out.push((data[i].to_i64() - (if data[i] >= 128u8 { 256i64 } else { 0i64 })).to_i8()) }
+        return .I8(out)
+    }
+    if kind == 2u64 {
+        let out = Vec.new<i16>()
+        let n = count / 2u64
+        for i in 0..n {
+            let mut_v = nrrd_read_le(data, i * 2u64, 2u64).to_i64()
+            if mut_v >= 32768i64 { mut_v -= 65536i64 }
+            out.push(mut_v.to_i16())
+        }
+        return .I16(out)
+    }
+    if kind == 3u64 {
+        let out = Vec.new<u16>()
+        let n = count / 2u64
+        for i in 0..n { out.push(nrrd_read_le(data, i * 2u64, 2u64).to_u16()) }
+        return .U16(out)
+    }
+    if kind == 4u64 {
+        let out = Vec.new<i32>()
+        let n = count / 4u64
+        for i in 0..n {
+            let mut_v = nrrd_read_le(data, i * 4u64, 4u64).to_i64()
+            if mut_v >= 2147483648i64 { mut_v -= 4294967296i64 }
+            out.push(mut_v.to_i32())
+        }
+        return .I32(out)
+    }
+    if kind == 5u64 {
+        let out = Vec.new<u32>()
+        let n = count / 4u64
+        for i in 0..n { out.push(nrrd_read_le(data, i * 4u64, 4u64).to_u32()) }
+        return .U32(out)
+    }
+    if kind == 6u64 {
+        let out = Vec.new<f64>()
+        let n = count / 4u64
+        for i in 0..n {
+            let bits = nrrd_read_le(data, i * 4u64, 4u64).to_u32()
+            out.push(std.f32.from_bits(bits).to_f64())
+        }
+        return .F32(out)
+    }
+    let out = Vec.new<f64>()
+    let n = count / 8u64
+    for i in 0..n {
+        let bits = nrrd_read_le(data, i * 8u64, 8u64)
+        out.push(std.f64.from_bits(bits))
+    }
+    return .F64(out)
+}
+
+/// `parseDataAsText(data)`: ascii (decimal) or hex numbers -> VolumeData.
+pub fn NRRDLoader.parseDataAsText(kind: u64, data: [u8], hex: bool) -> three.examples.misc.VolumeData {
+    let values = Vec.new<f64>()
+    let isFloat = nrrd_is_float_kind(kind)
+    let mut_num: str = ""
+    for i in 0..data.len() {
+        let value = data[i]
+        if (value < 9u8 || value > 13u8) && value != 32u8 {
+            let mut_s = mut_num
+            mut_s.push(std.text.from_utf8([value]) ?? "")
+            mut_num = mut_s
+        } else {
+            if mut_num.len() > 0u64 {
+                values.push(nrrd_parse_token(mut_num, isFloat, hex))
+                mut_num = ""
+            }
+        }
+    }
+    if mut_num.len() > 0u64 { values.push(nrrd_parse_token(mut_num, isFloat, hex)) }
+    // Convert f64 values into the typed storage.
+    if kind == 0u64 {
+        let out = Vec.new<u8>()
+        for i in 0..values.len() { out.push(values[i].to_u64().to_u8()) }
+        return .U8(out)
+    }
+    if kind == 1u64 {
+        let out = Vec.new<i8>()
+        for i in 0..values.len() { out.push(values[i].to_i64().to_i8()) }
+        return .I8(out)
+    }
+    if kind == 2u64 {
+        let out = Vec.new<i16>()
+        for i in 0..values.len() { out.push(values[i].to_i64().to_i16()) }
+        return .I16(out)
+    }
+    if kind == 3u64 {
+        let out = Vec.new<u16>()
+        for i in 0..values.len() { out.push(values[i].to_u64().to_u16()) }
+        return .U16(out)
+    }
+    if kind == 4u64 {
+        let out = Vec.new<i32>()
+        for i in 0..values.len() { out.push(values[i].to_i64().to_i32()) }
+        return .I32(out)
+    }
+    if kind == 5u64 {
+        let out = Vec.new<u32>()
+        for i in 0..values.len() { out.push(values[i].to_u64().to_u32()) }
+        return .U32(out)
+    }
+    if kind == 6u64 { return .F32(values) }
+    return .F64(values)
+}
+
+fn nrrd_parse_token(tok: str, isFloat: bool, hex: bool) -> f64 {
+    if hex && !isFloat {
+        let mut_v: u64 = 0u64
+        for i in 0..tok.len() {
+            let c = tok.byte(i)
+            let mut_d: u64 = 0u64
+            if c >= 48u8 && c <= 57u8 { mut_d = (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { mut_d = (c - 87u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { mut_d = (c - 55u8).to_u64() }
+            mut_v = mut_v * 16u64 + mut_d
+        }
+        return mut_v.to_f64()
+    }
+    return std.num.parse_f64(tok) ?? std.f64.NAN
+}
+
+fn nrrd_gunzip(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 18u64 { return .None }
+    // Strip the 10-byte gzip header and 8-byte trailer, then inflate the zlib stream.
+    let payload = nrrd_slice(data, 10u64, data.len() - 8u64)
+    let opts = std.compress.deflate.Options {
+        max_out: 64u64 * 1024u64 * 1024u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: payload.len() * 4u64
+    }
+    let r = try std.compress.deflate.inflate_zlib(payload, opts)
+    match r {
+        .Ok(v) => return .Some(v)
+        .Err(_) => return .None
+    }
+}
+
+/// `parse(data) -> Result<NRRDResult, str>`.
+pub fn NRRDLoader.parse(l: NRRDLoader, data: [u8]) -> Result<NRRDResult, str> {
+    // Find the end of the header: "\n\n".
+    let mut_headerEnd: i64 = -1i64
+    let mut_dataStart: u64 = 0u64
+    let mut_i: u64 = 1u64
+    while mut_i < data.len() {
+        if data[mut_i - 1u64] == 10u8 && data[mut_i] == 10u8 {
+            mut_headerEnd = (mut_i - 1u64).to_i64()
+            mut_dataStart = mut_i + 1u64
+            break
+        }
+        mut_i += 1u64
+    }
+    if mut_headerEnd < 0i64 { return .Err("THREE.NRRDLoader: Not an NRRD file") }
+    let headerText = NRRDLoader.parseChars(data, 0u64, mut_headerEnd.to_u64())
+    let header = NRRDLoader.parseHeader(NRRDHeader {}, headerText)?
+    let kind = nrrd_type_kind(header.type_)
+    if kind == 99u64 { return .Err("THREE.NRRDLoader: Unsupported NRRD data type: ${header.type_}") }
+    let body = nrrd_slice(data, mut_dataStart, data.len())
+    let mut_volumeData = three.examples.misc.VolumeData.U8(Vec.new<u8>())
+    let enc2 = if header.encoding.len() >= 2u64 { header.encoding[0u64..2u64].clone() } else { header.encoding.clone() }
+    if enc2 == "gz" {
+        let inflated = nrrd_gunzip(body) ?? Vec.new<u8>()
+        mut_volumeData = nrrd_bytes_to_volume_data(kind, inflated)
+    } else if header.encoding == "ascii" || header.encoding == "text" || header.encoding == "txt" || header.encoding == "hex" {
+        mut_volumeData = NRRDLoader.parseDataAsText(kind, body, header.encoding == "hex")
+    } else if header.encoding == "raw" {
+        mut_volumeData = nrrd_bytes_to_volume_data(kind, body.clone())
+    } else {
+        return .Err("THREE.NRRDLoader: Unsupported encoding: ${header.encoding}")
+    }
+    let volume = three.examples.misc.Volume.empty()
+    volume.segmentation = l.segmentation
+    volume.dataType = header.type_.clone()
+    volume.data = move mut_volumeData
+    let min_max = volume.computeMinMax()
+    let min = min_max[0]
+    let max = min_max[1]
+    volume.windowLow = min
+    volume.windowHigh = max
+    let sx = if header.sizes.len() > 0u64 { header.sizes[0].to_f64() } else { 0.0 }
+    let sy = if header.sizes.len() > 1u64 { header.sizes[1].to_f64() } else { 0.0 }
+    let sz = if header.sizes.len() > 2u64 { header.sizes[2].to_f64() } else { 0.0 }
+    volume.xLength = sx
+    volume.yLength = sy
+    volume.zLength = sz
+    // axisOrder
+    let mut_axisOrder: [str; 3] = ["x", "y", "z"]
+    if header.vectors.len() >= 3u64 {
+        let mut_xIndex: i64 = -1i64
+        let mut_yIndex: i64 = -1i64
+        let mut_zIndex: i64 = -1i64
+        for k in 0..3u64 {
+            if mut_xIndex < 0i64 && header.vectors[k][0] != 0.0 { mut_xIndex = k.to_i64() }
+            if mut_yIndex < 0i64 && header.vectors[k][1] != 0.0 { mut_yIndex = k.to_i64() }
+            if mut_zIndex < 0i64 && header.vectors[k][2] != 0.0 { mut_zIndex = k.to_i64() }
+        }
+        if mut_xIndex != mut_yIndex && mut_xIndex != mut_zIndex && mut_yIndex != mut_zIndex && mut_xIndex >= 0i64 && mut_yIndex >= 0i64 && mut_zIndex >= 0i64 {
+            mut_axisOrder[mut_xIndex.to_u64()] = "x"
+            mut_axisOrder[mut_yIndex.to_u64()] = "y"
+            mut_axisOrder[mut_zIndex.to_u64()] = "z"
+        }
+    }
+    volume.axisOrder = mut_axisOrder
+    let spacingX = three.math.Vector3.new(header.vectors[0][0], header.vectors[0][1], header.vectors[0][2]).length()
+    let spacingY = three.math.Vector3.new(header.vectors[1][0], header.vectors[1][1], header.vectors[1][2]).length()
+    let spacingZ = three.math.Vector3.new(header.vectors[2][0], header.vectors[2][1], header.vectors[2][2]).length()
+    volume.spacing = [spacingX, spacingY, spacingZ]
+    // transitionMatrix (Matrix3 upper-left 3x3 of the three.js Matrix4)
+    let transitionMatrix = three.math.Matrix3.IDENTITY
+    if header.space == "left-posterior-superior" {
+        transitionMatrix.set(-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+    } else if header.space == "left-anterior-superior" {
+        transitionMatrix.set(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    }
+    let v = header.vectors
+    let ijk_to_transition = three.math.Matrix3.IDENTITY
+    ijk_to_transition.set(
+        v[0][0], v[1][0], v[2][0],
+        v[0][1], v[1][1], v[2][1],
+        v[0][2], v[1][2], v[2][2]
+    )
+    let transition_to_ras = three.math.Matrix3.IDENTITY
+    transition_to_ras.multiplyMatrices(transitionMatrix, ijk_to_transition)
+    volume.matrix = transition_to_ras
+    volume.inverseMatrix = transition_to_ras.clone()
+    volume.inverseMatrix.invert()
+    let IJKDimensions: [f64; 3] = [
+        std.f64.floor(volume.xLength * spacingX),
+        std.f64.floor(volume.yLength * spacingY),
+        std.f64.floor(volume.zLength * spacingZ)
+    ]
+    // RASDimensions = ['x','y','z'].map(axis => IJKDimensions[axisOrder.indexOf(axis)])
+    let axes: [str; 3] = ["x", "y", "z"]
+    let mut_ras: [f64; 3] = [0.0, 0.0, 0.0]
+    for a in 0..3u64 {
+        for k in 0..3u64 {
+            if volume.axisOrder[k] == axes[a] { mut_ras[a] = IJKDimensions[k] }
+        }
+    }
+    volume.RASDimensions = mut_ras
+    if volume.lowerThreshold == -std.f64.INFINITY { volume.lowerThreshold = min }
+    if volume.upperThreshold == std.f64.INFINITY { volume.upperThreshold = max }
+    return .Ok(NRRDResult { volume, header })
+}
