@@ -262,6 +262,11 @@ export function createGlue() {
     gl_blendEquationSeparate(ctx, modeRGB, modeAlpha) { C(ctx).blendEquationSeparate(modeRGB, modeAlpha); },
     gl_blendFunc(ctx, sfactor, dfactor) { C(ctx).blendFunc(sfactor, dfactor); },
     gl_blendFuncSeparate(ctx, srgb, drgb, salpha, dalpha) { C(ctx).blendFuncSeparate(srgb, drgb, salpha, dalpha); },
+    gl_clear(ctx, mask) { C(ctx).clear(mask); },
+    gl_clearBufferfv(ctx, buffer, drawbuffer, ptr, count) { C(ctx).clearBufferfv(buffer, drawbuffer, readF32(ptr, count)); },
+    gl_clearBufferiv(ctx, buffer, drawbuffer, ptr, count) { C(ctx).clearBufferiv(buffer, drawbuffer, readI32(ptr, count)); },
+    gl_clearBufferuiv(ctx, buffer, drawbuffer, ptr, count) { C(ctx).clearBufferuiv(buffer, drawbuffer, readU32(ptr, count)); },
+    gl_clearBufferfi(ctx, buffer, drawbuffer, depth, stencil) { C(ctx).clearBufferfi(buffer, drawbuffer, depth, stencil); },
     gl_clearColor(ctx, red, green, blue, alpha) { C(ctx).clearColor(red, green, blue, alpha); },
     gl_clearDepth(ctx, depth) { C(ctx).clearDepth(depth); },
     gl_clearStencil(ctx, s) { C(ctx).clearStencil(s); },
@@ -402,6 +407,12 @@ export function createGlue() {
     gl_texSubImage2DSource(ctx, target, level, xoffset, yoffset, format, type, source) {
       C(ctx).texSubImage2D(target, level, xoffset, yoffset, format, type, objOf(source));
     },
+    gl_copyTexSubImage2D(ctx, target, level, xoffset, yoffset, x, y, width, height) {
+      C(ctx).copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+    },
+    gl_copyTexSubImage3D(ctx, target, level, xoffset, yoffset, zoffset, x, y, width, height) {
+      C(ctx).copyTexSubImage3D(target, level, xoffset, yoffset, zoffset, x, y, width, height);
+    },
     gl_texSubImage3D(ctx, target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, ptr, len) {
       C(ctx).texSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, dataOrNull(ptr, len));
     },
@@ -439,6 +450,10 @@ export function createGlue() {
     gl_framebufferTexture2D(ctx, target, attachment, textarget, texture, level) {
       C(ctx).framebufferTexture2D(target, attachment, textarget, objOf(texture), level);
     },
+    gl_framebufferTextureLayer(ctx, target, attachment, texture, level, layer) {
+      C(ctx).framebufferTextureLayer(target, attachment, objOf(texture), level, layer);
+    },
+    gl_readBuffer(ctx, src) { C(ctx).readBuffer(src); },
     gl_renderbufferStorage(ctx, target, internalformat, width, height) {
       C(ctx).renderbufferStorage(target, internalformat, width, height);
     },
@@ -510,6 +525,21 @@ export function createGlue() {
       if (typeof v !== 'string') return 0n;
       return writeStr(outPtr, outLen, v);
     },
+    gl_readPixels(ctx, x, y, width, height, format, type, ptr, len) {
+      const buf = len > 0 ? new Uint8Array(needMem(), ptr, len) : null;
+      C(ctx).readPixels(x, y, width, height, format, type, buf);
+    },
+    gl_getBufferSubData(ctx, target, srcByteOffset, ptr, len) {
+      const dst = new Uint8Array(needMem(), ptr, len);
+      C(ctx).getBufferSubData(target, Number(srcByteOffset), dst);
+    },
+
+    // ---- sync objects ----
+    gl_fenceSync(ctx, condition, flags) { return reg(C(ctx).fenceSync(condition, flags)); },
+    gl_clientWaitSync(ctx, sync, flags, timeout) {
+      return C(ctx).clientWaitSync(objOf(sync), flags, Number(timeout)) | 0;
+    },
+    gl_deleteSync(ctx, sync) { C(ctx).deleteSync(objOf(sync)); forget(sync); },
 
     // ---- extensions ----
     gl_getExtension(ctx, namePtr, nameLen) {

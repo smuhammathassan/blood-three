@@ -1,0 +1,137 @@
+/// Port of three/examples/jsm/lighting/vxgi/VXGIConeTracer.js (three.js r189dev).
+/// TSL cone-tracing helpers for VXGI: ray/volume AABB intersection, directional-radiance
+/// sampling from the 6-block directional atlas, the cone tracer (LOD-stepped volume
+/// marching with opacity integration, radiance accumulation and AO) and the hemisphere
+/// `gather` loop.
+///
+/// Port notes:
+/// - The TSL node builders (`intersectVolume`, `sampleDirectional`, `createConeTracer`,
+///   `gather`) are documented stubs: they build shader expression graphs with `Loop`/`If`
+///   and texture `.sample().level()`.
+/// - The scalar math of each step is ported as pure helpers:
+///   * `intersect_volume_bounds` — slab test with the `EPSILON`-floored direction;
+///   * `directional_block_u` — the directional atlas block UV (`(block + u) / 6`);
+///   * `cone_lod` — `clamp(log2(diameter / voxelSize), 0, maxLevel)`;
+///   * `cone_step` — `voxelSize * exp2(lod) * stepScale`;
+///   * `cone_opacity_alpha` — `1 - (1 - clamp(dot(opacity.xyz, dir^2), 0, 1))^stepScale`;
+///   * `cone_direction` — the `gather` hemisphere sample direction for (u1, u2).
+namespace three.examples.lighting.vxgi
+
+/// Result of `intersectVolume`: enter/exit ray parameters.
+pub struct VolumeHit {
+    pub tEnter: f64 = 0.0
+    pub tExit: f64 = 0.0
+}
+
+/// `intersectVolume(volume, origin, direction)` — ray vs. volume AABB.
+/// `boundsMin` / `volumeSize` are the volume's `boundsMinNode` / `volumeSizeNode` values.
+/// Note three.js floors each direction component with `+EPSILON` (sign is not preserved):
+/// `select(abs(d) < EPSILON, EPSILON, d)`.
+pub fn intersect_volume_bounds(
+    bounds_min: three.math.Vector3,
+    volume_size: three.math.Vector3,
+    origin: three.math.Vector3,
+    direction: three.math.Vector3,
+) -> VolumeHit {
+    let boundsMax = three.math.Vector3.new(bounds_min.x + volume_size.x, bounds_min.y + volume_size.y, bounds_min.z + volume_size.z)
+    let eps = std.f64.EPSILON
+    let sdx = if direction.x.abs() < eps { eps } else { direction.x }
+    let sdy = if direction.y.abs() < eps { eps } else { direction.y }
+    let sdz = if direction.z.abs() < eps { eps } else { direction.z }
+    let invX = 1.0 / sdx
+    let invY = 1.0 / sdy
+    let invZ = 1.0 / sdz
+    let t0x = (bounds_min.x - origin.x) * invX
+    let t0y = (bounds_min.y - origin.y) * invY
+    let t0z = (bounds_min.z - origin.z) * invZ
+    let t1x = (boundsMax.x - origin.x) * invX
+    let t1y = (boundsMax.y - origin.y) * invY
+    let t1z = (boundsMax.z - origin.z) * invZ
+    let tNearX = std.f64.min(t0x, t1x)
+    let tNearY = std.f64.min(t0y, t1y)
+    let tNearZ = std.f64.min(t0z, t1z)
+    let tFarX = std.f64.max(t0x, t1x)
+    let tFarY = std.f64.max(t0y, t1y)
+    let tFarZ = std.f64.max(t0z, t1z)
+    let tEnter = std.f64.max(std.f64.max(tNearX, tNearY), std.f64.max(tNearZ, 0.0))
+    let tExit = std.f64.min(std.f64.min(tFarX, tFarY), tFarZ)
+    return VolumeHit { tEnter: tEnter, tExit: tExit }
+}
+
+/// Directional atlas block UV for one axis: `block = axis * 2 + (component < 0 ? 1 : 0)`,
+/// returns `(block + u) / 6`. `sampleDirectional` samples the 6-block atlas at
+/// `vec3( result, uvw.y, uvw.z )` weighted by `direction^2` per axis.
+pub fn directional_block_u(axis: u64, component: f64, u: f64) -> f64 {
+    let block = axis * 2u64 + (if component < 0.0 { 1u64 } else { 0u64 })
+    return (block.to_f64() + u) / 6.0
+}
+
+/// Cone LOD: `clamp(log2(diameter / voxelSize), 0, maxLevel)`.
+pub fn cone_lod(diameter: f64, voxel_size: f64, max_level: f64) -> f64 {
+    return std.f64.clamp(std.f64.log2(diameter / voxel_size), 0.0, max_level)
+}
+
+/// Cone march step: `voxelSize * exp2(lod) * stepScale`.
+pub fn cone_step(voxel_size: f64, lod: f64, step_scale: f64) -> f64 {
+    return voxel_size * std.f64.pow(2.0, lod) * step_scale
+}
+
+/// Cone opacity integration:
+/// `a = 1 - (1 - clamp(dot(opacity.xyz, direction^2), 0, 1))^stepScale`.
+pub fn cone_opacity_alpha(opacity_r: f64, opacity_g: f64, opacity_b: f64, dir_x: f64, dir_y: f64, dir_z: f64, step_scale: f64) -> f64 {
+    let d = opacity_r * dir_x * dir_x + opacity_g * dir_y * dir_y + opacity_b * dir_z * dir_z
+    let c = std.f64.clamp(d, 0.0, 1.0)
+    return 1.0 - std.f64.pow(1.0 - c, step_scale)
+}
+
+/// `gather` hemisphere direction for a cone sample: given the tangent frame
+/// (`tangent`, `bitangent`, `normal`), `u1 = (cone + elevation) / coneCount`,
+/// `u2 = fract(sequence + rotation)`:
+///   sinTheta = sqrt(u1), cosTheta = sqrt(1 - u1), phi = u2 * 2PI
+///   dir = normalize( tangent * cos(phi)*sinTheta + bitangent * sin(phi)*sinTheta + normal * cosTheta )
+pub fn cone_direction(
+    tangent: three.math.Vector3,
+    bitangent: three.math.Vector3,
+    normal: three.math.Vector3,
+    u1: f64,
+    u2: f64,
+) -> three.math.Vector3 {
+    let sinTheta = std.f64.sqrt(u1)
+    let cosTheta = std.f64.sqrt(1.0 - u1)
+    let phi = u2 * (std.f64.PI * 2.0)
+    let cp = std.f64.cos(phi) * sinTheta
+    let sp = std.f64.sin(phi) * sinTheta
+    let d = three.math.Vector3.new(
+        tangent.x * cp + bitangent.x * sp + normal.x * cosTheta,
+        tangent.y * cp + bitangent.y * sp + normal.y * cosTheta,
+        tangent.z * cp + bitangent.z * sp + normal.z * cosTheta,
+    )
+    d.normalize()
+    return d
+}
+
+/// `sampleDirectional` weights: `direction * direction` per axis.
+pub fn directional_weights(direction: three.math.Vector3) -> [f64; 3] {
+    return [direction.x * direction.x, direction.y * direction.y, direction.z * direction.z]
+}
+
+/// Stub of `intersectVolume( volume, origin, direction )` (TSL node version).
+pub fn intersectVolume(volume_id: u64, origin_id: u64, direction_id: u64) -> VolumeHit {
+    return VolumeHit {}
+}
+
+/// Stub of `sampleDirectional( volume, directionalNode, uvw, level, direction )`.
+pub fn sampleDirectional(volume_id: u64, directional_id: u64, uvw_id: u64, level_id: u64, direction_id: u64) -> u64 {
+    return 0u64
+}
+
+/// Stub of `createConeTracer( volume, options )` — returns a tracer closure in three.js;
+/// Blood closures cannot be stored/returned here, so the stub returns 0.
+pub fn createConeTracer(volume_id: u64, max_steps: u64) -> u64 {
+    return 0u64
+}
+
+/// Stub of `gather( trace, origin, normal, coneCount, tanHalfAngle, maxDistance, rotation, elevation, aoDistance )`.
+pub fn gather(trace_id: u64, origin_id: u64, normal_id: u64, cone_count: u64, tan_half_angle: f64, max_distance: f64, rotation: f64, elevation: f64, ao_distance: Option<f64>) -> u64 {
+    return 0u64
+}

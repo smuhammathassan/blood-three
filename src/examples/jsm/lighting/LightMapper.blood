@@ -1,0 +1,200 @@
+/// Port of three/examples/jsm/lighting/LightMapper.js (three.js r189dev).
+/// Progressive light-map baker: renders proxy meshes with the `irradianceNode` material
+/// into a half-float accumulation target, jitters samples with Halton(2,3), resolves the
+/// accumulated irradiance (3x3 dilation of uncovered texels), optionally accumulates
+/// variance moments and world-position / world-normal guide textures.
+///
+/// Port notes:
+/// - The GPU part (render targets, `NodeMaterial`s built from TSL `Fn` graphs, `QuadMesh`
+///   resolve, proxy `Mesh` scene) is not available in this port: the `LightMapper` struct
+///   keeps the configuration/state fields and the GPU entry points (`update`, `addObjects`,
+///   `reset`, `dispose`, `_addGuide`, `_renderGuides`) are documented stubs.
+/// - Pure helpers ported verbatim:
+///   * constants `HALF_FLOAT_SAMPLES`, `HALF_FLOAT_WEIGHT`;
+///   * `sample_weight(index, float_sums)` (`_sampleWeight`, uses `halton`);
+///   * `sample_jitter(sample, size)` (the `_jitter` uniform value from `update`);
+///   * `compute_charts(geometry)` (the `computeCharts` UV-island union-find, returned as a
+///     `ChartResult` with the per-vertex chart id array and chart count);
+///   * `texture_name_error(name, has_variance, has_guides)` (the `getTexture` errors).
+/// - `getTexture(name)` returns the texture handle if present, or `None`.
+namespace three.examples.lighting
+
+/// Maximum samples with half-float accumulation (`HALF_FLOAT_SAMPLES`).
+pub const HALF_FLOAT_SAMPLES: u64 = 1024u64
+/// Per-sample weight for half-float accumulation (`HALF_FLOAT_WEIGHT`).
+pub const HALF_FLOAT_WEIGHT: f64 = 1.0 / 64.0
+
+/// `_sampleWeight(index)`: 1 when float32 sums are available, otherwise
+/// `(1 + (2 * halton(index + 1, 5) - 1) * min(index / 2048, 1)) * HALF_FLOAT_WEIGHT`.
+pub fn sample_weight(index: u64, float_sums: bool) -> f64 {
+    if float_sums {
+        return 1.0
+    }
+    let h = three.examples.math.halton((index + 1u64).to_i64(), 5i64)
+    return (1.0 + (2.0 * h - 1.0) * std.f64.min(index.to_f64() / 2048.0, 1.0)) * HALF_FLOAT_WEIGHT
+}
+
+/// Per-sample jitter written to `_jitter` in `update`:
+/// `(halton(sample + 1, 2) - 0.5, halton(sample + 1, 3) - 0.5) * 2 / size`.
+pub fn sample_jitter(sample: u64, size: f64) -> three.math.Vector2 {
+    let x = three.examples.math.halton((sample + 1u64).to_i64(), 2i64) - 0.5
+    let y = three.examples.math.halton((sample + 1u64).to_i64(), 3i64) - 0.5
+    let scale = 2.0 / size
+    return three.math.Vector2 { x: x * scale, y: y * scale }
+}
+
+/// `getTexture(name)` error message when the requested map is unknown or not enabled.
+/// `name` is one of "color", "variance", "position", "normal".
+pub fn texture_name_error(name: str, has_variance: bool, has_guides: bool) -> Option<str> {
+    let known = name == "color" || name == "variance" || name == "position" || name == "normal"
+    if known == false {
+        return .Some("THREE.LightMapper: Unknown texture \"" + name + "\".")
+    }
+    if name == "variance" && has_variance == false {
+        return .Some("THREE.LightMapper: The \"variance\" texture needs the variance option.")
+    }
+    if (name == "position" || name == "normal") && has_guides == false {
+        return .Some("THREE.LightMapper: The \"" + name + "\" texture needs the guides option.")
+    }
+    return .None
+}
+
+/// Result of `computeCharts`: per-vertex chart id (Float32 in JS, f64 here) and chart count.
+pub struct ChartResult {
+    pub array: Vec<f64> = Vec.new<f64>()
+    pub count: u64 = 0u64
+}
+
+fn chart_find(mut parent: Vec<u64>, i_in: u64) -> u64 {
+    let i = i_in
+    while parent[i] != i {
+        // path halving: parent[i] = parent[parent[i]]
+        let pi = parent[i]
+        parent[i] = parent[pi]
+        i = parent[i]
+    }
+    return i
+}
+
+fn chart_union(mut parent: Vec<u64>, a_in: u64, b_in: u64) {
+    let a = chart_find(mut parent, a_in)
+    let b = chart_find(mut parent, b_in)
+    if a != b {
+        if a > b {
+            parent[a] = b
+        } else {
+            parent[b] = a
+        }
+    }
+}
+
+/// `computeCharts(geometry)` — groups vertices into UV islands using the `uv1` attribute:
+/// vertices sharing the same (u, v) are unioned, triangle corners are unioned, and each
+/// vertex is assigned its island index in first-seen order.
+pub fn compute_charts(geometry: three.core.BufferGeometry) -> ChartResult {
+    let empty = ChartResult { array: Vec.new<f64>(), count: 0u64 }
+    let uv_opt = geometry.getAttribute("uv1")
+    let uv = match uv_opt {
+        .Some(a) => a
+        .None => return empty
+    }
+    let parent = Vec.new<u64>()
+    let n = uv.count
+    let i0: u64 = 0u64
+    while i0 < n {
+        parent.push(i0)
+        i0 += 1u64
+    }
+    let vertices = std.Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let key = uv.getX(i).to_str() + "," + uv.getY(i).to_str()
+        if vertices.contains(key) {
+            let other = vertices.get(key) ?? 0u64
+            chart_union(mut parent, i, other)
+        } else {
+            vertices.insert(key, i)
+        }
+        i += 1u64
+    }
+    let index_opt = geometry.getIndex()
+    let count = match index_opt {
+        .Some(idx) => idx.count
+        .None => n
+    }
+    let i2: u64 = 0u64
+    while i2 + 2u64 < count {
+        let va = match index_opt {
+            .Some(idx) => idx.getX(i2)
+            .None => i2.to_f64()
+        }.to_u64()
+        let vb = match index_opt {
+            .Some(idx) => idx.getX(i2 + 1u64)
+            .None => (i2 + 1u64).to_f64()
+        }.to_u64()
+        let vc = match index_opt {
+            .Some(idx) => idx.getX(i2 + 2u64)
+            .None => (i2 + 2u64).to_f64()
+        }.to_u64()
+        chart_union(mut parent, va, vb)
+        chart_union(mut parent, va, vc)
+        i2 += 3u64
+    }
+    let array = Vec.new<f64>()
+    let ids = std.Map.new<u64, u64>()
+    let i3: u64 = 0u64
+    while i3 < n {
+        let root = chart_find(mut parent, i3)
+        if ids.contains(root) == false {
+            let next_id = ids.len()
+            ids.insert(root, next_id)
+        }
+        array.push((ids.get(root) ?? 0u64).to_f64())
+        i3 += 1u64
+    }
+    return ChartResult { array: array, count: ids.len() }
+}
+
+/// Stub of `LightMapper` (GPU bake state only).
+pub struct LightMapper {
+    pub size: u64 = 0u64
+    pub samples: u64 = 0u64
+    pub variance: bool = false
+    pub guides: bool = false
+    pub float_sums: bool = false
+    /// `_accumulation` render-target handle.
+    pub accumulation: Option<u64> = .None
+    /// `_renderTarget` render-target handle.
+    pub render_target: Option<u64> = .None
+    /// `_guides` render-target handle.
+    pub guides_target: Option<u64> = .None
+    /// `_objects`: baked object ids.
+    pub objects: Vec<u64> = Vec.new<u64>()
+    pub charts: u64 = 0u64
+    pub guides_need_update: bool = false
+}
+
+/// `new LightMapper(renderer, size, irradianceNode, { lights, variance, guides })`.
+/// port note: the GPU targets/materials are not created; this records the configuration.
+pub fn LightMapper.new(size: u64, variance: bool, guides: bool, float_sums: bool) -> LightMapper {
+    let accumulate_moments = variance && float_sums
+    return LightMapper {
+        size: size,
+        samples: 0u64,
+        variance: accumulate_moments,
+        guides: guides,
+        float_sums: float_sums,
+        accumulation: .None,
+        render_target: .None,
+        guides_target: if guides { .Some(1u64) } else { .None },
+        objects: Vec.new<u64>(),
+        charts: 0u64,
+        guides_need_update: guides,
+    }
+}
+
+/// `reset()` — zero the sample counter and mark guides dirty when enabled.
+pub fn LightMapper.reset(mut m: LightMapper) {
+    m.samples = 0u64
+    m.guides_need_update = m.guides
+}

@@ -1,0 +1,409 @@
+/// Port of three/src/renderers/common/nodes/NodeManager.js (three.js r189dev).
+/// Node system manager: per-object node-builder-state cache, render-object cache keys
+/// (environment / lights / shadow / fog), group version tracking, custom program cache
+/// keys and the scene background / environment / fog node bookkeeping.
+///
+/// Port notes / deviations (large):
+/// - three.js `NodeManager extends DataMap` and drives the whole node builder pipeline:
+///   `backend.createNodeBuilder(...)`, `nodeBuilder.build()`, `_createNodeBuilderState`
+///   (which reads vertexShader / fragmentShader / attributes / bindings / update node
+///   lists / observer / transforms from the builder), and the TSL node factories for
+///   background / environment / fog nodes. None of the node builders or TSL graphs are
+///   modelled here. This port keeps the manager's state and pure logic:
+///   - `objectData` / `sceneData` / `materialData` are `std.Map<u64, ...>` records
+///     keyed by object / scene / material id (replacing the DataMap WeakMap),
+///   - `nodeBuilderCache: std.Map<u64, three.renderers.common.NodeBuilderState>` is keyed by the render-object
+///     cache key (`initialCacheKey`), and `objectData[object].stateKey` stores which key
+///     a render object is using; the caller builds the `three.renderers.common.NodeBuilderState` (the
+///     `_createNodeBuilder` + `build()` step) and passes it to `getForRender` /
+///     `getForCompute`, which only perform the caching / `usedTimes` bookkeeping,
+///   - `callHashCache` / `groupsData` are `three.renderers.common.ChainMap`s keyed by ids,
+///   - `cacheLib` is `std.Map<str, u64>` mapping cache names to node ids,
+///   - `getCacheKey(scene, lightsNode)` is ported literally using a
+///     `NodeManagerCacheEnv` struct for the renderer facts it reads
+///     (`getOutputRenderTarget().multiview`, `lighting.enabled`,
+///     `shadowMap.enabled/type/transmitted`, `lightsNode.getCacheKey(true)`,
+///     environment / fog node cache keys) and `three.renderers.common.hashArray64` (RenderObject.blood) for
+///     the array hash,
+///   - `getEnvironmentNode` / `getBackgroundNode` / `getFogNode` / `updateBackground` /
+///     `updateFog` / `updateEnvironment`: the TSL node creation
+///     (`backgroundBlur()`, `pmremTexture()`, `cubeMapNode(...)`, `textureMatrix(...)`,
+///     `getCacheNode(...)`) is replaced by recording the *kind* of node that would be
+///     created (`SceneNodeKind`) and caching its id in `cacheLib` via `getCacheNode`;
+///     `updateBackground` still computes `forceUpdate` and detects changes exactly as
+///     the JS code does.
+/// - `getForRender` / `getForCompute` error handling (rebuilding with a fallback
+///   `NodeMaterial` and logging a stack trace) is the caller's.
+namespace three.renderers.common.nodes
+
+@derive(Copy, Eq)
+pub enum SceneNodeKind {
+    None
+    Environment
+    BackgroundBlur
+    BackgroundPMREM
+    BackgroundCubeMap
+    BackgroundTexture
+    BackgroundColor
+    BackgroundUnsupported
+    Fog
+}
+
+@derive(Copy)
+pub struct NodeManagerObjectData {
+    pub hasState: bool = false
+    pub stateKey: u64 = 0
+    pub version: u64 = 0
+}
+
+@derive(Copy)
+pub struct NodeManagerMaterialData {
+    pub cacheKeyVersion: u64 = std.u64.MAX
+    pub cacheKey: u64 = 0
+}
+
+pub struct NodeManagerSceneData {
+    pub environmentNode_id: Option<u64> = .None
+    pub environmentNodeKind: SceneNodeKind = .None
+    pub backgroundNode_id: Option<u64> = .None
+    pub backgroundNodeKind: SceneNodeKind = .None
+    pub fogNode_id: Option<u64> = .None
+    pub background_id: Option<u64> = .None
+    pub backgroundBlurriness: f64 = 0.0
+    pub backgroundVersion: u64 = 0
+    pub environment_id: Option<u64> = .None
+    pub fog_id: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct NodeManagerCacheEnv {
+    pub outputMultiview: bool = false
+    pub lightingEnabled: bool = false
+    pub lightsNodeCacheKey: u64 = 0
+    pub shadowMapEnabled: bool = false
+    pub shadowMapType: i64 = 0
+    pub shadowMapTransmitted: bool = false
+    pub environmentNodeCacheKey: Option<u64> = .None
+    pub fogNodeCacheKey: Option<u64> = .None
+}
+
+pub struct NodeManager {
+    pub renderer_id: u64 = 0
+    pub backend_id: u64 = 0
+    pub renderId: u64 = 0
+    pub objectData: std.Map<u64, NodeManagerObjectData> = std.Map.new()
+    pub computeData: std.Map<u64, NodeManagerObjectData> = std.Map.new()
+    pub sceneData: std.Map<u64, NodeManagerSceneData> = std.Map.new()
+    pub materialData: std.Map<u64, NodeManagerMaterialData> = std.Map.new()
+    pub nodeBuilderCache: std.Map<u64, three.renderers.common.NodeBuilderState> = std.Map.new()
+    pub callHashCache: three.renderers.common.ChainMap<u64> = three.renderers.common.ChainMap.new()
+    pub callHashRenderIds: std.Map<str, u64> = std.Map.new()
+    pub groupsData: three.renderers.common.ChainMap<u64> = three.renderers.common.ChainMap.new()
+    pub cacheLib: std.Map<str, u64> = std.Map.new()
+    pub nextNodeId: u64 = 1
+}
+
+pub fn NodeManager.new(renderer_id: u64, backend_id: u64) -> NodeManager {
+    return NodeManager { renderer_id: renderer_id, backend_id: backend_id }
+}
+
+/// `updateGroup(nodeUniformsGroup)`: OBJECT-update groups always return true; otherwise
+/// true when the group node's version changed since last time (tracked per
+/// `[groupNode, nodeUniformsGroup]` chain).
+pub fn NodeManager.updateGroup(mut nm: NodeManager, groupNode_id: u64, groupNode_version: u64, groupNode_updateType_isObject: bool, nodeUniformsGroup_id: u64) -> bool {
+    if groupNode_updateType_isObject == true { return true }
+    let chain = [groupNode_id, nodeUniformsGroup_id]
+    let version = nm.groupsData.get(chain) ?? std.u64.MAX
+    if version != groupNode_version {
+        nm.groupsData.set(chain, groupNode_version)
+        return true
+    }
+    return false
+}
+
+/// `getForRenderCacheKey(renderObject)`: the render object's `initialCacheKey`.
+pub fn NodeManager.getForRenderCacheKey(nm: NodeManager, render_object_initialCacheKey: u64) -> u64 {
+    return render_object_initialCacheKey
+}
+
+/// `getForRender(renderObject)`: returns the cache key of the node builder state for
+/// this render object. On first use for the object (or when `stateKey` is not yet set)
+/// the state passed in by the caller (`built_state`, the product of
+/// `_createNodeBuilder` + `build()` + `_createNodeBuilderState`) is stored under
+/// `cacheKey` when the builder is not object-specific. `usedTimes` is incremented for
+/// the resolved state. Returns the state key (cache key) and whether the state was
+/// reused from the cache.
+pub fn NodeManager.getForRender(mut nm: NodeManager, render_object_id: u64, cacheKey: u64, objectSpecific: bool, built_state: three.renderers.common.NodeBuilderState) -> u64 {
+    let od = nm.objectData.get(render_object_id) ?? NodeManagerObjectData {}
+    if od.hasState == false {
+        let stateKey: u64 = if nm.nodeBuilderCache.contains(cacheKey) { cacheKey } else { cacheKey }
+        if nm.nodeBuilderCache.contains(stateKey) == false {
+            let st = built_state
+            st.usedTimes = 0u64
+            nm.nodeBuilderCache.insert(stateKey, st)
+        }
+        if objectSpecific == false {
+            // cached under the render object cache key (already inserted above)
+        }
+        match nm.nodeBuilderCache.lookup(stateKey) {
+            .Some(s) => {
+                let st = s.clone()
+                st.usedTimes += 1u64
+                nm.nodeBuilderCache.insert(stateKey, st)
+            }
+            .None => {}
+        }
+        od.hasState = true
+        od.stateKey = stateKey
+        nm.objectData.insert(render_object_id, od)
+        return stateKey
+    }
+    match nm.nodeBuilderCache.lookup(od.stateKey) {
+        .Some(s) => {
+            let st = s.clone()
+            st.usedTimes += 1u64
+            nm.nodeBuilderCache.insert(od.stateKey, st)
+        }
+        .None => {}
+    }
+    return od.stateKey
+}
+
+/// `delete(object)`: decrements the state's `usedTimes` and drops it from the cache at
+/// zero. Returns true when the object had a cached state.
+pub fn NodeManager.delete(mut nm: NodeManager, render_object_id: u64) -> bool {
+    let existed = nm.objectData.contains(render_object_id)
+    match nm.objectData.lookup(render_object_id) {
+        .Some(od) => {
+            if od.hasState == true {
+                match nm.nodeBuilderCache.lookup(od.stateKey) {
+                    .Some(s) => {
+                        let st = s.clone()
+                        if st.usedTimes > 0u64 { st.usedTimes -= 1u64 }
+                        if st.usedTimes == 0u64 {
+                            nm.nodeBuilderCache.remove(od.stateKey)
+                        } else {
+                            nm.nodeBuilderCache.insert(od.stateKey, st)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            nm.objectData.remove(render_object_id)
+        }
+        .None => {}
+    }
+    return existed
+}
+
+/// `getForCompute(computeNode)`: rebuilds the state when missing or when the compute
+/// node version changed (the caller supplies `built_state`). Returns the state key
+/// (the compute node id) and stores `version`.
+pub fn NodeManager.getForCompute(mut nm: NodeManager, compute_node_id: u64, version: u64, built_state: three.renderers.common.NodeBuilderState) -> u64 {
+    let cd = nm.computeData.get(compute_node_id) ?? NodeManagerObjectData {}
+    if cd.hasState == false || cd.version != version {
+        let st = built_state
+        st.usedTimes = 0u64
+        nm.nodeBuilderCache.insert(compute_node_id, st)
+        cd.hasState = true
+        cd.stateKey = compute_node_id
+        cd.version = version
+        nm.computeData.insert(compute_node_id, cd)
+    }
+    return compute_node_id
+}
+
+/// Look up a cached node builder state by key (helper; `nodeBuilderCache.get`).
+pub fn NodeManager.getNodeBuilderState(nm: NodeManager, stateKey: u64) -> Option<three.renderers.common.NodeBuilderState> {
+    match nm.nodeBuilderCache.lookup(stateKey) {
+        .Some(s) => { return .Some(s.clone()) }
+        .None => { return .None }
+    }
+}
+
+/// `getEnvironmentNode(scene)`: null when lighting is disabled; otherwise the scene's
+/// `environmentNode` if it is a node, else the cached environment node id.
+pub fn NodeManager.getEnvironmentNode(mut nm: NodeManager, scene_id: u64, lighting_enabled: bool, scene_environmentNode_id: Option<u64>) -> Option<u64> {
+    if lighting_enabled == false { return .None }
+    match scene_environmentNode_id {
+        .Some(id) => { return .Some(id) }
+        .None => {}
+    }
+    let sd = nm.sceneData.get(scene_id) ?? NodeManagerSceneData {}
+    return sd.environmentNode_id
+}
+
+/// `getBackgroundNode(scene)`: the scene's `backgroundNode` if it is a node, else the
+/// cached background node id.
+pub fn NodeManager.getBackgroundNode(mut nm: NodeManager, scene_id: u64, scene_backgroundNode_id: Option<u64>) -> Option<u64> {
+    match scene_backgroundNode_id {
+        .Some(id) => { return .Some(id) }
+        .None => {}
+    }
+    let sd = nm.sceneData.get(scene_id) ?? NodeManagerSceneData {}
+    return sd.backgroundNode_id
+}
+
+/// `getFogNode(scene)`: `scene.fogNode || cached fog node || null`.
+pub fn NodeManager.getFogNode(mut nm: NodeManager, scene_id: u64, scene_fogNode_id: Option<u64>) -> Option<u64> {
+    match scene_fogNode_id {
+        .Some(id) => { return .Some(id) }
+        .None => {}
+    }
+    let sd = nm.sceneData.get(scene_id) ?? NodeManagerSceneData {}
+    return sd.fogNode_id
+}
+
+/// `getCustomProgramCacheKey(material, scene)`: returns the material's custom program
+/// cache key, cached per material id and recomputed when the material version changes
+/// (override materials bypass the cache).
+pub fn NodeManager.getCustomProgramCacheKey(mut nm: NodeManager, material_id: u64, material_version: u64, customKey: u64, is_override: bool) -> u64 {
+    if is_override == true { return customKey }
+    let md = nm.materialData.get(material_id) ?? NodeManagerMaterialData {}
+    if md.cacheKeyVersion != material_version {
+        md.cacheKeyVersion = material_version
+        md.cacheKey = customKey
+        nm.materialData.insert(material_id, md)
+    }
+    return md.cacheKey
+}
+
+/// `getCacheKey(scene, lightsNode)`: environment / lighting / shadow / fog key mixed
+/// with the renderer's current render id; cached per `[scene, lightsNode]` chain and
+/// recomputed when the render id changes.
+pub fn NodeManager.getCacheKey(mut nm: NodeManager, scene_id: u64, lightsNode_id: u64, env: NodeManagerCacheEnv) -> u64 {
+    let chain = [scene_id, lightsNode_id]
+    let k = three.renderers.common.chainMapKey(chain)
+    let cached = nm.callHashCache.get(chain)
+    let cachedRid = nm.callHashRenderIds.lookup(k.clone()) ?? std.u64.MAX
+    if cached.is_some() && cachedRid == nm.renderId {
+        return cached ?? 0u64
+    }
+    let values: Vec<u64> = Vec.new()
+    values.push(if env.outputMultiview == true { 1u64 } else { 0u64 })
+    values.push(if env.lightingEnabled == true { 1u64 } else { 0u64 })
+    if env.lightingEnabled == true {
+        values.push(env.lightsNodeCacheKey)
+        values.push(if env.shadowMapEnabled == true { 1u64 } else { 0u64 })
+        values.push(env.shadowMapType.to_u64())
+        values.push(if env.shadowMapTransmitted == true { 1u64 } else { 0u64 })
+        match env.environmentNodeCacheKey {
+            .Some(ek) => { values.push(ek) }
+            .None => {}
+        }
+    }
+    match env.fogNodeCacheKey {
+        .Some(fk) => { values.push(fk) }
+        .None => {}
+    }
+    let key = three.renderers.common.hashArray64(values)
+    nm.callHashCache.set(chain, key)
+    nm.callHashRenderIds.insert(k, nm.renderId)
+    return key
+}
+
+/// `get isToneMappingState`: true when rendering to the canvas (no render target).
+pub fn NodeManager.isToneMappingState(nm: NodeManager, hasRenderTarget: bool) -> bool {
+    return if hasRenderTarget == true { false } else { true }
+}
+
+/// `updateBackground(scene)`: detects background / blurriness changes and records the
+/// kind of background node three.js would build (the TSL graph itself is not
+/// constructed). Returns true when the cached background node changed.
+pub fn NodeManager.updateBackground(mut nm: NodeManager, scene_id: u64, background_id: Option<u64>, backgroundBlurriness: f64, isEnvironmentMap: bool, isPMREMTexture: bool, isCubeTexture: bool, isTexture: bool, isColor: bool, backgroundVersion: u64) -> bool {
+    let sd = nm.sceneData.get(scene_id) ?? NodeManagerSceneData {}
+    let mut_changed: bool = false
+    match background_id {
+        .Some(bid) => {
+            let forceUpdate = (backgroundBlurriness > 0.0) != (sd.backgroundBlurriness > 0.0)
+            if sd.background_id != .Some(bid) || forceUpdate == true || sd.backgroundVersion != backgroundVersion {
+                let mut_kind: SceneNodeKind = .None
+                if isEnvironmentMap == true && backgroundBlurriness > 0.0 && isPMREMTexture == false {
+                    mut_kind = .BackgroundBlur
+                } else if isEnvironmentMap == true {
+                    if isPMREMTexture == true {
+                        mut_kind = .BackgroundPMREM
+                    } else if isCubeTexture == true {
+                        mut_kind = .BackgroundCubeMap
+                    } else {
+                        mut_kind = .BackgroundCubeMap
+                    }
+                } else if isTexture == true {
+                    mut_kind = .BackgroundTexture
+                } else if isColor != true {
+                    mut_kind = .BackgroundUnsupported
+                } else {
+                    mut_kind = .BackgroundColor
+                }
+                sd.background_id = .Some(bid)
+                sd.backgroundBlurriness = backgroundBlurriness
+                sd.backgroundVersion = backgroundVersion
+                sd.backgroundNodeKind = mut_kind
+                sd.backgroundNode_id = .Some(nm.nextNodeId)
+                nm.nextNodeId += 1u64
+                mut_changed = true
+            }
+        }
+        .None => {
+            if sd.background_id.is_some() {
+                sd.background_id = .None
+                sd.backgroundNode_id = .None
+                sd.backgroundNodeKind = .None
+                sd.backgroundBlurriness = 0.0
+                mut_changed = true
+            }
+        }
+    }
+    nm.sceneData.insert(scene_id, sd)
+    return mut_changed
+}
+
+/// `updateEnvironment(scene)`: records the environment node kind / id for the scene.
+pub fn NodeManager.updateEnvironment(mut nm: NodeManager, scene_id: u64, environment_id: Option<u64>, environmentVersion: u64, scene_environmentNode_id: Option<u64>) -> bool {
+    let sd = nm.sceneData.get(scene_id) ?? NodeManagerSceneData {}
+    if sd.environment_id == environment_id && sd.backgroundVersion == environmentVersion {
+        return false
+    }
+    sd.environment_id = environment_id
+    if environment_id.is_some() {
+        sd.environmentNodeKind = .Environment
+        sd.environmentNode_id = .Some(nm.nextNodeId)
+        nm.nextNodeId += 1u64
+    } else {
+        sd.environmentNodeKind = .None
+        sd.environmentNode_id = scene_environmentNode_id
+    }
+    nm.sceneData.insert(scene_id, sd)
+    return true
+}
+
+/// `updateFog(scene)`: records the fog node id for the scene (`None` when no fog).
+pub fn NodeManager.updateFog(mut nm: NodeManager, scene_id: u64, fog_id: Option<u64>, fogVersion: u64) -> bool {
+    let sd = nm.sceneData.get(scene_id) ?? NodeManagerSceneData {}
+    if sd.fog_id == fog_id {
+        return false
+    }
+    sd.fog_id = fog_id
+    if fog_id.is_some() {
+        sd.fogNode_id = .Some(nm.nextNodeId)
+        nm.nextNodeId += 1u64
+    } else {
+        sd.fogNode_id = .None
+    }
+    nm.sceneData.insert(scene_id, sd)
+    return true
+}
+
+/// `getCacheNode(name, owner, createNode)`: returns the cached node id for `name`,
+/// storing `new_id` when absent (three.js lazily builds the node with the factory
+/// closure; here the caller supplies the id to cache).
+pub fn NodeManager.getCacheNode(mut nm: NodeManager, name: str, owner_id: u64, new_id: u64) -> u64 {
+    let key = "${name}:${owner_id}"
+    match nm.cacheLib.lookup(key.clone()) {
+        .Some(id) => { return id }
+        .None => {
+            nm.cacheLib.insert(key, new_id)
+            return new_id
+        }
+    }
+}

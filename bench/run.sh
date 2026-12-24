@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run the Blood benchmark suite in release mode.
+#
+#   bench/run.sh                 # all benchmarks
+#   bench/run.sh math geometry   # selected ones (math | geometry | raycast | alloc)
+#
+# The bench files live in the `three_bench` workspace package (bench/package.blood)
+# and are run by entry symbol: `blood run --release <namespace>.main`.
+# (`blood run FILE.blood` compiles a single-file script and cannot see the `three`
+# package, so the entry-symbol form is the one that works.)
+set -eu
+export PATH="$HOME/.blood/bin:$PATH"
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+targets=${*:-math geometry raycast alloc}
+for t in $targets; do
+  case "$t" in
+    math) entry=bench_math.main ;;
+    geometry) entry=bench_geometry.main ;;
+    raycast) entry=bench_raycast.main ;;
+    alloc) entry=bench_alloc.main ;;
+    *) entry="$t" ;;
+  esac
+  echo "--- $t ($entry) ---"
+  blood run --release "$entry"
+done

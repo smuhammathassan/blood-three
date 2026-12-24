@@ -5,7 +5,7 @@
 
 typedef struct _GlContext { uint64_t handle; } GlContext;
 typedef struct { int32_t range_min, range_max, precision; } PrecisionFormat;
-typedef struct { int32_t size, kind; uint32_t name_len; } ActiveInfo;
+typedef struct { int32_t size, kind; int32_t name_len; } ActiveInfo;
 
 uint64_t gl_canvas(GlContext ctx) { return 0; }
 int32_t gl_canvasWidth(GlContext ctx) { return 0; }
@@ -25,6 +25,11 @@ void gl_blendEquation(GlContext ctx, int32_t mode) {}
 void gl_blendEquationSeparate(GlContext ctx, int32_t mode_rgb, int32_t mode_alpha) {}
 void gl_blendFunc(GlContext ctx, int32_t sfactor, int32_t dfactor) {}
 void gl_blendFuncSeparate(GlContext ctx, int32_t sfactor_rgb, int32_t dfactor_rgb, int32_t sfactor_alpha, int32_t dfactor_alpha) {}
+void gl_clear(GlContext ctx, int32_t mask) {}
+void gl_clearBufferfv(GlContext ctx, int32_t buffer, int32_t drawbuffer, float* values, size_t values_len) {}
+void gl_clearBufferiv(GlContext ctx, int32_t buffer, int32_t drawbuffer, int32_t* values, size_t values_len) {}
+void gl_clearBufferuiv(GlContext ctx, int32_t buffer, int32_t drawbuffer, uint32_t* values, size_t values_len) {}
+void gl_clearBufferfi(GlContext ctx, int32_t buffer, int32_t drawbuffer, double depth, int32_t stencil) {}
 void gl_clearColor(GlContext ctx, double red, double green, double blue, double alpha) {}
 void gl_clearDepth(GlContext ctx, double depth) {}
 void gl_clearStencil(GlContext ctx, int32_t s) {}
@@ -107,6 +112,8 @@ void gl_texImage2DSource(GlContext ctx, int32_t target, int32_t level, int32_t i
 void gl_texImage3D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t depth, int32_t border, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texSubImage2DSource(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t format, int32_t kind, uint64_t source) {}
+void gl_copyTexSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t x, int32_t y, int32_t width, int32_t height) {}
+void gl_copyTexSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t zoffset, int32_t x, int32_t y, int32_t width, int32_t height) {}
 void gl_texSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t zoffset, int32_t width, int32_t height, int32_t depth, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texElementSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t x, int32_t y, uint64_t image, int32_t width, int32_t height) {}
 void gl_compressedTexImage2D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t border, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
@@ -121,6 +128,8 @@ void gl_deleteRenderbuffer(GlContext ctx, uint64_t renderbuffer) {}
 void gl_deleteTexture(GlContext ctx, uint64_t texture) {}
 void gl_framebufferRenderbuffer(GlContext ctx, int32_t target, int32_t attachment, int32_t renderbuffer_target, uint64_t renderbuffer) {}
 void gl_framebufferTexture2D(GlContext ctx, int32_t target, int32_t attachment, int32_t textarget, uint64_t texture, int32_t level) {}
+void gl_framebufferTextureLayer(GlContext ctx, int32_t target, int32_t attachment, uint64_t texture, int32_t level, int32_t layer) {}
+void gl_readBuffer(GlContext ctx, int32_t src) {}
 void gl_renderbufferStorage(GlContext ctx, int32_t target, int32_t internalformat, int32_t width, int32_t height) {}
 void gl_renderbufferStorageMultisample(GlContext ctx, int32_t target, int32_t samples, int32_t internalformat, int32_t width, int32_t height) {}
 void gl_blitFramebuffer(GlContext ctx, int32_t src_x0, int32_t src_y0, int32_t src_x1, int32_t src_y1, int32_t dst_x0, int32_t dst_y0, int32_t dst_x1, int32_t dst_y1, int32_t mask, int32_t filter) {}
@@ -147,6 +156,11 @@ int32_t gl_getError(GlContext ctx) { return 0; }
 int64_t gl_getParameter(GlContext ctx, int32_t pname) { return 0; }
 int32_t gl_getParameterInts(GlContext ctx, int32_t pname, int32_t* out, size_t out_len) { return 0; }
 int64_t gl_getParameterString(GlContext ctx, int32_t pname, uint8_t* out, size_t out_len) { return 0; }
+void gl_readPixels(GlContext ctx, int32_t x, int32_t y, int32_t width, int32_t height, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
+void gl_getBufferSubData(GlContext ctx, int32_t target, int64_t src_byte_offset, uint8_t* dst_data, size_t dst_data_len) {}
+uint64_t gl_fenceSync(GlContext ctx, int32_t condition, int32_t flags) { return 0; }
+int32_t gl_clientWaitSync(GlContext ctx, uint64_t sync, int32_t flags, int64_t timeout) { return 0; }
+void gl_deleteSync(GlContext ctx, uint64_t sync) {}
 uint64_t gl_getExtension(GlContext ctx, uint8_t* name, size_t name_len) { return 0; }
 int32_t gl_getExtensionEnum(GlContext ctx, uint64_t ext, uint8_t* name, size_t name_len) { return 0; }
 void gl_multiDrawArraysWEBGL(GlContext ctx, uint64_t ext, int32_t mode, int32_t* firsts, size_t firsts_len, int32_t firsts_offset, int32_t* counts, size_t counts_len, int32_t counts_offset, int32_t drawcount) {}

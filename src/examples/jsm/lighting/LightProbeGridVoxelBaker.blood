@@ -1,0 +1,308 @@
+/// Port of three/examples/jsm/lighting/LightProbeGridVoxelBaker.js (three.js r189dev).
+/// Progressive GPU voxel baker for `LightProbeGrid`: rasterises the scene into a 3D
+/// RGBA8 voxel grid (albedo + occupancy, optional half-float emissive grid), traces cone
+/// rays per probe with a TSL node material, projects to L2 SH and dilates/packs the probe
+/// atlas across frames.
+///
+/// Port notes:
+/// - The GPU pipeline (`voxelizeScene`, `voxelizeBoxes`, `startBake`, `_dilateAndPack`,
+///   `step`, `dispose`, `_ensureEmissiveTexture`, `updateBounds`) needs TSL node materials,
+///   cube render targets and renderer compute passes; those methods are documented stubs.
+/// - Pure pieces ported verbatim:
+///   * constants `IMAGE_SAMPLE_SIZE`, `DILATION_PASSES`, `MAX_HALF_FLOAT`;
+///   * `srgb_to_linear_byte` / `srgb_lut` (the `_srgbLUT` table);
+///   * `hasColor`, `to_half_float` (clamped `DataUtils.toHalfFloat`);
+///   * `flood_fill_air` (the 6-connected BFS that marks open-air voxels from seed points);
+///   * `compute_baker_config` (constructor voxel/probe grid math);
+///   * `box_voxel_range` / `box_voxel_albedo` (the per-box voxelisation math of
+///     `voxelizeBoxes`);
+///   * `baker_progress` (the `progress` getter);
+///   * `probe_validity_lookup` (the index math of `updateProbeValidity`).
+/// - `voxels` is a flat `Vec<u8>` RGBA8 buffer (occupancy in alpha), `emissive` is a flat
+///   `Vec<u16>` RGBA16F buffer.
+namespace three.examples.lighting
+
+/// Texture sample size used when rasterising image-backed textures (`IMAGE_SAMPLE_SIZE`).
+pub const IMAGE_SAMPLE_SIZE: u64 = 64u64
+/// Number of atlas dilation passes (`DILATION_PASSES`).
+pub const DILATION_PASSES: u64 = 12u64
+/// Largest finite half float (`MAX_HALF_FLOAT`).
+pub const MAX_HALF_FLOAT: f64 = 65504.0
+
+/// sRGB byte (0..255) -> linear float, the `_srgbLUT` formula.
+pub fn srgb_to_linear_byte(i: u64) -> f64 {
+    let c = i.to_f64() / 255.0
+    return if c < 0.04045 { c * 0.0773993808 } else { std.f64.pow(c * 0.9478672986 + 0.0521327014, 2.4) }
+}
+
+/// The 256-entry `_srgbLUT`.
+pub fn srgb_lut() -> [f64; 256] {
+    let out = [0.0; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        out[i] = srgb_to_linear_byte(i)
+        i += 1u64
+    }
+    return out
+}
+
+/// `hasColor(color)` — true when any channel is > 0.
+pub fn has_color(r: f64, g: f64, b: f64) -> bool {
+    return r > 0.0 || g > 0.0 || b > 0.0
+}
+
+/// `toHalfFloat(value)` — clamp to [0, MAX_HALF_FLOAT] then `DataUtils.toHalfFloat`.
+pub fn to_half_float(value: f64) -> u16 {
+    let v = std.f64.min(MAX_HALF_FLOAT, std.f64.max(0.0, value))
+    return three.extras.DataUtils.toHalfFloat(v).to_u16()
+}
+
+/// `floodFillAir(voxels, dims, lo, voxelSize, seeds)`.
+/// `voxels` is flat RGBA8 (alpha = occupancy); returns a `vx*vy*vz` mask of open-air voxels
+/// reachable from the seeds (BFS, index = ix + vx * (iy + vy * iz)).
+pub fn flood_fill_air(
+    voxels: [u8],
+    vx: u64,
+    vy: u64,
+    vz: u64,
+    lo: three.math.Vector3,
+    voxel_size: f64,
+    seeds: Vec<three.math.Vector3>,
+) -> Vec<u8> {
+    let total = vx * vy * vz
+    let stride_z = vx * vy
+    let mask = Vec.new<u8>()
+    let queue = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < total {
+        mask.push(0u8)
+        i += 1u64
+    }
+    let head: u64 = 0u64
+    let tail: u64 = 0u64
+    // local visit logic inlined for seeds and neighbours
+    let s: u64 = 0u64
+    while s < seeds.len() {
+        let seed = seeds[s]
+        let fx = std.f64.floor((seed.x - lo.x) / voxel_size)
+        let fy = std.f64.floor((seed.y - lo.y) / voxel_size)
+        let fz = std.f64.floor((seed.z - lo.z) / voxel_size)
+        let ix = clamp_i64(fx, 0i64, (vx - 1u64).to_i64()).to_u64()
+        let iy = clamp_i64(fy, 0i64, (vy - 1u64).to_i64()).to_u64()
+        let iz = clamp_i64(fz, 0i64, (vz - 1u64).to_i64()).to_u64()
+        let idx = ix + vx * (iy + vy * iz)
+        if mask[idx] == 0u8 && voxels[idx * 4u64 + 3u64] == 0u8 {
+            mask[idx] = 1u8
+            queue.push(idx)
+            tail += 1u64
+        }
+        s += 1u64
+    }
+    while head < tail {
+        let idx = queue[head]
+        head += 1u64
+        let ix = idx % vx
+        let iy = (idx / vx) % vy
+        let iz = idx / stride_z
+        if ix > 0u64 { push_air_neighbor(idx - 1u64, voxels, mut mask, mut queue, mut tail) }
+        if ix < vx - 1u64 { push_air_neighbor(idx + 1u64, voxels, mut mask, mut queue, mut tail) }
+        if iy > 0u64 { push_air_neighbor(idx - vx, voxels, mut mask, mut queue, mut tail) }
+        if iy < vy - 1u64 { push_air_neighbor(idx + vx, voxels, mut mask, mut queue, mut tail) }
+        if iz > 0u64 { push_air_neighbor(idx - stride_z, voxels, mut mask, mut queue, mut tail) }
+        if iz < vz - 1u64 { push_air_neighbor(idx + stride_z, voxels, mut mask, mut queue, mut tail) }
+    }
+    return mask
+}
+
+fn clamp_i64(v: f64, lo: i64, hi: i64) -> i64 {
+    let x = v.to_i64()
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+fn push_air_neighbor(idx: u64, voxels: [u8], mut mask: Vec<u8>, mut queue: Vec<u64>, mut tail: u64) {
+    if mask[idx] == 0u8 && voxels[idx * 4u64 + 3u64] == 0u8 {
+        mask[idx] = 1u8
+        queue.push(idx)
+        tail += 1u64
+    }
+}
+
+/// Constructor voxel/probe grid math (the pure part of `new LightProbeGridVoxelBaker`).
+pub struct VoxelBakerConfig {
+    pub voxel_size: f64 = 0.0
+    pub rays: u64 = 128u64
+    pub bounces: u64 = 2u64
+    pub layers_per_frame: u64 = 8u64
+    pub spacing_x: f64 = 0.0
+    pub spacing_y: f64 = 0.0
+    pub spacing_z: f64 = 0.0
+    pub vx: u64 = 0u64
+    pub vy: u64 = 0u64
+    pub vz: u64 = 0u64
+    pub voxel_count: u64 = 0u64
+    pub total_probes: u64 = 0u64
+    pub probes_per_layer: u64 = 0u64
+    pub sh_atlas_w: u64 = 0u64
+    pub sh_atlas_h: u64 = 0u64
+    pub max_steps: u64 = 0u64
+}
+
+/// Computes the baker's grid layout from the grid dimensions / probe counts and options.
+/// Pass `0` for an option to use its default (voxelSize = maxSpan/128, rays = 128,
+/// bounces = 2, layersPerFrame = 8).
+pub fn compute_baker_config(
+    width: f64,
+    height: f64,
+    depth: f64,
+    px: u64,
+    py: u64,
+    pz: u64,
+    voxel_size_opt: f64,
+    rays_opt: u64,
+    bounces_opt: u64,
+    layers_per_frame_opt: u64,
+) -> VoxelBakerConfig {
+    let maxSpan = std.f64.max(width, std.f64.max(height, depth))
+    let voxelSize = if voxel_size_opt > 0.0 { voxel_size_opt } else { maxSpan / 128.0 }
+    let rays = if rays_opt > 0u64 { rays_opt } else { 128u64 }
+    let bounces = if bounces_opt > 0u64 { bounces_opt } else { 2u64 }
+    let layersPerFrame = if layers_per_frame_opt > 0u64 { layers_per_frame_opt } else { 8u64 }
+    let vx = std.f64.ceil(width / voxelSize).to_u64() + 2u64
+    let vy = std.f64.ceil(height / voxelSize).to_u64() + 2u64
+    let vz = std.f64.ceil(depth / voxelSize).to_u64() + 2u64
+    return VoxelBakerConfig {
+        voxel_size: voxelSize,
+        rays: rays,
+        bounces: bounces,
+        layers_per_frame: layersPerFrame,
+        spacing_x: width / px.to_f64(),
+        spacing_y: height / py.to_f64(),
+        spacing_z: depth / pz.to_f64(),
+        vx: vx,
+        vy: vy,
+        vz: vz,
+        voxel_count: vx * vy * vz,
+        total_probes: px * py * pz,
+        probes_per_layer: px * pz,
+        sh_atlas_w: 7u64 * px,
+        sh_atlas_h: py * pz,
+        max_steps: vx + vy + vz,
+    }
+}
+
+/// Voxel index range covered by a box `{ x, y, z, w, h, d }` (centre + size) in the voxel
+/// grid (`voxelizeBoxes`). Returns `[x0, x1, y0, y1, z0, z1]` clamped to the grid.
+pub fn box_voxel_range(
+    bx: f64, by: f64, bz: f64, bw: f64, bh: f64, bd: f64,
+    lo_x: f64, lo_y: f64, lo_z: f64,
+    voxel_size: f64, vx: u64, vy: u64, vz: u64,
+) -> [u64; 6] {
+    let x0 = clamp_i64(std.f64.floor((bx - bw / 2.0 - lo_x) / voxel_size), 0i64, (vx - 1u64).to_i64()).to_u64()
+    let x1 = clamp_i64(std.f64.floor((bx + bw / 2.0 - lo_x) / voxel_size), 0i64, (vx - 1u64).to_i64()).to_u64()
+    let y0 = clamp_i64(std.f64.floor((by - bh / 2.0 - lo_y) / voxel_size), 0i64, (vy - 1u64).to_i64()).to_u64()
+    let y1 = clamp_i64(std.f64.floor((by + bh / 2.0 - lo_y) / voxel_size), 0i64, (vy - 1u64).to_i64()).to_u64()
+    let z0 = clamp_i64(std.f64.floor((bz - bd / 2.0 - lo_z) / voxel_size), 0i64, (vz - 1u64).to_i64()).to_u64()
+    let z1 = clamp_i64(std.f64.floor((bz + bd / 2.0 - lo_z) / voxel_size), 0i64, (vz - 1u64).to_i64()).to_u64()
+    return [x0, x1, y0, y1, z0, z1]
+}
+
+/// `voxelizeBoxes` albedo encoding: `min(255, max(0, round(sqrt(max(0, c)) * 255)))`.
+pub fn box_voxel_albedo(r: f64, g: f64, b: f64) -> [u8; 3] {
+    let r8 = std.f64.min(255.0, std.f64.max(0.0, std.f64.floor(std.f64.sqrt(std.f64.max(0.0, r)) * 255.0 + 0.5)))
+    let g8 = std.f64.min(255.0, std.f64.max(0.0, std.f64.floor(std.f64.sqrt(std.f64.max(0.0, g)) * 255.0 + 0.5)))
+    let b8 = std.f64.min(255.0, std.f64.max(0.0, std.f64.floor(std.f64.sqrt(std.f64.max(0.0, b)) * 255.0 + 0.5)))
+    return [r8.to_i64().to_u8(), g8.to_i64().to_u8(), b8.to_i64().to_u8()]
+}
+
+/// `voxelizeScene` final per-voxel albedo: `min(255, round(sqrt(sum / (count * 255)) * 255))`.
+pub fn voxel_accumulated_albedo(sum: f64, count: f64) -> u8 {
+    return std.f64.min(255.0, std.f64.floor(std.f64.sqrt(sum / (count * 255.0)) * 255.0 + 0.5)).to_i64().to_u8()
+}
+
+/// `progress` getter: `min(1, (pass * layers + layer) / (passes * layers))`, 0 when idle,
+/// 1 when done. `state`: 0 idle, 1 running, 2 done.
+pub fn baker_progress(state: i64, pass: u64, layer: u64, bounces: u64, layers: u64) -> f64 {
+    if state == 0i64 { return 0.0 }
+    if state == 2i64 { return 1.0 }
+    let passes = bounces + 1u64
+    let denom = passes * layers
+    if denom == 0u64 { return 0.0 }
+    return std.f64.min(1.0, (pass * layers + layer).to_f64() / denom.to_f64())
+}
+
+/// `updateProbeValidity` probe->voxel lookup: returns the voxel index for probe `(ix, iy, iz)`
+/// and the probe index `(iy * pz + iz) * px + ix` (x-fastest).
+pub fn probe_voxel_index(
+    ix: u64, iy: u64, iz: u64,
+    px: u64, py: u64, pz: u64,
+    p_min: three.math.Vector3, spacing: three.math.Vector3,
+    v_min: three.math.Vector3, voxel_size: f64,
+    vx: u64, vy: u64, vz: u64,
+) -> [u64; 2] {
+    let wx = p_min.x + (ix.to_f64() + 0.5) * spacing.x
+    let wy = p_min.y + (iy.to_f64() + 0.5) * spacing.y
+    let wz = p_min.z + (iz.to_f64() + 0.5) * spacing.z
+    let vix = clamp_i64(std.f64.floor((wx - v_min.x) / voxel_size), 0i64, (vx - 1u64).to_i64()).to_u64()
+    let viy = clamp_i64(std.f64.floor((wy - v_min.y) / voxel_size), 0i64, (vy - 1u64).to_i64()).to_u64()
+    let viz = clamp_i64(std.f64.floor((wz - v_min.z) / voxel_size), 0i64, (vz - 1u64).to_i64()).to_u64()
+    let v_idx = (viz * vy + viy) * vx + vix
+    let p_idx = (iy * pz + iz) * px + ix
+    return [v_idx, p_idx]
+}
+
+/// Stub of `LightProbeGridVoxelBaker`. Holds the grid layout and CPU buffers; GPU passes are
+/// documented stubs (see file header).
+pub struct LightProbeGridVoxelBaker {
+    pub config: VoxelBakerConfig = VoxelBakerConfig {}
+    pub seeds: Vec<three.math.Vector3> = Vec.new<three.math.Vector3>()
+    /// `voxels` — RGBA8 albedo+occupancy.
+    pub voxels: Vec<u8> = Vec.new<u8>()
+    /// `_validRGBA` — RGBA8 probe validity atlas.
+    pub valid_rgba: Vec<u8> = Vec.new<u8>()
+    /// `_emissive` — RGBA16F emissive voxels (empty until allocated).
+    pub emissive: Vec<u16> = Vec.new<u16>()
+    /// Baker state: 0 idle, 1 running, 2 done.
+    pub state: i64 = 0i64
+    pub triangles: u64 = 0u64
+    pub valid_probes: u64 = 0u64
+}
+
+/// `new LightProbeGridVoxelBaker(grid, options)` — allocates the CPU voxel / validity
+/// buffers from the grid dimensions and probe counts.
+pub fn LightProbeGridVoxelBaker.new(
+    width: f64, height: f64, depth: f64,
+    px: u64, py: u64, pz: u64,
+    voxel_size_opt: f64, rays_opt: u64, bounces_opt: u64, layers_per_frame_opt: u64,
+    seeds: Vec<three.math.Vector3>,
+) -> LightProbeGridVoxelBaker {
+    let config = compute_baker_config(width, height, depth, px, py, pz, voxel_size_opt, rays_opt, bounces_opt, layers_per_frame_opt)
+    let voxels = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < config.voxel_count * 4u64 {
+        voxels.push(0u8)
+        i += 1u64
+    }
+    let valid_rgba = Vec.new<u8>()
+    i = 0u64
+    while i < config.total_probes * 4u64 {
+        valid_rgba.push(0u8)
+        i += 1u64
+    }
+    return LightProbeGridVoxelBaker {
+        config: config,
+        seeds: seeds,
+        voxels: voxels,
+        valid_rgba: valid_rgba,
+        emissive: Vec.new<u16>(),
+        state: 0i64,
+        triangles: 0u64,
+        valid_probes: 0u64,
+    }
+}
+
+/// `progress` getter.
+pub fn LightProbeGridVoxelBaker.progress(b: LightProbeGridVoxelBaker, pass: u64, layer: u64, layers: u64) -> f64 {
+    return baker_progress(b.state, pass, layer, b.config.bounces, layers)
+}

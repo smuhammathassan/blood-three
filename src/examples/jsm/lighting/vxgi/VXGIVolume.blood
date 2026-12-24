@@ -1,0 +1,149 @@
+/// Port of three/examples/jsm/lighting/vxgi/VXGIVolume.js (three.js r189dev).
+/// GPU voxel volume for VXGI: stores opacity (RGBA8), radiance (RGBA16F, mip chain) and an
+/// optional 6-block directional radiance atlas, voxelises the scene with compute kernels,
+/// injects analytic lights (+ shadows) and propagates radiance bounces with compute passes.
+///
+/// Port notes:
+/// - The volume is almost entirely GPU work (Storage3DTexture, StorageBufferAttribute,
+///   `Fn`/`Loop`/`textureStore` compute kernels, `renderer.compute`): those methods
+///   (`update`, `_voxelize`, `_allocateGrid`, `_collectLights`, `_updateLighting`,
+///   `_getKernels`, `_create*Kernel`, `dispose`) are documented stubs.
+/// - Data ported: all configuration fields with their defaults, the constants
+///   (`MAX_EDGE_SUBVOXELS`, `TRIANGLE_INDEX_BITS`, `TRIANGLE_INDEX_MASK`,
+///   `CLOSENESS_LEVELS`, `BOUNCE_CONE_COUNT`, `DIRECTIONS`), and the pure grid-sizing math
+///   of `_voxelize` as `compute_volume_grid`.
+/// - Texture handles are `Option<u64>` opaque ids; the uniform-backed scalar fields are
+///   plain `f64`/`bool` fields (their `.value` in three.js).
+namespace three.examples.lighting.vxgi
+
+/// Maximum triangle edge length in sub-voxels (`MAX_EDGE_SUBVOXELS`).
+pub const MAX_EDGE_SUBVOXELS: f64 = 16.0
+/// Triangle index bits (`TRIANGLE_INDEX_BITS`).
+pub const TRIANGLE_INDEX_BITS: u64 = 26u64
+/// Triangle index mask (`2 ** 26 - 1`).
+pub const TRIANGLE_INDEX_MASK: u64 = 67108863u64
+/// Closeness precision levels for directional radiance (`CLOSENESS_LEVELS`).
+pub const CLOSENESS_LEVELS: u64 = 63u64
+/// Cones traced per bounce (`BOUNCE_CONE_COUNT`).
+pub const BOUNCE_CONE_COUNT: u64 = 8u64
+/// Directional atlas axis/block pairs (`DIRECTIONS`: [axis, sign]).
+pub const DIRECTIONS: [[i64; 2]; 6] = [[0i64, 1i64], [0i64, -1i64], [1i64, 1i64], [1i64, -1i64], [2i64, 1i64], [2i64, -1i64]]
+
+/// Grid layout computed by `_voxelize`.
+pub struct VolumeGridLayout {
+    pub voxelSize: f64 = 0.0
+    pub levels: u64 = 1u64
+    pub gridSize: three.math.Vector3 = three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub boundsMin: three.math.Vector3 = three.math.Vector3.ZERO
+    pub volumeSize: three.math.Vector3 = three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub maxLevel: u64 = 0u64
+}
+
+/// Pure grid math of `_voxelize(bounds, resolution)`:
+///   resolution = max(8, res)
+///   voxelSize = max(size.x, size.y, size.z) / resolution
+///   levels = clamp(floor(log2(resolution)) - 2, 1, 8)
+///   multiple = 2^(levels - 1)
+///   gridSize = ceil((ceil(size / voxelSize) + 2) / multiple) * multiple  (per axis)
+///   levels = min(levels, floor(log2(max(gridSize.x, gridSize.y))) + 1)
+///   boundsMin = bounds.min - voxelSize
+///   volumeSize = gridSize * voxelSize, maxLevel = levels - 1
+pub fn compute_volume_grid(bounds_min: three.math.Vector3, bounds_max: three.math.Vector3, resolution_in: u64) -> VolumeGridLayout {
+    let sizeX = bounds_max.x - bounds_min.x
+    let sizeY = bounds_max.y - bounds_min.y
+    let sizeZ = bounds_max.z - bounds_min.z
+    let resolution = std.f64.max(8.0, resolution_in.to_f64())
+    let voxelSize = std.f64.max(sizeX, std.f64.max(sizeY, sizeZ)) / resolution
+    let baseLevels = std.f64.clamp(std.f64.floor(std.f64.log2(resolution)) - 2.0, 1.0, 8.0).to_u64()
+    let multiple = std.f64.pow(2.0, (baseLevels - 1u64).to_f64())
+    let gx = std.f64.ceil((std.f64.ceil(sizeX / voxelSize) + 2.0) / multiple) * multiple
+    let gy = std.f64.ceil((std.f64.ceil(sizeY / voxelSize) + 2.0) / multiple) * multiple
+    let gz = std.f64.ceil((std.f64.ceil(sizeZ / voxelSize) + 2.0) / multiple) * multiple
+    let levelsCap = std.f64.floor(std.f64.log2(std.f64.max(gx, gy))) + 1.0
+    let levels = if baseLevels.to_f64() > levelsCap { levelsCap.to_u64() } else { baseLevels }
+    return VolumeGridLayout {
+        voxelSize: voxelSize,
+        levels: levels,
+        gridSize: three.math.Vector3.new(gx, gy, gz),
+        boundsMin: three.math.Vector3.new(bounds_min.x - voxelSize, bounds_min.y - voxelSize, bounds_min.z - voxelSize),
+        volumeSize: three.math.Vector3.new(gx * voxelSize, gy * voxelSize, gz * voxelSize),
+        maxLevel: levels - 1u64,
+    }
+}
+
+/// Stub of `VXGIVolume`.
+pub struct VXGIVolume {
+    pub resolution: u64 = 128u64
+    pub bounds: three.math.Box3 = three.math.Box3.empty()
+    pub worldBounds: three.math.Box3 = three.math.Box3.empty()
+    pub layers: three.core.Layers = three.core.Layers.new()
+    pub bounces: u64 = 1u64
+    pub minOpacity: f64 = 0.1
+    pub directionalRadiance: bool = false
+    pub maxLights: u64 = 8u64
+    pub needsUpdate: bool = true
+    pub lightingNeedsUpdate: bool = true
+    // uniform-backed scalars
+    pub maxDistance: f64 = 0.0
+    pub stepScale: f64 = 0.5
+    pub shadowConeAngle: f64 = 10.0
+    pub bounceConeAngle: f64 = 60.0
+    // volume layout (uniform values)
+    pub boundsMin: three.math.Vector3 = three.math.Vector3.ZERO
+    pub volumeSize: three.math.Vector3 = three.math.Vector3.new(1.0, 1.0, 1.0)
+    pub voxelSize: f64 = 1.0
+    pub maxLevel: u64 = 0u64
+    pub directionalWidth: f64 = 1.0
+    // opaque GPU resource handles
+    pub opacityTexture: Option<u64> = .None
+    pub radianceTexture: Option<u64> = .None
+    pub directionalTexture: Option<u64> = .None
+    pub allocated: bool = false
+    pub gridSize: three.math.Vector3 = three.math.Vector3.ZERO
+    pub levels: u64 = 1u64
+    pub voxelCount: u64 = 0u64
+    pub triangleCount: u64 = 0u64
+}
+
+/// `new VXGIVolume(resolution = 128)`.
+pub fn VXGIVolume.new(resolution: u64) -> VXGIVolume {
+    return VXGIVolume { resolution: resolution }
+}
+
+/// `new VXGIVolume()`.
+pub fn VXGIVolume.default() -> VXGIVolume {
+    return VXGIVolume.new(128u64)
+}
+
+/// `get traceDistanceNode()` — `maxDistance > 0 ? maxDistance : 1e10`.
+pub fn VXGIVolume.trace_distance(v: VXGIVolume) -> f64 {
+    if v.maxDistance > 0.0 {
+        return v.maxDistance
+    }
+    return 1e10
+}
+
+/// `dispose()` — releases GPU resources (stub).
+pub fn VXGIVolume.dispose(mut v: VXGIVolume) {
+    v.opacityTexture = .None
+    v.radianceTexture = .None
+    v.directionalTexture = .None
+    v.allocated = false
+    v.voxelCount = 0u64
+    v.triangleCount = 0u64
+}
+
+/// `_voxelize` grid-sizing portion applied to the volume's layout fields.
+pub fn VXGIVolume.applyGridLayout(mut v: VXGIVolume, bounds_min: three.math.Vector3, bounds_max: three.math.Vector3) {
+    let layout = compute_volume_grid(bounds_min, bounds_max, v.resolution)
+    v.boundsMin = layout.boundsMin
+    v.volumeSize = layout.volumeSize
+    v.worldBounds.min.to_copy(layout.boundsMin)
+    v.worldBounds.max.to_copy(layout.boundsMin)
+    v.worldBounds.max.add(layout.volumeSize)
+    v.voxelSize = layout.voxelSize
+    v.maxLevel = layout.maxLevel
+    v.gridSize = layout.gridSize
+    v.levels = layout.levels
+    v.voxelCount = layout.gridSize.x.to_u64() * layout.gridSize.y.to_u64() * layout.gridSize.z.to_u64()
+}

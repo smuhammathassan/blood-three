@@ -1,0 +1,425 @@
+/// Port of three/examples/jsm/csm/CSM.js (three.js r189dev).
+/// Cascaded Shadow Maps: splits the main camera frustum into `cascades` slices, creates
+/// one shadow-casting `DirectionalLight` per cascade, fits each cascade's orthographic
+/// shadow camera around its frustum slice, snaps the light to shadow-map texels, and
+/// records per-material CSM defines / uniforms (`setupMaterial`).
+///
+/// Port notes:
+/// - Blood has no inheritance and values are owned: `parent` is a `three.core.Object3D`
+///   value; `_createLights` adds copies of each light's `object` and `target` to it (the
+///   live lights stay in `lights`). The port assigns ids from `next_id` so `remove()` can
+///   find the copies again (three.js uses a global id counter).
+/// - `camera` is a `three.cameras.PerspectiveCamera` (the common CSM use); `near`, `far`,
+///   `projectionMatrix` and `object.matrixWorld` are read from it.
+/// - `ShaderChunk.lights_fragment_begin` / `lights_pars_begin` are immutable constants in
+///   Blood, so `_injectInclude` records the CSM GLSL overrides in the fields
+///   `injected_lights_fragment_begin` / `injected_lights_pars_begin` and sets
+///   `include_injected = true`; the host shader builder must use those strings instead
+///   of the stock chunks when `include_injected` is true.
+/// - `material.defines` / `material.onBeforeCompile` do not exist on the base `Material`
+///   in Blood. `setupMaterial` therefore stores a `CSMMaterialEntry` per material
+///   (keyed by `material.uuid`, or `material.name` when uuid is empty) holding the
+///   `defines` map, the `cascades`/`cameraNear`/`shadowFar` uniform values and an
+///   optional `on_before_compile` hook `fn(material_key)` the host calls before compiling.
+///   `material.needsUpdate()` is replaced by `entry.compiled = false`.
+/// - The module-level scratch objects (`_cameraToLightMatrix`, `_lightSpaceFrustum`,
+///   `_center`, `_bbox`, `_lightOrientationMatrix`, ...) are locals / struct fields here.
+/// - No `console.error`; a missing custom split callback leaves `breaks` unchanged.
+namespace three.examples.csm
+
+/// Constructor data object for `new CSM(data)`.
+pub struct CSMParams {
+    pub cascades: u64 = 3
+    pub maxFar: f64 = 100000.0
+    pub mode: str = "practical"
+    pub shadowMapSize: f64 = 2048.0
+    pub shadowBias: f64 = 0.000001
+    pub hasLightDirection: bool = false
+    pub lightDirection: three.math.Vector3 = three.math.Vector3 { x: 1.0, y: -1.0, z: 1.0 }
+    pub lightIntensity: f64 = 3.0
+    pub lightNear: f64 = 1.0
+    pub lightFar: f64 = 2000.0
+    pub lightMargin: f64 = 200.0
+    pub customSplitsCallback: Option<fn(u64, f64, f64, mut Vec<f64>)> = .None
+}
+
+pub fn CSMParams.default() -> CSMParams {
+    return CSMParams {}
+}
+
+/// Per-material CSM state (replaces `material.defines` + `material.onBeforeCompile` +
+/// the compiled shader uniforms of three.js).
+pub struct CSMMaterialEntry {
+    pub key: str = ""
+    pub compiled: bool = false
+    pub defines: std.Map<str, str> = std.Map.new()
+    pub cascades: Vec<three.math.Vector2> = Vec.new()
+    pub cameraNear: f64 = 0.0
+    pub shadowFar: f64 = 0.0
+    pub on_before_compile: Option<fn(str)> = .None
+}
+
+pub struct CSM {
+    pub camera: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera.default()
+    pub parent: three.core.Object3D = three.core.Object3D.default()
+    pub cascades: u64 = 3
+    pub maxFar: f64 = 100000.0
+    pub mode: str = "practical"
+    pub shadowMapSize: f64 = 2048.0
+    pub shadowBias: f64 = 0.000001
+    pub lightDirection: three.math.Vector3 = three.math.Vector3 { x: 1.0, y: -1.0, z: 1.0 }
+    pub lightIntensity: f64 = 3.0
+    pub lightNear: f64 = 1.0
+    pub lightFar: f64 = 2000.0
+    pub lightMargin: f64 = 200.0
+    pub customSplitsCallback: Option<fn(u64, f64, f64, mut Vec<f64>)> = .None
+    pub fade: bool = false
+    pub mainFrustum: CSMFrustum = CSMFrustum.default()
+    pub frustums: Vec<CSMFrustum> = Vec.new()
+    pub breaks: Vec<f64> = Vec.new()
+    pub lights: Vec<three.lights.DirectionalLight> = Vec.new()
+    pub shaders: Vec<CSMMaterialEntry> = Vec.new()
+    /// Stands in for `ShaderChunk` mutation: the host shader builder reads these when
+    /// `include_injected` is true.
+    pub include_injected: bool = false
+    pub injected_lights_fragment_begin: str = ""
+    pub injected_lights_pars_begin: str = ""
+    /// Id allocator for lights/targets added to `parent` (see port note).
+    pub next_id: u64 = 1
+}
+
+// ---------------------------------------------------------------------------
+// split schemes (module-local functions in CSM.js; exported here for tests)
+// ---------------------------------------------------------------------------
+
+/// `uniformSplit(amount, near, far, target)`.
+pub fn uniformSplit(amount: u64, near: f64, far: f64, mut target: Vec<f64>) {
+    let i: u64 = 1
+    while i < amount {
+        target.push((near + (far - near) * i.to_f64() / amount.to_f64()) / far)
+        i += 1
+    }
+    target.push(1.0)
+}
+
+/// `logarithmicSplit(amount, near, far, target)`.
+pub fn logarithmicSplit(amount: u64, near: f64, far: f64, mut target: Vec<f64>) {
+    let i: u64 = 1
+    while i < amount {
+        target.push((near * std.f64.pow(far / near, i.to_f64() / amount.to_f64())) / far)
+        i += 1
+    }
+    target.push(1.0)
+}
+
+/// `practicalSplit(amount, near, far, lambda, target)`.
+pub fn practicalSplit(amount: u64, near: f64, far: f64, lambda: f64, mut target: Vec<f64>) {
+    let uniformArray = Vec.new<f64>()
+    let logArray = Vec.new<f64>()
+    logarithmicSplit(amount, near, far, mut logArray)
+    uniformSplit(amount, near, far, mut uniformArray)
+    let i: u64 = 1
+    while i < amount {
+        target.push(three.math.lerp(uniformArray[i - 1u64], logArray[i - 1u64], lambda))
+        i += 1
+    }
+    target.push(1.0)
+}
+
+/// Core of `_getExtendedBreaks`: fill `target` with `Vector2(prev, amount)` per cascade.
+pub fn extendedBreaks(breaks: [f64], cascades: u64, mut target: Vec<three.math.Vector2>) {
+    while target.len() < breaks.len() {
+        target.push(three.math.Vector2.new(0.0, 0.0))
+    }
+    target.truncate(breaks.len())
+    for i in 0..cascades {
+        let amount = breaks[i]
+        let prev = if i > 0u64 { breaks[i - 1u64] } else { 0.0 }
+        target[i].x = prev
+        target[i].y = amount
+    }
+}
+
+/// `_getExtendedBreaks(target)`.
+pub fn getExtendedBreaks(csm: CSM, mut target: Vec<three.math.Vector2>) {
+    extendedBreaks(csm.breaks, csm.cascades, mut target)
+}
+
+/// `new CSM(data)`.
+pub fn CSM.new(move camera: three.cameras.PerspectiveCamera, move parent: three.core.Object3D, data: CSMParams) -> CSM {
+    let lightDirection = if data.hasLightDirection {
+        let v = data.lightDirection.clone()
+        v.normalize()
+        v
+    } else {
+        let v = three.math.Vector3.new(1.0, -1.0, 1.0)
+        v.normalize()
+        v
+    }
+    let c = CSM {
+        camera: move camera,
+        parent: move parent,
+        cascades: data.cascades,
+        maxFar: data.maxFar,
+        mode: data.mode.clone(),
+        shadowMapSize: data.shadowMapSize,
+        shadowBias: data.shadowBias,
+        lightDirection: lightDirection,
+        lightIntensity: data.lightIntensity,
+        lightNear: data.lightNear,
+        lightFar: data.lightFar,
+        lightMargin: data.lightMargin,
+        customSplitsCallback: data.customSplitsCallback,
+        fade: false,
+        mainFrustum: CSMFrustum.new(CSMFrustumData { webGL: true, ..CSMFrustumData.default() }),
+        frustums: Vec.new(),
+        breaks: Vec.new(),
+        lights: Vec.new(),
+        shaders: Vec.new()
+    }
+    c._createLights()
+    c.updateFrustums()
+    c._injectInclude()
+    return c
+}
+
+/// `_createLights()`: one white `DirectionalLight` per cascade, castShadow, configured
+/// shadow map size / camera near-far / bias, added (as copies) to `parent`.
+pub fn CSM._createLights(mut c: CSM) {
+    for i in 0..c.cascades {
+        let light = three.lights.DirectionalLight.new(three.math.Color.new(1.0, 1.0, 1.0), c.lightIntensity)
+        light.light.object.castShadow = true
+        light.shadow.shadow.mapSize.width = c.shadowMapSize
+        light.shadow.shadow.mapSize.height = c.shadowMapSize
+        let cam = light.shadow.shadow.camera
+        cam.orthographic.near = c.lightNear
+        cam.orthographic.far = c.lightFar
+        light.shadow.shadow.camera = cam
+        light.shadow.shadow.bias = c.shadowBias
+        light.light.object.id = c.next_id
+        c.next_id += 1
+        light.target.id = c.next_id
+        c.next_id += 1
+        let added = light.light.object.clone()
+        c.parent.add(added)
+        let addedTarget = light.target.clone()
+        c.parent.add(addedTarget)
+        c.lights.push(light)
+    }
+}
+
+/// `_initCascades()`: update the camera projection, rebuild the main frustum and split it
+/// into `frustums` using `breaks`.
+pub fn CSM._initCascades(mut c: CSM) {
+    c.camera.updateProjectionMatrix()
+    c.mainFrustum.setFromProjectionMatrix(c.camera.projectionMatrix, c.maxFar)
+    c.mainFrustum.split(c.breaks, mut c.frustums)
+}
+
+/// `_updateShadowBounds()`: fit each cascade light's orthographic shadow camera around
+/// its frustum slice (`left/right/top/bottom = ±squaredBBWidth / 2`).
+pub fn CSM._updateShadowBounds(mut c: CSM) {
+    for i in 0..c.frustums.len() {
+        let cam = c.lights[i].shadow.shadow.camera
+        let frustum = c.frustums[i]
+        let nearVerts = frustum.vertices.near
+        let farVerts = frustum.vertices.far
+        let point1 = farVerts[0]
+        let point2 = if point1.distanceTo(farVerts[2]) > point1.distanceTo(nearVerts[2]) { farVerts[2] } else { nearVerts[2] }
+        let squaredBBWidth0 = point1.distanceTo(point2)
+        let squaredBBWidth = if c.fade {
+            let far = std.f64.min(c.camera.far, c.maxFar)
+            let linearDepth = frustum.vertices.far[0].z / (far - c.camera.near)
+            let margin = 0.25 * std.f64.pow(linearDepth, 2.0) * (far - c.camera.near)
+            squaredBBWidth0 + margin
+        } else {
+            squaredBBWidth0
+        }
+        cam.orthographic.left = -squaredBBWidth / 2.0
+        cam.orthographic.right = squaredBBWidth / 2.0
+        cam.orthographic.top = squaredBBWidth / 2.0
+        cam.orthographic.bottom = -squaredBBWidth / 2.0
+        cam.orthographic.updateProjectionMatrix()
+        c.lights[i].shadow.shadow.camera = cam
+    }
+}
+
+/// `_getBreaks()`: fill `breaks` from `mode` (`uniform` | `logarithmic` | `practical` |
+/// `custom`) over `[camera.near, min(camera.far, maxFar)]`.
+pub fn CSM._getBreaks(mut c: CSM) {
+    let far = std.f64.min(c.camera.far, c.maxFar)
+    c.breaks.clear()
+    if c.mode == "uniform" {
+        uniformSplit(c.cascades, c.camera.near, far, mut c.breaks)
+    } else if c.mode == "logarithmic" {
+        logarithmicSplit(c.cascades, c.camera.near, far, mut c.breaks)
+    } else if c.mode == "practical" {
+        practicalSplit(c.cascades, c.camera.near, far, 0.5, mut c.breaks)
+    } else if c.mode == "custom" {
+        match c.customSplitsCallback {
+            .Some(f) => { f(c.cascades, c.camera.near, far, mut c.breaks) }
+            .None => {}
+        }
+    }
+}
+
+/// `update()`: for each cascade, transform the frustum slice into light space, take the
+/// bounding box, snap its center to the shadow texel grid and place the light (and its
+/// target one `lightDirection` further) there.
+pub fn CSM.update(mut c: CSM) {
+    let origin = three.math.Vector3.ZERO
+    let up = three.math.Vector3.new(0.0, 1.0, 0.0)
+    let lightOrientationMatrix = three.math.Matrix4.IDENTITY
+    lightOrientationMatrix.lookAt(origin, c.lightDirection, up)
+    let lightOrientationMatrixInverse = lightOrientationMatrix.clone()
+    lightOrientationMatrixInverse.invert()
+    for i in 0..c.frustums.len() {
+        let shadowCam = c.lights[i].shadow.shadow.camera
+        let texelWidth = (shadowCam.orthographic.right - shadowCam.orthographic.left) / c.shadowMapSize
+        let texelHeight = (shadowCam.orthographic.top - shadowCam.orthographic.bottom) / c.shadowMapSize
+        let cameraToLightMatrix = three.math.Matrix4.IDENTITY
+        cameraToLightMatrix.multiplyMatrices(lightOrientationMatrixInverse, c.camera.object.matrixWorld)
+        let lightSpaceFrustum = CSMFrustum.default()
+        c.frustums[i].toSpace(cameraToLightMatrix, mut lightSpaceFrustum)
+        let nearVerts = lightSpaceFrustum.vertices.near
+        let farVerts = lightSpaceFrustum.vertices.far
+        let bbox = three.math.Box3.empty()
+        for j in 0..4u64 {
+            bbox.expandByPoint(nearVerts[j])
+            bbox.expandByPoint(farVerts[j])
+        }
+        let center = three.math.Vector3.ZERO
+        bbox.getCenter(mut center)
+        center.z = bbox.max.z + c.lightMargin
+        center.x = std.f64.floor(center.x / texelWidth) * texelWidth
+        center.y = std.f64.floor(center.y / texelHeight) * texelHeight
+        center.applyMatrix4(lightOrientationMatrix)
+        c.lights[i].light.object.position.to_copy(center)
+        c.lights[i].target.position.to_copy(center)
+        c.lights[i].target.position.x += c.lightDirection.x
+        c.lights[i].target.position.y += c.lightDirection.y
+        c.lights[i].target.position.z += c.lightDirection.z
+    }
+}
+
+/// `_injectInclude()`: records the CSM chunk overrides (see port note).
+pub fn CSM._injectInclude(mut c: CSM) {
+    c.injected_lights_fragment_begin = CSMShader.lights_fragment_begin()
+    c.injected_lights_pars_begin = CSMShader.lights_pars_begin()
+    c.include_injected = true
+}
+
+fn csm_material_key(material: three.materials.Material) -> str {
+    if material.uuid.len() > 0u64 {
+        return material.uuid.clone()
+    }
+    return material.name.clone()
+}
+
+fn csm_find_entry(csm: CSM, key: str) -> Option<u64> {
+    for i in 0..csm.shaders.len() {
+        if csm.shaders[i].key == key {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+/// `setupMaterial(material)`: set `USE_CSM = 1`, `CSM_CASCADES = cascades` (and
+/// `CSM_FADE = ""` when `fade`), and register a `CSMMaterialEntry` whose
+/// `on_before_compile` hook receives the material key when the host compiles the shader.
+pub fn CSM.setupMaterial(mut c: CSM, material: three.materials.Material) {
+    let key = csm_material_key(material)
+    let defines = std.Map.new<str, str>()
+    defines.insert("USE_CSM".clone(), "1".clone())
+    let b = std.text.Builder.new()
+    b.push_str(c.cascades.to_string())
+    defines.insert("CSM_CASCADES".clone(), b.to_str())
+    if c.fade {
+        defines.insert("CSM_FADE".clone(), "".clone())
+    }
+    let entry = CSMMaterialEntry { key: key.clone(), compiled: false, defines: defines, cascades: Vec.new(), cameraNear: 0.0, shadowFar: 0.0, on_before_compile: .None }
+    match csm_find_entry(c, key) {
+        .Some(i) => { c.shaders[i] = entry }
+        .None => { c.shaders.push(entry) }
+    }
+}
+
+/// three.js `onBeforeCompile(shader)` body: fill the material's CSM uniforms
+/// (`cascades`, `cameraNear`, `shadowFar`) and mark it compiled. The host calls this
+/// (or the entry's `on_before_compile` hook) when compiling the shader for `material_key`.
+pub fn CSM.onBeforeCompile(mut c: CSM, material_key: str) {
+    let far = std.f64.min(c.camera.far, c.maxFar)
+    match csm_find_entry(c, material_key) {
+        .Some(i) => {
+            let cs = Vec.new<three.math.Vector2>()
+            extendedBreaks(c.breaks, c.cascades, mut cs)
+            c.shaders[i].cascades = cs
+            c.shaders[i].cameraNear = c.camera.near
+            c.shaders[i].shadowFar = far
+            c.shaders[i].compiled = true
+            match c.shaders[i].on_before_compile {
+                .Some(f) => { f(material_key) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `_updateUniforms()`: refresh `cascades` / `cameraNear` / `shadowFar` of every compiled
+/// entry and toggle `CSM_FADE` in the entry defines when `fade` changed (which marks the
+/// entry uncompiled, like `material.needsUpdate = true`).
+pub fn CSM._updateUniforms(mut c: CSM) {
+    let far = std.f64.min(c.camera.far, c.maxFar)
+    for i in 0..c.shaders.len() {
+        if c.shaders[i].compiled {
+            let cs = Vec.new<three.math.Vector2>()
+            extendedBreaks(c.breaks, c.cascades, mut cs)
+            c.shaders[i].cascades = cs
+            c.shaders[i].cameraNear = c.camera.near
+            c.shaders[i].shadowFar = far
+        }
+        let hasFade = c.shaders[i].defines.contains("CSM_FADE")
+        if !c.fade && hasFade {
+            c.shaders[i].defines.remove("CSM_FADE".clone())
+            c.shaders[i].compiled = false
+        } else if c.fade && !hasFade {
+            c.shaders[i].defines.insert("CSM_FADE".clone(), "".clone())
+            c.shaders[i].compiled = false
+        }
+    }
+}
+
+/// `updateFrustums()`: breaks -> cascades -> shadow bounds -> material uniforms.
+pub fn CSM.updateFrustums(mut c: CSM) {
+    c._getBreaks()
+    c._initCascades()
+    c._updateShadowBounds()
+    c._updateUniforms()
+}
+
+/// `remove()`: remove every light and its target from `parent` (by id).
+pub fn CSM.remove(mut c: CSM) {
+    for i in 0..c.lights.len() {
+        let light = c.lights[i]
+        c.parent.remove(light.target.id)
+        c.parent.remove(light.light.object.id)
+    }
+}
+
+/// `dispose()`: drop `USE_CSM` / `CSM_CASCADES` / `CSM_FADE` and the CSM uniforms from
+/// every material entry, mark them uncompiled and clear the list.
+pub fn CSM.dispose(mut c: CSM) {
+    for i in 0..c.shaders.len() {
+        c.shaders[i].defines.remove("USE_CSM".clone())
+        c.shaders[i].defines.remove("CSM_CASCADES".clone())
+        c.shaders[i].defines.remove("CSM_FADE".clone())
+        c.shaders[i].cascades.clear()
+        c.shaders[i].cameraNear = 0.0
+        c.shaders[i].shadowFar = 0.0
+        c.shaders[i].compiled = false
+        c.shaders[i].on_before_compile = .None
+    }
+    c.shaders.clear()
+}
