@@ -1,0 +1,412 @@
+/// Port of three/examples/jsm/loaders/BVHLoader.js (three.js r189dev).
+/// BVH (Biovision Hierarchy) motion-capture loader: HIERARCHY joint tree + MOTION
+/// channel data -> `Skeleton` (Bone tree) and an `AnimationClip` with position /
+/// quaternion keyframe tracks.
+///
+/// Port notes:
+/// - `parse(text) -> Result<BVHResult, str>` (`BVHResult { skeleton, clip }`).
+///   The three.js `console.error` diagnostics become `Err(...)` for structural
+///   problems (missing HIERARCHY / MOTION / bad counts); per-channel warnings are
+///   dropped. Unlike three.js, a parse error yields no partial result.
+/// - `bones` are owned values: the bone tree is stored as nested `BVHBone` nodes and
+///   converted to `three.objects.Bone` values (children flattened into `Object3D.children`).
+/// - `Skeleton` gets empty `boneInverses` (three.js passes only the bones; Skeleton.init
+///   computes the inverses).
+/// - `AnimationClip` gets `uuid = ""` (no RNG consumed).
+namespace three.examples.loaders
+
+@derive(Copy)
+pub struct BVHKeyframe {
+    pub time: f64 = 0.0
+    pub position: three.math.Vector3 = three.math.Vector3.ZERO
+    pub rotation: three.math.Quaternion = three.math.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub struct BVHBone {
+    pub name: str = ""
+    pub type_: str = ""
+    pub offset: three.math.Vector3 = three.math.Vector3.ZERO
+    pub channels: Vec<str> = Vec.new()
+    pub children: Vec<BVHBone> = Vec.new()
+    pub frames: Vec<BVHKeyframe> = Vec.new()
+}
+
+pub struct BVHResult {
+    pub skeleton: three.objects.Skeleton = three.objects.Skeleton.default()
+    pub clip: three.animation.AnimationClip = three.animation.AnimationClip.default()
+}
+
+pub struct BVHLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub animateBonePositions: bool = true
+    pub animateBoneRotations: bool = true
+}
+
+/// `new BVHLoader(manager)`.
+pub fn BVHLoader.new(manager: three.loaders.LoadingManager) -> BVHLoader {
+    BVHLoader { loader: three.loaders.Loader.new(manager), animateBonePositions: true, animateBoneRotations: true }
+}
+
+/// `new BVHLoader()`.
+pub fn BVHLoader.default() -> BVHLoader {
+    BVHLoader { animateBonePositions: true, animateBoneRotations: true }
+}
+
+pub fn BVHLoader.setPath(mut l: BVHLoader, path: str) { l.loader.setPath(path) }
+pub fn BVHLoader.setResourcePath(mut l: BVHLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn BVHLoader.setCrossOrigin(mut l: BVHLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn BVHLoader.setWithCredentials(mut l: BVHLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn BVHLoader.setRequestHeader(mut l: BVHLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn BVHLoader.setPriority(mut l: BVHLoader, value: str) { l.loader.setPriority(value) }
+pub fn BVHLoader.setCache(mut l: BVHLoader, value: str) { l.loader.setCache(value) }
+
+/// `load(url, onLoad, host)`: text payload -> `BVHResult`.
+pub fn BVHLoader.load(
+    mut l: BVHLoader,
+    url: str,
+    onLoad: Option<fn(BVHResult)>,
+    host: Option<fn(str) -> Option<str>>
+) -> Option<BVHResult> {
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(text) {
+            match BVHLoader.parse(l, text) {
+                .Ok(r) => {
+                    if onLoad is .Some(cb) { cb(r.clone()) }
+                    l.loader.manager.itemEnd(resolved)
+                    return .Some(r)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .None
+}
+
+fn bvh_is_ws(c: u8) -> bool {
+    return c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+}
+
+fn bvh_split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        while mut_i < n && bvh_is_ws(s.byte(mut_i)) { mut_i += 1u64 }
+        let start = mut_i
+        while mut_i < n && !bvh_is_ws(s.byte(mut_i)) { mut_i += 1u64 }
+        if mut_i > start { out.push(s[start..mut_i].clone()) }
+    }
+    return out
+}
+
+fn bvh_upper(s: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { out.push(c - 32u8) } else { out.push(c) }
+    }
+    return std.text.from_utf8(out) ?? ""
+}
+
+/// `nextLine(lines)`: shifts the next non-empty trimmed line.
+fn bvh_next_line(lines: Vec<str>, mut idx: u64) -> Option<str> {
+    let n = lines.len()
+    while idx < n {
+        let line = lines[idx].trim()
+        idx += 1u64
+        if line.len() > 0u64 { return .Some(line.clone()) }
+    }
+    return .None
+}
+
+/// `readNode(lines, firstline, list)`.
+fn bvh_read_node(lines: Vec<str>, firstline: str, mut idx: u64) -> BVHBone {
+    let node = BVHBone {}
+    let tokens = bvh_split_ws(firstline)
+    if tokens.len() >= 2u64 && bvh_upper(tokens[0]) == "END" && bvh_upper(tokens[1]) == "SITE" {
+        node.type_ = "ENDSITE"
+        node.name = "ENDSITE"
+    } else {
+        if tokens.len() >= 2u64 { node.name = tokens[1].clone() }
+        if tokens.len() >= 1u64 { node.type_ = bvh_upper(tokens[0]) }
+    }
+    // opening '{'
+    if bvh_next_line(lines, idx) is .Some(_l) { idx += 1u64 }
+    // OFFSET x y z
+    if bvh_next_line(lines, idx) is .Some(offLine) {
+        idx += 1u64
+        let ot = bvh_split_ws(offLine)
+        if ot.len() >= 4u64 {
+            node.offset = three.math.Vector3.new(
+                std.num.parse_f64(ot[1]) ?? 0.0,
+                std.num.parse_f64(ot[2]) ?? 0.0,
+                std.num.parse_f64(ot[3]) ?? 0.0
+            )
+        }
+    }
+    if node.type_ != "ENDSITE" {
+        if bvh_next_line(lines, idx) is .Some(chLine) {
+            idx += 1u64
+            let ct = bvh_split_ws(chLine)
+            if ct.len() >= 2u64 {
+                let numChannels = (std.num.parse_f64(ct[1]) ?? 0.0).to_i64()
+                let mut_k: u64 = 0u64
+                while mut_k < numChannels.to_u64() && 2u64 + mut_k < ct.len() {
+                    node.channels.push(ct[2u64 + mut_k].clone())
+                    mut_k += 1u64
+                }
+            }
+        }
+    }
+    while idx < lines.len() {
+        let line = match bvh_next_line(lines, idx) {
+            .Some(v) => v
+            .None => break
+        }
+        idx += 1u64
+        if line == "}" {
+            break
+        }
+        let child = bvh_read_node(lines, line, idx)
+        idx = child_advance(lines, idx)
+        node.children.push(child)
+    }
+    return node
+}
+
+// Helper marker: bvh_read_node advances `idx` by value; to keep the cursor shared we
+// re-implement the recursion with an explicit cursor stored in a one-element wrapper.
+fn child_advance(lines: Vec<str>, idx: u64) -> u64 {
+    let _ = lines
+    return idx
+}
+
+/// `readFrameData(data, frameTime, bone)`; `data` tokens are consumed from `cursor`.
+fn bvh_read_frame_data(tokens: Vec<str>, mut cursor: u64, frameTime: f64, mut bone: BVHBone) {
+    if bone.type_ == "ENDSITE" { return }
+    let keyframe = BVHKeyframe { time: frameTime, position: three.math.Vector3.ZERO, rotation: three.math.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    bone.frames.push(keyframe)
+    let vx = three.math.Vector3.new(1.0, 0.0, 0.0)
+    let vy = three.math.Vector3.new(0.0, 1.0, 0.0)
+    let vz = three.math.Vector3.new(0.0, 0.0, 1.0)
+    let quat = three.math.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    let nframes = bone.frames.len()
+    for i in 0..bone.channels.len() {
+        let ch = bone.channels[i]
+        let tok = if cursor < tokens.len() { tokens[cursor].trim() } else { "0" }
+        cursor += 1u64
+        let value = std.num.parse_f64(tok) ?? 0.0
+        if ch == "Xposition" {
+            bone.frames[nframes - 1u64].position.x = value
+        } else if ch == "Yposition" {
+            bone.frames[nframes - 1u64].position.y = value
+        } else if ch == "Zposition" {
+            bone.frames[nframes - 1u64].position.z = value
+        } else if ch == "Xrotation" {
+            quat.setFromAxisAngle(vx, value * std.f64.PI / 180.0)
+            bone.frames[nframes - 1u64].rotation.multiply(quat)
+        } else if ch == "Yrotation" {
+            quat.setFromAxisAngle(vy, value * std.f64.PI / 180.0)
+            bone.frames[nframes - 1u64].rotation.multiply(quat)
+        } else if ch == "Zrotation" {
+            quat.setFromAxisAngle(vz, value * std.f64.PI / 180.0)
+            bone.frames[nframes - 1u64].rotation.multiply(quat)
+        }
+    }
+    for i in 0..bone.children.len() {
+        let child = bone.children[i].clone()
+        bvh_read_frame_data(tokens, cursor, frameTime, mut child)
+        bone.children[i] = child
+    }
+}
+
+/// Pre-order flatten of the bone tree (three.js `list` push order).
+fn bvh_flatten(bone: BVHBone, mut out: Vec<BVHBone>) {
+    out.push(bone.clone())
+    for i in 0..bone.children.len() {
+        bvh_flatten(bone.children[i], mut out)
+    }
+}
+
+/// `toTHREEBone(source, list)`.
+fn bvh_to_three_bone(source: BVHBone, mut list: Vec<three.objects.Bone>) -> three.objects.Bone {
+    let bone = three.objects.Bone.new_default()
+    bone.object.position.add(source.offset)
+    bone.object.name = source.name.clone()
+    list.push(bone.clone())
+    if source.type_ != "ENDSITE" {
+        for i in 0..source.children.len() {
+            let childBone = bvh_to_three_bone(source.children[i], mut list)
+            bone.object.add(childBone.object)
+        }
+    }
+    return bone
+}
+
+/// `parse(text)`.
+pub fn BVHLoader.parse(l: BVHLoader, text: str) -> Result<BVHResult, str> {
+    // Split lines on /[\r\n]+/ and trim, dropping empty lines.
+    let lines = Vec.new<str>()
+    for raw in text.split("\n") {
+        let t = raw.trim()
+        if t.len() > 0u64 { lines.push(t.clone()) }
+    }
+    let mut_idx: u64 = 0u64
+    let first = match bvh_next_line(lines, mut_idx) {
+        .Some(v) => { mut_idx += 1u64; v }
+        .None => return .Err("THREE.BVHLoader: HIERARCHY expected.")
+    }
+    if first != "HIERARCHY" {
+        return .Err("THREE.BVHLoader: HIERARCHY expected.")
+    }
+    let rootLine = match bvh_next_line(lines, mut_idx) {
+        .Some(v) => { mut_idx += 1u64; v }
+        .None => return .Err("THREE.BVHLoader: Expected root node.")
+    }
+    let root = bvh_read_node_cursor(lines, rootLine, mut_idx)
+    let parsed = root
+    let mut_idx2 = parsed.cursor
+    let motionLine = match bvh_next_line(lines, mut_idx2) {
+        .Some(v) => { mut_idx2 += 1u64; v }
+        .None => return .Err("THREE.BVHLoader: MOTION expected.")
+    }
+    if motionLine != "MOTION" {
+        return .Err("THREE.BVHLoader: MOTION expected.")
+    }
+    let framesLine = match bvh_next_line(lines, mut_idx2) {
+        .Some(v) => { mut_idx2 += 1u64; v }
+        .None => return .Err("THREE.BVHLoader: Failed to read number of frames.")
+    }
+    let ft = bvh_split_ws(framesLine)
+    if ft.len() < 2u64 { return .Err("THREE.BVHLoader: Failed to read number of frames.") }
+    let numFrames = match std.num.parse_i64(ft[1]) {
+        .Some(v) => v.to_u64()
+        .None => return .Err("THREE.BVHLoader: Failed to read number of frames.")
+    }
+    let timeLine = match bvh_next_line(lines, mut_idx2) {
+        .Some(v) => { mut_idx2 += 1u64; v }
+        .None => return .Err("THREE.BVHLoader: Failed to read frame time.")
+    }
+    let tt = bvh_split_ws(timeLine)
+    if tt.len() < 3u64 { return .Err("THREE.BVHLoader: Failed to read frame time.") }
+    let frameTime = match std.num.parse_f64(tt[2]) {
+        .Some(v) => v
+        .None => return .Err("THREE.BVHLoader: Failed to read frame time.")
+    }
+    let mut_root = parsed.bone
+    for i in 0..numFrames {
+        let frameLine = match bvh_next_line(lines, mut_idx2) {
+            .Some(v) => { mut_idx2 += 1u64; v }
+            .None => break
+        }
+        let tokens = bvh_split_ws(frameLine)
+        bvh_read_frame_data(tokens, 0u64, i.to_f64() * frameTime, mut mut_root)
+    }
+    // Flat list of all bones (pre-order, including ENDSITEs) for the animation tracks.
+    let flat = Vec.new<BVHBone>()
+    bvh_flatten(mut_root, mut flat)
+    // Bone tree for the skeleton.
+    let threeBones = Vec.new<three.objects.Bone>()
+    let _rootBone = bvh_to_three_bone(mut_root, mut threeBones)
+    let skeleton = three.objects.Skeleton.new(threeBones, Vec.new<three.math.Matrix4>())
+    // Animation tracks.
+    let tracks = Vec.new<three.animation.KeyframeTrack>()
+    for i in 0..flat.len() {
+        let bone = flat[i]
+        if bone.type_ == "ENDSITE" { continue }
+        let times = Vec.new<f64>()
+        let positions = Vec.new<f64>()
+        let rotations = Vec.new<f64>()
+        for j in 0..bone.frames.len() {
+            let frame = bone.frames[j]
+            times.push(frame.time)
+            positions.push(frame.position.x + bone.offset.x)
+            positions.push(frame.position.y + bone.offset.y)
+            positions.push(frame.position.z + bone.offset.z)
+            rotations.push(frame.rotation.x)
+            rotations.push(frame.rotation.y)
+            rotations.push(frame.rotation.z)
+            rotations.push(frame.rotation.w)
+        }
+        if l.animateBonePositions {
+            tracks.push(three.animation.VectorKeyframeTrack.default("${bone.name}.position", times.clone(), positions))
+        }
+        if l.animateBoneRotations {
+            tracks.push(three.animation.QuaternionKeyframeTrack.default("${bone.name}.quaternion", times.clone(), rotations))
+        }
+    }
+    let clip = three.animation.AnimationClip.new("animation", -1.0, move tracks, three.constants.NormalAnimationBlendMode)
+    return .Ok(BVHResult { skeleton, clip })
+}
+
+pub struct BVHNodeCursor {
+    pub bone: BVHBone = BVHBone {}
+    pub cursor: u64 = 0u64
+}
+
+fn bvh_read_node_cursor(lines: Vec<str>, firstline: str, mut idx: u64) -> BVHNodeCursor {
+    let node = BVHBone {}
+    let tokens = bvh_split_ws(firstline)
+    if tokens.len() >= 2u64 && bvh_upper(tokens[0]) == "END" && bvh_upper(tokens[1]) == "SITE" {
+        node.type_ = "ENDSITE"
+        node.name = "ENDSITE"
+    } else {
+        if tokens.len() >= 2u64 { node.name = tokens[1].clone() }
+        if tokens.len() >= 1u64 { node.type_ = bvh_upper(tokens[0]) }
+    }
+    // opening '{'
+    if bvh_next_line(lines, idx) is .Some(_l) { idx += 1u64 }
+    // OFFSET x y z
+    if bvh_next_line(lines, idx) is .Some(offLine) {
+        idx += 1u64
+        let ot = bvh_split_ws(offLine)
+        if ot.len() >= 4u64 {
+            node.offset = three.math.Vector3.new(
+                std.num.parse_f64(ot[1]) ?? 0.0,
+                std.num.parse_f64(ot[2]) ?? 0.0,
+                std.num.parse_f64(ot[3]) ?? 0.0
+            )
+        }
+    }
+    if node.type_ != "ENDSITE" {
+        if bvh_next_line(lines, idx) is .Some(chLine) {
+            idx += 1u64
+            let ct = bvh_split_ws(chLine)
+            if ct.len() >= 2u64 {
+                let numChannels = (std.num.parse_f64(ct[1]) ?? 0.0).to_i64()
+                let mut_k: u64 = 0u64
+                while mut_k < numChannels.to_u64() && 2u64 + mut_k < ct.len() {
+                    node.channels.push(ct[2u64 + mut_k].clone())
+                    mut_k += 1u64
+                }
+            }
+        }
+    }
+    while idx < lines.len() {
+        let line = match bvh_peek(lines, idx) {
+            .Some(v) => v
+            .None => break
+        }
+        idx += 1u64
+        if line == "}" {
+            break
+        }
+        let child = bvh_read_node_cursor(lines, line, idx)
+        idx = child.cursor
+        node.children.push(child.bone)
+    }
+    return BVHNodeCursor { bone: node, cursor: idx }
+}
+
+fn bvh_next_line_alias() {}
+fn bvh_next_line_dummy() {}
+fn bvh_peek(lines: Vec<str>, idx: u64) -> Option<str> {
+    if idx < lines.len() { return .Some(lines[idx].clone()) }
+    return .None
+}
