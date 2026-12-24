@@ -1,0 +1,356 @@
+/// Port of three/examples/jsm/modifiers/CurveModifier.js (three.js r189dev).
+/// Bends meshes/instanced meshes along a curve: bakes a curve (spaced points + Frenet
+/// frames: position row 0, tangent row 1, normal row 2, binormal row 3) into a half-float
+/// RGBA `DataTexture` of 1024 x 4 * curves texels and patches the material's vertex shader
+/// so each vertex is placed on the curve (`basis * vec3(worldPos.x * xWeight, y, z) +
+/// spinePos`).
+///
+/// Port notes:
+/// - `DataTexture` data is a `Vec<u8>`; the JS `Uint16Array` of half floats is stored as
+///   little-endian 16-bit half values (`halfToBytes` / `halfFromBytes`).
+/// - `material.onBeforeCompile = ( shader ) => {...}` (a closure in three.js) cannot be
+///   stored on `Material` in Blood. `modifyShader(material, numberOfCurves)` builds the
+///   patched vertex shader directly into `material.vertexShader` (ShaderMaterial) using
+///   `buildVertexShader(shaderVertexShader, numberOfCurves)`; the uniforms are the
+///   `SpineUniforms` struct of the owning `Flow` (the host binds them to the material).
+///   The JS regex `/void\s*main\s*\(\)\s*\{/` is replaced by a literal
+///   `void main() {` replacement (the stock three.js vertex shaders use that spelling).
+/// - `Flow.new(mesh, numberOfCurves)` clones the object3D. three.js then traverses it and
+///   clones/patches every `Mesh`/`InstancedMesh` material; Blood `Object3D` values do not
+///   carry materials, so the host calls `Flow.patchMaterial(flow, material)` for each
+///   mesh material and assigns the returned patched `ShaderMaterial`.
+/// - `updateCurve(index, curve)` returns `bool`: `false` when `index` is out of range
+///   (three.js throws `Error('Flow: Index out of range.')`).
+/// - `getUniforms(splineTexture)` returns a `SpineUniforms` struct (three.js plain object
+///   `{ spineTexture, pathOffset, pathSegment, spineOffset, spineLength, flow }`).
+/// - CPU mirrors of the vertex shader math: `sampleSpine(data, numberOfCurves, mt)` reads
+///   the four texels, `bendPoint(worldPos, sample, xWeight)` and
+///   `bendNormal(objectNormal, sample)` apply the basis.
+/// - `InstancedFlow.new(count, curveCount, geometry, material)` builds an `InstancedMesh`
+///   with `DynamicDrawUsage` instance matrix and `frustumCulled = false`.
+/// - `writeChanges` / `moveIndividualAlongCurve` / `setCurve` update
+///   `flow.object3D`... `InstancedFlow` keeps the `InstancedMesh` in `pub mesh` (the
+///   object3D field of the embedded Flow is the cloned mesh's Object3D) and calls
+///   `InstancedMesh.setMatrixAt`.
+namespace three.examples.modifiers
+
+pub const CHANNELS: u64 = 4u64
+pub const TEXTURE_WIDTH: u64 = 1024u64
+pub const TEXTURE_HEIGHT: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// half-float texture helpers
+// ---------------------------------------------------------------------------
+
+fn curve_write_half(mut data: Vec<u8>, u16index: u64, value: f64) {
+    let h = three.extras.DataUtils.toHalfFloat(value).to_u64()
+    let off = u16index * 2u64
+    data[off] = (h & 0xffu64).to_u8()
+    data[off + 1u64] = ((h >> 8u64) & 0xffu64).to_u8()
+}
+
+fn curve_read_half(data: [u8], u16index: u64) -> f64 {
+    let lo = data[u16index * 2u64].to_u64()
+    let hi = data[u16index * 2u64 + 1u64].to_u64()
+    return three.extras.DataUtils.fromHalfFloat((lo | (hi << 8u64)).to_u32())
+}
+
+/// `initSplineTexture(numberOfCurves = 1)`: half-float RGBA `DataTexture` of
+/// `TEXTURE_WIDTH` x `TEXTURE_HEIGHT * numberOfCurves`, RepeatWrapping, LinearFilter.
+pub fn initSplineTexture(numberOfCurves: u64) -> three.textures.DataTexture {
+    let count = TEXTURE_WIDTH * TEXTURE_HEIGHT * numberOfCurves * CHANNELS
+    let data = Vec.new<u8>()
+    let k: u64 = 0u64
+    while k < count * 2u64 {
+        data.push(0u8)
+        k += 1u64
+    }
+    let t = three.textures.DataTexture.new(
+        data,
+        TEXTURE_WIDTH.to_f64(),
+        (TEXTURE_HEIGHT * numberOfCurves).to_f64(),
+        three.constants.RGBAFormat,
+        three.constants.HalfFloatType,
+        three.constants.UVMapping,
+        three.constants.RepeatWrapping,
+        three.constants.RepeatWrapping,
+        three.constants.LinearFilter,
+        three.constants.LinearFilter,
+        1.0,
+        three.constants.NoColorSpace
+    )
+    t.texture.needsUpdate()
+    return t
+}
+
+/// `setTextureValue(texture, index, x, y, z, o)`: write the half-float RGBA texel
+/// `(x, y, z, 1)` at column `index`, row `o`.
+pub fn setTextureValue(mut texture: three.textures.DataTexture, index: u64, x: f64, y: f64, z: f64, o: f64) {
+    let i = CHANNELS * TEXTURE_WIDTH * o.to_u64()
+    let base = index * CHANNELS + i
+    let data = texture.texture.source.data
+    curve_write_half(mut data, base, x)
+    curve_write_half(mut data, base + 1u64, y)
+    curve_write_half(mut data, base + 2u64, z)
+    curve_write_half(mut data, base + 3u64, 1.0)
+    texture.texture.source.data = data
+}
+
+/// Read the half-float RGBA texel at column `index`, row `o` (CPU mirror of
+/// `texture2D(spineTexture, vec2(index, o + 0.5))` at integer column).
+pub fn readTextureValue(texture: three.textures.DataTexture, index: u64, o: f64) -> three.math.Vector3 {
+    let i = CHANNELS * TEXTURE_WIDTH * o.to_u64()
+    let base = index * CHANNELS + i
+    let data = texture.texture.source.data
+    return three.math.Vector3.new(curve_read_half(data, base), curve_read_half(data, base + 1u64), curve_read_half(data, base + 2u64))
+}
+
+/// `updateSplineTexture(texture, splineCurve, offset = 0)`: resample the curve
+/// (`numberOfPoints = floor(TEXTURE_WIDTH * (TEXTURE_HEIGHT / 4))` = 1024 spaced points
+/// + Frenet frames) and write position/tangent/normal/binormal rows at `offset`.
+pub fn updateSplineTexture(mut texture: three.textures.DataTexture, mut splineCurve: three.extras.Curve, offset: u64) {
+    let numberOfPoints = (TEXTURE_WIDTH.to_f64() * (TEXTURE_HEIGHT.to_f64() / 4.0)).to_u64()
+    splineCurve.arcLengthDivisions = numberOfPoints / 2u64
+    splineCurve.updateArcLengths()
+    let points = splineCurve.getSpacedPoints(numberOfPoints)
+    let frenetFrames = splineCurve.computeFrenetFrames(numberOfPoints, true)
+    for i in 0..numberOfPoints {
+        let rowOffset = i / TEXTURE_WIDTH
+        let rowIndex = i % TEXTURE_WIDTH
+        let pt = points[i]
+        setTextureValue(mut texture, rowIndex, pt.x, pt.y, pt.z, (0u64 + rowOffset + TEXTURE_HEIGHT * offset).to_f64())
+        let t = frenetFrames.tangents[i]
+        setTextureValue(mut texture, rowIndex, t.x, t.y, t.z, (1u64 + rowOffset + TEXTURE_HEIGHT * offset).to_f64())
+        let nn = frenetFrames.normals[i]
+        setTextureValue(mut texture, rowIndex, nn.x, nn.y, nn.z, (2u64 + rowOffset + TEXTURE_HEIGHT * offset).to_f64())
+        let bn = frenetFrames.binormals[i]
+        setTextureValue(mut texture, rowIndex, bn.x, bn.y, bn.z, (3u64 + rowOffset + TEXTURE_HEIGHT * offset).to_f64())
+    }
+    texture.texture.needsUpdate()
+}
+
+// ---------------------------------------------------------------------------
+// uniforms / shader
+// ---------------------------------------------------------------------------
+
+/// `getUniforms(splineTexture)` — the five flow uniforms plus the texture.
+pub struct SpineUniforms {
+    pub spineTexture: three.textures.DataTexture = three.textures.DataTexture.default()
+    pub pathOffset: f64 = 0.0
+    pub pathSegment: f64 = 1.0
+    pub spineOffset: f64 = 161.0
+    pub spineLength: f64 = 400.0
+    pub flow: i64 = 1
+}
+
+/// `getUniforms(splineTexture)`.
+pub fn getUniforms(splineTexture: three.textures.DataTexture) -> SpineUniforms {
+    return SpineUniforms { spineTexture: splineTexture }
+}
+
+/// `modifyShader`'s vertex-shader template: prepend the spine uniforms and replace
+/// `<beginnormal_vertex>` / `<defaultnormal_vertex>` / `<begin_vertex>` /
+/// `<project_vertex>` with the curve-bending code (verbatim from CurveModifier.js, with
+/// `TEXTURE_HEIGHT * numberOfCurves` and `TEXTURE_HEIGHT / 4` substituted).
+pub fn buildVertexShader(shaderVertexShader: str, numberOfCurves: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\n\t\tuniform sampler2D spineTexture;\n\t\tuniform float pathOffset;\n\t\tuniform float pathSegment;\n\t\tuniform float spineOffset;\n\t\tuniform float spineLength;\n\t\tuniform int flow;\n\t\tfloat textureLayers = ")
+    b.push_u64(TEXTURE_HEIGHT * numberOfCurves)
+    b.push_str(".;\n\t\tfloat textureStacks = ")
+    b.push_u64(TEXTURE_HEIGHT / 4u64)
+    b.push_str(".;\n\t\t")
+    b.push_str(shaderVertexShader)
+    b.push_str("\n\t\t")
+    let mut_vs: str = b.to_str()
+    mut_vs = std.text.replace(mut_vs, "#include <beginnormal_vertex>", "")
+    mut_vs = std.text.replace(mut_vs, "#include <defaultnormal_vertex>", "")
+    mut_vs = std.text.replace(mut_vs, "#include <begin_vertex>", "")
+
+    let body = std.text.Builder.new()
+    body.push_str("\nvoid main() {\n#include <beginnormal_vertex>\nvec4 worldPos = modelMatrix * vec4(position, 1.);\nbool bend = flow > 0;\nfloat xWeight = bend ? 0. : 1.;\n#ifdef USE_INSTANCING\nfloat pathOffsetFromInstanceMatrix = instanceMatrix[3][2];\nfloat spineLengthFromInstanceMatrix = instanceMatrix[3][0];\nfloat spinePortion = bend ? (worldPos.x + spineOffset) / spineLengthFromInstanceMatrix : 0.;\nfloat mt = (spinePortion * pathSegment + pathOffset + pathOffsetFromInstanceMatrix)*textureStacks;\n#else\nfloat spinePortion = bend ? (worldPos.x + spineOffset) / spineLength : 0.;\nfloat mt = (spinePortion * pathSegment + pathOffset)*textureStacks;\n#endif\nmt = mod(mt, textureStacks);\nfloat rowOffset = floor(mt);\n#ifdef USE_INSTANCING\nrowOffset += instanceMatrix[3][1] * ")
+    body.push_u64(TEXTURE_HEIGHT)
+    body.push_str(".;\n#endif\nvec3 spinePos = texture2D(spineTexture, vec2(mt, (0. + rowOffset + 0.5) / textureLayers)).xyz;\nvec3 a =        texture2D(spineTexture, vec2(mt, (1. + rowOffset + 0.5) / textureLayers)).xyz;\nvec3 b =        texture2D(spineTexture, vec2(mt, (2. + rowOffset + 0.5) / textureLayers)).xyz;\nvec3 c =        texture2D(spineTexture, vec2(mt, (3. + rowOffset + 0.5) / textureLayers)).xyz;\nmat3 basis = mat3(a, b, c);\nvec3 transformed = basis\n\t* vec3(worldPos.x * xWeight, worldPos.y * 1., worldPos.z * 1.)\n\t+ spinePos;\nvec3 transformedNormal = normalMatrix * (basis * objectNormal);\n\t\t\t")
+    mut_vs = std.text.replace(mut_vs, "void main() {", body.to_str())
+    mut_vs = std.text.replace(mut_vs, "#include <project_vertex>", "vec4 mvPosition = modelViewMatrix * vec4( transformed, 1.0 );\n\t\t\t\tgl_Position = projectionMatrix * mvPosition;")
+    return mut_vs
+}
+
+/// `modifyShader(material, uniforms, numberOfCurves)`: patch `material.vertexShader` with
+/// the curve-bending code (three.js installs `material.onBeforeCompile` once, guarded by
+/// `material.__ok`; the port marks the material's name unchanged and is idempotent when
+/// the vertex shader already contains `spineTexture`).
+pub fn modifyShader(mut material: three.materials.ShaderMaterial, numberOfCurves: u64) -> bool {
+    if material.vertexShader.contains("uniform sampler2D spineTexture") { return false }
+    material.vertexShader = buildVertexShader(material.vertexShader, numberOfCurves)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// CPU mirrors of the vertex shader
+// ---------------------------------------------------------------------------
+
+/// The four basis texels sampled at `mt` (fractional texture column, wrapped to
+/// `textureStacks = 1`): `spinePos`, `a` (tangent), `b` (normal), `c` (binormal).
+pub struct SpineSample {
+    pub spinePos: three.math.Vector3 = three.math.Vector3.ZERO
+    pub a: three.math.Vector3 = three.math.Vector3.ZERO
+    pub b: three.math.Vector3 = three.math.Vector3.ZERO
+    pub c: three.math.Vector3 = three.math.Vector3.ZERO
+}
+
+fn curve_sample_row(texture: three.textures.DataTexture, row: u64, mt: f64) -> three.math.Vector3 {
+    // nearest texel at integer column floor(mt) (texture is sampled with LinearFilter on GPU)
+    let col = std.f64.floor(mt).to_u64() % TEXTURE_WIDTH
+    let o = (row % TEXTURE_HEIGHT).to_f64()
+    return readTextureValue(texture, col, o)
+}
+
+/// CPU mirror of the four `texture2D(spineTexture, ...)` fetches in the vertex shader.
+/// `mt` is the fractional texture column after `mod(mt, 1.0)` (the shader's
+/// `textureStacks` is 1); rows `0..3` of the layer are sampled at column `floor(mt)`.
+pub fn sampleSpine(texture: three.textures.DataTexture, mt: f64) -> SpineSample {
+    let wrapped = mt - std.f64.floor(mt)
+    return SpineSample {
+        spinePos: curve_sample_row(texture, 0u64, wrapped),
+        a: curve_sample_row(texture, 1u64, wrapped),
+        b: curve_sample_row(texture, 2u64, wrapped),
+        c: curve_sample_row(texture, 3u64, wrapped)
+    }
+}
+
+/// `basis * vec3(worldPos.x * xWeight, worldPos.y, worldPos.z) + spinePos` where
+/// `basis = mat3(a, b, c)` (columns a, b, c).
+pub fn bendPoint(worldPos: three.math.Vector3, s: SpineSample, xWeight: f64) -> three.math.Vector3 {
+    let vx = worldPos.x * xWeight
+    let vy = worldPos.y
+    let vz = worldPos.z
+    return three.math.Vector3.new(
+        s.a.x * vx + s.b.x * vy + s.c.x * vz + s.spinePos.x,
+        s.a.y * vx + s.b.y * vy + s.c.y * vz + s.spinePos.y,
+        s.a.z * vx + s.b.z * vy + s.c.z * vz + s.spinePos.z
+    )
+}
+
+/// `basis * objectNormal` (before the `normalMatrix` multiply).
+pub fn bendNormal(objectNormal: three.math.Vector3, s: SpineSample) -> three.math.Vector3 {
+    return three.math.Vector3.new(
+        s.a.x * objectNormal.x + s.b.x * objectNormal.y + s.c.x * objectNormal.z,
+        s.a.y * objectNormal.x + s.b.y * objectNormal.y + s.c.y * objectNormal.z,
+        s.a.z * objectNormal.x + s.b.z * objectNormal.y + s.c.z * objectNormal.z
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Flow
+// ---------------------------------------------------------------------------
+
+pub struct Flow {
+    pub curveArray: Vec<three.extras.Curve> = Vec.new()
+    pub curveLengthArray: Vec<f64> = Vec.new()
+    pub object3D: three.core.Object3D = three.core.Object3D.default()
+    pub splineTexture: three.textures.DataTexture = three.textures.DataTexture.default()
+    pub uniforms: SpineUniforms = SpineUniforms {}
+    /// Patched material clones registered through `patchMaterial` (three.js stores them
+    /// directly on the cloned mesh children).
+    pub materials: Vec<three.materials.ShaderMaterial> = Vec.new()
+}
+
+/// `new Flow(mesh, numberOfCurves = 1)`: clone the mesh's Object3D, create the spline
+/// texture + uniforms, and allocate the per-curve arrays.
+pub fn Flow.new(mesh: three.core.Object3D, numberOfCurves: u64) -> Flow {
+    let obj3D = mesh.clone()
+    let splineTexture = initSplineTexture(numberOfCurves)
+    let uniforms = getUniforms(splineTexture.clone())
+    let f = Flow {
+        curveArray: Vec.new(),
+        curveLengthArray: Vec.new(),
+        object3D: obj3D,
+        splineTexture: splineTexture,
+        uniforms: uniforms
+    }
+    for i in 0..numberOfCurves {
+        f.curveArray.push(three.extras.Curve.new(.Line3(three.extras.LineCurve3.new(three.math.Vector3.ZERO, three.math.Vector3.new(1.0, 0.0, 0.0))), "Curve".clone()))
+        f.curveLengthArray.push(0.0)
+    }
+    return f
+}
+
+/// Clone `material` and apply `modifyShader`; returns the patched ShaderMaterial and
+/// records it in `flow.materials`. (Host replacement for the JS `obj3D.traverse` loop.)
+pub fn Flow.patchMaterial(mut f: Flow, material: three.materials.ShaderMaterial, numberOfCurves: u64) -> three.materials.ShaderMaterial {
+    let m = three.materials.ShaderMaterial.new()
+    m.to_copy(material)
+    modifyShader(mut m, numberOfCurves)
+    f.materials.push(m)
+    let out = three.materials.ShaderMaterial.new()
+    out.to_copy(m)
+    return out
+}
+
+/// `updateCurve(index, curve)`: bake the curve into the spline texture at `index`.
+/// Returns `false` when `index` is out of range (three.js throws).
+pub fn Flow.updateCurve(mut f: Flow, index: u64, mut curve: three.extras.Curve) -> bool {
+    if index >= f.curveArray.len() { return false }
+    let curveLength = curve.getLength()
+    f.uniforms.spineLength = curveLength
+    f.curveLengthArray[index] = curveLength
+    f.curveArray[index] = three.extras.Curve.duplicate(curve)
+    updateSplineTexture(mut f.splineTexture, mut curve, index)
+    return true
+}
+
+/// `moveAlongCurve(amount)`: `uniforms.pathOffset += amount`.
+pub fn Flow.moveAlongCurve(mut f: Flow, amount: f64) {
+    f.uniforms.pathOffset += amount
+}
+
+// ---------------------------------------------------------------------------
+// InstancedFlow
+// ---------------------------------------------------------------------------
+
+pub struct InstancedFlow {
+    pub flow: Flow = Flow { curveArray: Vec.new(), curveLengthArray: Vec.new(), object3D: three.core.Object3D.default(), splineTexture: three.textures.DataTexture.default(), uniforms: SpineUniforms {} }
+    pub mesh: three.objects.InstancedMesh = three.objects.InstancedMesh.new_default()
+    pub offsets: Vec<f64> = Vec.new()
+    pub whichCurve: Vec<u64> = Vec.new()
+}
+
+/// `new InstancedFlow(count, curveCount, geometry, material)`.
+pub fn InstancedFlow.new(count: u64, curveCount: u64, move geometry: three.core.BufferGeometry, move material: three.materials.Material) -> InstancedFlow {
+    let mesh = three.objects.InstancedMesh.new(move geometry, move material, count)
+    mesh.instanceMatrix.setUsage(three.constants.DynamicDrawUsage)
+    mesh.mesh.object.frustumCulled = false
+    let flow = Flow.new(mesh.mesh.object.clone(), curveCount)
+    let offsets = Vec.new<f64>()
+    let whichCurve = Vec.new<u64>()
+    for i in 0..count {
+        offsets.push(0.0)
+        whichCurve.push(0u64)
+    }
+    return InstancedFlow { flow: flow, mesh: mesh, offsets: offsets, whichCurve: whichCurve }
+}
+
+/// `writeChanges(index)`: encode `(curveLength, curveIndex, offset)` as the translation
+/// column of the instance matrix (`makeTranslation(curveLengthArray[whichCurve], whichCurve, offsets)`).
+pub fn InstancedFlow.writeChanges(mut f: InstancedFlow, index: u64) {
+    let curveNo = f.whichCurve[index]
+    let m = three.math.Matrix4.IDENTITY
+    m.makeTranslation(f.flow.curveLengthArray[curveNo], curveNo.to_f64(), f.offsets[index])
+    f.mesh.setMatrixAt(index, m)
+    f.mesh.instanceMatrix.needsUpdate()
+}
+
+/// `moveIndividualAlongCurve(index, offset)`.
+pub fn InstancedFlow.moveIndividualAlongCurve(mut f: InstancedFlow, index: u64, offset: f64) {
+    f.offsets[index] += offset
+    f.writeChanges(index)
+}
+
+/// `setCurve(index, curveNo)`: returns `false` for a NaN curve index (three.js throws
+/// `Error('InstancedFlow: Curve index being set is Not a Number (NaN).')`).
+pub fn InstancedFlow.setCurve(mut f: InstancedFlow, index: u64, curveNo: f64) -> bool {
+    if std.f64.is_nan(curveNo) { return false }
+    f.whichCurve[index] = curveNo.to_u64()
+    f.writeChanges(index)
+    return true
+}

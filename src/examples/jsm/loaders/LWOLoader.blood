@@ -1,0 +1,429 @@
+/// Port of three/examples/jsm/loaders/LWOLoader.js and the LWO2 half of
+/// three/examples/jsm/loaders/lwo/IFFParser.js + LWO2Parser.js (three.js r189dev):
+/// the big-endian IFF reader, the `FORM`/`LWO2` header, `LAYR`, `PNTS`, `POLS` and
+/// basic `SURF` colour chunks, plus a `BufferGeometry` builder.
+///
+/// Port notes / deviations:
+/// - `LWOReader` is `DataViewReader` (big-endian reads, 4-char ID tags, zero-terminated
+///   strings, variable-length indices, float32 arrays).
+/// - `parse_lwo2(buffer) -> Result<LWOTree, str>` walks the top-level LWO2 chunks and
+///   collects layers (`name`, `pivot`, `parent`, points, polygons, uv map `TXUV`
+///   channel, `SURF` colour/diffuse). Node-graph material parsing (LWO3 `SURF` /
+///   `NCON` / `ATTR` / `STIL` textures), `CLIP` textures, envelopes, discontinuous UVs,
+///   morph targets, LWO3 chunk layouts and the `LWOTreeParser` material/mesh assembly
+///   (`MeshPhongMaterial` / `MeshStandardMaterial` / `Points` / `LineSegments`) are
+///   not ported (documented gaps).
+/// - `LWOLoader.parse(buffer)` returns `LWOTree { format, layers, materials }`;
+///   `LWOLayer.build_geometry()` emits positions and UVs (when `uvs` exist) with
+///   n-gon fan triangulation.
+namespace three.examples.loaders
+
+pub struct LWOReader {
+    pub data: Vec<u8> = Vec.new()
+    pub offset: u64 = 0u64
+}
+
+pub fn LWOReader.new(buffer: [u8]) -> LWOReader {
+    let d = Vec.with_capacity<u8>(buffer.len())
+    let i: u64 = 0u64
+    while i < buffer.len() {
+        d.push(buffer[i])
+        i += 1u64
+    }
+    return LWOReader { data: d, offset: 0u64 }
+}
+
+pub fn LWOReader.byteLength(r: LWOReader) -> u64 { return r.data.len() }
+
+pub fn LWOReader.skip(mut r: LWOReader, n: u64) {
+    r.offset += n
+    if r.offset > r.data.len() { r.offset = r.data.len() }
+}
+
+pub fn LWOReader.setOffset(mut r: LWOReader, o: u64) {
+    r.offset = o
+    if r.offset > r.data.len() { r.offset = r.data.len() }
+}
+
+pub fn LWOReader.endOfFile(r: LWOReader) -> bool {
+    return r.offset >= r.data.len()
+}
+
+pub fn LWOReader.getUint8(mut r: LWOReader) -> u8 {
+    if r.offset >= r.data.len() { return 0u8 }
+    let v = r.data[r.offset]
+    r.offset += 1u64
+    return v
+}
+
+pub fn LWOReader.getUint16(mut r: LWOReader) -> u16 {
+    if r.offset + 2u64 > r.data.len() { r.offset = r.data.len(); return 0u16 }
+    let v = read_u16_be(r.data, r.offset)
+    r.offset += 2u64
+    return v
+}
+
+pub fn LWOReader.getUint32(mut r: LWOReader) -> u32 {
+    if r.offset + 4u64 > r.data.len() { r.offset = r.data.len(); return 0u32 }
+    let v = read_u32_be(r.data, r.offset)
+    r.offset += 4u64
+    return v
+}
+
+pub fn LWOReader.getInt32(mut r: LWOReader) -> i32 {
+    return r.getUint32().to_i32()
+}
+
+pub fn LWOReader.getUint64(mut r: LWOReader) -> u64 {
+    let hi = r.getUint32().to_u64()
+    let lo = r.getUint32().to_u64()
+    return (hi << 32u64) | lo
+}
+
+pub fn LWOReader.getFloat32(mut r: LWOReader) -> f64 {
+    if r.offset + 4u64 > r.data.len() { r.offset = r.data.len(); return 0.0 }
+    let v = read_f32_be(r.data, r.offset)
+    r.offset += 4u64
+    return v
+}
+
+pub fn LWOReader.getFloat64(mut r: LWOReader) -> f64 {
+    if r.offset + 8u64 > r.data.len() { r.offset = r.data.len(); return 0.0 }
+    let v = read_f64_be(r.data, r.offset)
+    r.offset += 8u64
+    return v
+}
+
+pub fn LWOReader.getFloat32Array(mut r: LWOReader, count: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.getFloat32())
+        i += 1u64
+    }
+    return out
+}
+
+/// `getIDTag()`: 4 bytes as an ASCII string.
+pub fn LWOReader.getIDTag(mut r: LWOReader) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let c = r.getUint8()
+        if c != 0u8 { b.push_byte(c) }
+        i += 1u64
+    }
+    return b.to_str() ?? ""
+}
+
+/// `getString()`: zero-terminated string.
+pub fn LWOReader.getString(mut r: LWOReader) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    while r.offset < r.data.len() {
+        let c = r.data[r.offset]
+        r.offset += 1u64
+        if c == 0u8 { break }
+        b.push_byte(c)
+    }
+    return b.to_str() ?? ""
+}
+
+/// `getVariableLengthIndex()`: 2 bytes when the high bit of the first byte is 0,
+/// otherwise a 4-byte big-endian value with the high bits masked off.
+pub fn LWOReader.getVariableLengthIndex(mut r: LWOReader) -> u32 {
+    let b0 = r.getUint8().to_u32()
+    if (b0 & 0x80u32) == 0u32 {
+        let b1 = r.getUint8().to_u32()
+        return (b0 << 8u32) | b1
+    }
+    let b1 = r.getUint8().to_u32()
+    let b2 = r.getUint8().to_u32()
+    let b3 = r.getUint8().to_u32()
+    return ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3) & 0x7FFFFFFFu32
+}
+
+pub struct LWOUVMap {
+    pub name: str = ""
+    pub uvIndices: Vec<u32> = Vec.new()
+    pub uvs: Vec<f64> = Vec.new()
+}
+
+pub struct LWOLayer {
+    pub number: u64 = 0u64
+    pub flags: u64 = 0u64
+    pub pivot: [f64; 3] = [0.0, 0.0, 0.0]
+    pub name: str = ""
+    pub parent: i64 = -1i64
+    pub points: Vec<f64> = Vec.new()
+    pub polygons: Vec<Vec<u64>> = Vec.new()
+    pub polygon_type: str = "face"
+    pub surface_index: Vec<i64> = Vec.new()
+    pub uvs: Vec<LWOUVMap> = Vec.new()
+}
+
+pub struct LWOSurface {
+    pub name: str = ""
+    pub color: [f64; 3] = [0.5, 0.5, 0.5]
+    pub diffuse: f64 = 1.0
+    pub has_color: bool = false
+}
+
+pub struct LWOTree {
+    pub format: str = ""
+    pub layers: Vec<LWOLayer> = Vec.new()
+    pub materials: Vec<LWOSurface> = Vec.new()
+}
+
+pub struct LWOLayerBuilder {
+    pub layer: LWOLayer = LWOLayer {}
+    pub surface_index: Vec<i64> = Vec.new()
+    pub uvs: Vec<LWOUVMap> = Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// LWO2 chunk parsing
+// ---------------------------------------------------------------------------
+
+fn lwo_string_offset(s: str) -> u64 {
+    // includes the terminating NUL and pad to even length
+    let n = s.len() + 1u64
+    if n % 2u64 == 1u64 { return n + 1u64 }
+    return n
+}
+
+/// Parse the LWO2 top-level `FORM` header. Returns the format tag ("LWO2"/"LWO3"/"").
+pub fn parse_lwo_format(buffer: [u8]) -> str {
+    let r = LWOReader.new(buffer)
+    let top = r.getIDTag()
+    if top != "FORM" { return "" }
+    r.getUint32()
+    let typ = r.getIDTag()
+    if typ == "LWO2" || typ == "LWO3" { return typ }
+    return ""
+}
+
+/// Walk the top-level LWO2 chunks into an `LWOTree`.
+pub fn parse_lwo2(buffer: [u8]) -> Result<LWOTree, str> {
+    let r = LWOReader.new(buffer)
+    let top = r.getIDTag()
+    if top != "FORM" { return .Err("LWOLoader: Top-level FORM missing.") }
+    let formLen = r.getUint32().to_u64()
+    let typ = r.getIDTag()
+    let tree = LWOTree { format: typ.clone() }
+    if typ != "LWO2" {
+        return .Ok(tree)
+    }
+    let formEnd = if 8u64 + formLen < r.byteLength() { 8u64 + formLen } else { r.byteLength() }
+    let mut_currentSurface: i64 = -1i64
+    while r.offset + 8u64 <= formEnd {
+        let blockID = r.getIDTag()
+        let mut_length = r.getUint32().to_u64()
+        if mut_length > r.byteLength() - r.offset {
+            r.setOffset(r.offset - 4u64)
+            mut_length = r.getUint16().to_u64()
+        }
+        let length = mut_length
+        let dataEnd = r.offset + length
+        if blockID == "LAYR" {
+            let number = r.getUint16().to_u64()
+            let flags = r.getUint16().to_u64()
+            let pv = r.getFloat32Array(3u64)
+            let layer = LWOLayer {
+                number: number,
+                flags: flags,
+                pivot: [-pv[0], pv[1], pv[2]],
+                name: r.getString()
+            }
+            let parsedLength = 16u64 + lwo_string_offset(layer.name.clone())
+            if parsedLength < length && r.offset + 2u64 <= dataEnd {
+                layer.parent = r.getUint16().to_i64()
+            } else {
+                layer.parent = -1i64
+            }
+            tree.layers.push(layer)
+        } else if blockID == "PNTS" {
+            if tree.layers.len() > 0u64 {
+                let li = tree.layers.len() - 1u64
+                let count = length / 12u64
+                let i: u64 = 0u64
+                while i < count {
+                    let x = r.getFloat32()
+                    let y = r.getFloat32()
+                    let z = r.getFloat32()
+                    tree.layers[li].points.push(-x)
+                    tree.layers[li].points.push(y)
+                    tree.layers[li].points.push(z)
+                    i += 1u64
+                }
+            } else {
+                r.skip(length)
+            }
+        } else if blockID == "POLS" {
+            if tree.layers.len() > 0u64 {
+                let li = tree.layers.len() - 1u64
+                let ptype = r.getIDTag()
+                tree.layers[li].polygon_type = if ptype == "CURV" { "lines".clone() } else { "face".clone() }
+                while r.offset < dataEnd {
+                    let nv = (r.getUint16() & 1023u16).to_u64()
+                    let poly = Vec.with_capacity<u64>(nv)
+                    let k: u64 = 0u64
+                    while k < nv {
+                        poly.push(r.getVariableLengthIndex().to_u64())
+                        k += 1u64
+                    }
+                    tree.layers[li].polygons.push(poly)
+                }
+            } else {
+                r.skip(length)
+            }
+        } else if blockID == "VMAP" {
+            let finalOffset = r.offset + length
+            let channelName = r.getString()
+            if r.offset < finalOffset && tree.layers.len() > 0u64 {
+                r.setOffset(r.offset - lwo_string_offset(channelName.clone()))
+                let vtype = r.getIDTag()
+                r.getUint16() // dimension
+                let name = r.getString()
+                if vtype == "TXUV" {
+                    let li = tree.layers.len() - 1u64
+                    let uv = LWOUVMap { name: name.clone() }
+                    while r.offset < finalOffset {
+                        uv.uvIndices.push(r.getVariableLengthIndex())
+                        uv.uvs.push(r.getFloat32())
+                        uv.uvs.push(r.getFloat32())
+                    }
+                    tree.layers[li].uvs.push(uv)
+                }
+            }
+            r.setOffset(finalOffset)
+        } else if blockID == "SURF" {
+            let s = LWOSurface {}
+            s.name = r.getString()
+            r.getString() // source
+            let surfEnd = dataEnd
+            while r.offset + 6u64 <= surfEnd {
+                let subID = r.getIDTag()
+                let subLen = r.getUint16().to_u64()
+                let subEnd = r.offset + subLen
+                if subID == "COLR" {
+                    r.getUint16()
+                    let b = r.getUint8()
+                    let g = r.getUint8()
+                    let rr = r.getUint8()
+                    s.color = [rr.to_f64() / 255.0, g.to_f64() / 255.0, b.to_f64() / 255.0]
+                    s.has_color = true
+                } else if subID == "DIFF" {
+                    r.getUint16()
+                    s.diffuse = r.getFloat32()
+                } else if subID == "COLR12" || subID == "LUMI" || subID == "SPEC" || subID == "REFL" || subID == "TRAN" || subID == "GLOS" || subID == "SMAN" || subID == "CLRH" || subID == "BUMP" || subID == "SIDE" || subID == "RIND" || subID == "ALPH" {
+                    // envelope + value chunks: skip
+                }
+                r.setOffset(subEnd)
+            }
+            tree.materials.push(s)
+            mut_currentSurface = (tree.materials.len() - 1u64).to_i64()
+        } else if blockID == "PTAG" {
+            // polygon tag mapping: 2 bytes type, 2 bytes dimension, tags
+            let li = tree.layers.len() - 1u64
+            if tree.layers.len() > 0u64 {
+                let _t = r.getUint16()
+                let _dim = r.getUint16()
+                let mut_i: u64 = 0u64
+                while r.offset + 2u64 <= dataEnd {
+                    let tag = r.getUint16().to_u64()
+                    if tree.layers[li].surface_index.len() <= mut_i {
+                        tree.layers[li].surface_index.push(tag.to_i64() - 1i64)
+                    }
+                    mut_i += 1u64
+                }
+            }
+            r.setOffset(dataEnd)
+        } else {
+            r.skip(length)
+        }
+        if r.offset < dataEnd { r.setOffset(dataEnd) }
+        if r.offset <= dataEnd && dataEnd == r.offset && length == 0u64 && blockID.len() == 0u64 {
+            break
+        }
+    }
+    return .Ok(tree)
+}
+
+pub struct LWOGeometry {
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+}
+
+/// `GeometryParser.parse` (faces): fan-triangulated positions + optional UVs.
+pub fn LWOLayer.build_geometry(layer: LWOLayer) -> LWOGeometry {
+    let out = LWOGeometry {}
+    let positions = Vec.new<f64>()
+    let uv = Vec.new<f64>()
+    let uvMap: Option<LWOUVMap> = if layer.uvs.len() > 0u64 { .Some(layer.uvs[0].clone()) } else { .None }
+    let pi: u64 = 0u64
+    while pi < layer.polygons.len() {
+        let poly = layer.polygons[pi].clone()
+        if poly.len() >= 3u64 {
+            let t: u64 = 1u64
+            while t + 1u64 < poly.len() {
+                let tri: [u64; 3] = [poly[0], poly[t], poly[t + 1u64]]
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    let idx = tri[k] * 3u64
+                    if idx + 2u64 < layer.points.len() {
+                        positions.push(layer.points[idx])
+                        positions.push(layer.points[idx + 1u64])
+                        positions.push(layer.points[idx + 2u64])
+                    }
+                    k += 1u64
+                }
+                if uvMap is .Some(um0) {
+                    let um = um0.clone()
+                    let k2: u64 = 0u64
+                    while k2 < 3u64 {
+                        let pv = tri[k2]
+                        let mut_uvIndex: i64 = -1i64
+                        let ui: u64 = 0u64
+                        while ui < um.uvIndices.len() {
+                            if um.uvIndices[ui].to_u64() == pv { mut_uvIndex = ui.to_i64() }
+                            ui += 1u64
+                        }
+                        if mut_uvIndex >= 0i64 {
+                            let u0 = mut_uvIndex.to_u64() * 2u64
+                            if u0 + 1u64 < um.uvs.len() {
+                                uv.push(um.uvs[u0])
+                                uv.push(1.0 - um.uvs[u0 + 1u64])
+                            }
+                        }
+                        k2 += 1u64
+                    }
+                }
+                t += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    if positions.len() > 0u64 {
+        out.geometry.setAttribute("position", move three.core.BufferAttribute.new(.F64(positions.clone()), 3u64, false))
+    }
+    if uv.len() > 0u64 {
+        out.geometry.setAttribute("uv", move three.core.BufferAttribute.new(.F64(uv.clone()), 2u64, false))
+    }
+    return out
+}
+
+pub struct LWOLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+}
+
+pub fn LWOLoader.new(manager: three.loaders.LoadingManager) -> LWOLoader {
+    return LWOLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn LWOLoader.default() -> LWOLoader {
+    return LWOLoader {}
+}
+
+/// `LWOLoader.parse(iffBuffer, path, modelName)` -> `LWOTree`.
+pub fn LWOLoader.parse(loader: LWOLoader, buffer: [u8]) -> Result<LWOTree, str> {
+    return parse_lwo2(buffer)
+}
