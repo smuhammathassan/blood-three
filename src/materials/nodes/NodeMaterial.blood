@@ -210,7 +210,7 @@ pub fn NodeMaterial.setup_premultiplied_alpha(nm: NodeMaterial, move output_node
 /// (`builder.fogNode`) is not available on the ported builder; callers wire fog in the
 /// renderer layer (documented gap).
 pub fn NodeMaterial.setup_output(nm: NodeMaterial, output_node: three.nodes.Node) -> three.nodes.Node {
-    let out = output_node
+    let out = output_node.clone()
     if nm.material.premultipliedAlpha == true {
         return nm.setup_premultiplied_alpha(out)
     }
@@ -263,4 +263,271 @@ pub fn NodeMaterial.to_copy(mut nm: NodeMaterial, move source: NodeMaterial) {
     nm.fragmentNode = source.fragmentNode.clone()
     nm.vertexNode = source.vertexNode.clone()
     nm.contextNode = source.contextNode.clone()
+}
+
+// ---------------------------------------------------------------------------
+// build( builder ) — material → node graph → GLSL (ported subset)
+// ---------------------------------------------------------------------------
+//
+// three.js `build( builder )` calls `setup( builder )`, which runs inside the renderer
+// with a builder stack, `builder.renderer` (render targets / MRT / lighting.enabled /
+// shadowMap / currentSamples / logarithmicDepthBuffer), `builder.material`,
+// `builder.object`, `builder.geometry`, `builder.camera`, `builder.fogNode`,
+// `builder.clippingContext`, `builder.environmentNode`, `builder.lightsNode` and the
+// closures stored in `builder.context` (`setupNormal`, `setupPositionView`,
+// `setupModelViewProjection`, `getOutput`). None of those exist on the ported
+// `three.nodes.NodeBuilder` (it is a plain snippet builder with no stack and no
+// renderer), so the build is split into plain functions over a `NodeMaterialBuildOptions`
+// struct that carries the concrete-material slots (`emissiveNode`, `metalnessNode`,
+// `roughnessNode` — they live on MeshStandardNodeMaterial etc.) and the renderer flags.
+//
+// What is ported (real node graphs, emitted through `NodeBuilder.build_node`):
+//   - vertex stage: `setupPosition` (`positionNode` → `positionLocal` assign),
+//     `vertexNode` or `modelViewProjection( builder )`; flow + code captured for stage
+//     "vertex".
+//   - fragment stage: `setupDiffuseColor` (colorNode / materialColor, vertex colors,
+//     diffuseColor assign, opacityNode, alphaTest / alphaToCoverage discard),
+//     `setupAmbientOcclusion` (aoNode → ambientOcclusion assign), the PBR variants
+//     (`setupVariants` for standard materials: metalness / roughness via getRoughness /
+//     specularColor / specularColorBlended / specularF90 / diffuseContribution),
+//     `setupLighting` (outgoingLight, `LightsNode.setup` when `options.lights` is given,
+//     emissive), `vec4( outgoingLight, diffuseColor.a ).max( 0 )`, `setupOutput`
+//     (premultiplied alpha), custom `outputNode`, `output.assign( result )`.
+//
+// Documented gaps (JS steps not ported here):
+//   - `setupPosition`: morph / skinning / displacementMap / batch / instancedMesh branches
+//     (need builder.object / builder.geometry).
+//   - `setupClipping` / `setupHardwareClipping` / `setupDepth` (need clippingContext /
+//     renderer MRT / camera near/far / depth state).
+//   - `setupDiffuseColor`: alphaHash (`getAlphaHashThreshold` is CPU-only) and the opaque
+//     pass override (`builder.isOpaque()`).
+//   - `setupFog` (`builder.fogNode`), `setupObserver`, MRT (`mrtNode` / renderer MRT),
+//     `builder.context.getOutput`, `builder.stack` / `addFlow( stage, ... )`.
+//   - `setupLightingModel` is passed in as `options.lighting_model` (concrete material
+//     chooses it); `setupMaterialLightings` (environment / light map / AO lighting nodes)
+//     is not assembled — pass the lights node with its lights already resolved.
+//   - Texture-backed nodes (`TextureNode`) still have no generate, so any sampled texture
+//     contributes no code (documented in TextureNode.blood).
+//   - `subBuild( vertexNode, 'VERTEX' )` / `subBuild( setupNormal, 'NORMAL', 'vec3' )`
+//     wrappers are not emitted (SubBuildNode has no builder support).
+
+/// Inputs of `NodeMaterial.build` that the ported builder does not carry.
+pub struct NodeMaterialBuildOptions {
+    /// `setupLightingModel( builder )` — concrete lighting model instance.
+    pub lighting_model: Option<three.nodes.LightingModelInstance> = .None
+    /// The lights node to run (`LightsNode.setup` → lighting graph). `.None` = unlit.
+    pub lights: Option<three.nodes.LightsNode> = .None
+    /// Pre-made lighting context (ambient occlusion, light probe, etc.); a fresh one is
+    /// used when absent.
+    pub lighting_context: Option<three.nodes.LightingContext> = .None
+    /// `emissiveNode` (MeshStandardNodeMaterial / MeshPhysicalNodeMaterial slot).
+    pub emissive_node: Option<three.nodes.Node> = .None
+    /// `metalnessNode` (MeshStandardNodeMaterial slot; also switches on the PBR variants).
+    pub metalness_node: Option<three.nodes.Node> = .None
+    /// `roughnessNode` (MeshStandardNodeMaterial slot).
+    pub roughness_node: Option<three.nodes.Node> = .None
+    /// `material.vertexColors === true`.
+    pub vertex_colors: bool = false
+    /// `geometry.hasAttribute( 'color' )`.
+    pub has_color_attribute: bool = false
+    /// `builder.object.receiveShadow` (passed to the light nodes' setup).
+    pub object_receive_shadow: bool = false
+    /// `builder.renderer.shadowMap.enabled` (passed to the light nodes' setup).
+    pub shadow_enabled: bool = false
+}
+
+pub fn NodeMaterialBuildOptions.new() -> NodeMaterialBuildOptions {
+    return NodeMaterialBuildOptions {}
+}
+
+/// Output of `NodeMaterial.build`: the generated graphs and their GLSL snippets.
+pub struct NodeMaterialBuildResult {
+    pub vertex_node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub fragment_node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub output_node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub vertex_code: str = ""
+    pub fragment_code: str = ""
+    pub vertex_flow: str = ""
+    pub fragment_flow: str = ""
+    pub diffuse_color_node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub outgoing_light_node: three.nodes.Node = three.nodes.Node.new("vec3")
+    pub lighting_context: three.nodes.LightingContext = three.nodes.LightingContext.new()
+}
+
+priv fn nm_ambient_occlusion() -> three.nodes.Node {
+    return three.nodes.property("float", "AmbientOcclusion", .None)
+}
+
+/// `setupPosition( builder )` — `positionNode` assigned to `positionLocal`, returns
+/// `positionLocal`. Morph / skinning / displacement / batch / instancing branches are gaps.
+pub fn NodeMaterial.setup_position(mut nm: NodeMaterial, mut builder: three.nodes.NodeBuilder) -> three.nodes.Node {
+    match nm.positionNode.clone() {
+        .Some(p) => {
+            let assign_node = three.nodes.positionLocal().assign(p)
+            let _ = builder.build_node(assign_node, "void")
+        },
+        .None => {}
+    }
+    return three.nodes.positionLocal()
+}
+
+/// `setupVertex( builder )` — returns the clip-space vertex node: `vertexNode` when set,
+/// else `modelViewProjection( builder )`.
+pub fn NodeMaterial.setup_vertex(mut nm: NodeMaterial, mut builder: three.nodes.NodeBuilder) -> three.nodes.Node {
+    let _ = nm.setup_position(mut builder)
+    match nm.vertexNode.clone() {
+        .Some(v) => return v,
+        .None => return three.nodes.modelViewProjection(builder)
+    }
+}
+
+/// `setupVariants( builder )` for the PBR node materials (MeshStandardNodeMaterial):
+/// metalness / roughness (`getRoughness`) / specularColor / specularColorBlended /
+/// specularF90 / diffuseContribution assignments. Emits the assignments into `builder`.
+pub fn NodeMaterial.setup_pbr_variants(mut builder: three.nodes.NodeBuilder, metalness_node: Option<three.nodes.Node>, roughness_node: Option<three.nodes.Node>) {
+    let metalness_in = match metalness_node {
+        .Some(n) => three.nodes.float_node(n),
+        .None => three.nodes.materialMetalness().node
+    }
+    let roughness_in = match roughness_node {
+        .Some(n) => three.nodes.float_node(n),
+        .None => three.nodes.materialRoughness().node
+    }
+    let roughness_out = three.nodes.getRoughness(builder, roughness_in)
+    let _ = builder.build_node(three.nodes.metalness().assign(metalness_in.clone()), "void")
+    let _ = builder.build_node(three.nodes.roughness().assign(roughness_out), "void")
+    let _ = builder.build_node(three.nodes.specular_color().assign(three.nodes.vec3_c(0.04, 0.04, 0.04)), "void")
+    let spec = three.nodes.mix(three.nodes.vec3_c(0.04, 0.04, 0.04), three.nodes.diffuse_color().rgb(), three.nodes.metalness()).node
+    let _ = builder.build_node(three.nodes.specular_color_blended().assign(spec), "void")
+    let _ = builder.build_node(three.nodes.specular_f90().assign(three.nodes.float(1.0)), "void")
+    let dc = three.nodes.diffuse_color().rgb().mul(metalness_in.oneMinus())
+    let _ = builder.build_node(three.nodes.diffuse_contribution().assign(dc), "void")
+}
+
+/// `build( builder )` — runs the node builder over the material's node slots and returns
+/// the generated vertex / fragment graphs and their GLSL snippets (see the section header
+/// for the ported subset and the documented gaps).
+pub fn NodeMaterial.build(mut nm: NodeMaterial, mut builder: three.nodes.NodeBuilder, opts: NodeMaterialBuildOptions) -> NodeMaterialBuildResult {
+    let result = NodeMaterialBuildResult {}
+    let b = builder.clone()
+
+    // ---------------- vertex stage ----------------
+    b.set_shader_stage("vertex")
+    b.flow_code = ""
+    let vertex_graph = nm.setup_vertex(mut b)
+    let vertex_code = b.build_node(vertex_graph.clone(), "")
+    let vertex_flow = b.flow_code.clone()
+
+    // ---------------- fragment stage ----------------
+    b.set_shader_stage("fragment")
+    b.flow_code = ""
+
+    // setupDiffuseColor: colorNode ? vec4( colorNode ) : materialColor
+    let color_node = nm.setup_diffuse_color_node()
+    let mut color_out = color_node.clone()
+    if opts.vertex_colors == true && opts.has_color_attribute == true {
+        // vertexColor(): the `color` attribute when the geometry has it, else white
+        if b.has_geometry_attribute("color") == true {
+            color_out = color_out.mul(three.nodes.attribute("color", "vec4"))
+        } else {
+            color_out = color_out.mul(three.nodes.vec4_c(1.0, 1.0, 1.0, 1.0))
+        }
+    }
+    let _ = b.build_node(three.nodes.diffuse_color().assign(color_out), "void")
+
+    // opacity: diffuseColor.a.assign( diffuseColor.a.mul( opacityNode ) )
+    let opacity_node = nm.setup_opacity_node()
+    let _ = b.build_node(three.nodes.diffuse_color().a().assign(three.nodes.diffuse_color().a().mul(opacity_node)), "void")
+
+    // alphaTest / alphaToCoverage
+    let mut alpha_test_node: Option<three.nodes.Node> = .None
+    if nm.alphaTestNode.is_some() || nm.material.alphaTest > 0.0 {
+        alpha_test_node = .Some(match nm.alphaTestNode.clone() {
+            .Some(n) => three.nodes.float_node(n),
+            .None => three.nodes.materialAlphaTest().node
+        })
+    }
+    match alpha_test_node {
+        .Some(at) => {
+            if nm.material.alphaToCoverage == true {
+                let smoothed = three.nodes.smoothstep(at, at.add(three.nodes.fwidth(three.nodes.diffuse_color().a())), three.nodes.diffuse_color().a()).node
+                let _ = b.build_node(three.nodes.diffuse_color().a().assign(smoothed), "void")
+                let _ = b.build_node(three.nodes.Discard(.Some(three.nodes.diffuse_color().a().lessThanEqual(three.nodes.float(0.0)))), "void")
+            } else {
+                let _ = b.build_node(three.nodes.Discard(.Some(three.nodes.diffuse_color().a().lessThanEqual(at))), "void")
+            }
+        },
+        .None => {}
+    }
+    // alphaHash: gap (getAlphaHashThreshold is CPU-only in this port)
+
+    // setupAmbientOcclusion: aoNode → ambientOcclusion.assign( aoNode )
+    let mut ao_node: Option<three.nodes.Node> = .None
+    match nm.aoNode.clone() {
+        .Some(ao) => {
+            let _ = b.build_node(nm_ambient_occlusion().assign(ao), "void")
+            ao_node = .Some(nm_ambient_occlusion())
+        },
+        .None => {}
+    }
+
+    // setupVariants: PBR variants when a metalness/roughness node slot is used
+    let pbr_variants = opts.metalness_node.is_some() || opts.roughness_node.is_some()
+    if pbr_variants == true {
+        NodeMaterial.setup_pbr_variants(mut b, opts.metalness_node.clone(), opts.roughness_node.clone())
+    }
+
+    // setupLighting
+    let mut outgoing = nm.setup_outgoing_light()
+    let mut ctx = opts.lighting_context ?? three.nodes.LightingContext.new()
+    if ao_node.is_some() {
+        ctx.ambient_occlusion = (ao_node ?? nm_ambient_occlusion()).clone()
+    }
+    match opts.lights.clone() {
+        .Some(ln) => {
+            ctx.model = opts.lighting_model.clone()
+            match opts.lighting_model.clone() {
+                .Some(m) => { ctx.lighting_model = .Some(three.nodes.lighting_model_descriptor(m)) },
+                .None => {}
+            }
+            ctx.transparent = nm.material.transparent
+            ctx.side_is_back = nm.material.side == three.constants.BackSide
+            ctx.object_receive_shadow = opts.object_receive_shadow
+            ctx.shadow_enabled = opts.shadow_enabled
+            outgoing = ln.setup(mut ctx, b.clone())
+        },
+        .None => {}
+    }
+    // emissive: emissive.assign( vec3( emissiveNode ) ); outgoingLightNode.add( emissive )
+    match opts.emissive_node.clone() {
+        .Some(en) => {
+            let _ = b.build_node(three.nodes.emissive().assign(three.nodes.vec3_n(en)), "void")
+            outgoing = outgoing.add(three.nodes.emissive())
+        },
+        .None => {}
+    }
+
+    // basicOutput = vec4( outgoingLightNode, diffuseColor.a ).max( 0 )
+    let basic_output = three.nodes.vec4(outgoing.clone(), three.nodes.diffuse_color().a()).max(three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0))
+    let mut result_node = nm.setup_output(basic_output)
+    let _ = b.build_node(three.nodes.output().assign(result_node.clone()), "void")
+    let is_custom_output = nm.outputNode.is_some()
+    let mut fragment_node = result_node.clone()
+    if is_custom_output == true {
+        fragment_node = (nm.outputNode ?? result_node).clone()
+    }
+    let fragment_code = b.build_node(fragment_node.clone(), "")
+    let fragment_flow = b.flow_code.clone()
+
+    result.vertex_node = vertex_graph
+    result.fragment_node = fragment_node
+    result.output_node = result_node
+    result.vertex_code = vertex_code
+    result.fragment_code = fragment_code
+    result.vertex_flow = vertex_flow
+    result.fragment_flow = fragment_flow
+    result.diffuse_color_node = color_node
+    result.outgoing_light_node = outgoing
+    result.lighting_context = ctx
+    return result
 }
