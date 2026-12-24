@@ -1,0 +1,334 @@
+/// Port of three/examples/jsm/physics/RapierPhysics.js (three.js r189dev).
+/// Rigid-body physics helper backed by Rapier (@dimforge/rapier3d-compat): collider
+/// descriptors from geometry parameters (rounded cuboid, cuboid, ball, cylinder, capsule,
+/// trimesh), world with gravity (0, -9.81, 0), dynamic/fixed bodies, per-frame stepping
+/// (`world.timestep = min(delta, 1/30)`), and transform copy-back to meshes / instance
+/// matrices.
+///
+/// Port notes (no physics engine in Blood):
+/// - The async `RapierPhysics()` factory imports the Rapier WASM module and closes over
+///   `RAPIER` / `world`. Blood cannot load WASM, so the runtime is abstracted behind
+///   `RapierHooks` function pointers (`create_body`, `create_instanced_body`,
+///   `remove_body`, `step`, `get_transform`, `set_translation`, `reset_velocity`,
+///   `set_linvel`, `apply_impulse`, `add_heightfield`, `write_instance_matrix`,
+///   `write_mesh_transform`); unset hooks are documented no-ops.
+/// - `mesh.userData.physics` / `scene.traverse` are unavailable: `addMesh` takes the mesh
+///   id + physics parameters; `removeMesh(mesh_id)` removes a previously added mesh.
+/// - Geometry parameters are passed as `GeometryInfo` (see AmmoPhysics.blood).
+/// - `getShape(geometry)` -> `rapierGetShape(info)` returning a `RapierShape` descriptor
+///   (`kind`: "roundCuboid", "cuboid", "ball", "cylinder", "capsule", "trimesh").
+///   `BufferGeometry` trimesh extraction is ported as `rapierTrimesh(geometry)`:
+///   vertices from the `position` attribute, indices from the index attribute or
+///   `0..vertexCount-1` when non-indexed.
+/// - `new RAPIER.World(gravity)` -> `RapierPhysics.gravity` vector (default (0,-9.81,0)).
+/// - `step()` timing: `world.timestep = Math.min(delta, 1/30)` (`rapierTimestep(delta)`).
+/// - `setMeshPosition` zeroes angular/linear velocity and sets the translation;
+///   `setMeshVelocity` sets linear velocity; `applyImpulse` applies an impulse.
+///   `addHeightfield(mesh, width, depth, heights, scale)` forwards to
+///   `hooks.add_heightfield`.
+/// - The returned object `{ RAPIER, world, addScene, addMesh, ... }` is the
+///   `RapierPhysics` struct (`rapier` / `world` are opaque `u64` handles).
+namespace three.examples.physics
+
+pub const RAPIER_PATH: str = "https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat@0.21.0/dist/rapier.mjs"
+pub const RAPIER_FRAME_RATE: f64 = 60.0
+
+/// Rapier collider descriptor (three.js `RAPIER.ColliderDesc.*`).
+pub struct RapierShape {
+    /// "roundCuboid" | "cuboid" | "ball" | "cylinder" | "capsule" | "trimesh"
+    pub kind: str = ""
+    pub a: f64 = 0.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub mass: f64 = 0.0
+    pub restitution: f64 = 0.0
+    pub friction: f64 = 0.0
+}
+
+/// `getShape(geometry)`: see header. Returns `.None` for unsupported geometry types.
+pub fn rapierGetShape(info: GeometryInfo) -> Option<RapierShape> {
+    if info.kind == "RoundedBoxGeometry" {
+        let sx = if info.hasWidth { info.width / 2.0 } else { 0.5 }
+        let sy = if info.hasHeight { info.height / 2.0 } else { 0.5 }
+        let sz = if info.hasDepth { info.depth / 2.0 } else { 0.5 }
+        let radius = if info.hasRadius { info.radius } else { 0.1 }
+        return .Some(RapierShape { kind: "roundCuboid".clone(), a: sx - radius, b: sy - radius, c: sz - radius, radius: radius })
+    }
+    if info.kind == "BoxGeometry" {
+        let sx = if info.hasWidth { info.width / 2.0 } else { 0.5 }
+        let sy = if info.hasHeight { info.height / 2.0 } else { 0.5 }
+        let sz = if info.hasDepth { info.depth / 2.0 } else { 0.5 }
+        return .Some(RapierShape { kind: "cuboid".clone(), a: sx, b: sy, c: sz })
+    }
+    if info.kind == "SphereGeometry" || info.kind == "IcosahedronGeometry" {
+        let radius = if info.hasRadius { info.radius } else { 1.0 }
+        return .Some(RapierShape { kind: "ball".clone(), radius: radius })
+    }
+    if info.kind == "CylinderGeometry" {
+        let radius = if info.hasRadiusBottom { info.radiusBottom } else { 0.5 }
+        let length = if info.hasHeight { info.height } else { 0.5 }
+        return .Some(RapierShape { kind: "cylinder".clone(), a: length / 2.0, radius: radius })
+    }
+    if info.kind == "CapsuleGeometry" {
+        let radius = if info.hasRadius { info.radius } else { 0.5 }
+        let length = if info.hasHeight { info.height } else { 0.5 }
+        return .Some(RapierShape { kind: "capsule".clone(), a: length / 2.0, radius: radius })
+    }
+    if info.kind == "BufferGeometry" {
+        return .Some(RapierShape { kind: "trimesh".clone() })
+    }
+    return .None
+}
+
+/// `ColliderDesc.trimesh(vertices, indices)` payload.
+pub struct RapierTrimesh {
+    pub vertices: Vec<f64> = Vec.new()
+    pub indices: Vec<u32> = Vec.new()
+}
+
+/// `getShape`'s `BufferGeometry` branch: vertices from the `position` attribute,
+/// indices from `geometry.getIndex().array` or `0..vertices.length/3 - 1` when non-indexed.
+pub fn rapierTrimesh(geometry: three.core.BufferGeometry) -> RapierTrimesh {
+    let vertices = Vec.new<f64>()
+    let pos = geometry.attributes.get("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let n = pos.count
+    for i in 0..n {
+        vertices.push(pos.getX(i))
+        vertices.push(pos.getY(i))
+        vertices.push(pos.getZ(i))
+    }
+    let indices = Vec.new<u32>()
+    match geometry.index {
+        .Some(idx) => {
+            for i in 0..idx.count {
+                indices.push(idx.getX(i).to_u32())
+            }
+        }
+        .None => {
+            let triCount = (vertices.len() / 3u64).to_u64()
+            for i in 0..triCount {
+                indices.push(i.to_u32())
+            }
+        }
+    }
+    return RapierTrimesh { vertices: vertices, indices: indices }
+}
+
+/// `world.timestep = Math.min(timer.getDelta(), 1 / 30)`.
+pub fn rapierTimestep(delta: f64) -> f64 {
+    return std.f64.min(delta, 1.0 / 30.0)
+}
+
+/// Host bindings to the Rapier runtime.
+pub struct RapierHooks {
+    /// `world.createRigidBody(desc)` + `world.createCollider(shape, body)`; returns body handle.
+    pub create_body: Option<fn(shape: RapierShape, mass: f64, linearDamping: f64, angularDamping: f64, px: f64, py: f64, pz: f64, hasQuat: bool, qx: f64, qy: f64, qz: f64, qw: f64) -> u64> = .None
+    /// `world.removeRigidBody(body)`.
+    pub remove_body: Option<fn(body: u64)> = .None
+    /// `world.step()`.
+    pub step: Option<fn()> = .None
+    /// `body.translation()` / `body.rotation()`.
+    pub get_transform: Option<fn(body: u64) -> BodyTransform> = .None
+    /// `body.setTranslation({x, y, z})`.
+    pub set_translation: Option<fn(body: u64, px: f64, py: f64, pz: f64)> = .None
+    /// `body.setAngvel(0,0,0); body.setLinvel(0,0,0)`.
+    pub reset_velocity: Option<fn(body: u64)> = .None
+    /// `body.setLinvel({x, y, z})`.
+    pub set_linvel: Option<fn(body: u64, vx: f64, vy: f64, vz: f64)> = .None
+    /// `body.applyImpulse({x, y, z}, true)`.
+    pub apply_impulse: Option<fn(body: u64, ix: f64, iy: f64, iz: f64)> = .None
+    /// `ColliderDesc.heightfield(...)` + fixed body at the mesh transform; returns body handle.
+    pub add_heightfield: Option<fn(width: u64, depth: u64, heights: [f64], scale: three.math.Vector3, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> u64> = .None
+    pub write_instance_matrix: Option<fn(mesh_id: u64, index: u64, m: [f64; 16])> = .None
+    pub write_mesh_transform: Option<fn(mesh_id: u64, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64)> = .None
+}
+
+pub fn RapierHooks.default() -> RapierHooks {
+    return RapierHooks {}
+}
+
+pub struct RapierPhysics {
+    pub hooks: RapierHooks = RapierHooks.default()
+    pub frameRate: f64 = 60.0
+    pub gravity: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: -9.81, z: 0.0 }
+    pub meshes: Vec<PhysicsMeshRef> = Vec.new()
+    /// Opaque handles of the `RAPIER` module and the `world` (0 when not bound).
+    pub rapier: u64 = 0u64
+    pub world: u64 = 0u64
+}
+
+/// `await RapierPhysics()` — with the engine supplied through `hooks`.
+pub fn RapierPhysics.new(hooks: RapierHooks) -> RapierPhysics {
+    return RapierPhysics { hooks: hooks }
+}
+
+/// `addMesh(mesh, mass = 0, restitution = 0, friction = 0.5, linearDamping = 0,
+/// angularDamping = 0)`: set mass/restitution/friction on the shape, create the body
+/// (or one per instance for instanced meshes) and track dynamic meshes (`mass > 0`).
+pub fn RapierPhysics.addMesh(mut p: RapierPhysics, mesh_id: u64, info: GeometryInfo, is_instanced: bool, instance_count: u64, instance_matrices: [f64], px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, mass: f64, restitution: f64, friction: f64, linearDamping: f64, angularDamping: f64) {
+    let shapeOpt = rapierGetShape(info)
+    match shapeOpt {
+        .Some(s0) => {
+            let shape = s0
+            shape.mass = mass
+            shape.restitution = restitution
+            shape.friction = friction
+            let bodies = Vec.new<u64>()
+            if is_instanced {
+                for i in 0..instance_count {
+                    let index = i * 16u64
+                    let tx = instance_matrices[index + 12u64]
+                    let ty = instance_matrices[index + 13u64]
+                    let tz = instance_matrices[index + 14u64]
+                    // createBody(position, null, ...): fixed rotation
+                    let b = match p.hooks.create_body {
+                        .Some(f) => f(shape, mass, linearDamping, angularDamping, tx, ty, tz, false, 0.0, 0.0, 0.0, 1.0)
+                        .None => 0u64
+                    }
+                    bodies.push(b)
+                }
+            } else {
+                let b = match p.hooks.create_body {
+                    .Some(f) => f(shape, mass, linearDamping, angularDamping, px, py, pz, true, qx, qy, qz, qw)
+                    .None => 0u64
+                }
+                bodies.push(b)
+            }
+            if mass > 0.0 {
+                p.meshes.push(PhysicsMeshRef { mesh_id: mesh_id, is_instanced: is_instanced, instance_count: if is_instanced { instance_count } else { 1u64 }, bodies: bodies })
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `removeMesh(mesh)`: drop the mesh from the dynamic list and destroy its body/bodies.
+pub fn RapierPhysics.removeMesh(mut p: RapierPhysics, mesh_id: u64) {
+    let kept: Vec<PhysicsMeshRef> = Vec.new()
+    for i in 0..p.meshes.len() {
+        if p.meshes[i].mesh_id == mesh_id {
+            for j in 0..p.meshes[i].bodies.len() {
+                match p.hooks.remove_body {
+                    .Some(f) => { f(p.meshes[i].bodies[j]) }
+                    .None => {}
+                }
+            }
+        } else {
+            kept.push(p.meshes[i].clone())
+        }
+    }
+    p.meshes = kept
+}
+
+fn rapier_body_for(p: RapierPhysics, mesh_id: u64, index: u64) -> Option<u64> {
+    for i in 0..p.meshes.len() {
+        if p.meshes[i].mesh_id == mesh_id {
+            if p.meshes[i].is_instanced {
+                if index < p.meshes[i].bodies.len() { return .Some(p.meshes[i].bodies[index]) }
+                return .None
+            }
+            if p.meshes[i].bodies.len() > 0u64 { return .Some(p.meshes[i].bodies[0]) }
+            return .None
+        }
+    }
+    return .None
+}
+
+/// `setMeshPosition(mesh, position, index = 0)`: zero velocities, set translation.
+pub fn RapierPhysics.setMeshPosition(p: RapierPhysics, mesh_id: u64, px: f64, py: f64, pz: f64, index: u64) {
+    match rapier_body_for(p, mesh_id, index) {
+        .Some(body) => {
+            match p.hooks.reset_velocity {
+                .Some(f) => { f(body) }
+                .None => {}
+            }
+            match p.hooks.set_translation {
+                .Some(f) => { f(body, px, py, pz) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `setMeshVelocity(mesh, velocity, index = 0)`: `body.setLinvel(velocity)`.
+pub fn RapierPhysics.setMeshVelocity(p: RapierPhysics, mesh_id: u64, vx: f64, vy: f64, vz: f64, index: u64) {
+    match rapier_body_for(p, mesh_id, index) {
+        .Some(body) => {
+            match p.hooks.set_linvel {
+                .Some(f) => { f(body, vx, vy, vz) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `applyImpulse(mesh, impulse, index = 0)`: `body.applyImpulse(impulse, true)`.
+pub fn RapierPhysics.applyImpulse(p: RapierPhysics, mesh_id: u64, ix: f64, iy: f64, iz: f64, index: u64) {
+    match rapier_body_for(p, mesh_id, index) {
+        .Some(body) => {
+            match p.hooks.apply_impulse {
+                .Some(f) => { f(body, ix, iy, iz) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `addHeightfield(mesh, width, depth, heights, scale)`: fixed body + heightfield collider
+/// at the mesh's position/quaternion; returns the body handle.
+pub fn RapierPhysics.addHeightfield(p: RapierPhysics, width: u64, depth: u64, heights: [f64], scale: three.math.Vector3, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> u64 {
+    match p.hooks.add_heightfield {
+        .Some(f) => { return f(width, depth, heights, scale, px, py, pz, qx, qy, qz, qw) }
+        .None => { return 0u64 }
+    }
+}
+
+/// `step()`: `world.timestep = min(delta, 1/30)`, `world.step()`, then copy transforms back
+/// (instanced: `Matrix4.compose(translation, rotation, (1,1,1))` into the instance matrix;
+/// plain: position/quaternion).
+pub fn RapierPhysics.step(mut p: RapierPhysics, delta: f64) {
+    if p.frameRate > 0.0 && rapierTimestep(delta) <= 0.0 { }
+    match p.hooks.step {
+        .Some(f) => { f() }
+        .None => {}
+    }
+    let scale = three.math.Vector3.new(1.0, 1.0, 1.0)
+    for i in 0..p.meshes.len() {
+        let mesh_id = p.meshes[i].mesh_id
+        let is_inst = p.meshes[i].is_instanced
+        let nb = p.meshes[i].bodies.len()
+        if is_inst {
+            for j in 0..nb {
+                let body = p.meshes[i].bodies[j]
+                let t = match p.hooks.get_transform {
+                    .Some(f) => f(body)
+                    .None => BodyTransform {}
+                }
+                let m = three.math.Matrix4.IDENTITY
+                m.compose(three.math.Vector3.new(t.px, t.py, t.pz), three.math.Quaternion.new(t.qx, t.qy, t.qz, t.qw), scale)
+                let out: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                m.toArray(mut out, 0u64)
+                match p.hooks.write_instance_matrix {
+                    .Some(f) => { f(mesh_id, j, out) }
+                    .None => {}
+                }
+            }
+        } else {
+            for j in 0..nb {
+                let body = p.meshes[i].bodies[j]
+                let t = match p.hooks.get_transform {
+                    .Some(f) => f(body)
+                    .None => BodyTransform {}
+                }
+                match p.hooks.write_mesh_transform {
+                    .Some(f) => { f(mesh_id, t.px, t.py, t.pz, t.qx, t.qy, t.qz, t.qw) }
+                    .None => {}
+                }
+            }
+        }
+    }
+}

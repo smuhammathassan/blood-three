@@ -1,0 +1,277 @@
+/// Port of three/examples/jsm/physics/AmmoPhysics.js (three.js r189dev).
+/// Rigid-body physics helper backed by ammo.js: creates box / sphere shapes from
+/// geometry parameters, registers static/dynamic bodies (incl. instanced meshes), steps
+/// the world at 60 Hz and copies body transforms back to meshes / instance matrices.
+///
+/// Port notes (no physics engine in Blood):
+/// - `AmmoPhysics()` is an async factory that loads the ammo.js WASM module from a CDN
+///   (`AMMO_PATH`) and closes over the engine objects. Blood has no dynamic library
+///   loading / async import, so the engine is abstracted behind `AmmoHooks`
+///   (function pointers): `create_body`, `step_simulation`, `get_transform`,
+///   `set_transform`, `reset_velocity`. The host binds them to its ammo.js bindings; when
+///   a hook is `.None` the call is a documented no-op.
+/// - `mesh.userData.physics` does not exist: `addMesh` takes the physics parameters
+///   explicitly (mass, restitution, friction, linearDamping, angularDamping) and a mesh id;
+///   the host keeps the mesh registry (`AmmoPhysics.meshes` stores `PhysicsMeshRef`).
+/// - `scene.traverse(child => child.userData.physics ...)` cannot read userData, so
+///   `addScene` is not ported; call `addMesh` per mesh.
+/// - Geometry parameters (`geometry.parameters`) are not stored on the Blood geometry
+///   types: `GeometryInfo` carries the type name and the parameters with the JS defaults
+///   (`width`/`height`/`depth` default 0.5 half extents, `radius` default 1).
+/// - `setInterval(step, 1000 / frameRate)` becomes an explicit `step(delta)` call from the
+///   host loop; `performance.now()` timing is replaced by the `delta` argument.
+/// - The module-level `compose(position, quaternion, array, index)` helper (quaternion ->
+///   column-major 4x4 into `array`) is ported verbatim as `ammoCompose` and tested.
+/// - `AmmoPhysics` bodies are opaque `u64` ids; instanced meshes get one body per instance.
+namespace three.examples.physics
+
+pub const AMMO_PATH: str = "https://cdn.jsdelivr.net/gh/kripken/ammo.js@79190a1f03845794b1bba1777f30037349967658/builds/ammo.wasm.js"
+pub const AMMO_FRAME_RATE: f64 = 60.0
+
+/// Geometry type + parameters (three.js `geometry.type` / `geometry.parameters`).
+pub struct GeometryInfo {
+    pub kind: str = "BoxGeometry"
+    pub hasWidth: bool = false
+    pub width: f64 = 0.5
+    pub hasHeight: bool = false
+    pub height: f64 = 0.5
+    pub hasDepth: bool = false
+    pub depth: f64 = 0.5
+    pub hasRadius: bool = false
+    pub radius: f64 = 1.0
+    pub hasRadiusBottom: bool = false
+    pub radiusBottom: f64 = 0.5
+}
+
+pub fn GeometryInfo.default() -> GeometryInfo {
+    return GeometryInfo {}
+}
+
+/// Ammo shape descriptor: `btBoxShape` or `btSphereShape`, both with `margin = 0.05`.
+pub struct AmmoShape {
+    pub kind: str = ""
+    pub sx: f64 = 0.0
+    pub sy: f64 = 0.0
+    pub sz: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub margin: f64 = 0.05
+}
+
+/// `getShape(geometry)`: `BoxGeometry` -> half-extent box (`width/2`, `height/2`,
+/// `depth/2`); `SphereGeometry` / `IcosahedronGeometry` -> sphere of `radius`;
+/// otherwise `.None` (three.js logs an error and returns null).
+pub fn ammoGetShape(info: GeometryInfo) -> Option<AmmoShape> {
+    if info.kind == "BoxGeometry" {
+        let sx = if info.hasWidth { info.width / 2.0 } else { 0.5 }
+        let sy = if info.hasHeight { info.height / 2.0 } else { 0.5 }
+        let sz = if info.hasDepth { info.depth / 2.0 } else { 0.5 }
+        return .Some(AmmoShape { kind: "box".clone(), sx: sx, sy: sy, sz: sz, margin: 0.05 })
+    }
+    if info.kind == "SphereGeometry" || info.kind == "IcosahedronGeometry" {
+        let radius = if info.hasRadius { info.radius } else { 1.0 }
+        return .Some(AmmoShape { kind: "sphere".clone(), radius: radius, margin: 0.05 })
+    }
+    return .None
+}
+
+/// Engine transform snapshot returned by `get_transform`.
+@derive(Copy)
+pub struct BodyTransform {
+    pub px: f64 = 0.0
+    pub py: f64 = 0.0
+    pub pz: f64 = 0.0
+    pub qx: f64 = 0.0
+    pub qy: f64 = 0.0
+    pub qz: f64 = 0.0
+    pub qw: f64 = 1.0
+}
+
+/// A dynamic mesh tracked by the physics world: either a plain mesh (`index` unused) or
+/// an instanced mesh (`instance_count` bodies, one per instance).
+pub struct PhysicsMeshRef {
+    pub mesh_id: u64 = 0u64
+    pub is_instanced: bool = false
+    pub instance_count: u64 = 1u64
+    pub bodies: Vec<u64> = Vec.new()
+}
+
+/// Host bindings to the ammo.js runtime (replace the async closure state of AmmoPhysics).
+pub struct AmmoHooks {
+    /// `new btRigidBody(rbInfo)` + `world.addRigidBody(body)`; returns the body handle.
+    pub create_body: Option<fn(shape: AmmoShape, mass: f64, restitution: f64, friction: f64, linearDamping: f64, angularDamping: f64, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> u64> = .None
+    /// `world.stepSimulation(delta, 10)`.
+    pub step_simulation: Option<fn(delta: f64)> = .None
+    /// `motionState.getWorldTransform(worldTransform)` -> origin + rotation.
+    pub get_transform: Option<fn(body: u64) -> BodyTransform> = .None
+    /// `body.setWorldTransform(transform)` (after zeroing velocities).
+    pub set_transform: Option<fn(body: u64, px: f64, py: f64, pz: f64)> = .None
+    /// `body.setLinearVelocity(0,0,0); body.setAngularVelocity(0,0,0)`.
+    pub reset_velocity: Option<fn(body: u64)> = .None
+    /// Writes a composed 4x4 matrix into the instanced mesh's `instanceMatrix` array.
+    pub write_instance_matrix: Option<fn(mesh_id: u64, index: u64, m: [f64; 16])> = .None
+    /// Copies position/quaternion into a plain mesh.
+    pub write_mesh_transform: Option<fn(mesh_id: u64, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64)> = .None
+}
+
+pub fn AmmoHooks.default() -> AmmoHooks {
+    return AmmoHooks {}
+}
+
+/// `compose(position, quaternion, array, index)` from AmmoPhysics.js: writes the
+/// column-major 4x4 matrix for `(px, py, pz)` and quaternion `(qx, qy, qz, qw)` into
+/// `array[index .. index+16]`.
+pub fn ammoCompose(px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, mut array: [f64], index: u64) {
+    let x2 = qx + qx
+    let y2 = qy + qy
+    let z2 = qz + qz
+    let xx = qx * x2
+    let xy = qx * y2
+    let xz = qx * z2
+    let yy = qy * y2
+    let yz = qy * z2
+    let zz = qz * z2
+    let wx = qw * x2
+    let wy = qw * y2
+    let wz = qw * z2
+    array[index + 0u64] = 1.0 - (yy + zz)
+    array[index + 1u64] = xy + wz
+    array[index + 2u64] = xz - wy
+    array[index + 3u64] = 0.0
+    array[index + 4u64] = xy - wz
+    array[index + 5u64] = 1.0 - (xx + zz)
+    array[index + 6u64] = yz + wx
+    array[index + 7u64] = 0.0
+    array[index + 8u64] = xz + wy
+    array[index + 9u64] = yz - wx
+    array[index + 10u64] = 1.0 - (xx + yy)
+    array[index + 11u64] = 0.0
+    array[index + 12u64] = px
+    array[index + 13u64] = py
+    array[index + 14u64] = pz
+    array[index + 15u64] = 1.0
+}
+
+/// Pure variant of `ammoCompose` returning the 16 values (column-major).
+pub fn ammoComposeValues(px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> [f64; 16] {
+    let out: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ammoCompose(px, py, pz, qx, qy, qz, qw, mut out, 0u64)
+    return out
+}
+
+pub struct AmmoPhysics {
+    pub hooks: AmmoHooks = AmmoHooks.default()
+    pub frameRate: f64 = 60.0
+    pub meshes: Vec<PhysicsMeshRef> = Vec.new()
+    pub lastTime: f64 = 0.0
+    pub gravityY: f64 = -9.8
+}
+
+/// `await AmmoPhysics()` — with the engine supplied through `hooks`.
+pub fn AmmoPhysics.new(hooks: AmmoHooks) -> AmmoPhysics {
+    return AmmoPhysics { hooks: hooks }
+}
+
+/// `addMesh(mesh, mass = 0, restitution = 0, friction = 0.5, linearDamping = 0,
+/// angularDamping = 0)`: create a body (or one per instance for an instanced mesh).
+/// `instance_matrices` is the instanced mesh's `instanceMatrix.array` (only read when
+/// `is_instanced`). Dynamic bodies (`mass > 0`) are tracked in `meshes` for stepping.
+pub fn AmmoPhysics.addMesh(mut p: AmmoPhysics, mesh_id: u64, info: GeometryInfo, is_instanced: bool, instance_count: u64, instance_matrices: [f64], px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, mass: f64, restitution: f64, friction: f64, linearDamping: f64, angularDamping: f64) {
+    let shapeOpt = ammoGetShape(info)
+    match shapeOpt {
+        .Some(shape) => {
+            let bodies = Vec.new<u64>()
+            if is_instanced {
+                for i in 0..instance_count {
+                    let index = i * 16u64
+                    let tx = instance_matrices[index + 12u64]
+                    let ty = instance_matrices[index + 13u64]
+                    let tz = instance_matrices[index + 14u64]
+                    // rotation from the instance matrix's upper 3x3 (Quaternion.setFromRotationMatrix)
+                    let m = three.math.Matrix4.IDENTITY
+                    for k in 0..16u64 { m.elements[k] = instance_matrices[index + k] }
+                    let q = three.math.Quaternion.IDENTITY
+                    q.setFromRotationMatrix(m)
+                    let b = match p.hooks.create_body {
+                        .Some(f) => f(shape, mass, restitution, friction, linearDamping, angularDamping, tx, ty, tz, q.x, q.y, q.z, q.w)
+                        .None => 0u64
+                    }
+                    bodies.push(b)
+                }
+                if mass > 0.0 {
+                    p.meshes.push(PhysicsMeshRef { mesh_id: mesh_id, is_instanced: true, instance_count: instance_count, bodies: bodies })
+                }
+            } else {
+                let b = match p.hooks.create_body {
+                    .Some(f) => f(shape, mass, restitution, friction, linearDamping, angularDamping, px, py, pz, qx, qy, qz, qw)
+                    .None => 0u64
+                }
+                bodies.push(b)
+                if mass > 0.0 {
+                    p.meshes.push(PhysicsMeshRef { mesh_id: mesh_id, is_instanced: false, instance_count: 1u64, bodies: bodies })
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `setMeshPosition(mesh, position, index = 0)`: zero velocities and teleport the body
+/// (the instance's body for instanced meshes) to `(px, py, pz)`.
+pub fn AmmoPhysics.setMeshPosition(mut p: AmmoPhysics, mesh_id: u64, px: f64, py: f64, pz: f64, index: u64) {
+    for i in 0..p.meshes.len() {
+        if p.meshes[i].mesh_id == mesh_id {
+            let is_inst = p.meshes[i].is_instanced
+            let body = if is_inst && index < p.meshes[i].bodies.len() { p.meshes[i].bodies[index] } else if !is_inst && p.meshes[i].bodies.len() > 0u64 { p.meshes[i].bodies[0] } else { return }
+            match p.hooks.reset_velocity {
+                .Some(f) => { f(body) }
+                .None => {}
+            }
+            match p.hooks.set_transform {
+                .Some(f) => { f(body, px, py, pz) }
+                .None => {}
+            }
+            return
+        }
+    }
+}
+
+/// `step()`: advance the world by `delta` seconds (`world.stepSimulation(delta, 10)`) and
+/// copy every dynamic body's transform back to its mesh (instanced: `compose` into the
+/// instance matrix; plain: position/quaternion).
+pub fn AmmoPhysics.step(mut p: AmmoPhysics, delta: f64) {
+    match p.hooks.step_simulation {
+        .Some(f) => { f(delta) }
+        .None => {}
+    }
+    for i in 0..p.meshes.len() {
+        let mesh_id = p.meshes[i].mesh_id
+        let is_inst = p.meshes[i].is_instanced
+        let nb = p.meshes[i].bodies.len()
+        if is_inst {
+            for j in 0..nb {
+                let body = p.meshes[i].bodies[j]
+                let t = match p.hooks.get_transform {
+                    .Some(f) => f(body)
+                    .None => BodyTransform {}
+                }
+                let m = ammoComposeValues(t.px, t.py, t.pz, t.qx, t.qy, t.qz, t.qw)
+                match p.hooks.write_instance_matrix {
+                    .Some(f) => { f(mesh_id, j, m) }
+                    .None => {}
+                }
+            }
+        } else {
+            for j in 0..nb {
+                let body = p.meshes[i].bodies[j]
+                let t = match p.hooks.get_transform {
+                    .Some(f) => f(body)
+                    .None => BodyTransform {}
+                }
+                match p.hooks.write_mesh_transform {
+                    .Some(f) => { f(mesh_id, t.px, t.py, t.pz, t.qx, t.qy, t.qz, t.qw) }
+                    .None => {}
+                }
+            }
+        }
+    }
+}

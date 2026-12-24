@@ -1,0 +1,259 @@
+/// Port of three/examples/jsm/gpgpu/BitonicSort.js (three.js r189dev).
+/// GPU bitonic sort of an instanced storage buffer (`dataBuffer`, power-of-two `count`)
+/// using a 3-entry state buffer (`[ currentAlgo, currentSwapSpan, maxSwapSpan ]`), a
+/// workgroup-local array for local flip/disperse steps and a temp buffer for global
+/// steps. One `computeStep()` dispatches a single compute pass; `compute()` runs all
+/// `stepCount` passes.
+///
+/// Port notes (TSL compute kernels have no runtime in Blood):
+/// - The TSL compute graphs (`Fn(...).compute(...)`, `instancedArray`, `workgroupArray`,
+///   `workgroupBarrier`, `Loop`, `If`, `select`, `min/max` on nodes, `renderer.compute`)
+///   cannot be built here. `BitonicSort` is therefore a CPU value implementation of the
+///   exact same algorithm plus the host-visible metadata:
+///   * `getBitonicFlipIndices(index, blockHeight)` -> `UVec2` (uint math, tested);
+///   * `getBitonicDisperseIndices(index, swapSpan)` -> `UVec2` (uint math, tested);
+///   * `bitonicSwapOpCount(count)` (`n*(n+1)/2`, `n = log2(count)`) and
+///     `bitonicStepCount(count, workgroupSize)` (the `_getStepCount` loop);
+///   * `BitonicSortState` + `bitonicNextStep(state)` — the `_getStepNodes()` /
+///     `_getSetAlgoFn()` state machine, returning which compute nodes a pass would
+///     dispatch (`BitonicPass { swap_local, flip_global, disperse_global,
+///     disperse_local, align, reset, set_algo }`) and updating the state;
+///   * `bitonicSortCPU(mut data, workgroupSize)` — full sort using the same
+///     flip/disperse compare-and-swap pairs (global: `(idx.x, idx.y)` swap into temp;
+///     local: workgroup-local sort), producing ascending order.
+/// - `StepType` constants (`NONE=0, SWAP_LOCAL=1, DISPERSE_LOCAL=2, FLIP_GLOBAL=3,
+///   DISPERSE_GLOBAL=4`) are exported.
+/// - `dataBuffer` / `tempBuffer` / `infoStorage` / `localStorage` are not allocated; the
+///   host allocates `instancedArray(count, nodeType)` buffers and feeds `computeStep` /
+///   `compute` nodes described by `BitonicPass`. `readBufferName` is `"Data"` or `"Temp"`.
+namespace three.examples.gpgpu
+
+pub const BITONIC_STEP_NONE: u64 = 0u64
+pub const BITONIC_STEP_SWAP_LOCAL: u64 = 1u64
+pub const BITONIC_STEP_DISPERSE_LOCAL: u64 = 2u64
+pub const BITONIC_STEP_FLIP_GLOBAL: u64 = 3u64
+pub const BITONIC_STEP_DISPERSE_GLOBAL: u64 = 4u64
+
+@derive(Copy)
+pub struct UVec2 {
+    pub x: u64 = 0u64
+    pub y: u64 = 0u64
+}
+
+/// `getBitonicFlipIndices(index, blockHeight)` (uint arithmetic):
+///   blockOffset = (index * 2 / blockHeight) * blockHeight; halfHeight = blockHeight / 2;
+///   idx = (index % halfHeight + blockOffset, blockHeight - index % halfHeight - 1 + blockOffset).
+pub fn getBitonicFlipIndices(index: u64, blockHeight: u64) -> UVec2 {
+    let blockOffset = (index * 2u64 / blockHeight) * blockHeight
+    let halfHeight = blockHeight / 2u64
+    let m = index % halfHeight
+    return UVec2 { x: m + blockOffset, y: blockHeight - m - 1u64 + blockOffset }
+}
+
+/// `getBitonicDisperseIndices(index, swapSpan)` (uint arithmetic):
+///   blockOffset = (index * 2 / swapSpan) * swapSpan; halfHeight = swapSpan / 2;
+///   idx = (index % halfHeight + blockOffset, index % halfHeight + halfHeight + blockOffset).
+pub fn getBitonicDisperseIndices(index: u64, swapSpan: u64) -> UVec2 {
+    let blockOffset = (index * 2u64 / swapSpan) * swapSpan
+    let halfHeight = swapSpan / 2u64
+    let m = index % halfHeight
+    return UVec2 { x: m + blockOffset, y: m + halfHeight + blockOffset }
+}
+
+/// Integer log2 for powers of two (`Math.log2`).
+fn bitonic_log2_u64(n: u64) -> u64 {
+    let x = n
+    let r: u64 = 0u64
+    while x > 1u64 {
+        x >>= 1u64
+        r += 1u64
+    }
+    return r
+}
+
+/// `_getSwapOpCount()`: `n = log2(count); (n * (n + 1)) / 2`.
+pub fn bitonicSwapOpCount(count: u64) -> u64 {
+    let n = bitonic_log2_u64(count)
+    return (n * (n + 1u64)) / 2u64
+}
+
+/// `_getStepCount()`: `logElements = log2(count); logSwapSpan = log2(workgroupSize * 2);
+/// numGlobalFlips = logElements - logSwapSpan; numSteps = 1; numGlobalDisperses = 0;
+/// for i in 1..=numGlobalFlips { numSteps += 1; numSteps += numGlobalDisperses; numSteps += 1;
+/// numGlobalDisperses += 1; }`.
+pub fn bitonicStepCount(count: u64, workgroupSize: u64) -> u64 {
+    let logElements = bitonic_log2_u64(count)
+    let logSwapSpan = bitonic_log2_u64(workgroupSize * 2u64)
+    let numGlobalFlips = logElements - logSwapSpan
+    let numSteps: u64 = 1u64
+    let numGlobalDisperses: u64 = 0u64
+    let i: u64 = 1u64
+    while i <= numGlobalFlips {
+        numSteps += 1u64
+        numSteps += numGlobalDisperses
+        numSteps += 1u64
+        numGlobalDisperses += 1u64
+        i += 1u64
+    }
+    return numSteps
+}
+
+/// State of the sort (replaces `infoStorage = [currentAlgo, currentSwapSpan, maxSwapSpan]`
+/// plus `currentDispatch`, `globalOpsRemaining`, `globalOpsInSpan`, `readBufferName`).
+pub struct BitonicSortState {
+    pub count: u64 = 0u64
+    pub workgroupSize: u64 = 64u64
+    pub dispatchSize: u64 = 0u64
+    pub stepCount: u64 = 0u64
+    pub swapOpCount: u64 = 0u64
+    pub currentAlgo: u64 = BITONIC_STEP_SWAP_LOCAL
+    pub currentSwapSpan: u64 = 2u64
+    pub maxSwapSpan: u64 = 2u64
+    pub currentDispatch: u64 = 0u64
+    pub globalOpsRemaining: u64 = 0u64
+    pub globalOpsInSpan: u64 = 0u64
+    pub readBufferName: str = "Data"
+    pub finished: bool = false
+}
+
+/// `new BitonicSort(dataBuffer, { workgroupSize = 64 })` metadata: `count = data.count`,
+/// `dispatchSize = count / 2`, `workgroupSize = min(dispatchSize, workgroupSize)`,
+/// `swapOpCount = _getSwapOpCount()`, `stepCount = _getStepCount()`.
+pub fn BitonicSortState.new(count: u64, workgroupSize: u64) -> BitonicSortState {
+    let dispatchSize = count / 2u64
+    let wg = std.u64.min(dispatchSize, workgroupSize)
+    return BitonicSortState {
+        count: count,
+        workgroupSize: wg,
+        dispatchSize: dispatchSize,
+        stepCount: bitonicStepCount(count, wg),
+        swapOpCount: bitonicSwapOpCount(count),
+        currentAlgo: BITONIC_STEP_SWAP_LOCAL,
+        currentSwapSpan: 2u64,
+        maxSwapSpan: 2u64,
+        currentDispatch: 0u64,
+        globalOpsRemaining: 0u64,
+        globalOpsInSpan: 0u64,
+        readBufferName: "Data".clone(),
+        finished: false
+    }
+}
+
+/// The compute nodes a single `computeStep()` pass dispatches.
+@derive(Copy)
+pub struct BitonicPass {
+    pub swap_local: bool = false
+    pub flip_global: bool = false
+    pub disperse_global: bool = false
+    pub disperse_local: bool = false
+    pub align: bool = false
+    pub reset: bool = false
+    pub set_algo: bool = false
+    /// Buffer the pass reads from (`"Data"` or `"Temp"`), after the read/write swap.
+    pub read_buffer: str = "Data"
+}
+
+/// `_getSetAlgoFn()`: advance `(currentAlgo, currentSwapSpan, maxSwapSpan)`.
+fn bitonic_set_algo(mut s: BitonicSortState) {
+    if s.currentAlgo == BITONIC_STEP_SWAP_LOCAL {
+        let nextHighestSwapSpan = s.workgroupSize * 4u64
+        s.currentAlgo = BITONIC_STEP_FLIP_GLOBAL
+        s.currentSwapSpan = nextHighestSwapSpan
+        s.maxSwapSpan = nextHighestSwapSpan
+    } else if s.currentAlgo == BITONIC_STEP_DISPERSE_LOCAL {
+        s.currentAlgo = BITONIC_STEP_FLIP_GLOBAL
+        let nextHighestSwapSpan = s.maxSwapSpan * 2u64
+        s.currentSwapSpan = nextHighestSwapSpan
+        s.maxSwapSpan = nextHighestSwapSpan
+    } else {
+        let nextSwapSpan = s.currentSwapSpan / 2u64
+        s.currentAlgo = if nextSwapSpan <= s.workgroupSize * 2u64 { BITONIC_STEP_DISPERSE_LOCAL } else { BITONIC_STEP_DISPERSE_GLOBAL }
+        s.currentSwapSpan = nextSwapSpan
+    }
+}
+
+/// `_getStepNodes()`: produce the pass for the current state and advance it
+/// (including the `resetFn` / `alignFn` / `setAlgoFn` follow-ups).
+pub fn bitonicNextStep(mut s: BitonicSortState) -> BitonicPass {
+    let pass = BitonicPass { read_buffer: s.readBufferName.clone() }
+    if s.currentDispatch == 0u64 {
+        pass.swap_local = true
+        s.globalOpsRemaining = 1u64
+        s.globalOpsInSpan = 1u64
+    } else if s.globalOpsRemaining > 0u64 {
+        let isFlip = s.globalOpsRemaining == s.globalOpsInSpan
+        if isFlip { pass.flip_global = true } else { pass.disperse_global = true }
+        if s.readBufferName == "Data" {
+            s.readBufferName = "Temp".clone()
+        } else {
+            s.readBufferName = "Data".clone()
+        }
+        s.globalOpsRemaining -= 1u64
+    } else {
+        pass.disperse_local = true
+        let nextSpanGlobalOps = s.globalOpsInSpan + 1u64
+        s.globalOpsInSpan = nextSpanGlobalOps
+        s.globalOpsRemaining = nextSpanGlobalOps
+    }
+    pass.read_buffer = s.readBufferName.clone()
+    s.currentDispatch += 1u64
+    if s.currentDispatch == s.stepCount {
+        if s.readBufferName == "Temp" {
+            pass.align = true
+            s.readBufferName = "Data".clone()
+        }
+        pass.reset = true
+        s.currentDispatch = 0u64
+        s.globalOpsRemaining = 0u64
+        s.globalOpsInSpan = 0u64
+        // resetFn: currentAlgo = SWAP_LOCAL, currentSwapSpan = 2, maxSwapSpan = 2
+        s.currentAlgo = BITONIC_STEP_SWAP_LOCAL
+        s.currentSwapSpan = 2u64
+        s.maxSwapSpan = 2u64
+        s.finished = true
+    } else {
+        pass.set_algo = true
+        bitonic_set_algo(mut s)
+    }
+    return pass
+}
+
+/// CPU bitonic sort using the same flip/disperse compare-and-swap pairs. `data.len()` must
+/// be a power of two (the shader's `count`); sorts ascending in place.
+pub fn bitonicSortCPU(mut data: Vec<f64>, workgroupSize: u64) {
+    let count = data.len()
+    if count < 2u64 { return }
+    let _ = workgroupSize
+    let dispatchSize = count / 2u64
+    // local sort of each 2 * workgroupSize block is just bitonic sort; emulate the global
+    // network: for each swap span 2, 4, ..., count, flip then disperse down to 1.
+    let span: u64 = 2u64
+    while span <= count {
+        // flip pass: compare-and-swap pairs from getBitonicFlipIndices
+        for i in 0..dispatchSize {
+            let idx = getBitonicFlipIndices(i, span)
+            let a = data[idx.x]
+            let b = data[idx.y]
+            if a > b {
+                data[idx.x] = b
+                data[idx.y] = a
+            }
+        }
+        // disperse passes: span/2 down to 1
+        let sub: u64 = span / 2u64
+        while sub >= 1u64 {
+            for i in 0..dispatchSize {
+                let idx = getBitonicDisperseIndices(i, sub)
+                let a = data[idx.x]
+                let b = data[idx.y]
+                if a > b {
+                    data[idx.x] = b
+                    data[idx.y] = a
+                }
+            }
+            if sub == 1u64 { break }
+            sub /= 2u64
+        }
+        span *= 2u64
+    }
+}

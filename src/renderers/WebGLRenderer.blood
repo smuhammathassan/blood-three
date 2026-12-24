@@ -71,6 +71,12 @@ pub const GL_TEXTURE_2D: i32 = 0x0DE1
 pub const GL_COLOR_ATTACHMENT0: i32 = 0x8CE0
 pub const GL_TEXTURE_CUBE_MAP_POSITIVE_X: i32 = 0x8515
 pub const GL_PACK_ALIGNMENT: i32 = 0x0D05
+pub const GL_READ_FRAMEBUFFER: i32 = 0x8CA8
+pub const GL_DRAW_FRAMEBUFFER: i32 = 0x8CA9
+pub const GL_TEXTURE0: i32 = 0x84C0
+pub const GL_TEXTURE_CUBE_MAP: i32 = 0x8513
+pub const GL_TEXTURE_3D: i32 = 0x806F
+pub const GL_TEXTURE_2D_ARRAY: i32 = 0x8C1A
 
 
 /// Host canvas stand-in (three.js `HTMLCanvasElement`).
@@ -221,8 +227,8 @@ pub struct WebGLRenderer {
     pub uniforms: three.webgl.WebGLUniforms = three.webgl.WebGLUniforms {}
     pub xr: u64 = 0
     pub output: three.webgl.WebGLOutput = three.webgl.WebGLOutput {}
-    /// The frame pipeline (owned subsystem set + per-frame state). `render` swaps
-    /// it out with `std.mem.replace`, runs it, and stores it back.
+    /// The frame pipeline (owned subsystem set + per-frame state). `render` moves
+    /// it out (leaving a placeholder), runs it, and stores it back.
     pub pipeline: WebGLPipeline = WebGLPipeline {}
     // ---- private state (three.js closure variables) ----
     pub gl: three.gl.GlContext = three.gl.GlContext {}
@@ -670,18 +676,69 @@ pub fn WebGLRenderer._copy_target_opt(o: Option<WebGLRenderTarget>) -> Option<We
 }
 
 /// JS `setRenderTarget(renderTarget, activeCubeFace = 0, activeMipmapLevel = 0)`.
-pub fn WebGLRenderer.setRenderTarget(mut r: WebGLRenderer, move renderTarget: Option<WebGLRenderTarget>, activeCubeFace: u64, activeMipmapLevel: u64) needs { three.gl.Gl } {
+///
+/// Wired to `WebGLTextures.setupRenderTarget`: when the target has a registered
+/// `TextureRenderTarget` view (`WebGLPipeline.registerRenderTargetView`, keyed by
+/// `WebGLRenderTarget.id`, falling back to its first texture id / width), the
+/// target's framebuffers are created on first use and the matching framebuffer is
+/// bound: `framebuffers[activeCubeFace][activeMipmapLevel]` for cube targets,
+/// `framebuffers[0][activeMipmapLevel]` otherwise, the multisampled framebuffer
+/// when `samples > 0`, and `_scratchFramebuffer` for mip levels != 0 (as in
+/// three.js). `drawBuffers` is issued through `WebGLState` when the bind changed.
+/// 3D/array targets re-attach `activeCubeFace` as the texture layer via
+/// `framebufferTextureLayer`. Targets with an externally-managed framebuffer
+/// (`setRenderTargetFramebuffer`) bind that handle. Targets without a view bind
+/// framebuffer 0 (nothing to attach yet). Binding `None` restores framebuffer 0.
+pub fn WebGLRenderer.setRenderTarget(mut r: WebGLRenderer, move renderTarget: Option<WebGLRenderTarget>, activeCubeFace: u64, activeMipmapLevel: u64) needs { three.gl.Gl, three.webgl.TexGl } {
     r._currentRenderTarget = renderTarget
     r._currentActiveCubeFace = activeCubeFace
     r._currentActiveMipmapLevel = activeMipmapLevel
+    let mutFramebuffer = 0u64
+    let mutIsCube = false
+    let mutIsRenderTarget3D = false
+    let mutTextureCount: Option<u64> = .None
+    let mutLayerView: Option<three.webgl.TextureRenderTarget> = .None
     let current = WebGLRenderer._copy_target_opt(r._currentRenderTarget)
+    let mutPipe = r.takePipeline()
     match current {
         .Some(rt) => {
             r._currentViewport.to_copy(rt.target.viewport)
             r._currentScissor.to_copy(rt.target.scissor)
             r._currentScissorTest = .Some(rt.target.scissorTest)
-            // Framebuffer binding, drawBuffers and cube/layer/mip attachments are
-            // owned by WebGLTextures + WebGLState (not yet attached).
+            let key = WebGLPipeline.renderTargetKey(rt)
+            match mutPipe.renderTargetViewIndex(key) {
+                .Some(vi) => {
+                    let view = mutPipe.renderTargetViews[vi].clone()
+                    let textures = mutPipe.textures
+                    if !three.webgl.WebGLTextures.hasRenderTarget(textures, view.id) {
+                        textures.setupRenderTarget(view.clone())
+                    }
+                    mutPipe.textures = textures
+                    let textures2 = mutPipe.textures
+                    mutTextureCount = .Some(view.textures.len())
+                    if view.isCube { mutIsCube = true }
+                    if view.is3D || view.isArray {
+                        mutIsRenderTarget3D = true
+                        mutLayerView = .Some(view.clone())
+                    }
+                    if view.isCube {
+                        mutFramebuffer = three.webgl.WebGLTextures.getFramebuffer(textures2, view.id, activeCubeFace, activeMipmapLevel)
+                    } else if view.samples > 0u64 && textures2.useMultisampledRTT(view) == false {
+                        mutFramebuffer = three.webgl.WebGLTextures.getMultisampledFramebuffer(textures2, view.id)
+                        if mutFramebuffer == 0u64 {
+                            mutFramebuffer = three.webgl.WebGLTextures.getFramebuffer(textures2, view.id, 0u64, activeMipmapLevel)
+                        }
+                    } else {
+                        mutFramebuffer = three.webgl.WebGLTextures.getFramebuffer(textures2, view.id, 0u64, activeMipmapLevel)
+                    }
+                }
+                .None => {
+                    match mutPipe.rtDefaultFramebuffers.lookup(key) {
+                        .Some(fb) => { mutFramebuffer = fb }
+                        .None => {}
+                    }
+                }
+            }
         }
         .None => {
             r._currentViewport.to_copy(r._viewport)
@@ -691,9 +748,32 @@ pub fn WebGLRenderer.setRenderTarget(mut r: WebGLRenderer, move renderTarget: Op
             r._currentScissor.multiplyScalar(r._pixelRatio)
             r._currentScissor.round()
             r._currentScissorTest = .Some(r._scissorTest)
-            WebGLRenderer._glBindFramebuffer(r, GL_FRAMEBUFFER, 0u64)
+            mutFramebuffer = 0u64
         }
     }
+    // Use a scratch framebuffer when rendering to a mip level (three.js).
+    if activeMipmapLevel != 0u64 && current is .Some(_) {
+        mutFramebuffer = r._scratchFramebuffer
+    }
+    let state = mutPipe.state
+    let bound = state.bindFramebuffer(move r.gl, GL_FRAMEBUFFER, mutFramebuffer)
+    if bound {
+        state.drawBuffers(move r.gl, mutTextureCount, mutFramebuffer)
+    }
+    mutPipe.state = state
+    // 3D / array render target: attach the active layer (three.js framebufferTextureLayer).
+    match mutLayerView {
+        .Some(view) => {
+            if activeCubeFace != 0u64 {
+                let textures = mutPipe.textures
+                textures.attachRenderTargetLayer(view.clone(), 0u64, activeMipmapLevel, activeCubeFace)
+                mutPipe.textures = textures
+            }
+        }
+        .None => {}
+    }
+    r.putPipeline(mutPipe)
+    if mutIsCube || mutIsRenderTarget3D { }
     WebGLRenderer._glViewport(r, r._currentViewport)
     WebGLRenderer._glScissor(r, r._currentScissor)
     let st = r._currentScissorTest.clone()
@@ -705,57 +785,105 @@ pub fn WebGLRenderer.setRenderTarget(mut r: WebGLRenderer, move renderTarget: Op
 }
 
 /// `setRenderTarget(renderTarget)` with the default cube face / mipmap level 0.
-pub fn WebGLRenderer.setRenderTarget1(mut r: WebGLRenderer, renderTarget: Option<WebGLRenderTarget>) needs { three.gl.Gl } {
+pub fn WebGLRenderer.setRenderTarget1(mut r: WebGLRenderer, renderTarget: Option<WebGLRenderTarget>) needs { three.gl.Gl, three.webgl.TexGl } {
     r.setRenderTarget(WebGLRenderer._copy_target_opt(renderTarget), 0u64, 0u64)
 }
 
-/// JS `setRenderTargetFramebuffer(renderTarget, defaultFramebuffer)`: the
-/// properties-backed bookkeeping lives in `WebGLProperties` (opaque handle here).
-pub fn WebGLRenderer.setRenderTargetFramebuffer(r: WebGLRenderer, renderTarget: WebGLRenderTarget, defaultFramebuffer: Option<u64>) {
-    if r.isWebGLRenderer && renderTarget.isWebGLRenderTarget && defaultFramebuffer is .Some(_) { }
+/// JS `setRenderTargetFramebuffer(renderTarget, defaultFramebuffer)`: records an
+/// externally-managed framebuffer for the target (e.g. XR swapchain). `None`
+/// clears the override so the target's own framebuffers are used again.
+pub fn WebGLRenderer.setRenderTargetFramebuffer(mut r: WebGLRenderer, renderTarget: WebGLRenderTarget, defaultFramebuffer: Option<u64>) {
+    let key = WebGLPipeline.renderTargetKey(renderTarget)
+    let mutPipe = r.takePipeline()
+    match defaultFramebuffer {
+        .Some(fb) => { mutPipe.rtDefaultFramebuffers.insert(key, fb) }
+        .None => {
+            let _ = mutPipe.rtDefaultFramebuffers.remove(key)
+        }
+    }
+    r.putPipeline(mutPipe)
 }
 
 /// JS `readRenderTargetPixels(renderTarget, x, y, width, height, buffer,
-/// activeCubeFaceIndex, textureIndex = 0)`. Returns `true` when three.js would read
-/// (the read call itself needs the framebuffer handle owned by WebGLTextures).
-pub fn WebGLRenderer.readRenderTargetPixels(r: WebGLRenderer, renderTarget: WebGLRenderTarget, x: f64, y: f64, width: f64, height: f64, mut buffer: [u8], activeCubeFaceIndex: Option<u64>, textureIndex: u64) -> bool needs { three.gl.Gl } {
+/// activeCubeFaceIndex, textureIndex = 0)`. Validates the target format/type and
+/// bounds, binds the target's framebuffer to `READ_FRAMEBUFFER` (cube face
+/// `activeCubeFaceIndex` when given), selects the MRT `readBuffer`, calls
+/// `Gl.readPixels`, then restores the previously bound read framebuffer.
+pub fn WebGLRenderer.readRenderTargetPixels(mut r: WebGLRenderer, renderTarget: WebGLRenderTarget, x: f64, y: f64, width: f64, height: f64, mut buffer: [u8], activeCubeFaceIndex: Option<u64>, textureIndex: u64) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
     if !renderTarget.isWebGLRenderTarget {
         return false
     }
     if activeCubeFaceIndex is .Some(_) && textureIndex > 1000000u64 && buffer.len() == 0u64 { }
-    if x >= 0.0 && x <= (renderTarget.target.width - width) && y >= 0.0 && y <= (renderTarget.target.height - height) {
-        let fmt = renderTarget.target.texture_options.format
-        if fmt != three.constants.RGBAFormat {
-            // three.js: "renderTarget is not in RGBA or implementation defined format."
-            return false
-        }
-        let ty = renderTarget.target.texture_options.type
-        if ty != three.constants.UnsignedByteType {
-            // three.js: "renderTarget is not in UnsignedByteType or implementation defined type."
-            return false
-        }
-        // MRT: select the colour buffer for the subsequent read command.
-        if renderTarget.target.textures.len() > 1u64 {
-            three.gl.Gl.readBuffer(r.gl, GL_COLOR_ATTACHMENT0 + textureIndex.to_i64().to_i32())
-        }
-        let glFormat = three.webgl.WebGLUtils.convert(r.gl, fmt, three.constants.NoColorSpace).to_i32()
-        let glType = three.webgl.WebGLUtils.convert(r.gl, ty, three.constants.NoColorSpace).to_i32()
-        three.gl.Gl.readPixels(r.gl, x.to_i64().to_i32(), y.to_i64().to_i32(), width.to_i64().to_i32(), height.to_i64().to_i32(), glFormat, glType, mut buffer)
-        return true
+    if !(x >= 0.0 && x <= (renderTarget.target.width - width) && y >= 0.0 && y <= (renderTarget.target.height - height)) {
+        return false
     }
-    false
+    let fmt = renderTarget.target.texture_options.format
+    if fmt != three.constants.RGBAFormat {
+        // three.js: "renderTarget is not in RGBA or implementation defined format."
+        return false
+    }
+    let ty = renderTarget.target.texture_options.type
+    if ty != three.constants.UnsignedByteType {
+        // three.js: "renderTarget is not in UnsignedByteType or implementation defined type."
+        return false
+    }
+    let key = WebGLPipeline.renderTargetKey(renderTarget)
+    let face = activeCubeFaceIndex ?? 0u64
+    let mutPipe = r.takePipeline()
+    let mutFb = 0u64
+    match mutPipe.renderTargetViewIndex(key) {
+        .Some(vi) => {
+            let view = mutPipe.renderTargetViews[vi].clone()
+            let textures = mutPipe.textures
+            if !three.webgl.WebGLTextures.hasRenderTarget(textures, view.id) {
+                textures.setupRenderTarget(view.clone())
+            }
+            mutPipe.textures = textures
+            mutFb = three.webgl.WebGLTextures.getFramebuffer(mutPipe.textures, view.id, face, 0u64)
+        }
+        .None => {
+            match mutPipe.rtDefaultFramebuffers.lookup(key) {
+                .Some(fb) => { mutFb = fb }
+                .None => {}
+            }
+        }
+    }
+    let state = mutPipe.state
+    let mutPrev = 0u64
+    match state.getBoundFramebuffer(GL_READ_FRAMEBUFFER) {
+        .Some(fb) => { mutPrev = fb }
+        .None => {}
+    }
+    if mutFb != 0u64 {
+        state.bindFramebuffer(move r.gl, GL_READ_FRAMEBUFFER, mutFb)
+    }
+    // MRT: select the colour buffer for the subsequent read command.
+    if renderTarget.target.textures.len() > 1u64 {
+        three.gl.Gl.readBuffer(r.gl, GL_COLOR_ATTACHMENT0 + textureIndex.to_i64().to_i32())
+    }
+    let glFormat = three.webgl.WebGLUtils.convert(r.gl, fmt, three.constants.NoColorSpace).to_i32()
+    let glType = three.webgl.WebGLUtils.convert(r.gl, ty, three.constants.NoColorSpace).to_i32()
+    three.gl.Gl.readPixels(r.gl, x.to_i64().to_i32(), y.to_i64().to_i32(), width.to_i64().to_i32(), height.to_i64().to_i32(), glFormat, glType, mut buffer)
+    if mutFb != 0u64 {
+        state.bindFramebuffer(move r.gl, GL_READ_FRAMEBUFFER, mutPrev)
+    }
+    mutPipe.state = state
+    r.putPipeline(mutPipe)
+    return true
 }
 
-/// JS `readRenderTargetPixelsAsync(...)`: same validation as the sync read; there is
-/// no GPU fence / PIXEL_PACK_BUFFER path in the Gl contract.
-pub fn WebGLRenderer.readRenderTargetPixelsAsync(r: WebGLRenderer, renderTarget: WebGLRenderTarget, x: f64, y: f64, width: f64, height: f64, mut buffer: [u8], activeCubeFaceIndex: Option<u64>, textureIndex: u64) -> bool needs { three.gl.Gl } {
+/// JS `readRenderTargetPixelsAsync(...)`: same validation and synchronous read;
+/// there is no GPU fence / PIXEL_PACK_BUFFER path in the Gl contract.
+pub fn WebGLRenderer.readRenderTargetPixelsAsync(mut r: WebGLRenderer, renderTarget: WebGLRenderTarget, x: f64, y: f64, width: f64, height: f64, mut buffer: [u8], activeCubeFaceIndex: Option<u64>, textureIndex: u64) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
     r.readRenderTargetPixels(renderTarget, x, y, width, height, mut buffer, activeCubeFaceIndex, textureIndex)
 }
 
 /// JS `copyFramebufferToTexture(texture, position = null, level = 0)`.
 /// `texture.source` supplies the image size; `position` is `Option<Vector2>`.
-/// The texture binding (`textures.setTexture2D`) is done by the host.
-pub fn WebGLRenderer.copyFramebufferToTexture(r: WebGLRenderer, texture: three.textures.Texture, position: Option<three.math.Vector2>, level: u64) needs { three.gl.Gl } {
+/// Uploads/binds the texture through `WebGLTextures.setTexture2D`, selects
+/// `TEXTURE0`, issues `copyTexSubImage2D` from the currently bound framebuffer,
+/// then unbinds the texture (three.js `state.unbindTexture()`).
+pub fn WebGLRenderer.copyFramebufferToTexture(mut r: WebGLRenderer, texture: three.textures.Texture, position: Option<three.math.Vector2>, level: u64) needs { three.gl.Gl, three.webgl.TexGl } {
     let levelScale = std.f64.pow(2.0, -level.to_f64())
     let width = std.f64.floor(texture.source.width * levelScale)
     let height = std.f64.floor(texture.source.height * levelScale)
@@ -766,18 +894,49 @@ pub fn WebGLRenderer.copyFramebufferToTexture(r: WebGLRenderer, texture: three.t
         .None => {}
     }
     if width < 0.0 || height < 0.0 { return }
+    let mutPipe = r.takePipeline()
+    let textures = mutPipe.textures
+    let tref = three.webgl.TextureRef.from_texture(texture.clone())
+    textures.setTexture2D(tref, 0u64)
+    mutPipe.textures = textures
+    r.putPipeline(mutPipe)
+    three.gl.Gl.activeTexture(move r.gl, GL_TEXTURE0)
     three.gl.Gl.copyTexSubImage2D(r.gl, GL_TEXTURE_2D, level.to_i64().to_i32(), 0, 0, x.to_i64().to_i32(), y.to_i64().to_i32(), width.to_i64().to_i32(), height.to_i64().to_i32())
+    three.gl.Gl.bindTexture(r.gl, GL_TEXTURE_2D, 0u64)
+    three.gl.Gl.bindTexture(r.gl, GL_TEXTURE_CUBE_MAP, 0u64)
+    three.gl.Gl.bindTexture(r.gl, GL_TEXTURE_3D, 0u64)
+    three.gl.Gl.bindTexture(r.gl, GL_TEXTURE_2D_ARRAY, 0u64)
 }
 
-/// JS `initRenderTarget(target)`: `textures.setupRenderTarget(target)` when no
-/// framebuffer exists yet (owned by WebGLTextures, opaque handle here).
-pub fn WebGLRenderer.initRenderTarget(r: WebGLRenderer, target: WebGLRenderTarget) {
-    if r.isWebGLRenderer && target.isWebGLRenderTarget { }
+/// JS `initRenderTarget(target)`: `textures.setupRenderTarget(target)` when the
+/// target has a registered `TextureRenderTarget` view and no framebuffer yet.
+pub fn WebGLRenderer.initRenderTarget(mut r: WebGLRenderer, target: WebGLRenderTarget) needs { three.gl.Gl, three.webgl.TexGl } {
+    if !(r.isWebGLRenderer && target.isWebGLRenderTarget) { return }
+    let key = WebGLPipeline.renderTargetKey(target)
+    let mutPipe = r.takePipeline()
+    match mutPipe.renderTargetViewIndex(key) {
+        .Some(vi) => {
+            let view = mutPipe.renderTargetViews[vi].clone()
+            let textures = mutPipe.textures
+            if !three.webgl.WebGLTextures.hasRenderTarget(textures, view.id) {
+                textures.setupRenderTarget(view.clone())
+            }
+            mutPipe.textures = textures
+        }
+        .None => {}
+    }
+    r.putPipeline(mutPipe)
 }
 
-/// JS `initTexture(texture)`: uploads a texture (owned by WebGLTextures).
-pub fn WebGLRenderer.initTexture(r: WebGLRenderer, texture: three.textures.Texture) {
-    if r.isWebGLRenderer && texture.version > 0u64 { }
+/// JS `initTexture(texture)`: uploads a texture through `WebGLTextures.initTexture`.
+pub fn WebGLRenderer.initTexture(mut r: WebGLRenderer, texture: three.textures.Texture) needs { three.gl.Gl, three.webgl.TexGl } {
+    if !(r.isWebGLRenderer && texture.version > 0u64) { return }
+    let mutPipe = r.takePipeline()
+    let textures = mutPipe.textures
+    let tref = three.webgl.TextureRef.from_texture(texture.clone())
+    textures.initTexture(tref)
+    mutPipe.textures = textures
+    r.putPipeline(mutPipe)
 }
 
 /// JS `resetState()`.
@@ -896,32 +1055,86 @@ pub fn WebGLRenderer.render(mut r: WebGLRenderer, mut scene: three.scenes.Scene,
     r.syncFromPipeline()
 }
 
-/// Copy the pipeline's subsystem state back onto the facade fields.
+/// Move the pipeline out of the facade, leaving a placeholder behind.
+pub fn WebGLRenderer.takePipeline(mut r: WebGLRenderer) -> WebGLPipeline {
+    let p = move r.pipeline
+    r.pipeline = WebGLPipeline {}
+    p
+}
+
+/// Store a pipeline back on the facade.
+pub fn WebGLRenderer.putPipeline(mut r: WebGLRenderer, move p: WebGLPipeline) {
+    r.pipeline = p
+}
+
+/// Swap the pipeline's subsystem state onto the facade fields (move, no copy).
 pub fn WebGLRenderer.syncFromPipeline(mut r: WebGLRenderer) {
     let pipe = move r.pipeline
     r.pipeline = WebGLPipeline {}
-    r.extensions = pipe.extensions.clone()
-    r.state = pipe.state.clone()
-    r.properties = pipe.properties.clone()
-    r.textures = pipe.textures.clone()
-    r.attributes = pipe.attributes.clone()
-    r.geometries = pipe.geometries.clone()
-    r.objects = pipe.objects.clone()
-    r.programCache = pipe.programs.clone()
-    r.renderLists = pipe.renderLists.clone()
-    r.renderStates = pipe.renderStates.clone()
-    r.shadowMap = pipe.shadowMap.clone()
-    r.background = pipe.background.clone()
-    r.morphtargets = pipe.morphtargets.clone()
-    r.clipping = pipe.clipping.clone()
-    r.info = pipe.info.clone()
-    r.bufferRenderer = pipe.bufferRenderer.clone()
-    r.indexedBufferRenderer = pipe.indexedBufferRenderer.clone()
-    r.bindingStates = pipe.bindingStates.clone()
-    r.output = pipe.output.clone()
+    let oldExt = move r.extensions
+    r.extensions = move pipe.extensions
+    pipe.extensions = oldExt
+    let oldState = move r.state
+    r.state = move pipe.state
+    pipe.state = oldState
+    let oldProps = move r.properties
+    r.properties = move pipe.properties
+    pipe.properties = oldProps
+    let oldTextures = move r.textures
+    r.textures = move pipe.textures
+    pipe.textures = oldTextures
+    let oldAttrs = move r.attributes
+    r.attributes = move pipe.attributes
+    pipe.attributes = oldAttrs
+    let oldGeoms = move r.geometries
+    r.geometries = move pipe.geometries
+    pipe.geometries = oldGeoms
+    let oldObjects = move r.objects
+    r.objects = move pipe.objects
+    pipe.objects = oldObjects
+    let oldPrograms = move r.programCache
+    r.programCache = move pipe.programs
+    pipe.programs = oldPrograms
+    let oldLists = move r.renderLists
+    r.renderLists = move pipe.renderLists
+    pipe.renderLists = oldLists
+    let oldStates = move r.renderStates
+    r.renderStates = move pipe.renderStates
+    pipe.renderStates = oldStates
+    let oldShadow = move r.shadowMap
+    r.shadowMap = move pipe.shadowMap
+    pipe.shadowMap = oldShadow
+    let oldBg = move r.background
+    r.background = move pipe.background
+    pipe.background = oldBg
+    let oldMorph = move r.morphtargets
+    r.morphtargets = move pipe.morphtargets
+    pipe.morphtargets = oldMorph
+    let oldClip = move r.clipping
+    r.clipping = move pipe.clipping
+    pipe.clipping = oldClip
+    let oldInfo = move r.info
+    r.info = move pipe.info
+    pipe.info = oldInfo
+    let oldBR = move r.bufferRenderer
+    r.bufferRenderer = move pipe.bufferRenderer
+    pipe.bufferRenderer = oldBR
+    let oldIBR = move r.indexedBufferRenderer
+    r.indexedBufferRenderer = move pipe.indexedBufferRenderer
+    pipe.indexedBufferRenderer = oldIBR
+    let oldBS = move r.bindingStates
+    r.bindingStates = move pipe.bindingStates
+    pipe.bindingStates = oldBS
+    let oldOut = move r.output
+    r.output = move pipe.output
+    pipe.output = oldOut
     r._renderBackground = pipe._renderBackground
-    r._projScreenMatrix = pipe._projScreenMatrix.clone()
-    r._frustum = pipe._frustum.clone()
+    let oldPSM = move r._projScreenMatrix
+    r._projScreenMatrix = move pipe._projScreenMatrix
+    pipe._projScreenMatrix = oldPSM
+    let oldFrustum = move r._frustum
+    r._frustum = move pipe._frustum
+    pipe._frustum = oldFrustum
     r._currentMaterialId = pipe.currentMaterialId
     r.pipeline = pipe
 }

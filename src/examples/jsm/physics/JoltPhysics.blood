@@ -1,0 +1,239 @@
+/// Port of three/examples/jsm/physics/JoltPhysics.js (three.js r189dev).
+/// Rigid-body physics helper backed by Jolt Physics (WASM): box / sphere shapes from
+/// geometry parameters, two object layers (non-moving / moving), body creation and
+/// per-frame stepping (`delta = min(delta, 1/30)`, 2 sub-steps when `delta > 1/55`), and
+/// transform copy-back to meshes / instance matrices.
+///
+/// Port notes (no physics engine in Blood):
+/// - The async `JoltPhysics()` factory imports `jolt-physics` from a CDN and closes over
+///   the Jolt runtime. Blood cannot load WASM modules, so the runtime is abstracted behind
+///   `JoltHooks` function pointers (`create_body`, `step`, `get_transform`,
+///   `recreate_body`, `write_instance_matrix`, `write_mesh_transform`); unset hooks are
+///   documented no-ops. `jolt` / `bodyInterface` / `physicsSystem` handles are opaque.
+/// - `mesh.userData.physics` and `scene.traverse` are not available: `addMesh` takes the
+///   mesh id + physics parameters explicitly; `addScene` is not ported.
+/// - Geometry parameters are passed as `GeometryInfo` (see AmmoPhysics.blood).
+/// - `setupCollisionFiltering(settings)` is ported as pure helpers
+///   `jolt_layers_allow_collision(a, b)`, `jolt_broadphase_layer(objectLayer)` and
+///   `jolt_num_object_layers()` / `jolt_num_broad_phase_layers()`.
+/// - `Jolt.destroy(...)` calls are omitted (no engine objects).
+/// - `setMeshPosition(mesh, position, index = 0)` removes and recreates the body (for
+///   instanced meshes) with the body's friction/damping and a zero rotation; the port
+///   forwards to `hooks.recreate_body`. `setMeshVelocity()` is an empty function in
+///   three.js and is kept as a no-op.
+/// - `new Timer()` delta timing becomes the `delta` argument of `step(delta)`.
+/// - Note: the assignment listed `OimoPhysics.js`, but this three.js checkout has
+///   `JoltPhysics.js` (no `OimoPhysics.js` file exists), so Jolt is ported.
+namespace three.examples.physics
+
+pub const JOLT_PATH: str = "https://cdn.jsdelivr.net/npm/jolt-physics@1.0.0/dist/jolt-physics.wasm-compat.js"
+pub const JOLT_FRAME_RATE: f64 = 60.0
+pub const JOLT_LAYER_NON_MOVING: u64 = 0u64
+pub const JOLT_LAYER_MOVING: u64 = 1u64
+pub const JOLT_NUM_OBJECT_LAYERS: u64 = 2u64
+pub const JOLT_NUM_BROAD_PHASE_LAYERS: u64 = 2u64
+
+/// `ObjectLayerPairFilterTable.EnableCollision(LAYER_NON_MOVING, LAYER_MOVING)` and
+/// `EnableCollision(LAYER_MOVING, LAYER_MOVING)` (non-moving vs non-moving is disabled).
+pub fn jolt_layers_allow_collision(a: u64, b: u64) -> bool {
+    let nonMoving = JOLT_LAYER_NON_MOVING
+    let moving = JOLT_LAYER_MOVING
+    if a == nonMoving && b == nonMoving { return false }
+    if a == nonMoving && b == moving { return true }
+    if a == moving && b == nonMoving { return true }
+    if a == moving && b == moving { return true }
+    return false
+}
+
+/// `BroadPhaseLayerInterfaceTable.MapObjectToBroadPhaseLayer`: identity mapping.
+pub fn jolt_broadphase_layer(objectLayer: u64) -> u64 {
+    return objectLayer
+}
+
+/// `EMotionType_Dynamic` when mass > 0, else `EMotionType_Static`.
+pub fn jolt_motion_type(mass: f64) -> str {
+    if mass > 0.0 { return "Dynamic" }
+    return "Static"
+}
+
+/// Object layer used for a body of the given mass.
+pub fn jolt_body_layer(mass: f64) -> u64 {
+    if mass > 0.0 { return JOLT_LAYER_MOVING }
+    return JOLT_LAYER_NON_MOVING
+}
+
+/// Jolt shape descriptor: box (half extents + margin `0.05 * min(sx, sy, sz)`) or sphere.
+pub struct JoltShape {
+    pub kind: str = ""
+    pub sx: f64 = 0.0
+    pub sy: f64 = 0.0
+    pub sz: f64 = 0.0
+    pub margin: f64 = 0.0
+    pub radius: f64 = 0.0
+}
+
+/// `getShape(geometry)`: `BoxGeometry` -> `BoxShape(vec3(sx, sy, sz), 0.05*min, null)`;
+/// `SphereGeometry` / `IcosahedronGeometry` -> `SphereShape(radius, null)`; else `.None`.
+pub fn joltGetShape(info: GeometryInfo) -> Option<JoltShape> {
+    if info.kind == "BoxGeometry" {
+        let sx = if info.hasWidth { info.width / 2.0 } else { 0.5 }
+        let sy = if info.hasHeight { info.height / 2.0 } else { 0.5 }
+        let sz = if info.hasDepth { info.depth / 2.0 } else { 0.5 }
+        return .Some(JoltShape { kind: "box".clone(), sx: sx, sy: sy, sz: sz, margin: 0.05 * std.f64.min(sx, std.f64.min(sy, sz)) })
+    }
+    if info.kind == "SphereGeometry" || info.kind == "IcosahedronGeometry" {
+        let radius = if info.hasRadius { info.radius } else { 1.0 }
+        return .Some(JoltShape { kind: "sphere".clone(), radius: radius })
+    }
+    return .None
+}
+
+/// `step()` timing: `deltaTime = min(delta, 1/30)`; `numSteps = deltaTime > 1/55 ? 2 : 1`.
+@derive(Copy)
+pub struct JoltStep {
+    pub deltaTime: f64 = 0.0
+    pub numSteps: u64 = 1u64
+}
+
+pub fn joltStepParams(delta: f64) -> JoltStep {
+    let dt = std.f64.min(delta, 1.0 / 30.0)
+    let numSteps = if dt > 1.0 / 55.0 { 2u64 } else { 1u64 }
+    return JoltStep { deltaTime: dt, numSteps: numSteps }
+}
+
+/// Host bindings to the Jolt runtime.
+pub struct JoltHooks {
+    /// `new BodyCreationSettings(shape, pos, rot, motion, layer)` + `bodyInterface.CreateBody/AddBody`.
+    pub create_body: Option<fn(shape: JoltShape, mass: f64, restitution: f64, friction: f64, linearDamping: f64, angularDamping: f64, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> u64> = .None
+    /// `jolt.Step(deltaTime, numSteps)`.
+    pub step: Option<fn(deltaTime: f64, numSteps: u64)> = .None
+    /// `body.GetPosition()` / `body.GetRotation()`.
+    pub get_transform: Option<fn(body: u64) -> BodyTransform> = .None
+    /// Remove + destroy the body and create a new one at `(px, py, pz)` with identity rotation.
+    pub recreate_body: Option<fn(body: u64, px: f64, py: f64, pz: f64) -> u64> = .None
+    pub write_instance_matrix: Option<fn(mesh_id: u64, index: u64, m: [f64; 16])> = .None
+    pub write_mesh_transform: Option<fn(mesh_id: u64, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64)> = .None
+}
+
+pub fn JoltHooks.default() -> JoltHooks {
+    return JoltHooks {}
+}
+
+pub struct JoltPhysics {
+    pub hooks: JoltHooks = JoltHooks.default()
+    pub frameRate: f64 = 60.0
+    pub meshes: Vec<PhysicsMeshRef> = Vec.new()
+}
+
+/// `await JoltPhysics()` — with the engine supplied through `hooks`.
+pub fn JoltPhysics.new(hooks: JoltHooks) -> JoltPhysics {
+    return JoltPhysics { hooks: hooks }
+}
+
+/// `addMesh(mesh, mass = 0, restitution = 0, friction = 0.2, linearDamping = 0.05,
+/// angularDamping = 0.05)`: create a body (or one per instance for instanced meshes)
+/// from `instance_matrices` (instance translation + rotation) or the mesh transform.
+pub fn JoltPhysics.addMesh(mut p: JoltPhysics, mesh_id: u64, info: GeometryInfo, is_instanced: bool, instance_count: u64, instance_matrices: [f64], px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, mass: f64, restitution: f64, friction: f64, linearDamping: f64, angularDamping: f64) {
+    let shapeOpt = joltGetShape(info)
+    match shapeOpt {
+        .Some(shape) => {
+            let bodies = Vec.new<u64>()
+            if is_instanced {
+                for i in 0..instance_count {
+                    let index = i * 16u64
+                    let m = three.math.Matrix4.IDENTITY
+                    for k in 0..16u64 { m.elements[k] = instance_matrices[index + k] }
+                    let pos = three.math.Vector3.ZERO
+                    pos.setFromMatrixPosition(m)
+                    let q = three.math.Quaternion.IDENTITY
+                    q.setFromRotationMatrix(m)
+                    let b = match p.hooks.create_body {
+                        .Some(f) => f(shape, mass, restitution, friction, linearDamping, angularDamping, pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w)
+                        .None => 0u64
+                    }
+                    bodies.push(b)
+                }
+            } else {
+                let b = match p.hooks.create_body {
+                    .Some(f) => f(shape, mass, restitution, friction, linearDamping, angularDamping, px, py, pz, qx, qy, qz, qw)
+                    .None => 0u64
+                }
+                bodies.push(b)
+            }
+            if mass > 0.0 {
+                p.meshes.push(PhysicsMeshRef { mesh_id: mesh_id, is_instanced: is_instanced, instance_count: if is_instanced { instance_count } else { 1u64 }, bodies: bodies })
+            }
+        }
+        .None => {}
+    }
+}
+
+/// `setMeshPosition(mesh, position, index = 0)`: for instanced meshes remove/destroy the
+/// body and create a new one at `(px, py, pz)` with identity rotation (three.js keeps the
+/// friction and damping of the old body; the hook does that). Non-instanced meshes are a
+/// no-op in three.js.
+pub fn JoltPhysics.setMeshPosition(mut p: JoltPhysics, mesh_id: u64, px: f64, py: f64, pz: f64, index: u64) {
+    for i in 0..p.meshes.len() {
+        if p.meshes[i].mesh_id == mesh_id {
+            if p.meshes[i].is_instanced && index < p.meshes[i].bodies.len() {
+                let body = p.meshes[i].bodies[index]
+                match p.hooks.recreate_body {
+                    .Some(f) => { p.meshes[i].bodies[index] = f(body, px, py, pz) }
+                    .None => {}
+                }
+            }
+            return
+        }
+    }
+}
+
+/// `setMeshVelocity()` — empty in three.js; kept as a no-op.
+pub fn JoltPhysics.setMeshVelocity(p: JoltPhysics, mesh_id: u64, vx: f64, vy: f64, vz: f64) {
+    if p.frameRate > 0.0 && mesh_id == 0u64 && vx == 0.0 && vy == 0.0 && vz == 0.0 { }
+}
+
+/// `step()`: `jolt.Step(deltaTime, numSteps)` then copy transforms back to every dynamic
+/// mesh (instanced: `Matrix4.compose(position, quaternion, (1,1,1))` into the instance
+/// matrix; plain: position/quaternion).
+pub fn JoltPhysics.step(mut p: JoltPhysics, delta: f64) {
+    let sp = joltStepParams(delta)
+    match p.hooks.step {
+        .Some(f) => { f(sp.deltaTime, sp.numSteps) }
+        .None => {}
+    }
+    let scale = three.math.Vector3.new(1.0, 1.0, 1.0)
+    for i in 0..p.meshes.len() {
+        let mesh_id = p.meshes[i].mesh_id
+        let is_inst = p.meshes[i].is_instanced
+        let nb = p.meshes[i].bodies.len()
+        if is_inst {
+            for j in 0..nb {
+                let body = p.meshes[i].bodies[j]
+                let t = match p.hooks.get_transform {
+                    .Some(f) => f(body)
+                    .None => BodyTransform {}
+                }
+                let m = three.math.Matrix4.IDENTITY
+                m.compose(three.math.Vector3.new(t.px, t.py, t.pz), three.math.Quaternion.new(t.qx, t.qy, t.qz, t.qw), scale)
+                let out: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                m.toArray(mut out, 0u64)
+                match p.hooks.write_instance_matrix {
+                    .Some(f) => { f(mesh_id, j, out) }
+                    .None => {}
+                }
+            }
+        } else {
+            for j in 0..nb {
+                let body = p.meshes[i].bodies[j]
+                let t = match p.hooks.get_transform {
+                    .Some(f) => f(body)
+                    .None => BodyTransform {}
+                }
+                match p.hooks.write_mesh_transform {
+                    .Some(f) => { f(mesh_id, t.px, t.py, t.pz, t.qx, t.qy, t.qz, t.qw) }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
