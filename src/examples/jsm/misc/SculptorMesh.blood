@@ -1,0 +1,1478 @@
+/// Port of three/examples/jsm/misc/SculptorMesh.js (three.js r189dev).
+/// Octree-based dynamic triangle mesh used by the Sculptor example: vertex/face
+/// buffers, adjacency rings, face AABBs/normals/centers, a loose octree for
+/// ray/sphere queries, and dynamic topology (add/remove vertices and faces).
+///
+/// Port notes:
+/// - No object references: the octree lives in an arena (`_octree: Vec<OctreeCell>`)
+///   and `_octreeRoot` / `_parent` / `_children[i]` / `_faceLeaf[i]` are cell indices
+///   (`TRI_INDEX` = no cell). `_leavesToUpdate` holds cell indices.
+/// - Typed arrays are `Vec<f64>` (positions, normals, boxes, centers) and `Vec<u64>`
+///   (indices, rings). Float32 storage is emulated with `to_f32().to_f64()` (fround)
+///   where the JS code stores into a Float32Array (source positions, welded positions,
+///   face normals).
+/// - `reAllocateArrays(n)` only grows the vectors (never shrinks); entries past
+///   `_nbVertices` / `_nbFaces` are ignored, as in JS.
+/// - `initFromGeometry` returns `false` instead of throwing when the geometry is
+///   rejected (Blood has no exceptions).
+/// - Optional-argument overloads: `_updateGeometry(iFaces, iVerts)` has wrappers
+///   `_updateGeometryFaces(iFaces)` and `_updateGeometryAll()`;
+///   `_updateFacesAabbAndNormal` has `_updateFacesAabbAndNormalAll()`;
+///   `_updateVerticesNormal` has `_updateVerticesNormalAll()`; `_updateOctree` has
+///   `_updateOctreeAll()`; `updateRenderTriangles` / `updateVerticesOnEdge` have
+///   `*All()` variants; `intersectSphere` has `intersectSphereCollect(center, radiusSq,
+///   collectLeaves)`.
+/// - `addNbVertice` / `addNbFace` take a signed `i64` (JS passes -1).
+namespace three.examples.misc
+
+const OCTREE_MAX_DEPTH: u64 = 8u64
+const OCTREE_MAX_FACES: u64 = 100u64
+const RELATIVE_WELD_TOLERANCE: f64 = 1e-7
+
+@derive(Copy)
+pub struct OctreeCell {
+    pub _parent: u64 = TRI_INDEX
+    pub _depth: u64 = 0u64
+    pub _childCount: u64 = 0u64
+    pub _children: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub _aabbLoose: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub _aabbSplit: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub _iFaces: Vec<u64> = Vec.new()
+    pub _queuedForUpdate: bool = false
+}
+
+pub struct SculptorMesh {
+    pub _nbVertices: u64 = 0u64
+    pub _nbFaces: u64 = 0u64
+    pub _verticesXYZ: Vec<f64> = Vec.new()
+    pub _normalsXYZ: Vec<f64> = Vec.new()
+    pub _renderNormalsXYZ: Vec<f64> = Vec.new()
+    pub _facesABCD: Vec<u64> = Vec.new()
+    pub _trianglesABC: Vec<u64> = Vec.new()
+    pub _vertRingVert: Vec<Vec<u64>> = Vec.new()
+    pub _vertRingFace: Vec<Vec<u64>> = Vec.new()
+    pub _vertOnEdge: Vec<u8> = Vec.new()
+    pub _faceNormals: Vec<f64> = Vec.new()
+    pub _faceBoxes: Vec<f64> = Vec.new()
+    pub _faceCenters: Vec<f64> = Vec.new()
+    pub _facePosInLeaf: Vec<u64> = Vec.new()
+    pub _faceLeaf: Vec<u64> = Vec.new()
+    pub _vertTagFlags: Vec<i64> = Vec.new()
+    pub _vertSculptFlags: Vec<i64> = Vec.new()
+    pub _facesTagFlags: Vec<i64> = Vec.new()
+    pub _octree: Vec<OctreeCell> = Vec.new()
+    pub _octreeRoot: u64 = 0u64
+    pub _leavesToUpdate: Vec<u64> = Vec.new()
+    pub _topologyVersion: i64 = 0i64
+    pub _tagFlag: i64 = 1i64
+    pub _sculptFlag: i64 = 1i64
+}
+
+pub fn SculptorMesh.new() -> SculptorMesh {
+    SculptorMesh {}
+}
+
+pub fn SculptorMesh.default() -> SculptorMesh {
+    SculptorMesh {}
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+priv fn isFiniteF64(x: f64) -> bool {
+    !std.f64.is_nan(x) && x != std.f64.INFINITY && x != -std.f64.INFINITY
+}
+
+priv fn fround(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+
+priv fn min2(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max2(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min3(a: f64, b: f64, c: f64) -> f64 {
+    min2(min2(a, b), c)
+}
+
+priv fn max3(a: f64, b: f64, c: f64) -> f64 {
+    max2(max2(a, b), c)
+}
+
+priv fn zerosF64(n: u64) -> Vec<f64> {
+    let v = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0.0)
+        i += 1u64
+    }
+    v
+}
+
+priv fn zerosI64(n: u64) -> Vec<i64> {
+    let v = Vec.new<i64>()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0i64)
+        i += 1u64
+    }
+    v
+}
+
+priv fn zerosU8(n: u64) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u8)
+        i += 1u64
+    }
+    v
+}
+
+priv fn fillU64(n: u64, value: u64) -> Vec<u64> {
+    let v = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(value)
+        i += 1u64
+    }
+    v
+}
+
+priv fn growF64(mut v: Vec<f64>, n: u64) {
+    while v.len() < n {
+        v.push(0.0)
+    }
+}
+
+priv fn growU64(mut v: Vec<u64>, n: u64) {
+    while v.len() < n {
+        v.push(0u64)
+    }
+}
+
+priv fn growU64With(mut v: Vec<u64>, n: u64, value: u64) {
+    while v.len() < n {
+        v.push(value)
+    }
+}
+
+priv fn growI64(mut v: Vec<i64>, n: u64) {
+    while v.len() < n {
+        v.push(0i64)
+    }
+}
+
+priv fn growU8(mut v: Vec<u8>, n: u64) {
+    while v.len() < n {
+        v.push(0u8)
+    }
+}
+
+priv fn popStack(mut stack: Vec<u64>) -> u64 {
+    let top = stack.len() - 1u64
+    let v = stack[top]
+    let _ = stack.pop()
+    v
+}
+
+priv fn mapGetU64(m: std.Map<u64, u64>, k: u64) -> Option<u64> {
+    try {
+        .Some(m.get(k)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn resetTagFlags(mut flags: Vec<i64>, activeCount: u64) {
+    let i: u64 = 0u64
+    while i < activeCount {
+        if flags[i] >= 0i64 {
+            flags[i] = 0i64
+        }
+        i += 1u64
+    }
+    while i < flags.len() {
+        flags[i] = 0i64
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// geometry import (readSourceElements / readSourcePositions / weldPositions /
+// buildTriangleBuffers)
+// ---------------------------------------------------------------------------
+
+priv fn imul32(a: i64, b: i64) -> i64 {
+    let lo = (a & 4294967295i64) * (b & 4294967295i64)
+    let r = lo & 4294967295i64
+    if r >= 2147483648i64 {
+        r - 4294967296i64
+    } else {
+        r
+    }
+}
+
+priv fn ushr32(x: i64, n: i64) -> i64 {
+    (x & 4294967295i64) >> n
+}
+
+/// `hashPosition(x, y, z)`: 32-bit JS `Math.imul` hash returned as an unsigned value.
+pub fn hashPosition(x: i64, y: i64, z: i64) -> u64 {
+    let h0 = imul32(x, 1402911301i64)
+    let h1 = imul32(h0 ^ ushr32(h0, 13i64) ^ y, 3266481333i64)
+    let h2 = imul32(h1 ^ ushr32(h1, 16i64) ^ z, 667875885i64)
+    ushr32(h2 ^ ushr32(h2, 15i64), 0i64).to_u64()
+}
+
+pub struct WeldResult {
+    pub positions: Vec<f64> = Vec.new()
+    pub vertexMap: Vec<u64> = Vec.new()
+}
+
+pub struct TriangleBuffers {
+    pub faces: Vec<u64> = Vec.new()
+    pub triangles: Vec<u64> = Vec.new()
+}
+
+/// `weldPositions(sourcePositions, referencedVertices, bounds)`. `hasReferenced`
+/// false stands for JS `referencedVertices === null`.
+pub fn weldPositions(sourcePositions: Vec<f64>, referencedVertices: Vec<u8>, hasReferenced: bool, bounds: [f64; 6]) -> WeldResult {
+    let sourceVertexCount = sourcePositions.len() / 3u64
+    let extent = max3(bounds[3] - bounds[0], bounds[4] - bounds[1], bounds[5] - bounds[2])
+    let tolerance = extent * RELATIVE_WELD_TOLERANCE
+    let toleranceSquared = tolerance * tolerance
+    let inverseCellSize = if tolerance > 0.0 { 0.5 / tolerance } else { 0.0 }
+    let cellHeads = std.Map.new<u64, u64>()
+    let nextHashEntry = Vec.new<u64>()
+    let mergedPositions = Vec.new<f64>()
+    let vertexMap = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < sourceVertexCount {
+        vertexMap.push(0u64)
+        i += 1u64
+    }
+    let searchCellCount: u64 = if inverseCellSize > 0.0 { 2u64 } else { 1u64 }
+    let mut_i: u64 = 0u64
+    while mut_i < sourceVertexCount {
+        if hasReferenced && referencedVertices[mut_i] == 0u8 {
+            mut_i += 1u64
+            continue
+        }
+        let offset = mut_i * 3u64
+        let x = sourcePositions[offset]
+        let y = sourcePositions[offset + 1u64]
+        let z = sourcePositions[offset + 2u64]
+        let gridX = (x - bounds[0]) * inverseCellSize
+        let gridY = (y - bounds[1]) * inverseCellSize
+        let gridZ = (z - bounds[2]) * inverseCellSize
+        let cellX = std.f64.floor(gridX)
+        let cellY = std.f64.floor(gridY)
+        let cellZ = std.f64.floor(gridZ)
+        let neighborX = cellX + (if gridX - cellX < 0.5 { -1.0 } else { 1.0 })
+        let neighborY = cellY + (if gridY - cellY < 0.5 { -1.0 } else { 1.0 })
+        let neighborZ = cellZ + (if gridZ - cellZ < 0.5 { -1.0 } else { 1.0 })
+        let mergedIndex: i64 = -1i64
+        let mut_closestDistanceSquared = std.f64.INFINITY
+        let mut_exactFound = false
+        let mut_iz: u64 = 0u64
+        while mut_iz < searchCellCount && !mut_exactFound {
+            let searchZ = if mut_iz == 0u64 { cellZ } else { neighborZ }
+            let mut_iy: u64 = 0u64
+            while mut_iy < searchCellCount && !mut_exactFound {
+                let searchY = if mut_iy == 0u64 { cellY } else { neighborY }
+                let mut_ix: u64 = 0u64
+                while mut_ix < searchCellCount && !mut_exactFound {
+                    let searchX = if mut_ix == 0u64 { cellX } else { neighborX }
+                    let hash = hashPosition(searchX.to_i64(), searchY.to_i64(), searchZ.to_i64())
+                    let headOpt = mapGetU64(cellHeads, hash)
+                    if headOpt is .Some(headStart) {
+                        let mut_candidate = headStart
+                        while mut_candidate != TRI_INDEX {
+                            let candidateOffset = mut_candidate * 3u64
+                            let dx = mergedPositions[candidateOffset] - x
+                            let dy = mergedPositions[candidateOffset + 1u64] - y
+                            let dz = mergedPositions[candidateOffset + 2u64] - z
+                            let distanceSquared = dx * dx + dy * dy + dz * dz
+                            if distanceSquared == 0.0 {
+                                mergedIndex = mut_candidate.to_i64()
+                                mut_exactFound = true
+                                break
+                            }
+                            if distanceSquared <= toleranceSquared && distanceSquared < mut_closestDistanceSquared {
+                                mergedIndex = mut_candidate.to_i64()
+                                mut_closestDistanceSquared = distanceSquared
+                            }
+                            mut_candidate = nextHashEntry[mut_candidate]
+                        }
+                    }
+                    mut_ix += 1u64
+                }
+                mut_iy += 1u64
+            }
+            mut_iz += 1u64
+        }
+        if mergedIndex < 0i64 {
+            let newIndex = mergedPositions.len() / 3u64
+            mergedIndex = newIndex.to_i64()
+            let hash = hashPosition(cellX.to_i64(), cellY.to_i64(), cellZ.to_i64())
+            let prevOpt = mapGetU64(cellHeads, hash)
+            if prevOpt is .Some(prev) {
+                nextHashEntry.push(prev)
+            } else {
+                nextHashEntry.push(TRI_INDEX)
+            }
+            cellHeads.insert(hash, newIndex)
+            mergedPositions.push(x)
+            mergedPositions.push(y)
+            mergedPositions.push(z)
+        }
+        vertexMap[mut_i] = mergedIndex.to_u64()
+        mut_i += 1u64
+    }
+    WeldResult { positions: mergedPositions, vertexMap }
+}
+
+/// `buildTriangleBuffers(elementCount, sourceIndices, vertexMap, positions)`.
+/// `hasSourceIndices` false stands for JS `sourceIndices === null`. Returns
+/// `.None` where JS would throw (degenerate triangle / non-finite normal).
+pub fn buildTriangleBuffers(elementCount: u64, sourceIndices: Vec<u64>, hasSourceIndices: bool, vertexMap: Vec<u64>, positions: Vec<f64>) -> Option<TriangleBuffers> {
+    let triangleCount = elementCount / 3u64
+    let faces = fillU64(triangleCount * 4u64, TRI_INDEX)
+    let triangles = fillU64(elementCount, 0u64)
+    let i: u64 = 0u64
+    while i < triangleCount {
+        let triangleOffset = i * 3u64
+        let mut_a: u64 = 0u64
+        let mut_b: u64 = 0u64
+        let mut_c: u64 = 0u64
+        if !hasSourceIndices {
+            mut_a = vertexMap[triangleOffset]
+            mut_b = vertexMap[triangleOffset + 1u64]
+            mut_c = vertexMap[triangleOffset + 2u64]
+        } else {
+            mut_a = vertexMap[sourceIndices[triangleOffset]]
+            mut_b = vertexMap[sourceIndices[triangleOffset + 1u64]]
+            mut_c = vertexMap[sourceIndices[triangleOffset + 2u64]]
+        }
+        if mut_a == mut_b || mut_b == mut_c || mut_c == mut_a {
+            return .None
+        }
+        let a3 = mut_a * 3u64
+        let b3 = mut_b * 3u64
+        let c3 = mut_c * 3u64
+        let abx = positions[b3] - positions[a3]
+        let aby = positions[b3 + 1u64] - positions[a3 + 1u64]
+        let abz = positions[b3 + 2u64] - positions[a3 + 2u64]
+        let acx = positions[c3] - positions[a3]
+        let acy = positions[c3 + 1u64] - positions[a3 + 1u64]
+        let acz = positions[c3 + 2u64] - positions[a3 + 2u64]
+        let normalX = fround(aby * acz - abz * acy)
+        let normalY = fround(abz * acx - abx * acz)
+        let normalZ = fround(abx * acy - aby * acx)
+        if !isFiniteF64(normalX) || !isFiniteF64(normalY) || !isFiniteF64(normalZ) {
+            return .None
+        }
+        if normalX == 0.0 && normalY == 0.0 && normalZ == 0.0 {
+            return .None
+        }
+        let faceOffset = i * 4u64
+        faces[faceOffset] = mut_a
+        faces[faceOffset + 1u64] = mut_b
+        faces[faceOffset + 2u64] = mut_c
+        faces[faceOffset + 3u64] = TRI_INDEX
+        triangles[triangleOffset] = mut_a
+        triangles[triangleOffset + 1u64] = mut_b
+        triangles[triangleOffset + 2u64] = mut_c
+        i += 1u64
+    }
+    .Some(TriangleBuffers { faces, triangles })
+}
+
+// ---------------------------------------------------------------------------
+// accessors
+// ---------------------------------------------------------------------------
+
+pub fn SculptorMesh.getNbVertices(mesh: SculptorMesh) -> u64 { mesh._nbVertices }
+pub fn SculptorMesh.getNbFaces(mesh: SculptorMesh) -> u64 { mesh._nbFaces }
+pub fn SculptorMesh.getNbTriangles(mesh: SculptorMesh) -> u64 { mesh._nbFaces }
+pub fn SculptorMesh.getVertices(mesh: SculptorMesh) -> Vec<f64> { mesh._verticesXYZ }
+pub fn SculptorMesh.getNormals(mesh: SculptorMesh) -> Vec<f64> { mesh._normalsXYZ }
+pub fn SculptorMesh.getRenderNormals(mesh: SculptorMesh) -> Vec<f64> { mesh._renderNormalsXYZ }
+pub fn SculptorMesh.getFaces(mesh: SculptorMesh) -> Vec<u64> { mesh._facesABCD }
+pub fn SculptorMesh.getTriangles(mesh: SculptorMesh) -> Vec<u64> { mesh._trianglesABC }
+pub fn SculptorMesh.getVerticesRingVert(mesh: SculptorMesh) -> Vec<Vec<u64>> { mesh._vertRingVert }
+pub fn SculptorMesh.getVerticesRingFace(mesh: SculptorMesh) -> Vec<Vec<u64>> { mesh._vertRingFace }
+pub fn SculptorMesh.getVerticesOnEdge(mesh: SculptorMesh) -> Vec<u8> { mesh._vertOnEdge }
+pub fn SculptorMesh.getVerticesTagFlags(mesh: SculptorMesh) -> Vec<i64> { mesh._vertTagFlags }
+pub fn SculptorMesh.getVerticesSculptFlags(mesh: SculptorMesh) -> Vec<i64> { mesh._vertSculptFlags }
+pub fn SculptorMesh.getFaceNormals(mesh: SculptorMesh) -> Vec<f64> { mesh._faceNormals }
+pub fn SculptorMesh.getFaceBoxes(mesh: SculptorMesh) -> Vec<f64> { mesh._faceBoxes }
+pub fn SculptorMesh.getFaceCenters(mesh: SculptorMesh) -> Vec<f64> { mesh._faceCenters }
+pub fn SculptorMesh.getFacePosInLeaf(mesh: SculptorMesh) -> Vec<u64> { mesh._facePosInLeaf }
+pub fn SculptorMesh.getFaceLeaf(mesh: SculptorMesh) -> Vec<u64> { mesh._faceLeaf }
+pub fn SculptorMesh.getFacesTagFlags(mesh: SculptorMesh) -> Vec<i64> { mesh._facesTagFlags }
+pub fn SculptorMesh.getTopologyVersion(mesh: SculptorMesh) -> i64 { mesh._topologyVersion }
+pub fn SculptorMesh.getSculptFlag(mesh: SculptorMesh) -> i64 { mesh._sculptFlag }
+
+pub fn SculptorMesh.nextTagFlag(mut mesh: SculptorMesh) -> i64 {
+    if mesh._tagFlag >= MAX_FLAG {
+        resetTagFlags(mut mesh._vertTagFlags, mesh._nbVertices)
+        resetTagFlags(mut mesh._facesTagFlags, mesh._nbFaces)
+        mesh._tagFlag = 1i64
+    } else {
+        mesh._tagFlag += 1i64
+    }
+    mesh._tagFlag
+}
+
+pub fn SculptorMesh.nextSculptFlag(mut mesh: SculptorMesh) -> i64 {
+    if mesh._sculptFlag >= MAX_FLAG {
+        let i: u64 = 0u64
+        while i < mesh._vertSculptFlags.len() {
+            mesh._vertSculptFlags[i] = 0i64
+            i += 1u64
+        }
+        mesh._sculptFlag = 1i64
+    } else {
+        mesh._sculptFlag += 1i64
+    }
+    mesh._sculptFlag
+}
+
+pub fn SculptorMesh.addNbVertice(mut mesh: SculptorMesh, nb: i64) {
+    mesh._nbVertices = (mesh._nbVertices.to_i64() + nb).to_u64()
+}
+
+pub fn SculptorMesh.addNbFace(mut mesh: SculptorMesh, nb: i64) {
+    mesh._nbFaces = (mesh._nbFaces.to_i64() + nb).to_u64()
+    mesh._topologyVersion += 1i64
+}
+
+pub fn SculptorMesh.markTopologyChanged(mut mesh: SculptorMesh) {
+    mesh._topologyVersion += 1i64
+}
+
+// ---------------------------------------------------------------------------
+// initFromGeometry
+// ---------------------------------------------------------------------------
+
+/// `initFromGeometry(geometry)`: reads `position` + index, welds duplicate
+/// positions, builds face buffers, topology rings, normals and the octree.
+/// Returns false where JS throws.
+pub fn SculptorMesh.initFromGeometry(mut mesh: SculptorMesh, geometry: three.core.BufferGeometry) -> bool {
+    mesh._tagFlag = 1i64
+    mesh._sculptFlag = 1i64
+    let posOpt = geometry.getAttribute("position")
+    if posOpt is .None {
+        return false
+    }
+    if posOpt is .Some(posAttr) {
+        if posAttr.itemSize != 3u64 || posAttr.count == 0u64 {
+            return false
+        }
+        let sourceVertexCount = posAttr.count
+        let idxOpt = geometry.getIndex()
+        let hasIndex = idxOpt is .Some(_)
+        let mut_elementCount = sourceVertexCount
+        if idxOpt is .Some(idxAttr) {
+            if idxAttr.itemSize != 1u64 || idxAttr.normalized {
+                return false
+            }
+            mut_elementCount = idxAttr.count
+        }
+        let elementCount = mut_elementCount
+        if elementCount == 0u64 || elementCount % 3u64 != 0u64 {
+            return false
+        }
+        let sourceIndices = Vec.new<u64>()
+        let referenced = zerosU8(sourceVertexCount)
+        if idxOpt is .Some(idxAttr) {
+            let i: u64 = 0u64
+            while i < elementCount {
+                let sourceIndex = idxAttr.getX(i)
+                if std.f64.is_nan(sourceIndex) || sourceIndex < 0.0 || sourceIndex >= sourceVertexCount.to_f64() || sourceIndex != std.f64.floor(sourceIndex) {
+                    return false
+                }
+                let si = sourceIndex.to_u64()
+                sourceIndices.push(si)
+                referenced[si] = 1u8
+                i += 1u64
+            }
+        }
+        // readSourcePositions
+        let sourcePositions = zerosF64(sourceVertexCount * 3u64)
+        let mut_minX = std.f64.INFINITY
+        let mut_minY = std.f64.INFINITY
+        let mut_minZ = std.f64.INFINITY
+        let mut_maxX = -std.f64.INFINITY
+        let mut_maxY = -std.f64.INFINITY
+        let mut_maxZ = -std.f64.INFINITY
+        let i: u64 = 0u64
+        while i < sourceVertexCount {
+            if hasIndex && referenced[i] == 0u8 {
+                i += 1u64
+                continue
+            }
+            let sourceX = posAttr.getX(i)
+            let sourceY = posAttr.getY(i)
+            let sourceZ = posAttr.getZ(i)
+            if !isFiniteF64(sourceX) || !isFiniteF64(sourceY) || !isFiniteF64(sourceZ) {
+                return false
+            }
+            let x = fround(sourceX)
+            let y = fround(sourceY)
+            let z = fround(sourceZ)
+            if !isFiniteF64(x) || !isFiniteF64(y) || !isFiniteF64(z) {
+                return false
+            }
+            let offset = i * 3u64
+            sourcePositions[offset] = x
+            sourcePositions[offset + 1u64] = y
+            sourcePositions[offset + 2u64] = z
+            if x < mut_minX { mut_minX = x }
+            if y < mut_minY { mut_minY = y }
+            if z < mut_minZ { mut_minZ = z }
+            if x > mut_maxX { mut_maxX = x }
+            if y > mut_maxY { mut_maxY = y }
+            if z > mut_maxZ { mut_maxZ = z }
+            i += 1u64
+        }
+        let bounds: [f64; 6] = [mut_minX, mut_minY, mut_minZ, mut_maxX, mut_maxY, mut_maxZ]
+        let welded = weldPositions(sourcePositions, referenced, hasIndex, bounds)
+        let buffersOpt = buildTriangleBuffers(elementCount, sourceIndices, hasIndex, welded.vertexMap, welded.positions)
+        if buffersOpt is .None {
+            return false
+        }
+        if buffersOpt is .Some(buffers) {
+            let vertexCount = welded.positions.len() / 3u64
+            let triangleCount = elementCount / 3u64
+            let vertexDataLength = vertexCount * 3u64
+            mesh._nbVertices = vertexCount
+            mesh._nbFaces = triangleCount
+            mesh._topologyVersion = 0i64
+            mesh._leavesToUpdate.clear()
+            mesh._verticesXYZ = welded.positions
+            mesh._normalsXYZ = zerosF64(vertexDataLength)
+            mesh._renderNormalsXYZ = zerosF64(vertexDataLength)
+            mesh._facesABCD = buffers.faces
+            mesh._trianglesABC = buffers.triangles
+            mesh._vertOnEdge = zerosU8(vertexCount)
+            mesh._vertTagFlags = zerosI64(vertexCount)
+            mesh._vertSculptFlags = zerosI64(vertexCount)
+            mesh._facesTagFlags = zerosI64(triangleCount)
+            mesh._faceBoxes = zerosF64(triangleCount * 6u64)
+            mesh._faceNormals = zerosF64(triangleCount * 3u64)
+            mesh._faceCenters = zerosF64(triangleCount * 3u64)
+            mesh._facePosInLeaf = fillU64(triangleCount, 0u64)
+            mesh._faceLeaf = fillU64(triangleCount, TRI_INDEX)
+            mesh._initTopology()
+            mesh._updateGeometryAll()
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// topology rings
+// ---------------------------------------------------------------------------
+
+pub fn SculptorMesh._initTopology(mut mesh: SculptorMesh) {
+    mesh._vertRingVert.clear()
+    mesh._vertRingFace.clear()
+    let nbVertices = mesh._nbVertices
+    let i: u64 = 0u64
+    while i < nbVertices {
+        mesh._vertRingVert.push(Vec.new<u64>())
+        mesh._vertRingFace.push(Vec.new<u64>())
+        i += 1u64
+    }
+    let nbTriangles = mesh._nbFaces
+    i = 0u64
+    while i < nbTriangles {
+        let j = i * 3u64
+        let a = mesh._trianglesABC[j]
+        let b = mesh._trianglesABC[j + 1u64]
+        let c = mesh._trianglesABC[j + 2u64]
+        mesh._vertRingFace[a].push(i)
+        mesh._vertRingFace[b].push(i)
+        mesh._vertRingFace[c].push(i)
+        i += 1u64
+    }
+    i = 0u64
+    while i < nbVertices {
+        mesh._computeRingVertices(i)
+        let onEdge: u8 = if mesh._vertRingFace[i].len() != mesh._vertRingVert[i].len() { 1u8 } else { 0u8 }
+        mesh._vertOnEdge[i] = onEdge
+        i += 1u64
+    }
+}
+
+pub fn SculptorMesh._computeRingVertices(mut mesh: SculptorMesh, iVert: u64) {
+    let tagFlag = mesh.nextTagFlag()
+    mesh._vertRingVert[iVert].clear()
+    let fringLen = mesh._vertRingFace[iVert].len()
+    let i: u64 = 0u64
+    while i < fringLen {
+        let ind = mesh._vertRingFace[iVert][i] * 4u64
+        let mut_ver1 = mesh._facesABCD[ind]
+        let mut_ver2 = mesh._facesABCD[ind + 1u64]
+        if mut_ver1 == iVert {
+            mut_ver1 = mesh._facesABCD[ind + 2u64]
+        } else if mut_ver2 == iVert {
+            mut_ver2 = mesh._facesABCD[ind + 2u64]
+        }
+        if mesh._vertTagFlags[mut_ver1] != tagFlag {
+            mesh._vertTagFlags[mut_ver1] = tagFlag
+            mesh._vertRingVert[iVert].push(mut_ver1)
+        }
+        if mesh._vertTagFlags[mut_ver2] != tagFlag {
+            mesh._vertTagFlags[mut_ver2] = tagFlag
+            mesh._vertRingVert[iVert].push(mut_ver2)
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// geometry updates
+// ---------------------------------------------------------------------------
+
+/// `_updateGeometry(iFaces, iVerts)` with both lists given.
+pub fn SculptorMesh._updateGeometry(mut mesh: SculptorMesh, iFaces: Vec<u64>, iVerts: Vec<u64>) {
+    mesh._updateGeometryImpl(false, iFaces, false, iVerts)
+}
+
+/// `_updateGeometry(iFaces)` (iVerts undefined: derived from iFaces).
+pub fn SculptorMesh._updateGeometryFaces(mut mesh: SculptorMesh, iFaces: Vec<u64>) {
+    let empty = Vec.new<u64>()
+    mesh._updateGeometryImpl(false, iFaces, true, empty)
+}
+
+/// `_updateGeometry()` (full rebuild).
+pub fn SculptorMesh._updateGeometryAll(mut mesh: SculptorMesh) {
+    let empty = Vec.new<u64>()
+    mesh._updateGeometryImpl(true, empty, true, empty)
+}
+
+priv fn SculptorMesh._updateGeometryImpl(mut mesh: SculptorMesh, full: bool, iFaces: Vec<u64>, mut_fullVerts: bool, mut_iVerts: Vec<u64>) {
+    if mut_fullVerts && !full {
+        mut_iVerts = mesh.getVerticesFromFaces(iFaces)
+        mut_fullVerts = false
+    }
+    if full {
+        mesh._updateFacesAabbAndNormalAll()
+    } else {
+        mesh._updateFacesAabbAndNormal(iFaces)
+    }
+    if mut_fullVerts {
+        mesh._updateVerticesNormalAll()
+    } else {
+        mesh._updateVerticesNormal(mut_iVerts)
+    }
+    if full {
+        mesh._updateOctreeAll()
+    } else {
+        mesh._updateOctree(iFaces)
+    }
+}
+
+pub fn SculptorMesh._updateFacesAabbAndNormal(mut mesh: SculptorMesh, iFaces: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < iFaces.len() {
+        mesh._updateFaceAabbAndNormalOne(iFaces[i])
+        i += 1u64
+    }
+}
+
+pub fn SculptorMesh._updateFacesAabbAndNormalAll(mut mesh: SculptorMesh) {
+    let i: u64 = 0u64
+    while i < mesh._nbFaces {
+        mesh._updateFaceAabbAndNormalOne(i)
+        i += 1u64
+    }
+}
+
+priv fn SculptorMesh._updateFaceAabbAndNormalOne(mut mesh: SculptorMesh, ind: u64) {
+    let idTri = ind * 3u64
+    let idFace = ind * 4u64
+    let idBox = ind * 6u64
+    let ind1 = mesh._facesABCD[idFace] * 3u64
+    let ind2 = mesh._facesABCD[idFace + 1u64] * 3u64
+    let ind3 = mesh._facesABCD[idFace + 2u64] * 3u64
+    let v1x = mesh._verticesXYZ[ind1]
+    let v1y = mesh._verticesXYZ[ind1 + 1u64]
+    let v1z = mesh._verticesXYZ[ind1 + 2u64]
+    let v2x = mesh._verticesXYZ[ind2]
+    let v2y = mesh._verticesXYZ[ind2 + 1u64]
+    let v2z = mesh._verticesXYZ[ind2 + 2u64]
+    let v3x = mesh._verticesXYZ[ind3]
+    let v3y = mesh._verticesXYZ[ind3 + 1u64]
+    let v3z = mesh._verticesXYZ[ind3 + 2u64]
+    let ax = v2x - v1x
+    let ay = v2y - v1y
+    let az = v2z - v1z
+    let bx = v3x - v1x
+    let by = v3y - v1y
+    let bz = v3z - v1z
+    mesh._faceNormals[idTri] = ay * bz - az * by
+    mesh._faceNormals[idTri + 1u64] = az * bx - ax * bz
+    mesh._faceNormals[idTri + 2u64] = ax * by - ay * bx
+    let xmin = if v1x < v2x { (if v1x < v3x { v1x } else { v3x }) } else { (if v2x < v3x { v2x } else { v3x }) }
+    let xmax = if v1x > v2x { (if v1x > v3x { v1x } else { v3x }) } else { (if v2x > v3x { v2x } else { v3x }) }
+    let ymin = if v1y < v2y { (if v1y < v3y { v1y } else { v3y }) } else { (if v2y < v3y { v2y } else { v3y }) }
+    let ymax = if v1y > v2y { (if v1y > v3y { v1y } else { v3y }) } else { (if v2y > v3y { v2y } else { v3y }) }
+    let zmin = if v1z < v2z { (if v1z < v3z { v1z } else { v3z }) } else { (if v2z < v3z { v2z } else { v3z }) }
+    let zmax = if v1z > v2z { (if v1z > v3z { v1z } else { v3z }) } else { (if v2z > v3z { v2z } else { v3z }) }
+    mesh._faceBoxes[idBox] = xmin
+    mesh._faceBoxes[idBox + 1u64] = ymin
+    mesh._faceBoxes[idBox + 2u64] = zmin
+    mesh._faceBoxes[idBox + 3u64] = xmax
+    mesh._faceBoxes[idBox + 4u64] = ymax
+    mesh._faceBoxes[idBox + 5u64] = zmax
+    mesh._faceCenters[idTri] = (xmin + xmax) * 0.5
+    mesh._faceCenters[idTri + 1u64] = (ymin + ymax) * 0.5
+    mesh._faceCenters[idTri + 2u64] = (zmin + zmax) * 0.5
+}
+
+pub fn SculptorMesh._updateVerticesNormal(mut mesh: SculptorMesh, iVerts: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < iVerts.len() {
+        mesh._updateVertexNormalOne(iVerts[i])
+        i += 1u64
+    }
+}
+
+pub fn SculptorMesh._updateVerticesNormalAll(mut mesh: SculptorMesh) {
+    let i: u64 = 0u64
+    while i < mesh._nbVertices {
+        mesh._updateVertexNormalOne(i)
+        i += 1u64
+    }
+}
+
+priv fn SculptorMesh._updateVertexNormalOne(mut mesh: SculptorMesh, ind: u64) {
+    let vrfLen = mesh._vertRingFace[ind].len()
+    let mut_nx: f64 = 0.0
+    let mut_ny: f64 = 0.0
+    let mut_nz: f64 = 0.0
+    let mut_j: u64 = 0u64
+    while mut_j < vrfLen {
+        let id = mesh._vertRingFace[ind][mut_j] * 3u64
+        mut_nx += mesh._faceNormals[id]
+        mut_ny += mesh._faceNormals[id + 1u64]
+        mut_nz += mesh._faceNormals[id + 2u64]
+        mut_j += 1u64
+    }
+    let inverseCount: f64 = if vrfLen > 0u64 { 1.0 / vrfLen.to_f64() } else { 0.0 }
+    let ind3 = ind * 3u64
+    mut_nx *= inverseCount
+    mut_ny *= inverseCount
+    mut_nz *= inverseCount
+    mesh._normalsXYZ[ind3] = mut_nx
+    mesh._normalsXYZ[ind3 + 1u64] = mut_ny
+    mesh._normalsXYZ[ind3 + 2u64] = mut_nz
+    let length = std.f64.sqrt(mut_nx * mut_nx + mut_ny * mut_ny + mut_nz * mut_nz)
+    let invLength: f64 = if length > 0.0 { 1.0 / length } else { 0.0 }
+    mesh._renderNormalsXYZ[ind3] = mut_nx * invLength
+    mesh._renderNormalsXYZ[ind3 + 1u64] = mut_ny * invLength
+    mesh._renderNormalsXYZ[ind3 + 2u64] = mut_nz * invLength
+}
+
+/// `_updateOctree(iFaces)`: incremental remove + re-add of the given faces.
+pub fn SculptorMesh._updateOctree(mut mesh: SculptorMesh, iFaces: Vec<u64>) {
+    let facesToMove = mesh._updateOctreeRemove(iFaces)
+    mesh._updateOctreeAdd(facesToMove)
+}
+
+/// `_updateOctree()`: full octree rebuild.
+pub fn SculptorMesh._updateOctreeAll(mut mesh: SculptorMesh) {
+    mesh._computeOctree()
+}
+
+// ---------------------------------------------------------------------------
+// octree arena helpers
+// ---------------------------------------------------------------------------
+
+priv fn SculptorMesh._octreeNewCell(mut mesh: SculptorMesh, parent: u64, depth: u64) -> u64 {
+    let cell = OctreeCell {
+        _parent: parent,
+        _depth: depth,
+        _childCount: 0u64,
+        _children: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        _aabbLoose: [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY],
+        _aabbSplit: [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY],
+        _iFaces: Vec.new(),
+        _queuedForUpdate: false
+    }
+    mesh._octree.push(cell)
+    mesh._octree.len() - 1u64
+}
+
+pub fn SculptorMesh._octreeResetNbFaces(mut mesh: SculptorMesh, cellIdx: u64, nbFaces: u64) {
+    mesh._octree[cellIdx]._iFaces.clear()
+    let i: u64 = 0u64
+    while i < nbFaces {
+        mesh._octree[cellIdx]._iFaces.push(i)
+        i += 1u64
+    }
+}
+
+pub fn SculptorMesh._octreeSetAabbSplit(mut mesh: SculptorMesh, cellIdx: u64, xmin: f64, ymin: f64, zmin: f64, xmax: f64, ymax: f64, zmax: f64) {
+    mesh._octree[cellIdx]._aabbSplit = [xmin, ymin, zmin, xmax, ymax, zmax]
+}
+
+pub fn SculptorMesh._octreeSetAabbLoose(mut mesh: SculptorMesh, cellIdx: u64, xmin: f64, ymin: f64, zmin: f64, xmax: f64, ymax: f64, zmax: f64) {
+    mesh._octree[cellIdx]._aabbLoose = [xmin, ymin, zmin, xmax, ymax, zmax]
+}
+
+pub fn SculptorMesh._octreeQueueLeaf(mut mesh: SculptorMesh, leaf: u64) {
+    if mesh._octree[leaf]._queuedForUpdate {
+        return
+    }
+    mesh._octree[leaf]._queuedForUpdate = true
+    mesh._leavesToUpdate.push(leaf)
+}
+
+/// `OctreeCell.build(mesh)`: splits cells with more than OCTREE_MAX_FACES faces
+/// until OCTREE_MAX_DEPTH and builds the leaves.
+pub fn SculptorMesh._octreeBuild(mut mesh: SculptorMesh, root: u64) {
+    let stack = Vec.new<u64>()
+    stack.push(root)
+    let leaves = Vec.new<u64>()
+    while stack.len() > 0u64 {
+        let cell = popStack(mut stack)
+        let nbFaces = mesh._octree[cell]._iFaces.len()
+        if nbFaces > OCTREE_MAX_FACES && mesh._octree[cell]._depth < OCTREE_MAX_DEPTH {
+            mesh._octreeConstructChildren(cell)
+            let mut_i: u64 = 0u64
+            while mut_i < 8u64 {
+                stack.push(mesh._octree[cell]._children[mut_i])
+                mut_i += 1u64
+            }
+        } else if nbFaces > 0u64 {
+            leaves.push(cell)
+        }
+    }
+    let mut_i: u64 = 0u64
+    while mut_i < leaves.len() {
+        mesh._octreeConstructLeaf(leaves[mut_i])
+        mut_i += 1u64
+    }
+}
+
+pub fn SculptorMesh._octreeConstructLeaf(mut mesh: SculptorMesh, cellIdx: u64) {
+    let nbFaces = mesh._octree[cellIdx]._iFaces.len()
+    let mut_bxmin = std.f64.INFINITY
+    let mut_bymin = std.f64.INFINITY
+    let mut_bzmin = std.f64.INFINITY
+    let mut_bxmax = -std.f64.INFINITY
+    let mut_bymax = -std.f64.INFINITY
+    let mut_bzmax = -std.f64.INFINITY
+    let i: u64 = 0u64
+    while i < nbFaces {
+        let id = mesh._octree[cellIdx]._iFaces[i]
+        mesh._faceLeaf[id] = cellIdx
+        mesh._facePosInLeaf[id] = i
+        let id6 = id * 6u64
+        if mesh._faceBoxes[id6] < mut_bxmin { mut_bxmin = mesh._faceBoxes[id6] }
+        if mesh._faceBoxes[id6 + 1u64] < mut_bymin { mut_bymin = mesh._faceBoxes[id6 + 1u64] }
+        if mesh._faceBoxes[id6 + 2u64] < mut_bzmin { mut_bzmin = mesh._faceBoxes[id6 + 2u64] }
+        if mesh._faceBoxes[id6 + 3u64] > mut_bxmax { mut_bxmax = mesh._faceBoxes[id6 + 3u64] }
+        if mesh._faceBoxes[id6 + 4u64] > mut_bymax { mut_bymax = mesh._faceBoxes[id6 + 4u64] }
+        if mesh._faceBoxes[id6 + 5u64] > mut_bzmax { mut_bzmax = mesh._faceBoxes[id6 + 5u64] }
+        i += 1u64
+    }
+    mesh._octreeExpandAabbLoose(cellIdx, mut_bxmin, mut_bymin, mut_bzmin, mut_bxmax, mut_bymax, mut_bzmax)
+}
+
+pub fn SculptorMesh._octreeConstructChildren(mut mesh: SculptorMesh, cellIdx: u64) {
+    let split = mesh._octree[cellIdx]._aabbSplit
+    let xmin = split[0]
+    let ymin = split[1]
+    let zmin = split[2]
+    let xmax = split[3]
+    let ymax = split[4]
+    let zmax = split[5]
+    let xcen = (xmax + xmin) * 0.5
+    let ycen = (ymax + ymin) * 0.5
+    let zcen = (zmax + zmin) * 0.5
+    let base = mesh._octree.len()
+    let depth = mesh._octree[cellIdx]._depth + 1u64
+    let mut_i: u64 = 0u64
+    while mut_i < 8u64 {
+        mesh._octreeNewCell(cellIdx, depth)
+        mut_i += 1u64
+    }
+    let nbFaces = mesh._octree[cellIdx]._iFaces.len()
+    let mut_k: u64 = 0u64
+    while mut_k < nbFaces {
+        let iFace = mesh._octree[cellIdx]._iFaces[mut_k]
+        let id = iFace * 3u64
+        let cx = mesh._faceCenters[id]
+        let cy = mesh._faceCenters[id + 1u64]
+        let cz = mesh._faceCenters[id + 2u64]
+        let mut_child: u64 = 0u64
+        if cx > xcen {
+            if cy > ycen {
+                mut_child = if cz > zcen { 6u64 } else { 5u64 }
+            } else {
+                mut_child = if cz > zcen { 2u64 } else { 1u64 }
+            }
+        } else {
+            if cy > ycen {
+                mut_child = if cz > zcen { 7u64 } else { 4u64 }
+            } else {
+                mut_child = if cz > zcen { 3u64 } else { 0u64 }
+            }
+        }
+        mesh._octree[base + mut_child]._iFaces.push(iFace)
+        mut_k += 1u64
+    }
+    mesh._octreeSetAabbSplit(base + 0u64, xmin, ymin, zmin, xcen, ycen, zcen)
+    mesh._octreeSetAabbSplit(base + 1u64, xcen, ymin, zmin, xmax, ycen, zcen)
+    mesh._octreeSetAabbSplit(base + 2u64, xcen, ymin, zcen, xmax, ycen, zmax)
+    mesh._octreeSetAabbSplit(base + 3u64, xmin, ymin, zcen, xcen, ycen, zmax)
+    mesh._octreeSetAabbSplit(base + 4u64, xmin, ycen, zmin, xcen, ymax, zcen)
+    mesh._octreeSetAabbSplit(base + 5u64, xcen, ycen, zmin, xmax, ymax, zcen)
+    mesh._octreeSetAabbSplit(base + 6u64, xcen, ycen, zcen, xmax, ymax, zmax)
+    mesh._octreeSetAabbSplit(base + 7u64, xmin, ycen, zcen, xcen, ymax, zmax)
+    mesh._octree[cellIdx]._children = [base, base + 1u64, base + 2u64, base + 3u64, base + 4u64, base + 5u64, base + 6u64, base + 7u64]
+    mesh._octree[cellIdx]._childCount = 8u64
+    mesh._octree[cellIdx]._iFaces.clear()
+}
+
+pub fn SculptorMesh._octreeExpandAabbLoose(mut mesh: SculptorMesh, cellIdx: u64, bxmin: f64, bymin: f64, bzmin: f64, bxmax: f64, bymax: f64, bzmax: f64) {
+    let cell = cellIdx
+    while cell != TRI_INDEX {
+        let mut_proceed = false
+        if bxmin < mesh._octree[cell]._aabbLoose[0] {
+            mesh._octree[cell]._aabbLoose[0] = bxmin
+            mut_proceed = true
+        }
+        if bymin < mesh._octree[cell]._aabbLoose[1] {
+            mesh._octree[cell]._aabbLoose[1] = bymin
+            mut_proceed = true
+        }
+        if bzmin < mesh._octree[cell]._aabbLoose[2] {
+            mesh._octree[cell]._aabbLoose[2] = bzmin
+            mut_proceed = true
+        }
+        if bxmax > mesh._octree[cell]._aabbLoose[3] {
+            mesh._octree[cell]._aabbLoose[3] = bxmax
+            mut_proceed = true
+        }
+        if bymax > mesh._octree[cell]._aabbLoose[4] {
+            mesh._octree[cell]._aabbLoose[4] = bymax
+            mut_proceed = true
+        }
+        if bzmax > mesh._octree[cell]._aabbLoose[5] {
+            mesh._octree[cell]._aabbLoose[5] = bzmax
+            mut_proceed = true
+        }
+        if mut_proceed {
+            cell = mesh._octree[cell]._parent
+        } else {
+            cell = TRI_INDEX
+        }
+    }
+}
+
+pub fn SculptorMesh._octreePruneIfPossible(mut mesh: SculptorMesh, cellIdx: u64) {
+    let mut_cell = cellIdx
+    while mesh._octree[mut_cell]._parent != TRI_INDEX {
+        let parent = mesh._octree[mut_cell]._parent
+        if mesh._octree[parent]._childCount == 0u64 {
+            return
+        }
+        let mut_i: u64 = 0u64
+        let mut_canPrune = true
+        while mut_i < 8u64 {
+            let child = mesh._octree[parent]._children[mut_i]
+            if mesh._octree[child]._iFaces.len() > 0u64 || mesh._octree[child]._childCount == 8u64 {
+                mut_canPrune = false
+            }
+            mut_i += 1u64
+        }
+        if !mut_canPrune {
+            return
+        }
+        mesh._octree[parent]._childCount = 0u64
+        mut_cell = parent
+    }
+}
+
+// ---------------------------------------------------------------------------
+// octree build / incremental update
+// ---------------------------------------------------------------------------
+
+pub fn SculptorMesh._computeOctree(mut mesh: SculptorMesh) {
+    let mut_xmin = std.f64.INFINITY
+    let mut_ymin = std.f64.INFINITY
+    let mut_zmin = std.f64.INFINITY
+    let mut_xmax = -std.f64.INFINITY
+    let mut_ymax = -std.f64.INFINITY
+    let mut_zmax = -std.f64.INFINITY
+    let i: u64 = 0u64
+    while i < mesh._nbVertices * 3u64 {
+        let x = mesh._verticesXYZ[i]
+        let y = mesh._verticesXYZ[i + 1u64]
+        let z = mesh._verticesXYZ[i + 2u64]
+        if x < mut_xmin { mut_xmin = x }
+        if x > mut_xmax { mut_xmax = x }
+        if y < mut_ymin { mut_ymin = y }
+        if y > mut_ymax { mut_ymax = y }
+        if z < mut_zmin { mut_zmin = z }
+        if z > mut_zmax { mut_zmax = z }
+        i += 3u64
+    }
+    let dx = mut_xmax - mut_xmin
+    let dy = mut_ymax - mut_ymin
+    let dz = mut_zmax - mut_zmin
+    let thickness = std.f64.hypot(std.f64.hypot(dx, dy), dz) * 0.2
+    if dx == 0.0 {
+        mut_xmin -= thickness
+        mut_xmax += thickness
+    }
+    if dy == 0.0 {
+        mut_ymin -= thickness
+        mut_ymax += thickness
+    }
+    if dz == 0.0 {
+        mut_zmin -= thickness
+        mut_zmax += thickness
+    }
+    mesh._octree.clear()
+    let root = mesh._octreeNewCell(TRI_INDEX, 0u64)
+    mesh._octreeRoot = root
+    mesh._octreeResetNbFaces(root, mesh._nbFaces)
+    mesh._octreeSetAabbLoose(root, mut_xmin, mut_ymin, mut_zmin, mut_xmax, mut_ymax, mut_zmax)
+    mesh._octreeSetAabbSplit(root, mut_xmin - dx * 0.3, mut_ymin - dy * 0.3, mut_zmin - dz * 0.3, mut_xmax + dx * 0.3, mut_ymax + dy * 0.3, mut_zmax + dz * 0.3)
+    mesh._octreeBuild(root)
+    mesh._leavesToUpdate.clear()
+}
+
+pub fn SculptorMesh._updateOctreeRemove(mut mesh: SculptorMesh, iFaces: Vec<u64>) -> Vec<u64> {
+    let facesToMove = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < iFaces.len() {
+        let iFace = iFaces[i]
+        let leaf = mesh._faceLeaf[iFace]
+        let idCenter = iFace * 3u64
+        if leaf == TRI_INDEX {
+            facesToMove.push(iFace)
+            i += 1u64
+            continue
+        }
+        let split = mesh._octree[leaf]._aabbSplit
+        let x = mesh._faceCenters[idCenter]
+        let y = mesh._faceCenters[idCenter + 1u64]
+        let z = mesh._faceCenters[idCenter + 2u64]
+        if x <= split[0] || y <= split[1] || z <= split[2] || x > split[3] || y > split[4] || z > split[5] {
+            facesToMove.push(iFace)
+            let position = mesh._facePosInLeaf[iFace]
+            let facesLen = mesh._octree[leaf]._iFaces.len()
+            let lastFace = mesh._octree[leaf]._iFaces[facesLen - 1u64]
+            mesh._octree[leaf]._iFaces[position] = lastFace
+            mesh._facePosInLeaf[lastFace] = position
+            let _ = mesh._octree[leaf]._iFaces.pop()
+            mesh._octreeQueueLeaf(leaf)
+        } else {
+            let idBox = iFace * 6u64
+            let bxmin = mesh._faceBoxes[idBox]
+            let bymin = mesh._faceBoxes[idBox + 1u64]
+            let bzmin = mesh._faceBoxes[idBox + 2u64]
+            let bxmax = mesh._faceBoxes[idBox + 3u64]
+            let bymax = mesh._faceBoxes[idBox + 4u64]
+            let bzmax = mesh._faceBoxes[idBox + 5u64]
+            mesh._octreeExpandAabbLoose(leaf, bxmin, bymin, bzmin, bxmax, bymax, bzmax)
+        }
+        i += 1u64
+    }
+    facesToMove
+}
+
+pub fn SculptorMesh._updateOctreeAdd(mut mesh: SculptorMesh, iFaces: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < iFaces.len() {
+        let iFace = iFaces[i]
+        let idBox = iFace * 6u64
+        let idCenter = iFace * 3u64
+        let bxmin = mesh._faceBoxes[idBox]
+        let bymin = mesh._faceBoxes[idBox + 1u64]
+        let bzmin = mesh._faceBoxes[idBox + 2u64]
+        let bxmax = mesh._faceBoxes[idBox + 3u64]
+        let bymax = mesh._faceBoxes[idBox + 4u64]
+        let bzmax = mesh._faceBoxes[idBox + 5u64]
+        let cx = mesh._faceCenters[idCenter]
+        let cy = mesh._faceCenters[idCenter + 1u64]
+        let cz = mesh._faceCenters[idCenter + 2u64]
+        let newLeafOpt = mesh._octreeAddFace(iFace, bxmin, bymin, bzmin, bxmax, bymax, bzmax, cx, cy, cz)
+        if newLeafOpt is .Some(newLeaf) {
+            mesh._faceLeaf[iFace] = newLeaf
+            mesh._facePosInLeaf[iFace] = mesh._octree[newLeaf]._iFaces.len() - 1u64
+            mesh._octreeQueueLeaf(newLeaf)
+        } else {
+            mesh._computeOctree()
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// `OctreeCell.addFace(...)`: walks down from the root to the leaf whose split
+/// box contains the face center, expands the loose boxes on the path and appends
+/// the face. Returns the leaf index, or `.None` when the center is outside.
+pub fn SculptorMesh._octreeAddFace(mut mesh: SculptorMesh, faceId: u64, bxmin: f64, bymin: f64, bzmin: f64, bxmax: f64, bymax: f64, bzmax: f64, cx: f64, cy: f64, cz: f64) -> Option<u64> {
+    let stack = Vec.new<u64>()
+    stack.push(mesh._octreeRoot)
+    while stack.len() > 0u64 {
+        let cell = popStack(mut stack)
+        let s = mesh._octree[cell]._aabbSplit
+        if cx <= s[0] || cy <= s[1] || cz <= s[2] || cx > s[3] || cy > s[4] || cz > s[5] {
+            continue
+        }
+        if bxmin < mesh._octree[cell]._aabbLoose[0] { mesh._octree[cell]._aabbLoose[0] = bxmin }
+        if bymin < mesh._octree[cell]._aabbLoose[1] { mesh._octree[cell]._aabbLoose[1] = bymin }
+        if bzmin < mesh._octree[cell]._aabbLoose[2] { mesh._octree[cell]._aabbLoose[2] = bzmin }
+        if bxmax > mesh._octree[cell]._aabbLoose[3] { mesh._octree[cell]._aabbLoose[3] = bxmax }
+        if bymax > mesh._octree[cell]._aabbLoose[4] { mesh._octree[cell]._aabbLoose[4] = bymax }
+        if bzmax > mesh._octree[cell]._aabbLoose[5] { mesh._octree[cell]._aabbLoose[5] = bzmax }
+        if mesh._octree[cell]._childCount == 8u64 {
+            let mut_i: u64 = 0u64
+            while mut_i < 8u64 {
+                stack.push(mesh._octree[cell]._children[mut_i])
+                mut_i += 1u64
+            }
+        } else {
+            mesh._octree[cell]._iFaces.push(faceId)
+            return .Some(cell)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// queries
+// ---------------------------------------------------------------------------
+
+/// `intersectRay(vNear, eyeDir)`: candidate faces whose loose AABB the ray hits.
+pub fn SculptorMesh.intersectRay(mesh: SculptorMesh, vNear: [f64; 3], eyeDir: [f64; 3]) -> Vec<u64> {
+    let collect = Vec.new<u64>()
+    let vx = vNear[0]
+    let vy = vNear[1]
+    let vz = vNear[2]
+    let irx = 1.0 / eyeDir[0]
+    let iry = 1.0 / eyeDir[1]
+    let irz = 1.0 / eyeDir[2]
+    let stack = Vec.new<u64>()
+    stack.push(mesh._octreeRoot)
+    while stack.len() > 0u64 {
+        let cell = popStack(mut stack)
+        let loose = mesh._octree[cell]._aabbLoose
+        let t1 = (loose[0] - vx) * irx
+        let t2 = (loose[3] - vx) * irx
+        let t3 = (loose[1] - vy) * iry
+        let t4 = (loose[4] - vy) * iry
+        let t5 = (loose[2] - vz) * irz
+        let t6 = (loose[5] - vz) * irz
+        let tmin = max3(min2(t1, t2), min2(t3, t4), min2(t5, t6))
+        let tmax = min3(max2(t1, t2), max2(t3, t4), max2(t5, t6))
+        if tmax < 0.0 || tmin > tmax {
+            continue
+        }
+        if mesh._octree[cell]._childCount == 8u64 {
+            let mut_i: u64 = 0u64
+            while mut_i < 8u64 {
+                stack.push(mesh._octree[cell]._children[mut_i])
+                mut_i += 1u64
+            }
+        } else {
+            let mut_k: u64 = 0u64
+            while mut_k < mesh._octree[cell]._iFaces.len() {
+                collect.push(mesh._octree[cell]._iFaces[mut_k])
+                mut_k += 1u64
+            }
+        }
+    }
+    collect
+}
+
+/// `intersectSphere(center, radiusSq)` (collectLeaves = false).
+pub fn SculptorMesh.intersectSphere(mesh: SculptorMesh, center: [f64; 3], radiusSq: f64) -> Vec<u64> {
+    mesh.intersectSphereCollect(center, radiusSq, false)
+}
+
+/// `intersectSphere(center, radiusSq, collectLeaves)`. With `collectLeaves` true the
+/// visited leaves are queued in `_leavesToUpdate`.
+pub fn SculptorMesh.intersectSphereCollect(mut mesh: SculptorMesh, center: [f64; 3], radiusSq: f64, collectLeaves: bool) -> Vec<u64> {
+    let collect = Vec.new<u64>()
+    let vx = center[0]
+    let vy = center[1]
+    let vz = center[2]
+    let stack = Vec.new<u64>()
+    stack.push(mesh._octreeRoot)
+    while stack.len() > 0u64 {
+        let cell = popStack(mut stack)
+        let loose = mesh._octree[cell]._aabbLoose
+        let mut_dx: f64 = 0.0
+        let mut_dy: f64 = 0.0
+        let mut_dz: f64 = 0.0
+        if loose[0] > vx {
+            mut_dx = loose[0] - vx
+        } else if loose[3] < vx {
+            mut_dx = loose[3] - vx
+        }
+        if loose[1] > vy {
+            mut_dy = loose[1] - vy
+        } else if loose[4] < vy {
+            mut_dy = loose[4] - vy
+        }
+        if loose[2] > vz {
+            mut_dz = loose[2] - vz
+        } else if loose[5] < vz {
+            mut_dz = loose[5] - vz
+        }
+        if mut_dx * mut_dx + mut_dy * mut_dy + mut_dz * mut_dz > radiusSq {
+            continue
+        }
+        if mesh._octree[cell]._childCount == 8u64 {
+            let mut_i: u64 = 0u64
+            while mut_i < 8u64 {
+                stack.push(mesh._octree[cell]._children[mut_i])
+                mut_i += 1u64
+            }
+        } else {
+            if collectLeaves {
+                mesh._octreeQueueLeaf(cell)
+            }
+            let mut_k: u64 = 0u64
+            while mut_k < mesh._octree[cell]._iFaces.len() {
+                collect.push(mesh._octree[cell]._iFaces[mut_k])
+                mut_k += 1u64
+            }
+        }
+    }
+    collect
+}
+
+pub fn SculptorMesh.getVerticesFromFaces(mut mesh: SculptorMesh, iFaces: Vec<u64>) -> Vec<u64> {
+    let tagFlag = mesh.nextTagFlag()
+    let verts = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < iFaces.len() {
+        let ind = iFaces[i] * 4u64
+        let iv1 = mesh._facesABCD[ind]
+        let iv2 = mesh._facesABCD[ind + 1u64]
+        let iv3 = mesh._facesABCD[ind + 2u64]
+        if mesh._vertTagFlags[iv1] != tagFlag {
+            mesh._vertTagFlags[iv1] = tagFlag
+            verts.push(iv1)
+        }
+        if mesh._vertTagFlags[iv2] != tagFlag {
+            mesh._vertTagFlags[iv2] = tagFlag
+            verts.push(iv2)
+        }
+        if mesh._vertTagFlags[iv3] != tagFlag {
+            mesh._vertTagFlags[iv3] = tagFlag
+            verts.push(iv3)
+        }
+        i += 1u64
+    }
+    verts
+}
+
+pub fn SculptorMesh.getFacesFromVertices(mut mesh: SculptorMesh, iVerts: Vec<u64>) -> Vec<u64> {
+    let tagFlag = mesh.nextTagFlag()
+    let faces = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < iVerts.len() {
+        let vert = iVerts[i]
+        let fringLen = mesh._vertRingFace[vert].len()
+        let mut_j: u64 = 0u64
+        while mut_j < fringLen {
+            let iFace = mesh._vertRingFace[vert][mut_j]
+            if mesh._facesTagFlags[iFace] != tagFlag {
+                mesh._facesTagFlags[iFace] = tagFlag
+                faces.push(iFace)
+            }
+            mut_j += 1u64
+        }
+        i += 1u64
+    }
+    faces
+}
+
+pub fn SculptorMesh.expandsFaces(mut mesh: SculptorMesh, iFaces: Vec<u64>, nRing: u64) -> Vec<u64> {
+    let tagFlag = mesh.nextTagFlag()
+    let expanded = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < iFaces.len() {
+        expanded.push(iFaces[i])
+        mesh._facesTagFlags[iFaces[i]] = tagFlag
+        i += 1u64
+    }
+    let mut_nbFaces = iFaces.len()
+    let mut_iBegin = 0u64
+    let mut_nRing = nRing
+    while mut_nRing > 0u64 {
+        mut_nRing -= 1u64
+        let mut_i = mut_iBegin
+        while mut_i < mut_nbFaces {
+            let ind = expanded[mut_i] * 4u64
+            let mut_j: u64 = 0u64
+            while mut_j < 3u64 {
+                let idv = mesh._facesABCD[ind + mut_j]
+                let vrfLen = mesh._vertRingFace[idv].len()
+                let mut_k: u64 = 0u64
+                while mut_k < vrfLen {
+                    let id = mesh._vertRingFace[idv][mut_k]
+                    if mesh._facesTagFlags[id] != tagFlag {
+                        mesh._facesTagFlags[id] = tagFlag
+                        expanded.push(id)
+                    }
+                    mut_k += 1u64
+                }
+                mut_j += 1u64
+            }
+            mut_i += 1u64
+        }
+        mut_iBegin = mut_nbFaces
+        mut_nbFaces = expanded.len()
+    }
+    expanded
+}
+
+pub fn SculptorMesh.expandsVertices(mut mesh: SculptorMesh, iVerts: Vec<u64>, nRing: u64) -> Vec<u64> {
+    let tagFlag = mesh.nextTagFlag()
+    let expanded = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < iVerts.len() {
+        expanded.push(iVerts[i])
+        mesh._vertTagFlags[iVerts[i]] = tagFlag
+        i += 1u64
+    }
+    let mut_nbVerts = iVerts.len()
+    let mut_iBegin = 0u64
+    let mut_nRing = nRing
+    while mut_nRing > 0u64 {
+        mut_nRing -= 1u64
+        let mut_i = mut_iBegin
+        while mut_i < mut_nbVerts {
+            let ring = expanded[mut_i]
+            let ringLen = mesh._vertRingVert[ring].len()
+            let mut_j: u64 = 0u64
+            while mut_j < ringLen {
+                let id = mesh._vertRingVert[ring][mut_j]
+                if mesh._vertTagFlags[id] != tagFlag {
+                    mesh._vertTagFlags[id] = tagFlag
+                    expanded.push(id)
+                }
+                mut_j += 1u64
+            }
+            mut_i += 1u64
+        }
+        mut_iBegin = mut_nbVerts
+        mut_nbVerts = expanded.len()
+    }
+    expanded
+}
+
+/// `updateRenderTriangles(iFaces)`.
+pub fn SculptorMesh.updateRenderTriangles(mut mesh: SculptorMesh, iFaces: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < iFaces.len() {
+        mesh._updateRenderTriangleOne(iFaces[i])
+        i += 1u64
+    }
+}
+
+/// `updateRenderTriangles()` (all faces).
+pub fn SculptorMesh.updateRenderTrianglesAll(mut mesh: SculptorMesh) {
+    let i: u64 = 0u64
+    while i < mesh._nbFaces {
+        mesh._updateRenderTriangleOne(i)
+        i += 1u64
+    }
+}
+
+priv fn SculptorMesh._updateRenderTriangleOne(mut mesh: SculptorMesh, id: u64) {
+    let idt = id * 3u64
+    let idf = id * 4u64
+    mesh._trianglesABC[idt] = mesh._facesABCD[idf]
+    mesh._trianglesABC[idt + 1u64] = mesh._facesABCD[idf + 1u64]
+    mesh._trianglesABC[idt + 2u64] = mesh._facesABCD[idf + 2u64]
+}
+
+/// `updateVerticesOnEdge(iVerts)`.
+pub fn SculptorMesh.updateVerticesOnEdge(mut mesh: SculptorMesh, iVerts: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < iVerts.len() {
+        let id = iVerts[i]
+        mesh._vertOnEdge[id] = if mesh._vertRingVert[id].len() != mesh._vertRingFace[id].len() { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+}
+
+/// `updateVerticesOnEdge()` (all vertices).
+pub fn SculptorMesh.updateVerticesOnEdgeAll(mut mesh: SculptorMesh) {
+    let i: u64 = 0u64
+    while i < mesh._nbVertices {
+        mesh._vertOnEdge[i] = if mesh._vertRingVert[i].len() != mesh._vertRingFace[i].len() { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+}
+
+pub fn SculptorMesh.updateTopology(mut mesh: SculptorMesh, iFaces: Vec<u64>, iVerts: Vec<u64>) {
+    mesh.updateRenderTriangles(iFaces)
+    mesh.updateVerticesOnEdge(iVerts)
+}
+
+/// `reAllocateArrays(nbAddElements)`: ensures capacity for `_nbFaces + nbAddElements`
+/// faces and `_nbVertices + nbAddElements` vertices (2x slack like the JS resize).
+/// Never shrinks.
+pub fn SculptorMesh.reAllocateArrays(mut mesh: SculptorMesh, nbAddElements: u64) {
+    let faceCap = (mesh._nbFaces + nbAddElements) * 2u64
+    growU64(mut mesh._facesABCD, faceCap * 4u64)
+    growU64(mut mesh._trianglesABC, faceCap * 3u64)
+    growF64(mut mesh._faceBoxes, faceCap * 6u64)
+    growF64(mut mesh._faceNormals, faceCap * 3u64)
+    growF64(mut mesh._faceCenters, faceCap * 3u64)
+    growI64(mut mesh._facesTagFlags, faceCap)
+    growU64(mut mesh._facePosInLeaf, faceCap)
+    growU64With(mut mesh._faceLeaf, faceCap, TRI_INDEX)
+    let vertCap = (mesh._nbVertices + nbAddElements) * 2u64
+    growF64(mut mesh._verticesXYZ, vertCap * 3u64)
+    growF64(mut mesh._normalsXYZ, vertCap * 3u64)
+    growF64(mut mesh._renderNormalsXYZ, vertCap * 3u64)
+    growU8(mut mesh._vertOnEdge, vertCap)
+    growI64(mut mesh._vertTagFlags, vertCap)
+    growI64(mut mesh._vertSculptFlags, vertCap)
+}
+
+pub fn SculptorMesh.balanceOctree(mut mesh: SculptorMesh) {
+    let leaves = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < mesh._leavesToUpdate.len() {
+        leaves.push(mesh._leavesToUpdate[i])
+        i += 1u64
+    }
+    mesh._leavesToUpdate.clear()
+    let mut_i: u64 = 0u64
+    while mut_i < leaves.len() {
+        let leaf = leaves[mut_i]
+        mesh._octree[leaf]._queuedForUpdate = false
+        if mesh._octree[leaf]._iFaces.len() == 0u64 {
+            mesh._octreePruneIfPossible(leaf)
+        } else if mesh._octree[leaf]._iFaces.len() > OCTREE_MAX_FACES && mesh._octree[leaf]._depth < OCTREE_MAX_DEPTH {
+            mesh._octreeBuild(leaf)
+        }
+        mut_i += 1u64
+    }
+}
