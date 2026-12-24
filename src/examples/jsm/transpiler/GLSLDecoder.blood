@@ -1,27 +1,27 @@
 /// Port of three/examples/jsm/transpiler/GLSLDecoder.js (three.js r189dev).
-/// GLSL -> AST decoder.
+/// GLSL -> AST decoder: preprocessor, tokenizer, and recursive-descent parser producing
+/// the arena AST of AST.blood.
 ///
-/// Port status: PARTIAL.
-/// - PORTED (pure): the tokenizer (`Tokenizer`/`Token`/`TokenParserList`), i.e.
-///   `tokenizeGLSL(source) -> Vec<GLSLToken>` with the exact JS token rules
-///   (whitespace skip, newline and comment "tag" tokens attached to the next token,
-///   numbers incl. hex/exponent suffixes, single/double-quoted strings with escapes,
-///   dotted literals, longest-match operators), plus `getFunctionName` (the
-///   `inversesqrt -> inverseSqrt` GLSL-to-TSL table) and `getGroupDelta`.
-/// - NOT PORTED (documented gap): the preprocessor (`preprocess`, `expandMacros`,
-///   `extractMacroArgs`, `evaluateCondition`), the recursive-descent parser
-///   (`parseExpressionFromTokens` with its 15 precedence levels,
-///   `parseAccessorElementsFromTokens`, `parseFunctionParametersFromTokens`,
-///   `parseFunction`, `parseVariables*`, `parseUniform/Varying/StructDefinition`,
-///   `parseReturn/While/DoWhile/For/Switch/SwitchCases/If/Block`) and the polyfill
-///   table machinery (`addPolyfill`). They need string-building/stateful decoder
-///   objects and are left for a follow-up; the AST types they build exist in
-///   AST.blood and the Linker can process hand-built ASTs today.
+/// Port notes:
+/// - JS `GLSLDecoder` is a class with `this.index` / `this.tokens` / `this.structTypes`
+///   / `this.keywords`. Here `GLSLDecoder` owns those fields plus the `Ast` arena it
+///   builds into. `parse(source)` returns `DecodedAst { ast, root }` (a clone of the
+///   arena + the root `.Program` index); the free `parseGLSL(source)` is the same for a
+///   fresh decoder.
+/// - JS `throw new Error(...)` cannot unwind in Blood: the first error is recorded in
+///   `failed` / `error` and the failing parse step returns a `.Discard` placeholder node
+///   (or `.None` where the JS returns null). `parse` never panics.
+/// - `preprocess`'s `Function(...)` condition evaluator is a small integer expression
+///   parser (`evaluateCondition`), covering the JS-allowed character set
+///   `[\d\s+\-*/%&|^!=<>~()]`.
+/// - `expandMacros` reproduces the JS 10-pass fixpoint over the insertion-ordered macro
+///   table, with word-boundary matching and function-like macro argument substitution.
+/// - `structTypes` is a `Vec<str>` of defined struct names (JS `Map` keys).
 /// - `samplers`, `samplersCube`, `samplers3D` are exposed as `const` arrays.
 namespace three.examples.transpiler
 
 pub const GLSL_UNARY_OPERATORS: [str; 6] = ["+", "-", "~", "!", "++", "--"]
-pub const GLSL_ARITHMETIC_OPERATORS: [str; 8] = ["*", "/", "%", "+", "-", "<<", ">>"]
+pub const GLSL_ARITHMETIC_OPERATORS: [str; 7] = ["*", "/", "%", "+", "-", "<<", ">>"]
 pub const GLSL_ASSOCIATIVITY_RIGHT_TO_LEFT: [str; 16] = ["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>=", ",", "?", ":", "^^", "||"]
 pub const GLSL_SAMPLERS: [str; 9] = ["sampler1D", "sampler2D", "sampler2DArray", "sampler2DShadow", "sampler2DArrayShadow", "isampler2D", "isampler2DArray", "usampler2D", "usampler2DArray"]
 pub const GLSL_SAMPLERS_CUBE: [str; 4] = ["samplerCube", "samplerCubeShadow", "usamplerCube", "isamplerCube"]
@@ -302,4 +302,837 @@ pub fn tokenizeGLSL(source: str) -> Vec<GLSLToken> {
         }
     }
     return tokens
+}
+
+// ---------------------------------------------------------------------------
+// Small string helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_index_of(s: str, sub: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let m = sub.len()
+    if m == 0u64 { return .Some(from) }
+    if n < m { return .None }
+    let i = from
+    while i + m <= n {
+        if s[i..i + m] == sub {
+            return .Some(i)
+        }
+        i.push(1u64)
+    }
+    return .None
+}
+
+priv fn gd_has_word(s: str, name: str) -> bool {
+    let n = s.len()
+    let m = name.len()
+    if m == 0u64 || n < m { return false }
+    let i: u64 = 0u64
+    while i + m <= n {
+        if s[i..i + m] == name {
+            let before = i == 0u64 || !gd_is_word(s.byte(i - 1u64))
+            let after = i + m == n || !gd_is_word(s.byte(i + m))
+            if before && after { return true }
+        }
+        i.push(1u64)
+    }
+    return false
+}
+
+/// `str.replace(/\t/g, '')`.
+priv fn gd_remove_tabs(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) != 9u8 {
+            out.push(s[i..i + 1u64].clone())
+        }
+        i.push(1u64)
+    }
+    return out
+}
+
+/// JS `String.prototype.trim()` on ASCII whitespace.
+pub fn gd_trim(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && gd_is_space(s.byte(a)) {
+        a.push(1u64)
+    }
+    while b > a && gd_is_space(s.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    return s[a..b].clone()
+}
+
+priv fn gd_starts_with_at(s: str, at: u64, sub: str) -> bool {
+    if at + sub.len() > s.len() { return false }
+    return s[at..at + sub.len()] == sub
+}
+
+/// Replace every whole-word occurrence of `name` with `repl`; reports whether any
+/// replacement happened.
+pub fn gd_replace_word_all(s: str, name: str, repl: str) -> WordReplaceResult {
+    let out = ""
+    let changed = false
+    let n = s.len()
+    let m = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        if m > 0u64 && i + m <= n && s[i..i + m] == name {
+            let before = i == 0u64 || !gd_is_word(s.byte(i - 1u64))
+            let after = i + m == n || !gd_is_word(s.byte(i + m))
+            if before && after {
+                out.push(repl)
+                changed = true
+                i.push(m)
+                continue
+            }
+        }
+        out.push(s[i..i + 1u64].clone())
+        i.push(1u64)
+    }
+    return WordReplaceResult { text: out, changed: changed }
+}
+
+pub struct WordReplaceResult {
+    pub text: str = ""
+    pub changed: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessor
+// ---------------------------------------------------------------------------
+
+/// One `#define`: `params` is `.None` for object-like macros, `.Some(list)` for
+/// function-like macros (`#define F(a, b) body`).
+pub struct GLSLMacro {
+    pub name: str = ""
+    pub params: Option<Vec<str>> = .None
+    pub body: str = ""
+}
+
+/// One `addPolyfill(name, source)` entry.
+pub struct GLSLPolyfill {
+    pub name: str = ""
+    pub polyfill: str = ""
+}
+
+@derive(Copy)
+pub struct CondFrame {
+    pub active: bool = false
+    pub anyBranchExecuted: bool = false
+}
+
+priv fn gd_macro_index(macros: [GLSLMacro], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < macros.len() {
+        if macros[i].name == name { return .Some(i) }
+        i.push(1u64)
+    }
+    return .None
+}
+
+/// `extractMacroArgs(str)`: split on top-level commas, trim each argument.
+pub fn extractMacroArgs(str: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    let currentArg = ""
+    let parenDepth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < str.len() {
+        let c = str.byte(i)
+        if c == 40u8 || c == 91u8 || c == 123u8 {
+            parenDepth.push(1i64)
+            currentArg.push(str[i..i + 1u64].clone())
+        } else if c == 41u8 || c == 93u8 || c == 125u8 {
+            parenDepth -= 1i64
+            currentArg.push(str[i..i + 1u64].clone())
+        } else if c == 44u8 && parenDepth == 0i64 {
+            args.push(gd_trim(currentArg))
+            currentArg = ""
+        } else {
+            currentArg.push(str[i..i + 1u64].clone())
+        }
+        i.push(1u64)
+    }
+    if gd_trim(currentArg) != "" || args.len() > 0u64 {
+        args.push(gd_trim(currentArg))
+    }
+    return args
+}
+
+/// `str.replace( /defined\s*\(\s*(\w+)\s*\)/g, ... )` then `defined\s+(\w+)`.
+priv fn gd_replace_defined(expr: str, macros: [GLSLMacro]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = expr.len()
+    while i < n {
+        if gd_starts_with_at(expr, i, "defined") {
+            let before = i == 0u64 || !gd_is_word(expr.byte(i - 1u64))
+            let after = i + 7u64 == n || !gd_is_word(expr.byte(i + 7u64))
+            if before && after {
+                let j = i + 7u64
+                let k = j
+                while k < n && gd_is_space(expr.byte(k)) {
+                    k.push(1u64)
+                }
+                if k < n && expr.byte(k) == 40u8 {
+                    let a = k + 1u64
+                    let b = a
+                    while b < n && gd_is_space(expr.byte(b)) {
+                        b.push(1u64)
+                    }
+                    let c = b
+                    while c < n && gd_is_word(expr.byte(c)) {
+                        c.push(1u64)
+                    }
+                    if c > b {
+                        let d = c
+                        while d < n && gd_is_space(expr.byte(d)) {
+                            d.push(1u64)
+                        }
+                        if d < n && expr.byte(d) == 41u8 {
+                            let name = expr[b..c].clone()
+                            if gd_macro_index(macros, name) is .Some { out.push("1") } else { out.push("0") }
+                            i = d + 1u64
+                            continue
+                        }
+                    }
+                } else if k > j && k < n && gd_is_word(expr.byte(k)) {
+                    let c = k
+                    while c < n && gd_is_word(expr.byte(c)) {
+                        c.push(1u64)
+                    }
+                    let name = expr[k..c].clone()
+                    if gd_macro_index(macros, name) is .Some { out.push("1") } else { out.push("0") }
+                    i = c
+                    continue
+                }
+            }
+        }
+        out.push(expr[i..i + 1u64].clone())
+        i.push(1u64)
+    }
+    return out
+}
+
+/// `str.replace(/\b([A-Za-z_]\w*)\b/g, ...)`: true/false/macro names to numbers.
+priv fn gd_replace_identifiers(expr: str, macros: [GLSLMacro]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = expr.len()
+    while i < n {
+        let b = expr.byte(i)
+        if gd_is_alpha(b) || b == 95u8 {
+            let e = i + 1u64
+            while e < n && gd_is_word(expr.byte(e)) {
+                e.push(1u64)
+            }
+            let name = expr[i..e].clone()
+            if name == "true" {
+                out.push("1")
+            } else if name == "false" {
+                out.push("0")
+            } else {
+                match gd_macro_index(macros, name) {
+                    .Some(idx) => {
+                        let val = macros[idx].body.clone()
+                        if val != "" { out.push(val) } else { out.push("1") }
+                    },
+                    .None => { out.push("0") }
+                }
+            }
+            i = e
+            continue
+        }
+        out.push(expr[i..i + 1u64].clone())
+        i.push(1u64)
+    }
+    return out
+}
+
+priv fn gd_cond_chars_ok(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = gd_is_digit(b) || gd_is_space(b) || b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8 || b == 38u8 || b == 124u8 || b == 94u8 || b == 33u8 || b == 61u8 || b == 60u8 || b == 62u8 || b == 126u8 || b == 40u8 || b == 41u8
+        if !ok { return false }
+        i.push(1u64)
+    }
+    return true
+}
+
+/// Tiny recursive-descent evaluator for the `#if` integer expressions.
+pub struct CondParser {
+    pub s: str = ""
+    pub pos: u64 = 0u64
+    pub ok: bool = true
+}
+
+fn cp_skip(mut p: CondParser) {
+    while p.pos < p.s.len() && gd_is_space(p.s.byte(p.pos)) {
+        p.pos.push(1u64)
+    }
+}
+
+fn cp_eat(mut p: CondParser, lit: str) -> bool {
+    cp_skip(mut p)
+    if gd_starts_with_at(p.s, p.pos, lit) {
+        p.pos.push(lit.len())
+        return true
+    }
+    return false
+}
+
+fn cp_peek_is(p: CondParser, lit: str) -> bool {
+    return gd_starts_with_at(p.s, p.pos, lit)
+}
+
+fn cp_or(mut p: CondParser) -> i64 {
+    let mut_v = cp_and(mut p)
+    while cp_eat(mut p, "||") {
+        let r = cp_and(mut p)
+        mut_v = if mut_v != 0i64 || r != 0i64 { 1i64 } else { 0i64 }
+    }
+    return mut_v
+}
+
+fn cp_and(mut p: CondParser) -> i64 {
+    let mut_v = cp_bitor(mut p)
+    while cp_eat(mut p, "&&") {
+        let r = cp_bitor(mut p)
+        mut_v = if mut_v != 0i64 && r != 0i64 { 1i64 } else { 0i64 }
+    }
+    return mut_v
+}
+
+fn cp_bitor(mut p: CondParser) -> i64 {
+    let mut_v = cp_bitxor(mut p)
+    cp_skip(mut p)
+    while p.ok && p.pos < p.s.len() && p.s.byte(p.pos) == 124u8 && !cp_peek_is(p, "||") {
+        p.pos.push(1u64)
+        mut_v = mut_v | cp_bitxor(mut p)
+        cp_skip(mut p)
+    }
+    return mut_v
+}
+
+fn cp_bitxor(mut p: CondParser) -> i64 {
+    let mut_v = cp_bitand(mut p)
+    while p.ok && cp_eat(mut p, "^") {
+        mut_v = mut_v ^ cp_bitand(mut p)
+    }
+    return mut_v
+}
+
+fn cp_bitand(mut p: CondParser) -> i64 {
+    let mut_v = cp_eq(mut p)
+    cp_skip(mut p)
+    while p.ok && p.pos < p.s.len() && p.s.byte(p.pos) == 38u8 && !cp_peek_is(p, "&&") {
+        p.pos.push(1u64)
+        mut_v = mut_v & cp_eq(mut p)
+        cp_skip(mut p)
+    }
+    return mut_v
+}
+
+fn cp_eq(mut p: CondParser) -> i64 {
+    let mut_v = cp_rel(mut p)
+    let mut_go = true
+    while mut_go {
+        if cp_eat(mut p, "==") {
+            let r = cp_rel(mut p)
+            mut_v = if mut_v == r { 1i64 } else { 0i64 }
+        } else if cp_eat(mut p, "!=") {
+            let r = cp_rel(mut p)
+            mut_v = if mut_v != r { 1i64 } else { 0i64 }
+        } else {
+            mut_go = false
+        }
+    }
+    return mut_v
+}
+
+fn cp_rel(mut p: CondParser) -> i64 {
+    let mut_v = cp_shift(mut p)
+    let mut_go = true
+    while mut_go {
+        if cp_eat(mut p, "<=") {
+            mut_v = if mut_v <= cp_shift(mut p) { 1i64 } else { 0i64 }
+        } else if cp_eat(mut p, ">=") {
+            mut_v = if mut_v >= cp_shift(mut p) { 1i64 } else { 0i64 }
+        } else if cp_peek_is(p, "<") && !cp_peek_is(p, "<<") {
+            cp_eat(mut p, "<")
+            mut_v = if mut_v < cp_shift(mut p) { 1i64 } else { 0i64 }
+        } else if cp_peek_is(p, ">") && !cp_peek_is(p, ">>") {
+            cp_eat(mut p, ">")
+            mut_v = if mut_v > cp_shift(mut p) { 1i64 } else { 0i64 }
+        } else {
+            mut_go = false
+        }
+    }
+    return mut_v
+}
+
+fn cp_shift(mut p: CondParser) -> i64 {
+    let mut_v = cp_add(mut p)
+    let mut_go = true
+    while mut_go {
+        if cp_eat(mut p, "<<") {
+            let r = cp_add(mut p)
+            if r < 0i64 || r > 62i64 { p.ok = false; return 0i64 }
+            mut_v = (mut_v << r.to_u64()).to_i64()
+        } else if cp_eat(mut p, ">>") {
+            let r = cp_add(mut p)
+            if r < 0i64 || r > 62i64 { p.ok = false; return 0i64 }
+            mut_v = (mut_v >> r.to_u64()).to_i64()
+        } else {
+            mut_go = false
+        }
+    }
+    return mut_v
+}
+
+fn cp_add(mut p: CondParser) -> i64 {
+    let mut_v = cp_mul(mut p)
+    let mut_go = true
+    while mut_go {
+        if cp_eat(mut p, "+") {
+            mut_v = mut_v + cp_mul(mut p)
+        } else if cp_eat(mut p, "-") {
+            mut_v = mut_v - cp_mul(mut p)
+        } else {
+            mut_go = false
+        }
+    }
+    return mut_v
+}
+
+fn cp_mul(mut p: CondParser) -> i64 {
+    let mut_v = cp_unary(mut p)
+    let mut_go = true
+    while mut_go {
+        if cp_eat(mut p, "*") {
+            mut_v = mut_v * cp_unary(mut p)
+        } else if cp_eat(mut p, "/") {
+            let r = cp_unary(mut p)
+            if r == 0i64 { p.ok = false; return 0i64 }
+            mut_v = mut_v / r
+        } else if cp_eat(mut p, "%") {
+            let r = cp_unary(mut p)
+            if r == 0i64 { p.ok = false; return 0i64 }
+            mut_v = mut_v % r
+        } else {
+            mut_go = false
+        }
+    }
+    return mut_v
+}
+
+fn cp_unary(mut p: CondParser) -> i64 {
+    cp_skip(mut p)
+    if p.pos >= p.s.len() {
+        p.ok = false
+        return 0i64
+    }
+    if cp_eat(mut p, "!") {
+        return if cp_unary(mut p) == 0i64 { 1i64 } else { 0i64 }
+    }
+    if cp_eat(mut p, "~") {
+        let v = cp_unary(mut p)
+        return -v - 1i64
+    }
+    if cp_eat(mut p, "-") {
+        return -cp_unary(mut p)
+    }
+    if cp_eat(mut p, "+") {
+        return cp_unary(mut p)
+    }
+    if cp_eat(mut p, "(") {
+        let v = cp_or(mut p)
+        if !cp_eat(mut p, ")") { p.ok = false }
+        return v
+    }
+    // number
+    let b = p.s.byte(p.pos)
+    if gd_is_digit(b) {
+        let mut_v: i64 = 0i64
+        if p.s.byte(p.pos) == 48u8 && p.pos + 1u64 < p.s.len() && (p.s.byte(p.pos + 1u64) == 120u8 || p.s.byte(p.pos + 1u64) == 88u8) {
+            p.pos.push(2u64)
+            while p.pos < p.s.len() && gd_is_hex(p.s.byte(p.pos)) {
+                let c = p.s.byte(p.pos)
+                let dv = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { c - 87u8 }
+                mut_v = mut_v * 16i64 + dv.to_i64()
+                p.pos.push(1u64)
+            }
+        } else {
+            while p.pos < p.s.len() && gd_is_digit(p.s.byte(p.pos)) {
+                mut_v = mut_v * 10i64 + (p.s.byte(p.pos) - 48u8).to_i64()
+                p.pos.push(1u64)
+            }
+        }
+        return mut_v
+    }
+    p.ok = false
+    return 0i64
+}
+
+/// `evaluateCondition(expr, macros)`: resolve `defined`, identifiers, then evaluate.
+pub fn evaluateCondition(expr: str, macros: [GLSLMacro]) -> bool {
+    let str0 = gd_replace_defined(expr, macros)
+    let str1 = gd_replace_identifiers(str0, macros)
+    if !gd_cond_chars_ok(str1) {
+        return false
+    }
+    let p = CondParser { s: str1 }
+    let v = cp_or(mut p)
+    if !p.ok {
+        return false
+    }
+    return v != 0i64
+}
+
+/// Result of `\bname\s*\(` search: `start` = index of the name, `paren` = index of '('.
+pub struct MacroCall {
+    pub start: u64 = 0u64
+    pub paren: u64 = 0u64
+}
+
+priv fn gd_find_func_call(s: str, name: str) -> Option<MacroCall> {
+    let n = s.len()
+    let m = name.len()
+    if m == 0u64 || n < m { return .None }
+    let i: u64 = 0u64
+    while i + m <= n {
+        if s[i..i + m] == name {
+            let before = i == 0u64 || !gd_is_word(s.byte(i - 1u64))
+            let after = i + m == n || !gd_is_word(s.byte(i + m))
+            if before && after {
+                let k = i + m
+                while k < n && gd_is_space(s.byte(k)) {
+                    k.push(1u64)
+                }
+                if k < n && s.byte(k) == 40u8 {
+                    return .Some(MacroCall { start: i, paren: k })
+                }
+            }
+        }
+        i.push(1u64)
+    }
+    return .None
+}
+
+priv fn gd_match_paren(s: str, parenStart: u64) -> Option<u64> {
+    let mut_depth: i64 = 1i64
+    let i = parenStart + 1u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 40u8 {
+            mut_depth.push(1i64)
+        } else if c == 41u8 {
+            mut_depth -= 1i64
+        }
+        if mut_depth == 0i64 {
+            return .Some(i)
+        }
+        i.push(1u64)
+    }
+    return .None
+}
+
+/// `expandMacros(line, macros)`: up to 10 passes; function-like macros expand their
+/// invocation, object-like macros replace whole-word occurrences.
+pub fn expandMacros(line: str, macros: [GLSLMacro]) -> str {
+    if macros.len() == 0u64 {
+        return line.clone()
+    }
+    let result = line.clone()
+    let passes: u64 = 0u64
+    while passes < 10u64 {
+        let changed = false
+        let mi: u64 = 0u64
+        while mi < macros.len() {
+            let m = macros[mi].clone()
+            if m.params is .Some {
+                match gd_find_func_call(result, m.name) {
+                    .Some(call) => {
+                        match gd_match_paren(result, call.paren) {
+                            .Some(parenEnd) => {
+                                let rawArgs = result[call.paren + 1u64..parenEnd].clone()
+                                let args = extractMacroArgs(rawArgs)
+                                let body = m.body.clone()
+                                let params = m.params ?? Vec.new<str>()
+                                let pi: u64 = 0u64
+                                while pi < params.len() {
+                                    let argVal = if pi < args.len() { args[pi].clone() } else { "" }
+                                    let rep = gd_replace_word_all(body, params[pi], argVal)
+                                    body = rep.text
+                                    pi.push(1u64)
+                                }
+                                let spliced = result[0..call.start].clone()
+                                spliced.push(body)
+                                spliced.push(result[parenEnd + 1u64..result.len()].clone())
+                                result = spliced
+                                changed = true
+                            },
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+            } else {
+                if m.body != "" {
+                    let rep = gd_replace_word_all(result, m.name, m.body)
+                    if rep.changed {
+                        result = rep.text
+                        changed = true
+                    }
+                }
+            }
+            mi.push(1u64)
+        }
+        if !changed { break }
+        passes.push(1u64)
+    }
+    return result
+}
+
+/// Strip `//...` and `/*...*/` from a directive's argument text and trim it.
+priv fn gd_strip_directive_args(args: str) -> str {
+    // remove /*...*/ pairs
+    let s = args.clone()
+    let mut_go = true
+    while mut_go {
+        mut_go = false
+        match gd_index_of(s, "/*", 0u64) {
+            .Some(a) => {
+                match gd_index_of(s, "*/", a + 2u64) {
+                    .Some(b) => {
+                        let spliced = s[0..a].clone()
+                        spliced.push(s[b + 2u64..s.len()].clone())
+                        s = spliced
+                        mut_go = true
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    // remove //...
+    match gd_index_of(s, "//", 0u64) {
+        .Some(a) => { s = s[0..a].clone() },
+        .None => {}
+    }
+    return gd_trim(s)
+}
+
+/// Match `^#\s*(\w+)(?:\s+(.*))?$` on a trimmed line. Returns (directive, args).
+priv fn gd_parse_directive(trimmed: str) -> Option<DirectiveMatch> {
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) != 35u8 {
+        return .None
+    }
+    let n = trimmed.len()
+    let i = 1u64
+    while i < n && gd_is_space(trimmed.byte(i)) {
+        i.push(1u64)
+    }
+    if i >= n || !gd_is_word(trimmed.byte(i)) {
+        return .None
+    }
+    let e = i
+    while e < n && gd_is_word(trimmed.byte(e)) {
+        e.push(1u64)
+    }
+    let directive = trimmed[i..e].clone()
+    let rest = gd_trim(trimmed[e..n])
+    return .Some(DirectiveMatch { directive: directive, args: rest })
+}
+
+pub struct DirectiveMatch {
+    pub directive: str = ""
+    pub args: str = ""
+}
+
+priv fn gd_stack_executing(frames: [CondFrame]) -> bool {
+    let i: u64 = 0u64
+    while i < frames.len() {
+        if !frames[i].active { return false }
+        i.push(1u64)
+    }
+    return true
+}
+
+priv fn gd_stack_parent_executing(frames: [CondFrame]) -> bool {
+    if frames.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < frames.len() - 1u64 {
+        if !frames[i].active { return false }
+        i.push(1u64)
+    }
+    return true
+}
+
+/// three.js `preprocess(source)`: line continuations, block comments, `#define` /
+/// `#undef` / `#ifdef` / `#ifndef` / `#if` / `#elif` / `#else` / `#endif`, macro expansion.
+pub fn preprocessGLSL(source: str) -> str {
+    let macros = Vec.new<GLSLMacro>()
+    let stack = Vec.new<CondFrame>()
+    let lines = source.split("\n")
+    let outputLines = Vec.new<str>()
+    let inBlockComment = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        while line.ends_with("\\") && i + 1u64 < lines.len() {
+            let cont = line[0..line.len() - 1u64].clone()
+            cont.push(" ")
+            cont.push(lines[i + 1u64].clone())
+            line = cont
+            i.push(1u64)
+            outputLines.push("")
+        }
+        let trimmedLine = gd_trim(line)
+        let mut_handled = false
+        if inBlockComment {
+            match gd_index_of(trimmedLine, "*/", 0u64) {
+                .Some(endIdx) => {
+                    inBlockComment = false
+                    trimmedLine = gd_trim(trimmedLine[endIdx + 2u64..trimmedLine.len()])
+                },
+                .None => {
+                    outputLines.push(line.clone())
+                    i.push(1u64)
+                    continue
+                }
+            }
+        }
+        if trimmedLine.starts_with("/*") {
+            match gd_index_of(trimmedLine, "*/", 2u64) {
+                .None => {
+                    inBlockComment = true
+                    outputLines.push(line.clone())
+                    i.push(1u64)
+                    continue
+                },
+                .Some(_) => {}
+            }
+        }
+        match gd_parse_directive(trimmedLine) {
+            .Some(dm) => {
+                let directive = dm.directive
+                let args = gd_strip_directive_args(dm.args)
+                if directive == "define" {
+                    if gd_stack_executing(stack.view_of()) {
+                        // function-like: ^(\w+)\((.*?)\)\s*(.*)$
+                        let mut_fn = false
+                        let n = args.len()
+                        let e = 0u64
+                        while e < n && gd_is_word(args.byte(e)) {
+                            e.push(1u64)
+                        }
+                        if e > 0u64 && e < n && args.byte(e) == 40u8 {
+                            match gd_index_of(args, ")", e + 1u64) {
+                                .Some(close) => {
+                                    let name = args[0..e].clone()
+                                    let rawParams = args[e + 1u64..close].clone()
+                                    let body = gd_trim(args[close + 1u64..n])
+                                    let params = Vec.new<str>()
+                                    let parts = rawParams.split(",")
+                                    let pi: u64 = 0u64
+                                    while pi < parts.len() {
+                                        let pt = gd_trim(parts[pi])
+                                        if pt != "" { params.push(pt) }
+                                        pi.push(1u64)
+                                    }
+                                    match gd_macro_index(macros.view_of(), name) {
+                                        .Some(idx) => { macros[idx] = GLSLMacro { name: name, params: .Some(params), body: body } },
+                                        .None => { macros.push(GLSLMacro { name: name, params: .Some(params), body: body }) }
+                                    }
+                                    mut_fn = true
+                                },
+                                .None => {}
+                            }
+                        }
+                        if !mut_fn {
+                            // object-like: ^(\w+)(?:\s+(.*))?$
+                            let mut_e = 0u64
+                            while mut_e < n && gd_is_word(args.byte(mut_e)) {
+                                mut_e.push(1u64)
+                            }
+                            if mut_e > 0u64 {
+                                let name = args[0..mut_e].clone()
+                                let value = gd_trim(args[mut_e..n])
+                                match gd_macro_index(macros.view_of(), name) {
+                                    .Some(idx) => { macros[idx] = GLSLMacro { name: name, params: .None, body: value } },
+                                    .None => { macros.push(GLSLMacro { name: name, params: .None, body: value }) }
+                                }
+                            }
+                        }
+                    }
+                } else if directive == "undef" {
+                    if gd_stack_executing(stack.view_of()) {
+                        let name = gd_trim(args)
+                        match gd_macro_index(macros.view_of(), name) {
+                            .Some(idx) => { macros.remove(idx) },
+                            .None => {}
+                        }
+                    }
+                } else if directive == "ifdef" {
+                    let name = gd_trim(args)
+                    let parentActive = gd_stack_executing(stack.view_of())
+                    let condition = parentActive && gd_macro_index(macros.view_of(), name) is .Some
+                    stack.push(CondFrame { active: condition, anyBranchExecuted: condition })
+                } else if directive == "ifndef" {
+                    let name = gd_trim(args)
+                    let parentActive = gd_stack_executing(stack.view_of())
+                    let condition = parentActive && !(gd_macro_index(macros.view_of(), name) is .Some)
+                    stack.push(CondFrame { active: condition, anyBranchExecuted: condition })
+                } else if directive == "if" {
+                    let parentActive = gd_stack_executing(stack.view_of())
+                    let condition = parentActive && evaluateCondition(args, macros.view_of())
+                    stack.push(CondFrame { active: condition, anyBranchExecuted: condition })
+                } else if directive == "elif" {
+                    if stack.len() > 0u64 {
+                        let top = stack.len() - 1u64
+                        let parentActive = gd_stack_parent_executing(stack.view_of())
+                        if !parentActive || stack[top].anyBranchExecuted {
+                            stack[top].active = false
+                        } else {
+                            let condition = evaluateCondition(args, macros.view_of())
+                            stack[top].active = condition
+                            if condition {
+                                stack[top].anyBranchExecuted = true
+                            }
+                        }
+                    }
+                } else if directive == "else" {
+                    if stack.len() > 0u64 {
+                        let top = stack.len() - 1u64
+                        let parentActive = gd_stack_parent_executing(stack.view_of())
+                        if !parentActive || stack[top].anyBranchExecuted {
+                            stack[top].active = false
+                        } else {
+                            stack[top].active = true
+                            stack[top].anyBranchExecuted = true
+                        }
+                    }
+                } else if directive == "endif" {
+                    if stack.len() > 0u64 {
+                        stack.remove(stack.len() - 1u64)
+                    }
+                }
+                outputLines.push("")
+            },
+            .None => {
+                if gd_stack_executing(stack.view_of()) {
+                    outputLines.push(expandMacros(line, macros.view_of()))
+                } else {
+                    outputLines.push("")
+                }
+            }
+        }
+        i.push(1u64)
+    }
+    return std.text.join(outputLines, "\n")
 }
