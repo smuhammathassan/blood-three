@@ -1,0 +1,456 @@
+/// Port of three/src/renderers/common/XRManager.js (three.js r189dev).
+/// WebXR session manager: stereo cameras (left/right + ArrayCamera), reference space
+/// and foveation settings, controllers, layers and the camera-update math.
+///
+/// Port notes / deviations (large):
+/// - three.js `XRManager extends EventDispatcher` and is built around browser WebXR
+///   objects (`navigator.xr`, `XRSession`, `XRFrame`, `XRWebGLBinding`, `XRGPUBinding`,
+///   `XRLayer`, `WebXRController`). Blood has no DOM / WebXR bindings, so all session,
+///   binding, layer and controller objects are opaque ids or value records:
+///   - `session: Option<XRSessionState>` holds the facts the manager reads
+///     (`id`, `environmentBlendMode`, `enabledFeatures`, `depthNear`, `depthFar`,
+///     `usesLayers`), replacing the live `XRSession`.
+///   - `controllers: std.Map<u64, XRControllerState>` stores the target-ray / grip /
+///     hand space ids per controller index (replaces `WebXRController`); `getController`
+///     / `getControllerGrip` / `getHand` return those ids (`None` = JS `null`).
+///   - `glBaseLayer`, `glProjLayer`, `glBinding`, `webgpuBinding`, `xrFrame`,
+///     `referenceSpace`, `customReferenceSpace` are `Option<u64>` ids.
+///   - `EventDispatcher` is embedded as `pub dispatcher`; the session event listeners
+///     (`onSessionEvent`, `onSessionEnd`, `onInputSourcesChange`, `onAnimationFrame`)
+///     are not registered (no closures); `endSession()` performs the state reset of
+///     `onSessionEnd`.
+///   - `setSession` (async, requests reference space / render state / layers and
+///     attaches DOM listeners) is reduced to `beginSession(session: XRSessionState)`
+///     which stores the session, sets `isPresenting`, picks multiview and returns the
+///     session id. `createQuadLayer` / `createCylinderLayer` / `createXRLayer` /
+///     `renderLayers` / `foveateBoundTexture` / `_initWebGPUSession` /
+///     `_getWebGPUViewData` / `getBinding` / `getWebGPUBinding` are reduced to
+///     descriptors / no-ops as documented on each function.
+/// - `updateCamera(camera)` IS ported: it needs the XR session and the camera's parent
+///   world matrix (passed as `parent_matrixWorld: Option<Matrix4>`; `None` = no parent).
+///   It updates the depth range, layer masks, camera matrices and the user camera's
+///   position / projection exactly as the JS helpers `updateCamera` / `updateUserCamera`.
+namespace three.renderers.common
+
+pub struct XRSessionState {
+    pub id: u64 = 0
+    pub environmentBlendMode: str = ""
+    pub enabledFeatures: Vec<str> = Vec.new()
+    pub usesLayers: bool = false
+    pub depthNear: Option<f64> = .None
+    pub depthFar: Option<f64> = .None
+    pub renderStateUpdated: bool = false
+}
+
+@derive(Copy)
+pub struct XRControllerState {
+    pub targetRaySpace_id: Option<u64> = .None
+    pub gripSpace_id: Option<u64> = .None
+    pub handSpace_id: Option<u64> = .None
+    pub connected: bool = false
+}
+
+pub struct XRLayerRecord {
+    pub kind: str = ""
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub pixelwidth: f64 = 0.0
+    pub pixelheight: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub centralAngle: f64 = 0.0
+    pub aspectratio: f64 = 0.0
+    pub samples: u64 = 0
+    pub renderTarget_id: u64 = 0
+    pub xrlayer_id: u64 = 0
+    pub rendercall_id: u64 = 0
+}
+
+@derive(Copy)
+pub struct XRCameraSettings {
+    pub camera_id: u64 = 0
+    pub fov: f64 = 0.0
+    pub zoom: f64 = 1.0
+}
+
+pub struct XRManager {
+    pub dispatcher: three.core.EventDispatcher = three.core.EventDispatcher.new()
+    pub enabled: bool = false
+    pub isPresenting: bool = false
+    pub cameraAutoUpdate: bool = true
+    pub renderer_id: u64 = 0
+    pub cameraL: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera {}
+    pub cameraR: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera {}
+    pub cameraXR: three.cameras.ArrayCamera = three.cameras.ArrayCamera {}
+    pub currentDepthNear: Option<f64> = .None
+    pub currentDepthFar: Option<f64> = .None
+    pub controllers: std.Map<u64, XRControllerState> = std.Map.new()
+    pub controllerInputSources: Vec<u64> = Vec.new()
+    pub xrRenderTarget: Option<XRRenderTarget> = .None
+    pub layers: Vec<XRLayerRecord> = Vec.new()
+    pub sessionUsesLayers: bool = false
+    pub supportsGlBinding: bool = false
+    pub supportsWebGPUBinding: bool = false
+    pub supportsLayers: bool = false
+    pub gl: Option<u64> = .None
+    pub currentAnimationContext: Option<u64> = .None
+    pub currentPixelRatio: Option<f64> = .None
+    pub currentSize: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub currentCameraSettings: Option<XRCameraSettings> = .None
+    pub referenceSpace: Option<u64> = .None
+    pub referenceSpaceType: str = "local-floor"
+    pub customReferenceSpace: Option<u64> = .None
+    pub framebufferScaleFactor: f64 = 1.0
+    pub foveation: f64 = 1.0
+    pub session: Option<XRSessionState> = .None
+    pub glBaseLayer: Option<u64> = .None
+    pub glBinding: Option<u64> = .None
+    pub webgpuBinding: Option<u64> = .None
+    pub glProjLayer: Option<u64> = .None
+    pub webgpuSupplyDepth: bool = false
+    pub xrFrame: Option<u64> = .None
+    pub useMultiviewIfPossible: bool = false
+    pub useMultiview: bool = false
+    pub nextLayerId: u64 = 1
+    pub lastWarning: str = ""
+    pub glProjLayer_fixedFoveation: f64 = 1.0
+    pub glBaseLayer_fixedFoveation: f64 = 1.0
+}
+
+/// `new XRManager(renderer, multiview = false)`.
+pub fn XRManager.new(renderer_id: u64, multiview: bool) -> XRManager {
+    let m = XRManager {
+        renderer_id: renderer_id,
+        cameraL: three.cameras.PerspectiveCamera.new(50.0, 1.0, 0.1, 2000.0),
+        cameraR: three.cameras.PerspectiveCamera.new(50.0, 1.0, 0.1, 2000.0),
+        useMultiviewIfPossible: multiview
+    }
+    m.cameraXR = three.cameras.ArrayCamera.new([m.cameraL.clone(), m.cameraR.clone()])
+    return m
+}
+
+/// `getController(index)`: the controller's target-ray space id (`null` → `None`).
+pub fn XRManager.getController(mut m: XRManager, index: u64) -> Option<u64> {
+    let c = m._getController(index)
+    return c.targetRaySpace_id
+}
+
+/// `getControllerGrip(index)`: the controller's grip space id.
+pub fn XRManager.getControllerGrip(mut m: XRManager, index: u64) -> Option<u64> {
+    let c = m._getController(index)
+    return c.gripSpace_id
+}
+
+/// `getHand(index)`: the controller's hand space id.
+pub fn XRManager.getHand(mut m: XRManager, index: u64) -> Option<u64> {
+    let c = m._getController(index)
+    return c.handSpace_id
+}
+
+/// `_getController(index)`: returns the controller state, creating an empty one.
+pub fn XRManager._getController(mut m: XRManager, index: u64) -> XRControllerState {
+    match m.controllers.lookup(index) {
+        .Some(c) => { return c }
+        .None => {
+            let c = XRControllerState {}
+            m.controllers.insert(index, c)
+            return c
+        }
+    }
+}
+
+/// Register a controller's spaces (helper replacing WebXRController's session hooks).
+pub fn XRManager.setController(mut m: XRManager, index: u64, targetRaySpace_id: Option<u64>, gripSpace_id: Option<u64>, handSpace_id: Option<u64>, connected: bool) {
+    m.controllers.insert(index, XRControllerState { targetRaySpace_id: targetRaySpace_id, gripSpace_id: gripSpace_id, handSpace_id: handSpace_id, connected: connected })
+}
+
+pub fn XRManager.getFoveation(m: XRManager) -> f64 {
+    return m.foveation
+}
+
+/// `setFoveation(foveation)`: stores the value and forwards it to the projection /
+/// base layer records (`fixedFoveation` on the opaque layer ids).
+pub fn XRManager.setFoveation(mut m: XRManager, foveation: f64) {
+    m.foveation = foveation
+    if m.glProjLayer.is_some() { m.glProjLayer_fixedFoveation = foveation }
+    if m.glBaseLayer.is_some() { m.glBaseLayer_fixedFoveation = foveation }
+}
+
+pub fn XRManager.getFramebufferScaleFactor(m: XRManager) -> f64 {
+    return m.framebufferScaleFactor
+}
+
+/// `setFramebufferScaleFactor(factor)`: stores the factor; while presenting the JS
+/// `warn(...)` is replaced by setting `lastWarning` (port note).
+pub fn XRManager.setFramebufferScaleFactor(mut m: XRManager, factor: f64) {
+    m.framebufferScaleFactor = factor
+    if m.isPresenting == true {
+        m.lastWarning = "XRManager: Cannot change framebuffer scale while presenting."
+    }
+}
+
+pub fn XRManager.getReferenceSpaceType(m: XRManager) -> str {
+    return m.referenceSpaceType.clone()
+}
+
+/// `setReferenceSpaceType(type)`: stores the type; while presenting the JS `warn(...)`
+/// is replaced by setting `lastWarning` (port note).
+pub fn XRManager.setReferenceSpaceType(mut m: XRManager, kind: str) {
+    m.referenceSpaceType = kind.clone()
+    if m.isPresenting == true {
+        m.lastWarning = "XRManager: Cannot change reference space type while presenting."
+    }
+}
+
+/// `getReferenceSpace()`: `customReferenceSpace || referenceSpace`.
+pub fn XRManager.getReferenceSpace(m: XRManager) -> Option<u64> {
+    match m.customReferenceSpace {
+        .Some(s) => { return .Some(s) }
+        .None => { return m.referenceSpace }
+    }
+}
+
+pub fn XRManager.setReferenceSpace(mut m: XRManager, space_id: Option<u64>) {
+    m.customReferenceSpace = space_id
+}
+
+/// `getCamera()`: the XR ArrayCamera.
+pub fn XRManager.getCamera(m: XRManager) -> three.cameras.ArrayCamera {
+    return m.cameraXR.clone()
+}
+
+/// `getEnvironmentBlendMode()`: from the active session (`None` when no session).
+pub fn XRManager.getEnvironmentBlendMode(m: XRManager) -> Option<str> {
+    match m.session {
+        .Some(s) => { return .Some(s.environmentBlendMode.clone()) }
+        .None => { return .None }
+    }
+}
+
+/// `getBaseLayer()`: the projection layer when present, else the base layer.
+pub fn XRManager.getBaseLayer(m: XRManager) -> Option<u64> {
+    match m.glProjLayer {
+        .Some(l) => { return .Some(l) }
+        .None => { return m.glBaseLayer }
+    }
+}
+
+/// `getBinding()`: returns (and caches) a GL binding id when the environment supports
+/// `XRWebGLBinding` (here `supportsGlBinding` + an active session).
+pub fn XRManager.getBinding(mut m: XRManager, gl_binding_id: u64) -> Option<u64> {
+    if m.glBinding.is_none() && m.supportsGlBinding == true && m.session.is_some() {
+        m.glBinding = .Some(gl_binding_id)
+    }
+    return m.glBinding
+}
+
+/// `getWebGPUBinding()`: returns (and caches) a WebGPU binding id when supported.
+pub fn XRManager.getWebGPUBinding(mut m: XRManager, webgpu_binding_id: u64) -> Option<u64> {
+    if m.webgpuBinding.is_none() && m.supportsWebGPUBinding == true && m.session.is_some() {
+        m.webgpuBinding = .Some(webgpu_binding_id)
+    }
+    return m.webgpuBinding
+}
+
+/// `_isWebGPUSession()`: WebGPU backend + session enabling the "webgpu" feature.
+pub fn XRManager.isWebGPUSession(m: XRManager, backend_isWebGPU: bool) -> bool {
+    if backend_isWebGPU != true || m.session.is_none() { return false }
+    let s = m.session ?? XRSessionState {}
+    return s.enabledFeatures.contains("webgpu")
+}
+
+/// `_validateWebGPUSession()`: returns true when the session is valid for a WebGPU
+/// backend (three.js throws when the "webgpu" feature is missing).
+pub fn XRManager.validateWebGPUSession(m: XRManager, backend_isWebGPU: bool) -> bool {
+    if backend_isWebGPU != true { return true }
+    return m.isWebGPUSession(backend_isWebGPU)
+}
+
+pub fn XRManager.getFrame(m: XRManager) -> Option<u64> {
+    return m.xrFrame
+}
+
+pub fn XRManager.useMultiview(m: XRManager) -> bool {
+    return m.useMultiview
+}
+
+/// `getSession()`: the session id (`null` → `None`).
+pub fn XRManager.getSession(m: XRManager) -> Option<u64> {
+    match m.session {
+        .Some(s) => { return .Some(s.id) }
+        .None => { return .None }
+    }
+}
+
+/// `setSession(session)` — renderer-free reduction: stores the session, enables
+/// multiview when possible (three.js disables it for WebGPU sessions), sets
+/// `isPresenting`, picks a projection/base layer id if given and returns the session
+/// id. Requesting the reference space, updating render state and attaching DOM
+/// listeners are the caller's responsibility.
+pub fn XRManager.beginSession(mut m: XRManager, session: XRSessionState, proj_layer_id: Option<u64>, base_layer_id: Option<u64>, reference_space_id: Option<u64>, backend_isWebGPU: bool) -> u64 {
+    m.session = .Some(session)
+    m.sessionUsesLayers = session.usesLayers
+    m.glProjLayer = proj_layer_id
+    m.glBaseLayer = base_layer_id
+    m.referenceSpace = reference_space_id
+    if backend_isWebGPU == true {
+        m.useMultiview = false
+    } else {
+        m.useMultiview = m.useMultiviewIfPossible
+    }
+    m.isPresenting = true
+    m.setFoveation(m.foveation)
+    return session.id
+}
+
+/// State reset performed by `onSessionEnd`: clears the session, layers, render target,
+/// reference space and animation state and sets `isPresenting = false`.
+pub fn XRManager.endSession(mut m: XRManager) -> u64 {
+    let ended: u64 = match m.session {
+        .Some(s) => s.id
+        .None => 0u64
+    }
+    m.session = .None
+    m.isPresenting = false
+    m.xrFrame = .None
+    m.glProjLayer = .None
+    m.glBaseLayer = .None
+    m.glBinding = .None
+    m.webgpuBinding = .None
+    m.referenceSpace = .None
+    m.xrRenderTarget = .None
+    m.layers = Vec.new()
+    m.sessionUsesLayers = false
+    m.useMultiview = false
+    m.currentDepthNear = .None
+    m.currentDepthFar = .None
+    m.currentCameraSettings = .None
+    m.currentAnimationContext = .None
+    m.controllers = std.Map.new()
+    m.controllerInputSources = Vec.new()
+    return ended
+}
+
+/// `createQuadLayer(width, height, translation, quaternion, pixelwidth, pixelheight,
+/// rendercall, attributes)`: records a quad layer (geometry / material / render target
+/// creation needs the renderer and is left to the caller). Returns the layer record
+/// (`xrlayer_id` is 0 until the caller attaches one via `attachLayerXRLayer`).
+pub fn XRManager.createQuadLayer(mut m: XRManager, width: f64, height: f64, pixelwidth: f64, pixelheight: f64, samples: u64, rendercall_id: u64) -> XRLayerRecord {
+    let layer = XRLayerRecord {
+        kind: "quad",
+        width: width,
+        height: height,
+        pixelwidth: pixelwidth,
+        pixelheight: pixelheight,
+        samples: samples,
+        rendercall_id: rendercall_id
+    }
+    m.layers.push(layer)
+    return layer
+}
+
+/// `createCylinderLayer(radius, centralAngle, aspectratio, translation, quaternion,
+/// pixelwidth, pixelheight, rendercall, attributes)`: records a cylinder layer.
+pub fn XRManager.createCylinderLayer(mut m: XRManager, radius: f64, centralAngle: f64, aspectratio: f64, pixelwidth: f64, pixelheight: f64, samples: u64, rendercall_id: u64) -> XRLayerRecord {
+    let layer = XRLayerRecord {
+        kind: "cylinder",
+        radius: radius,
+        centralAngle: centralAngle,
+        aspectratio: aspectratio,
+        pixelwidth: pixelwidth,
+        pixelheight: pixelheight,
+        samples: samples,
+        rendercall_id: rendercall_id
+    }
+    m.layers.push(layer)
+    return layer
+}
+
+/// `renderLayers()`: renders every registered layer's rendercall (the caller performs
+/// the render for each layer; this returns the layer records in order).
+pub fn XRManager.renderLayers(m: XRManager) -> Vec<XRLayerRecord> {
+    return m.layers.clone()
+}
+
+/// `foveateBoundTexture(renderTarget)`: reduced to recording the requested render
+/// target id (`glBinding.foveateBoundTexture` is a DOM/GL call).
+pub fn XRManager.foveateBoundTexture(mut m: XRManager, render_target_id: u64) -> bool {
+    if m.isPresenting != true || m.glProjLayer.is_none() { return false }
+    return true
+}
+
+fn xrUpdateCameraMatrix(mut cam: three.cameras.PerspectiveCamera, parent_matrixWorld: Option<three.math.Matrix4>) {
+    match parent_matrixWorld {
+        .None => { cam.object.matrixWorld.to_copy(cam.object.matrix) }
+        .Some(pw) => { cam.object.matrixWorld.multiplyMatrices(pw, cam.object.matrix) }
+    }
+    cam.matrixWorldInverse.to_copy(cam.object.matrixWorld)
+    cam.matrixWorldInverse.invert()
+}
+
+fn xrUpdateUserCamera(mut camera: three.cameras.PerspectiveCamera, xr_cam: three.cameras.PerspectiveCamera, parent_matrixWorld: Option<three.math.Matrix4>) {
+    match parent_matrixWorld {
+        .None => { camera.object.matrix.to_copy(xr_cam.object.matrixWorld) }
+        .Some(pw) => {
+            camera.object.matrix.to_copy(pw)
+            camera.object.matrix.invert()
+            camera.object.matrix.multiply(xr_cam.object.matrixWorld)
+        }
+    }
+    camera.object.matrix.decompose(mut camera.object.position, mut camera.object.quaternion, mut camera.object.scale)
+    camera.object.updateMatrixWorld(true)
+    camera.projectionMatrix.to_copy(xr_cam.projectionMatrix)
+    camera.projectionMatrixInverse.to_copy(xr_cam.projectionMatrixInverse)
+    let rad2deg = 180.0 / std.f64.PI
+    camera.fov = rad2deg * 2.0 * std.f64.atan(1.0 / camera.projectionMatrix.elements[5])
+    camera.zoom = 1.0
+}
+
+/// `updateCamera(camera)`: updates the XR stereo cameras (near/far, layer masks,
+/// world matrices, projection copied from the left camera) and the user camera
+/// (position / quaternion / scale decomposed from the XR camera, fov recomputed from
+/// the projection matrix). `parent_matrixWorld` is the user camera's parent world
+/// matrix (`None` when the camera has no parent). No-op when there is no session.
+/// Returns the updated ArrayCamera.
+pub fn XRManager.updateCamera(mut m: XRManager, mut camera: three.cameras.PerspectiveCamera, parent_matrixWorld: Option<three.math.Matrix4>) -> three.cameras.ArrayCamera {
+    if m.session.is_none() { return m.cameraXR.clone() }
+    let depthNear = camera.near
+    let depthFar = camera.far
+    m.cameraXR.camera.near = depthNear
+    m.cameraXR.camera.far = depthFar
+    m.cameraL.near = depthNear
+    m.cameraL.far = depthFar
+    m.cameraR.near = depthNear
+    m.cameraR.far = depthFar
+    m.cameraXR.isMultiViewCamera = m.useMultiview
+    if m.currentDepthNear != .Some(depthNear) || m.currentDepthFar != .Some(depthFar) {
+        match m.session {
+            .Some(s) => {
+                let sess = s
+                sess.depthNear = .Some(depthNear)
+                sess.depthFar = .Some(depthFar)
+                sess.renderStateUpdated = true
+                m.session = .Some(sess)
+            }
+            .None => {}
+        }
+        m.currentDepthNear = .Some(depthNear)
+        m.currentDepthFar = .Some(depthFar)
+    }
+    let mask: u32 = camera.object.layers.mask | 6u32
+    m.cameraXR.camera.object.layers.mask = mask
+    m.cameraL.object.layers.mask = mask & ~4u32
+    m.cameraR.object.layers.mask = mask & ~2u32
+    xrUpdateCameraMatrix(mut m.cameraXR.camera, parent_matrixWorld)
+    for i in 0..m.cameraXR.cameras.len() {
+        let c = m.cameraXR.cameras[i].clone()
+        xrUpdateCameraMatrix(mut c, parent_matrixWorld)
+        m.cameraXR.cameras[i] = c
+    }
+    m.cameraXR.camera.projectionMatrix.to_copy(m.cameraL.projectionMatrix)
+    m.cameraXR.camera.projectionMatrixInverse.to_copy(m.cameraL.projectionMatrixInverse)
+    if m.currentCameraSettings.is_none() {
+        m.currentCameraSettings = .Some(XRCameraSettings { camera_id: camera.object.id, fov: camera.fov, zoom: camera.zoom })
+    }
+    xrUpdateUserCamera(mut camera, m.cameraXR.camera, parent_matrixWorld)
+    return m.cameraXR.clone()
+}

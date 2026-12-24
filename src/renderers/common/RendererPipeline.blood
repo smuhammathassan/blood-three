@@ -1,0 +1,2580 @@
+/// Port of three/src/renderers/common/Renderer.js (three.js r189dev) — render pipeline internals.
+/// Methods on the existing `Renderer` struct for the render pass:
+/// `render` / `_renderScene` / `_renderOutput` / `_renderOutputLayers` / `_getFrameBufferTarget` /
+/// `_renderBundles` / `_renderBundle` / `_bundleNeedsUpdate` / `_renderTransparents` /
+/// `_renderObjects` / `_updateCamera` / `renderObject` / `_renderObjectDirect` /
+/// `_createObjectPipeline` / `_getShadowNodes` / `_updateDispatchSize` / `clear` /
+/// `compileAsync` / `compileComputeAsync` / `compute` / `copyFramebufferToTexture` /
+/// `copyTextureToTexture` / `readRenderTargetPixelsAsync` / `initTexture` / `initRenderTarget` /
+/// `hasFeature` / `hasCompatibility`, plus the precompile state helpers.
+///
+/// Algorithm (unchanged from three.js):
+///   render -> _renderScene: lighting.beginRender -> renderContext (viewport/scissor/clip) ->
+///   drawingPipeline.begin -> renderLists.get -> beginRenderList -> project (projectObject pushes
+///   to the render list) -> finishRenderList (lights) -> sortObjects -> render-target/drawing
+///   buffer state -> scissor clamp -> background.update -> backend.beginRender ->
+///   _renderBundles -> _renderObjects(opaque) -> _renderTransparents(transparent) ->
+///   backend.finishRender -> restore state -> _renderOutput (tone mapping / color space quad pass).
+///
+/// Port notes / deviations (important):
+/// - **Name collisions.** `Renderer.blood` already declares stubs with the three.js names
+///   (`render`, `clear`, `clearColor/Depth/Stencil`, `compileAsync`, `compileComputeAsync`,
+///   `compute`, `computeAsync`, `renderObject`, `copyFramebufferToTexture`, `copyTextureToTexture`,
+///   `readRenderTargetPixelsAsync`, `initTexture`, `initRenderTarget`, `hasFeature`,
+///   `hasCompatibility`). Blood rejects duplicate definitions in a namespace, so the real
+///   implementations are exposed with a `pipeline` prefix where a stub exists
+///   (`pipelineRender`, `pipelineClear`, `pipelineRenderObject`, `pipelineCompileAsync`, ...).
+///   The integrator should delete those stubs from `Renderer.blood` and rename (or forward) these.
+///   Non-colliding three.js internals keep their exact names (`_renderScene`, `_renderOutput`, ...).
+/// - **No references / no closures.** three.js `Renderer` holds live subsystem objects and
+///   scene/camera/object/material references. Blood `Renderer` stores ids for most subsystems
+///   (`_objects_id`, `_nodes_id`, `_pipelines_id`, `_bindings_id`, `_geometries_id` no:
+///   `_geometries_id`, `_attributes_id`, `_bundles_id`, `_renderLists_id`, `_background_id`,
+///   `backend_id`, `xr_id`, `drawingPipeline_id`) which cannot be dereferenced. This file
+///   therefore bundles the value-typed runtime state in `RendererPipeline` (`renderLists`,
+///   `bundles`, `textures`, `background`, clipping contexts, frame-buffer-target cache, quad
+///   cache, bundle data, precompile stack) and routes every call into a not-owned / id-only
+///   subsystem (RenderObjects, NodeManager, Geometries, Bindings, Pipelines,
+///   StandardDrawingPipeline, XRManager, Animation, Backend, QuadMesh output, material / scene /
+///   object accessors) through `RendererPipelineHooks` function pointers (all optional;
+///   absent = no-op / default). This keeps the call order faithful and every step observable,
+///   and lets the integrator swap each hook for a direct call once the subsystem structs are owned.
+/// - `scene`/`camera` are ids. `RenderSceneRequest` carries the values three.js reads off them
+///   (`isScene`, `isQuadMesh`, `matrixWorldAutoUpdate`, `background`, camera flags,
+///   `overrideIsShadowPass`, `cameraMatrixWorldInverse`). The module-level `_scene` fallback
+///   (used when `scene.isScene !== true`) is `DEFAULT_SCENE_ID = 0`.
+/// - `RenderContexts.get` returns an *index* into `r._renderContexts.contexts`; that index is
+///   stored in `r._currentRenderContext_id` (three.js stores the RenderContext reference).
+/// - `RenderContexts.get` takes `callDepth: u64`; three.js passes `-1` for the clear/init
+///   render context. `CLEAR_CALL_DEPTH = std.u64.MAX` is the stand-in (keeps that context's
+///   cache key distinct from a top-level render at call depth 0).
+/// - `RenderContext` has no `viewportValue.minDepth/maxDepth` fields, so the viewport min/max
+///   depth values read by `_renderScene` are not stored (gap).
+/// - `_textures.get(renderTarget).depthInitialized` has no field on `RenderTargetData`; the
+///   depth-initialized bookkeeping is kept in `RendererPipeline.depthInitializedTargets`.
+/// - `nodeFrame.renderId` / `nodeFrame.frameId` are replaced by `RendererPipeline.nodeFrameRenderId`
+///   and `r.info.frame`.
+/// - `_frameBufferTargets` is a `std.Map<u64, FrameBufferTarget>` keyed by the canvas/output
+///   target id (`0` = canvas target). A frame-buffer target's texture id is its own id
+///   (`texture_id = id`). The three.js dispose listener on the owning target becomes
+///   `Renderer._disposeFrameBufferTarget`.
+/// - `_quadCache` entries hold the quad id (created through `hooks.quadCreate`) instead of a
+///   `QuadMesh(new NodeMaterial())`; the fragment-node wiring (`nodes.getOutputNode`) is a hook.
+/// - `_bundles` / `backend.get(renderBundle)` bundle data (version, drawingPipeline,
+///   renderObjects, bundleGPU, attributesDisposeVersion) is kept in `RendererPipeline.bundleData`
+///   keyed by bundle-group id (the Blood `RenderBundle` only carries the three key ids).
+///   `RenderList.bundles` only stores bundle-group ids, so `_renderScene` hands `_renderBundle`
+///   a fresh empty bundle `RenderList` with the current scene/camera/lights ids (deviation:
+///   three.js keeps a separate render list per bundle group). `version = null` on invalidation
+///   is `version = 0` + `versionInvalidated = true`.
+/// - `_renderObjectsMultiView` does not exist in this three.js revision (r189dev); nothing to
+///   port. Multi-view output is handled by `_renderOutputLayers` (layer loop + activeCubeFace).
+/// - Materials are ids. `material.side` mutations (`BackSide`/`FrontSide`/`DoubleSide` around the
+///   transparent double pass, override-material fields, shadow-pass side) are recorded in
+///   `RendererPipeline.materialSides` and forwarded through `hooks.materialSetSide`;
+///   `MaterialState` carries the fields `renderObject`/`_getShadowNodes` read. Override material
+///   `displacementScale` / `displacementBias` are not in `MaterialState` (only `hasDisplacementMap`).
+/// - `computeAsync` / `clearAsync` / `renderAsync` are dropped: Blood has no async here, so
+///   `pipelineCompute` / `pipelineClear` are synchronous and the caller awaits init itself.
+///   `compileAsync` / `compileComputeAsync` are synchronous equivalents: the pipeline pass runs,
+///   then every queued `CompilationItem` is built in order; the promise pool / yield scheduler /
+///   `onProgress` (`ProgressEvent`) become the returned counters.
+/// - Exceptions become return values: `render`/`compileAsync` return `.None` / zeroed results
+///   before init, `clear` returns `false`, `compute` returns `error = 1|2`, `hasFeature` /
+///   `hasCompatibility` / `initTexture` return `false` before init.
+/// - `backend.clear`, `backend.beginRender/finishRender`, `backend.beginBundle/finishBundle/
+///   addBundle`, `backend.draw`, `backend.beginCompute/finishCompute/compute`,
+///   `backend.copyFramebufferToTexture` etc. are hooks because `Backend` is not owned by the
+///   pipeline (only `backend_id` is stored on `Renderer`).
+namespace three.renderers.common
+
+// ---------------------------------------------------------------------------
+// Sentinels / constants
+// ---------------------------------------------------------------------------
+
+/// `_handleObjectFunction`: `this._renderObjectDirect` (0) / `this._createObjectPipeline` (1).
+pub const HANDLE_OBJECT_DIRECT: i64 = 0
+pub const HANDLE_OBJECT_CREATE_PIPELINE: i64 = 1
+
+/// `passId` sentinels (three.js passes the string `'backSide'` / `null`).
+pub const PASS_ID_DEFAULT: u64 = 0
+pub const PASS_ID_BACK_SIDE: u64 = 1
+
+/// Module-level `_scene` fallback id (`scene.isScene !== true`).
+pub const DEFAULT_SCENE_ID: u64 = 0
+
+/// `callDepth = -1` stand-in for the clear / initRenderTarget render context key.
+pub const CLEAR_CALL_DEPTH: u64 = std.u64.MAX
+
+/// `this.lighting` key for `RenderLists` (three.js keys by the Lighting object).
+pub const LIGHTING_KEY: u64 = 0
+
+/// `compute()` validation errors (three.js throws).
+pub const COMPUTE_ERROR_NONE: i64 = 0
+pub const COMPUTE_ERROR_INVALID_NODE: i64 = 1
+pub const COMPUTE_ERROR_DISPATCH_SIZE: i64 = 2
+
+// ---------------------------------------------------------------------------
+// Small value descriptors
+// ---------------------------------------------------------------------------
+
+/// The fields `Renderer`/`_renderScene`/`_getFrameBufferTarget`/`clear` read off a render target
+/// (three.js passes the live `RenderTarget`). `.None` as an argument means the canvas target.
+@derive(Copy)
+pub struct OutputTargetInfo {
+    pub id: u64 = 0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub viewport: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)
+    pub scissor: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)
+    pub pixelRatio: f64 = 1.0
+    pub scissorTest: bool = false
+    pub depthBuffer: bool = true
+    pub stencilBuffer: bool = false
+    pub samples: u64 = 0
+    pub format: i64 = 1023
+    pub type: i64 = 1016
+    pub textureCount: u64 = 1
+    pub texture_id: u64 = 0
+    pub depthTexture_id: Option<u64> = .None
+    pub multiview: bool = false
+    pub useArrayDepthTexture: bool = false
+    pub isArrayTexture: bool = false
+    pub layers: u64 = 1
+    pub resolveDepthBuffer: bool = true
+    pub resolveStencilBuffer: bool = true
+    pub storeMultisampledColorBuffer: bool = true
+    pub storeMultisampledDepthBuffer: bool = true
+    pub storeMultisampledStencilBuffer: bool = true
+    pub _autoAllocateDepthBuffer: bool = false
+}
+
+/// The intermediate target `_getFrameBufferTarget()` creates when tone mapping / output color
+/// space / dithering differ from the working color space (three.js `new RenderTarget(...)` with
+/// `isPostProcessingRenderTarget = true`). Cached in `RendererPipeline.frameBufferTargets`.
+@derive(Copy)
+pub struct FrameBufferTarget {
+    pub id: u64 = 0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub depthBuffer: bool = true
+    pub stencilBuffer: bool = false
+    pub type: i64 = 1016
+    pub format: i64 = 1023
+    pub generateMipmaps: bool = false
+    pub minFilter: i64 = 1006
+    pub magFilter: i64 = 1006
+    pub samples: u64 = 0
+    pub viewport: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)
+    pub scissor: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)
+    pub scissorTest: bool = false
+    pub texture_id: u64 = 0
+    pub multiview: bool = false
+    pub useArrayDepthTexture: bool = false
+    pub resolveDepthBuffer: bool = true
+    pub resolveStencilBuffer: bool = true
+    pub storeMultisampledColorBuffer: bool = true
+    pub storeMultisampledDepthBuffer: bool = true
+    pub storeMultisampledStencilBuffer: bool = true
+    pub _autoAllocateDepthBuffer: bool = false
+    pub isPostProcessingRenderTarget: bool = true
+}
+
+/// The camera fields `_updateCamera` / `_renderScene` read.
+@derive(Copy)
+pub struct CameraUpdateInfo {
+    pub id: u64 = 0
+    pub reversedDepth: bool = false
+    pub coordinateSystem: i64 = 0
+    pub hasParent: bool = false
+    pub matrixWorldAutoUpdate: bool = true
+    pub isArrayCamera: bool = false
+    pub subCameraCount: u64 = 0
+    pub isOrthographicCamera: bool = false
+    pub xrCameraAutoUpdate: bool = true
+}
+
+/// Result of `_updateCamera` (the caller applies the camera mutations it asks for).
+@derive(Copy)
+pub struct CameraUpdateResult {
+    pub camera_id: u64 = 0
+    pub projectionMatrixNeedsUpdate: bool = false
+    pub updateMatrixWorld: bool = false
+    pub reversedDepthChanged: bool = false
+    pub coordinateSystemChanged: bool = false
+    pub subCamerasChanged: bool = false
+    pub subCameraCount: u64 = 0
+    pub usedXRCamera: bool = false
+    pub coordinateSystem: i64 = 0
+}
+
+/// Everything `_renderScene` / `compileAsync` read off the scene, camera and render target.
+pub struct RenderSceneRequest {
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub isScene: bool = false
+    pub isQuadMesh: bool = false
+    pub isSceneOrGroup: bool = false
+    pub matrixWorldAutoUpdate: bool = true
+    pub environmentBlendMode: str = "opaque"
+    pub background: BackgroundKind = BackgroundKind.None
+    pub camera: CameraUpdateInfo = CameraUpdateInfo {}
+    pub outputTarget: Option<OutputTargetInfo> = .None
+    pub useFrameBufferTarget: bool = true
+    pub overrideIsShadowPass: bool = false
+    pub cameraMatrixWorldInverse: three.math.Matrix4 = three.math.Matrix4 {}
+}
+
+/// The material fields `renderObject` / `_getShadowNodes` / `_renderObjectDirect` read.
+@derive(Copy)
+pub struct MaterialState {
+    pub id: u64 = 0
+    pub allowOverride: bool = true
+    pub transparent: bool = false
+    pub side: i64 = 0
+    pub forceSinglePass: bool = false
+    pub isShadowPassMaterial: bool = false
+    pub isNodeMaterial: bool = false
+    pub alphaTest: f64 = 0.0
+    pub alphaHash: bool = false
+    pub hasMap: bool = false
+    pub hasColorNode: bool = false
+    pub hasPositionNode: bool = false
+    pub hasDepthNode: bool = false
+    pub hasCastShadowNode: bool = false
+    pub hasCastShadowPositionNode: bool = false
+    pub hasMaskNode: bool = false
+    pub hasTransmission: bool = false
+    pub hasTransmissionNode: bool = false
+    pub hasBackdropNode: bool = false
+    pub hasDisplacementMap: bool = false
+    pub hasAlphaMap: bool = false
+    pub version: u64 = 0
+    pub shadowSide: Option<i64> = .None
+    pub colorNode_id: Option<u64> = .None
+    pub depthNode_id: Option<u64> = .None
+    pub positionNode_id: Option<u64> = .None
+    pub castShadowNode_id: Option<u64> = .None
+    pub castShadowPositionNode_id: Option<u64> = .None
+}
+
+/// `scene.overrideMaterial !== null` plus the override material's own state.
+@derive(Copy)
+pub struct OverrideMaterialInfo {
+    pub enabled: bool = false
+    pub isShadowPassMaterial: bool = false
+    pub isNodeMaterial: bool = false
+    pub material: MaterialState = MaterialState {}
+}
+
+/// The override-material fields `renderObject` saves before mutating and restores after
+/// (`colorNode`, `depthNode`, `positionNode`, `side`, `displacementMap`).
+@derive(Copy)
+pub struct OverrideMaterialSaved {
+    pub active: bool = false
+    pub colorNode_id: Option<u64> = .None
+    pub depthNode_id: Option<u64> = .None
+    pub positionNode_id: Option<u64> = .None
+    pub side: i64 = 0
+    pub hasDisplacementMap: bool = false
+}
+
+/// `_getShadowNodes(material)` cache entry.
+@derive(Copy)
+pub struct ShadowNodeCacheEntry {
+    pub version: u64 = 0
+    pub colorNode_id: Option<u64> = .None
+    pub colorNodeImplicit: bool = false
+    pub depthNode_id: Option<u64> = .None
+    pub positionNode_id: Option<u64> = .None
+}
+
+/// One `renderObject(...)` call handed to the current render-object function.
+@derive(Copy)
+pub struct RenderObjectCall {
+    pub object_id: u64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub geometry_id: u64 = 0
+    pub material_id: u64 = 0
+    pub group_id: Option<u64> = .None
+    pub lightsNode_id: u64 = 0
+    pub clippingContext_id: Option<u64> = .None
+    pub passId: Option<u64> = .None
+}
+
+/// A bundle reference: `bundleGroup` + camera + its render list (three.js bundle object).
+pub struct BundleRef {
+    pub bundleGroup_id: u64 = 0
+    pub bundleGroupVersion: u64 = 0
+    pub camera_id: u64 = 0
+    pub renderList: RenderList = RenderList.new(0, 0, 0, 0)
+}
+
+/// Queued by `_createObjectPipeline` during `compileAsync`; built in the second loop.
+@derive(Copy)
+pub struct CompilationItem {
+    pub object_id: u64 = 0
+    pub material_id: u64 = 0
+    pub side: i64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub lightsNode_id: u64 = 0
+    pub group_id: Option<u64> = .None
+    pub clippingContext_id: Option<u64> = .None
+    pub passId: Option<u64> = .None
+    pub renderContextIndex: u64 = 0
+    pub precompilationState: PrecompilationState = PrecompilationState {}
+}
+
+/// `_getPrecompilationState()` + `_beginPreCompile` / `_finishPreCompile` saved fields.
+@derive(Copy)
+pub struct PrecompilationState {
+    pub renderTarget_id: Option<u64> = .None
+    pub activeCubeFace: u64 = 0
+    pub activeMipmapLevel: u64 = 0
+    pub mrt_id: Option<u64> = .None
+    pub renderContextIndex: Option<u64> = .None
+    pub item_index: Option<u64> = .None
+    pub item_material_id: Option<u64> = .None
+    pub item_side: i64 = 0
+    pub item_saved_side: i64 = 0
+    pub previousRenderTarget_id: Option<u64> = .None
+    pub previousActiveCubeFace: u64 = 0
+    pub previousActiveMipmapLevel: u64 = 0
+    pub previousMRT_id: Option<u64> = .None
+    pub previousRenderContextIndex: Option<u64> = .None
+    pub previousRenderObjectFunction_id: Option<u64> = .None
+    pub previousHandleObjectFunction: i64 = 0
+    pub previousCompilationPromisesLen: u64 = 0
+    pub previousNodeFrameRenderId: u64 = 0
+    pub hasPreviousState: bool = false
+}
+
+/// Bundle cache data (`backend.get(renderBundle)` in three.js).
+pub struct BundleData {
+    pub bundleGPU: bool = false
+    pub version: u64 = 0
+    pub versionInvalidated: bool = false
+    pub drawingPipeline_id: u64 = 0
+    pub attributesDisposeVersion: u64 = 0
+    pub renderObjects: Vec<u64> = Vec.new()
+}
+
+/// `_quadCache` entry.
+@derive(Copy)
+pub struct OutputQuad {
+    pub quad_id: u64 = 0
+    pub cacheKey: u64 = 0
+    pub fragmentNode_id: u64 = 0
+    pub materialNeedsUpdate: bool = false
+}
+
+@derive(Copy)
+pub struct ClearRecord {
+    pub called: bool = false
+    pub initialized: bool = false
+    pub color: bool = true
+    pub depth: bool = true
+    pub stencil: bool = true
+    pub renderContextIndex: Option<u64> = .None
+    pub renderTargetId: Option<u64> = .None
+    pub usedFrameBufferTarget: bool = false
+    pub renderOutputCalled: bool = false
+}
+
+@derive(Copy)
+pub struct RenderOutputRecord {
+    pub called: bool = false
+    pub renderTargetId: u64 = 0
+    pub quad_id: u64 = 0
+    pub created: bool = false
+    pub cacheKey: u64 = 0
+    pub fragmentNodeUpdated: bool = false
+    pub sceneCalls: u64 = 0
+    pub autoClearRestored: bool = true
+    pub xrEnabledRestored: bool = true
+}
+
+/// What `_renderTransparents` did (back-side pass, front-side pass, side restore).
+@derive(Copy)
+pub struct TransparentPasses {
+    pub doublePass: bool = false
+    pub doublePassListCount: u64 = 0
+    pub renderListCount: u64 = 0
+    pub backSidePassItems: u64 = 0
+    pub frontSidePassItems: u64 = 0
+    pub finalSide: i64 = 2
+}
+
+/// What `pipelineRenderObject` did for one render item.
+@derive(Copy)
+pub struct RenderObjectPasses {
+    pub materialOverride: bool = false
+    pub doublePass: bool = false
+    pub backSideCalls: u64 = 0
+    pub frontSideCalls: u64 = 0
+    pub effectiveMaterialId: u64 = 0
+    pub effectiveSide: i64 = 0
+    pub shadowNodesVersion: u64 = 0
+}
+
+@derive(Copy)
+pub struct CompileResult {
+    pub initialized: bool = false
+    pub deviceLost: bool = false
+    pub items: u64 = 0
+    pub processed: u64 = 0
+    pub pipelinesRequested: u64 = 0
+    pub opaqueItems: u64 = 0
+    pub transparentItems: u64 = 0
+    pub renderContextIndex: Option<u64> = .None
+    pub usedFrameBufferTarget: bool = false
+}
+
+@derive(Copy)
+pub struct ComputeResult {
+    pub initialized: bool = false
+    pub deviceLost: bool = false
+    pub error: i64 = 0
+    pub calls: u64 = 0
+    pub computeCalls: u64 = 0
+    pub processed: u64 = 0
+    pub dispatched: u64 = 0
+    pub pipelinesRequested: u64 = 0
+    pub nodeFrameRenderId: u64 = 0
+}
+
+@derive(Copy)
+pub struct CopyFramebufferResult {
+    pub valid: bool = false
+    pub rectangle: three.math.Vector4 = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    pub renderContextIndex: Option<u64> = .None
+    pub renderTargetId: Option<u64> = .None
+    pub textureUpdated: bool = false
+    pub renderTargetUpdated: bool = false
+    /// 0 = none, 1 = current render context, 2 = render target data.
+    pub renderContextSource: i64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Hook query records
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ProjectQuery {
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub pass: u64 = 0
+    pub clippingContext_id: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct RenderObjectQuery {
+    pub object_id: u64 = 0
+    pub material_id: u64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub lightsNode_id: u64 = 0
+    pub renderContextIndex: u64 = 0
+    pub clippingContext_id: Option<u64> = .None
+    pub passId: Option<u64> = .None
+    pub group_id: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct SceneCallbackQuery {
+    pub renderer_id: u64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub render_target_id: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct ObjectCallbackQuery {
+    pub renderer_id: u64 = 0
+    pub object_id: u64 = 0
+    pub scene_id: u64 = 0
+    pub camera_id: u64 = 0
+    pub geometry_id: u64 = 0
+    pub material_id: u64 = 0
+    pub group_id: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct ReadbackQuery {
+    pub texture_id: u64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub faceIndex: u64 = 0
+}
+
+@derive(Copy)
+pub struct ClearQuery {
+    pub color: bool = true
+    pub depth: bool = true
+    pub stencil: bool = true
+    pub renderContextIndex: Option<u64> = .None
+}
+
+/// Extension points for subsystems that `Renderer` only stores ids for (or that are not owned by
+/// the pipeline). Every hook is optional; when absent the step is a no-op (or the documented default).
+pub struct RendererPipelineHooks {
+    // --- RenderObjects ---
+    pub getRenderObject: Option<fn(RenderObjectQuery) -> u64> = .None
+    pub setRenderObjectGroup: Option<fn(u64, Option<u64>)> = .None
+    pub setRenderObjectBundle: Option<fn(u64, Option<u64>)> = .None
+    // --- NodeManager ---
+    pub nodesNeedsRefresh: Option<fn(u64) -> i64> = .None
+    pub nodesUpdateBefore: Option<fn(u64)> = .None
+    pub nodesUpdateForRender: Option<fn(u64)> = .None
+    pub nodesUpdateAfter: Option<fn(u64)> = .None
+    pub nodesDelete: Option<fn(u64)> = .None
+    pub nodesSetOutputLayerIndex: Option<fn(u64)> = .None
+    pub nodesGetOutputCacheKey: Option<fn() -> u64> = .None
+    pub nodesGetOutputNode: Option<fn(u64) -> u64> = .None
+    pub nodesUpdateBeforeForCompute: Option<fn(u64)> = .None
+    pub nodesUpdateForCompute: Option<fn(u64)> = .None
+    pub nodesUpdateAfterForCompute: Option<fn(u64)> = .None
+    // --- Geometries ---
+    pub geometriesUpdateForRender: Option<fn(u64) -> bool> = .None
+    // --- Bindings ---
+    pub bindingsUpdateForRender: Option<fn(u64)> = .None
+    pub bindingsUpdateSharedForRender: Option<fn(u64)> = .None
+    pub bindingsUpdateForCompute: Option<fn(u64)> = .None
+    pub bindingsGetForCompute: Option<fn(u64) -> u64> = .None
+    pub bindingsDeleteForCompute: Option<fn(u64)> = .None
+    // --- Pipelines ---
+    pub pipelinesUpdateForRender: Option<fn(u64)> = .None
+    pub pipelinesIsReady: Option<fn(u64) -> bool> = .None
+    pub pipelinesGetForRender: Option<fn(u64)> = .None
+    pub pipelinesGetForCompute: Option<fn(u64, u64) -> u64> = .None
+    pub pipelinesHas: Option<fn(u64) -> bool> = .None
+    pub pipelinesDelete: Option<fn(u64)> = .None
+    // --- Backend ---
+    pub backendClear: Option<fn(ClearQuery)> = .None
+    pub backendBeginRender: Option<fn(u64)> = .None
+    pub backendFinishRender: Option<fn(u64)> = .None
+    pub backendDraw: Option<fn(u64)> = .None
+    pub backendBeginBundle: Option<fn(u64)> = .None
+    pub backendFinishBundle: Option<fn(u64, u64)> = .None
+    pub backendAddBundle: Option<fn(u64, u64)> = .None
+    pub backendBeginCompute: Option<fn(Vec<u64>)> = .None
+    pub backendFinishCompute: Option<fn(Vec<u64>)> = .None
+    pub backendCompute: Option<fn(u64, u64)> = .None
+    pub backendUpdateTimeStampUID: Option<fn(u64)> = .None
+    pub backendInitRenderTarget: Option<fn(u64)> = .None
+    pub backendCopyFramebufferToTexture: Option<fn(u64, Option<u64>, three.math.Vector4)> = .None
+    pub backendCopyTextureToTexture: Option<fn(u64, u64)> = .None
+    pub backendCopyTextureToBuffer: Option<fn(ReadbackQuery) -> Option<Vec<u8>>> = .None
+    pub backendHasFeature: Option<fn(str) -> bool> = .None
+    pub backendHasCompatibility: Option<fn(str) -> bool> = .None
+    pub backendGetClearColor: Option<fn() -> Color4> = .None
+    // --- StandardDrawingPipeline ---
+    pub drawingPipelinePrepare: Option<fn(u64, u64)> = .None
+    pub drawingPipelineBegin: Option<fn(u64, u64)> = .None
+    pub drawingPipelineProject: Option<fn(ProjectQuery, RenderList) -> RenderList> = .None
+    // --- Scene / object / camera accessors & callbacks ---
+    pub sceneUpdateMatrixWorld: Option<fn(u64)> = .None
+    pub sceneOnBeforeRender: Option<fn(SceneCallbackQuery)> = .None
+    pub sceneOnAfterRender: Option<fn(SceneCallbackQuery)> = .None
+    pub objectOnBeforeRender: Option<fn(ObjectCallbackQuery)> = .None
+    pub objectOnAfterRender: Option<fn(ObjectCallbackQuery)> = .None
+    pub cameraUpdateMatrixWorld: Option<fn(u64)> = .None
+    pub cameraUpdateProjectionMatrix: Option<fn(u64)> = .None
+    pub materialGetState: Option<fn(u64) -> MaterialState> = .None
+    pub materialSetSide: Option<fn(u64, i64)> = .None
+    pub sceneGetOverride: Option<fn(u64) -> OverrideMaterialInfo> = .None
+    pub collectTargetSceneLights: Option<fn(u64, u64) -> Vec<u64>> = .None
+    // --- Sorting (three.js `_opaqueSort` / `_transparentSort` function references) ---
+    pub opaqueSort: Option<fn(RenderItem, RenderItem) -> std.Ordering> = .None
+    pub transparentSort: Option<fn(RenderItem, RenderItem) -> std.Ordering> = .None
+    // --- XRManager ---
+    pub xrUpdateCamera: Option<fn(u64) -> u64> = .None
+    // --- Output quad (QuadMesh + NodeMaterial + nodes output) ---
+    pub quadCreate: Option<fn(u64, u64) -> u64> = .None
+    pub quadSetFragmentNode: Option<fn(u64, u64)> = .None
+    pub quadMarkNeedsUpdate: Option<fn(u64)> = .None
+    // --- Animation ---
+    pub animationStart: Option<fn()> = .None
+    // --- Compute nodes ---
+    pub computeNodeOnInit: Option<fn(u64)> = .None
+    pub computeNodeAddDisposeListener: Option<fn(u64)> = .None
+    pub computeNodeIsComputeNode: Option<fn(u64) -> bool> = .None
+    pub computeNodeHasDispatchSize: Option<fn(u64) -> bool> = .None
+    pub attributesUpdateIndirect: Option<fn(u64)> = .None
+    // --- Bundles ---
+    pub bundleAttributeDisposed: Option<fn(u64) -> bool> = .None
+    // --- Custom renderObjectFunction (`r._renderObjectFunction`) ---
+    pub callRenderObjectFunction: Option<fn(RenderObjectCall) -> bool> = .None
+}
+
+/// Runtime state of the render pipeline (the value-typed part of what three.js keeps on
+/// `Renderer`: render lists, bundles, textures, background, caches and the precompile stack).
+pub struct RendererPipeline {
+    pub hooks: RendererPipelineHooks = RendererPipelineHooks {}
+    pub renderLists: RenderLists = RenderLists.new()
+    pub bundles: RenderBundles = RenderBundles.new()
+    pub textures: Textures = Textures.new(0, 0, 0)
+    pub background: Background = Background.new(0, 0)
+    pub isWebGLBackend: bool = false
+    pub clippingContexts: Vec<ClippingContext> = Vec.new()
+    pub nextClippingContextId: u64 = 1
+    pub frameBufferTargets: std.Map<u64, FrameBufferTarget> = std.Map.new()
+    pub nextFrameBufferTargetId: u64 = 1
+    pub quadCache: std.Map<u64, OutputQuad> = std.Map.new()
+    pub bundleData: std.Map<u64, BundleData> = std.Map.new()
+    pub depthInitializedTargets: std.Map<u64, bool> = std.Map.new()
+    pub materialSides: std.Map<u64, i64> = std.Map.new()
+    pub shadowNodeCache: std.Map<u64, ShadowNodeCacheEntry> = std.Map.new()
+    pub nodeFrameRenderId: u64 = 0
+    pub handleObjectFunction: i64 = 0
+    pub compilationPromises: Vec<CompilationItem> = Vec.new()
+    pub precompilationStack: Vec<PrecompilationState> = Vec.new()
+    pub overrideMaterialSaved: OverrideMaterialSaved = OverrideMaterialSaved {}
+    pub overrideMaterialRestored: MaterialState = MaterialState {}
+    pub lastClear: ClearRecord = ClearRecord {}
+    pub lastRenderOutput: RenderOutputRecord = RenderOutputRecord {}
+    pub lastTransparentPasses: TransparentPasses = TransparentPasses {}
+    pub lastRenderObjectPasses: RenderObjectPasses = RenderObjectPasses {}
+    pub attributeDisposeVersion: u64 = 0
+}
+
+pub fn RendererPipeline.new(r: Renderer) -> RendererPipeline {
+    let nodesId = r._nodes_id ?? 0u64
+    return RendererPipeline {
+        textures: Textures.new(0u64, r.backend_id, 0u64),
+        background: Background.new(0u64, nodesId)
+    }
+}
+
+pub fn RendererPipeline.default() -> RendererPipeline {
+    return RendererPipeline {}
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => {
+            match b {
+                .Some(y) => { return x == y }
+                .None => { return false }
+            }
+        }
+        .None => {
+            match b {
+                .Some(_) => { return false }
+                .None => { return true }
+            }
+        }
+    }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    return if a > b { a } else { b }
+}
+
+fn shift_mip(v: f64, level: u64) -> f64 {
+    if v <= 0.0 { return 0.0 }
+    return (v.to_u64() >> level).to_f64()
+}
+
+fn hook0(h: Option<fn()>) {
+    match h {
+        .Some(f) => f(),
+        .None => {}
+    }
+}
+
+fn hook_u64(h: Option<fn(u64)>, a: u64) {
+    match h {
+        .Some(f) => f(a),
+        .None => {}
+    }
+}
+
+fn hook_u64_u64(h: Option<fn(u64, u64)>, a: u64, b: u64) {
+    match h {
+        .Some(f) => f(a, b),
+        .None => {}
+    }
+}
+
+fn hook_present(h: Option<fn(u64) -> bool>) -> bool {
+    match h {
+        .Some(_) => { return true }
+        .None => { return false }
+    }
+}
+
+fn hook_present2(h: Option<fn(u64, u64) -> u64>) -> bool {
+    match h {
+        .Some(_) => { return true }
+        .None => { return false }
+    }
+}
+
+fn hook_u64_bool(h: Option<fn(u64) -> bool>, a: u64) -> bool {
+    match h {
+        .Some(f) => { return f(a) }
+        .None => { return false }
+    }
+}
+
+fn hook_u64_i64(h: Option<fn(u64) -> i64>, a: u64, default_value: i64) -> i64 {
+    match h {
+        .Some(f) => { return f(a) }
+        .None => { return default_value }
+    }
+}
+
+fn hook_u64_u64_u64(h: Option<fn(u64, u64) -> u64>, a: u64, b: u64, default_value: u64) -> u64 {
+    match h {
+        .Some(f) => { return f(a, b) }
+        .None => { return default_value }
+    }
+}
+
+fn shadow_side_for(side: i64) -> i64 {
+    if side == three.constants.FrontSide { return three.constants.BackSide }
+    if side == three.constants.BackSide { return three.constants.FrontSide }
+    return three.constants.DoubleSide
+}
+
+/// `RenderTargetState` for `RenderContexts.get`.
+pub fn outputTargetRenderTargetState(t: OutputTargetInfo) -> RenderTargetState {
+    return RenderTargetState {
+        format: t.format,
+        type: t.type,
+        textureCount: t.textureCount,
+        depthBuffer: t.depthBuffer,
+        stencilBuffer: t.stencilBuffer,
+        samples: t.samples
+    }
+}
+
+/// `RenderTargetInfo` for `Textures.updateRenderTarget`.
+pub fn outputTargetRenderTargetInfo(t: OutputTargetInfo) -> RenderTargetInfo {
+    let ids: Vec<u64> = Vec.new()
+    ids.push(t.texture_id)
+    return RenderTargetInfo {
+        id: t.id,
+        width: t.width,
+        height: t.height,
+        depth: t.depth,
+        samples: t.samples,
+        depthBuffer: t.depthBuffer,
+        stencilBuffer: t.stencilBuffer,
+        useArrayDepthTexture: t.useArrayDepthTexture,
+        multiview: t.multiview,
+        isXRRenderTarget: false,
+        depthTexture_id: t.depthTexture_id,
+        texture_ids: ids
+    }
+}
+
+/// View a `FrameBufferTarget` as an `OutputTargetInfo` (the form `_renderScene` / `clear` take).
+pub fn FrameBufferTarget.asOutputTarget(t: FrameBufferTarget) -> OutputTargetInfo {
+    return OutputTargetInfo {
+        id: t.id,
+        width: t.width,
+        height: t.height,
+        depth: t.depth,
+        viewport: t.viewport,
+        scissor: t.scissor,
+        pixelRatio: 1.0,
+        scissorTest: t.scissorTest,
+        depthBuffer: t.depthBuffer,
+        stencilBuffer: t.stencilBuffer,
+        samples: t.samples,
+        format: t.format,
+        type: t.type,
+        textureCount: 1u64,
+        texture_id: t.texture_id,
+        depthTexture_id: .None,
+        multiview: t.multiview,
+        useArrayDepthTexture: t.useArrayDepthTexture,
+        isArrayTexture: false,
+        layers: 1u64,
+        resolveDepthBuffer: t.resolveDepthBuffer,
+        resolveStencilBuffer: t.resolveStencilBuffer,
+        storeMultisampledColorBuffer: t.storeMultisampledColorBuffer,
+        storeMultisampledDepthBuffer: t.storeMultisampledDepthBuffer,
+        storeMultisampledStencilBuffer: t.storeMultisampledStencilBuffer,
+        _autoAllocateDepthBuffer: t._autoAllocateDepthBuffer
+    }
+}
+
+fn textureUpdateOptions(t: Textures, info: TextureInfo) -> TextureUpdateOptions {
+    return TextureUpdateOptions {
+        sampleCount: info.sampleCount,
+        width: info.width,
+        height: info.height,
+        depth: info.depth,
+        needsMipmaps: t.needsMipmaps(info),
+        levels: t.getMipLevels(info, info.width, info.height)
+    }
+}
+
+fn quadSceneRequest(quad_id: u64, quad_camera_id: u64, outputTarget: Option<OutputTargetInfo>) -> RenderSceneRequest {
+    return RenderSceneRequest {
+        scene_id: quad_id,
+        camera_id: quad_camera_id,
+        isScene: false,
+        isQuadMesh: true,
+        isSceneOrGroup: false,
+        matrixWorldAutoUpdate: false,
+        background: BackgroundKind.None,
+        camera: CameraUpdateInfo { id: quad_camera_id },
+        outputTarget: outputTarget,
+        useFrameBufferTarget: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// current* / isOutputTarget / needsFrameBufferTarget (faithful three.js getters)
+// ---------------------------------------------------------------------------
+
+/// `get isOutputTarget()`: `_renderTarget === _outputRenderTarget || _renderTarget === null`.
+pub fn Renderer._isOutputTarget(r: Renderer) -> bool {
+    return opt_u64_eq(r._renderTarget_id, r._outputRenderTarget_id) || r._renderTarget_id == .None
+}
+
+/// `get currentToneMapping()`.
+pub fn Renderer._currentToneMapping(r: Renderer) -> i64 {
+    if r._isOutputTarget() == true { return r.toneMapping }
+    return three.constants.NoToneMapping
+}
+
+/// `get currentColorSpace()` (working color space is `LinearSRGBColorSpace`).
+pub fn Renderer._currentColorSpace(r: Renderer) -> str {
+    if r._isOutputTarget() == true { return r.outputColorSpace.clone() }
+    return three.constants.LinearSRGBColorSpace.clone()
+}
+
+/// `get currentDithering()`.
+pub fn Renderer._currentDithering(r: Renderer) -> bool {
+    if r._isOutputTarget() == true { return r.dithering }
+    return false
+}
+
+/// `get needsFrameBufferTarget()`: tone mapping, output color space or dithering on the output.
+pub fn Renderer._needsFrameBufferTarget(r: Renderer) -> bool {
+    let useToneMapping = r._currentToneMapping() != three.constants.NoToneMapping
+    let useColorSpace = r._currentColorSpace() != three.constants.LinearSRGBColorSpace
+    let useDithering = r._currentDithering() == true
+    return useToneMapping || useColorSpace || useDithering
+}
+
+// ---------------------------------------------------------------------------
+// Material side bookkeeping (stand-in for mutating `material.side`)
+// ---------------------------------------------------------------------------
+
+pub fn RendererPipeline.getMaterialSide(p: RendererPipeline, material_id: u64) -> i64 {
+    return p.materialSides.get(material_id) ?? three.constants.FrontSide
+}
+
+pub fn RendererPipeline.setMaterialSide(mut p: RendererPipeline, material_id: u64, side: i64) {
+    p.materialSides.insert(material_id, side)
+    match p.hooks.materialSetSide {
+        .Some(h) => h(material_id, side),
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// render
+// ---------------------------------------------------------------------------
+
+/// `render(scene, camera)`: returns the render context index, or `.None` when called before
+/// the backend is initialized (three.js throws).
+pub fn Renderer.pipelineRender(mut r: Renderer, mut p: RendererPipeline, req: RenderSceneRequest) -> Option<u64> {
+    if r._initialized == false { return .None }
+    hook0(p.hooks.animationStart)
+    return r._renderScene(mut p, req)
+}
+
+// ---------------------------------------------------------------------------
+// _updateCamera
+// ---------------------------------------------------------------------------
+
+/// `_updateCamera(camera, useXRCamera)`: applies reversed-depth / coordinate-system flags and
+/// matrix updates (through hooks) and returns the camera to render with (XR camera when XR is
+/// presenting and `useXRCamera`).
+pub fn Renderer._updateCamera(mut r: Renderer, mut p: RendererPipeline, camera: CameraUpdateInfo, useXRCamera: bool) -> CameraUpdateResult {
+    let useXR = r.xrEnabled == true && r.xrPresenting == true && useXRCamera == true
+    let result = CameraUpdateResult { camera_id: camera.id, subCameraCount: camera.subCameraCount, coordinateSystem: r.coordinateSystem() }
+    if useXR == false {
+        if r.reversedDepthBuffer == true && camera.reversedDepth == false {
+            result.reversedDepthChanged = true
+            result.projectionMatrixNeedsUpdate = true
+            if camera.isArrayCamera == true { result.subCamerasChanged = true }
+        }
+        let coordinateSystem = r.coordinateSystem()
+        if camera.coordinateSystem != coordinateSystem {
+            result.coordinateSystemChanged = true
+            result.projectionMatrixNeedsUpdate = true
+            if camera.isArrayCamera == true { result.subCamerasChanged = true }
+        }
+        if result.projectionMatrixNeedsUpdate == true {
+            hook_u64(p.hooks.cameraUpdateProjectionMatrix, camera.id)
+        }
+    }
+    if camera.hasParent == false && camera.matrixWorldAutoUpdate == true {
+        result.updateMatrixWorld = true
+        hook_u64(p.hooks.cameraUpdateMatrixWorld, camera.id)
+    }
+    if useXR == true {
+        if camera.xrCameraAutoUpdate == true {
+            match p.hooks.xrUpdateCamera {
+                .Some(h) => { result.camera_id = h(camera.id) }
+                .None => {}
+            }
+        }
+        result.usedXRCamera = true
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// _getFrameBufferTarget
+// ---------------------------------------------------------------------------
+
+/// `_getFrameBufferTarget()`: returns the cached intermediate target (creating it on first use)
+/// when `needsFrameBufferTarget` is true, else `.None`. `outputTarget` describes
+/// `_outputRenderTarget` (`.None` = canvas target).
+pub fn Renderer._getFrameBufferTarget(mut r: Renderer, mut p: RendererPipeline, outputTarget: Option<OutputTargetInfo>) -> Option<FrameBufferTarget> {
+    if r._needsFrameBufferTarget() == false { return .None }
+    let v2 = three.math.Vector2.new(0.0, 0.0)
+    r.getDrawingBufferSize(mut v2)
+    let width = v2.x
+    let height = v2.y
+    let depth = r.depth
+    let stencil = r.stencil
+    let key: u64 = match outputTarget {
+        .Some(ot) => ot.id
+        .None => 0u64
+    }
+    let target = if p.frameBufferTargets.contains(key) == true {
+        p.frameBufferTargets.get(key) ?? FrameBufferTarget {}
+    } else {
+        let created = FrameBufferTarget {
+            id: p.nextFrameBufferTargetId,
+            depthBuffer: depth,
+            stencilBuffer: stencil,
+            type: r._outputBufferType,
+            format: three.constants.RGBAFormat,
+            generateMipmaps: false,
+            minFilter: three.constants.LinearFilter,
+            magFilter: three.constants.LinearFilter,
+            samples: r._samples,
+            isPostProcessingRenderTarget: true
+        }
+        p.nextFrameBufferTargetId += 1u64
+        created
+    }
+    target.depthBuffer = depth
+    target.stencilBuffer = stencil
+    match outputTarget {
+        .Some(ot) => {
+            target.width = ot.width
+            target.height = ot.height
+            target.depth = ot.depth
+        }
+        .None => {
+            target.width = width
+            target.height = height
+            target.depth = 1.0
+        }
+    }
+    let hasOutputTarget = match outputTarget {
+        .Some(_) => true
+        .None => false
+    }
+    if hasOutputTarget == true {
+        let ot = outputTarget ?? OutputTargetInfo {}
+        target.viewport = ot.viewport.clone()
+        target.scissor = ot.scissor.clone()
+        target.scissorTest = ot.scissorTest
+        target.multiview = ot.multiview
+        target.useArrayDepthTexture = ot.useArrayDepthTexture
+        target.resolveDepthBuffer = ot.resolveDepthBuffer
+        target.resolveStencilBuffer = ot.resolveStencilBuffer
+        target.storeMultisampledColorBuffer = ot.storeMultisampledColorBuffer
+        target.storeMultisampledDepthBuffer = ot.storeMultisampledDepthBuffer
+        target.storeMultisampledStencilBuffer = ot.storeMultisampledStencilBuffer
+        target._autoAllocateDepthBuffer = ot._autoAllocateDepthBuffer
+    } else {
+        target.viewport = r.canvasTarget._viewport.clone()
+        target.scissor = r.canvasTarget._scissor.clone()
+        target.scissorTest = r.canvasTarget._scissorTest
+        target.viewport.multiplyScalar(r.canvasTarget._pixelRatio)
+        target.scissor.multiplyScalar(r.canvasTarget._pixelRatio)
+        target.multiview = false
+        target.useArrayDepthTexture = false
+        target.resolveDepthBuffer = true
+        target.resolveStencilBuffer = true
+        target.storeMultisampledColorBuffer = true
+        target.storeMultisampledDepthBuffer = true
+        target.storeMultisampledStencilBuffer = true
+        target._autoAllocateDepthBuffer = false
+    }
+    if target.texture_id == 0u64 { target.texture_id = target.id }
+    p.frameBufferTargets.insert(key, target)
+    return .Some(target)
+}
+
+/// Dispose the cached frame-buffer target for `targetKey` (canvas = 0) and its quad cache entry
+/// (three.js `dispose` listener registered on `_outputRenderTarget || _canvasTarget`).
+pub fn Renderer._disposeFrameBufferTarget(mut r: Renderer, mut p: RendererPipeline, targetKey: u64) -> bool {
+    let _ = r
+    if p.frameBufferTargets.contains(targetKey) == false { return false }
+    let fbt = p.frameBufferTargets.get(targetKey) ?? FrameBufferTarget {}
+    p.frameBufferTargets.remove(targetKey)
+    p.quadCache.remove(fbt.id)
+    p.depthInitializedTargets.remove(fbt.id)
+    return true
+}
+
+/// `_resetXRState()`: drop the XR target / output target / render target and dispose the
+/// frame-buffer targets.
+pub fn Renderer._resetXRState(mut r: Renderer, mut p: RendererPipeline) {
+    r.setOutputRenderTarget(.None)
+    r.setRenderTarget(.None, 0u64, 0u64)
+    let keys: Vec<u64> = Vec.new()
+    {
+        let ks = p.frameBufferTargets.keys_view()
+        for i in 0..ks.len() { keys.push(ks[i]) }
+    }
+    for i in 0..keys.len() {
+        let _ = r._disposeFrameBufferTarget(mut p, keys[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// _renderScene
+// ---------------------------------------------------------------------------
+
+/// `_renderScene(scene, camera, useFrameBufferTarget = true)`: the full pass. Returns the render
+/// context index (three.js returns the RenderContext), or `.None` when the device is lost.
+pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: RenderSceneRequest) -> Option<u64> {
+    if r._isDeviceLost == true { return .None }
+
+    if r.shadowMap.type == three.constants.PCFSoftShadowMap {
+        r.shadowMap.type = three.constants.PCFShadowMap
+    }
+
+    let frameBufferTarget: Option<FrameBufferTarget> = if req.useFrameBufferTarget == true {
+        r._getFrameBufferTarget(mut p, req.outputTarget)
+    } else {
+        .None
+    }
+
+    let previousRenderId = p.nodeFrameRenderId
+    let previousRenderContext = r._currentRenderContext_id
+    let previousRenderObjectFunction = r._currentRenderObjectFunction_id
+    let previousHandleObjectFunction = p.handleObjectFunction
+    let previousRenderBundle = r._currentRenderBundle_id
+    r._currentRenderBundle_id = .None
+
+    r.lighting.beginRender(req.scene_id, req.isSceneOrGroup)
+    r._callDepth += 1
+
+    let sceneRef = if req.isScene == true { req.scene_id } else { DEFAULT_SCENE_ID }
+    let outputRenderTarget = if r._renderTarget_id != .None { r._renderTarget_id } else { r._outputRenderTarget_id }
+    let useXRCamera = r.xrPresenting == true && r._isOutputTarget()
+    let activeCubeFace = r._activeCubeFace
+    let activeMipmapLevel = r._activeMipmapLevel
+
+    let renderTargetId: Option<u64> = outputRenderTarget
+    let renderTargetInfo: Option<OutputTargetInfo> = req.outputTarget
+    let usedFrameBufferTarget = match frameBufferTarget {
+        .Some(_) => true
+        .None => false
+    }
+    let renderTargetId2 = renderTargetId
+    let renderTargetInfo2 = renderTargetInfo
+    if usedFrameBufferTarget == true {
+        let fbt = frameBufferTarget ?? FrameBufferTarget {}
+        renderTargetId2 = .Some(fbt.id)
+        renderTargetInfo2 = .Some(fbt.asOutputTarget())
+        r.setRenderTarget(.Some(fbt.id), 0u64, 0u64)
+    }
+
+    // depth buffer initialization of a render target (three.js renderTargetData.depthInitialized)
+    match renderTargetInfo2 {
+        .Some(rt) => {
+            if rt.depthBuffer == true {
+                let depthInitialized = p.depthInitializedTargets.get(rt.id) ?? false
+                if depthInitialized == false {
+                    if r.autoClear == false || (r.autoClear == true && r.autoClearDepth == false) {
+                        let _ = r.pipelineClearDepth(mut p, req.outputTarget)
+                    }
+                    p.depthInitializedTargets.insert(rt.id, true)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let rtState: Option<RenderTargetState> = match renderTargetInfo2 {
+        .Some(rt) => .Some(outputTargetRenderTargetState(rt))
+        .None => .None
+    }
+    let renderContextIndex = r._renderContexts.get(rtState, r._mrt_id, r._callDepth.to_u64(), req.camera.isOrthographicCamera, r.getClearDepth(), r.getClearStencil())
+    r._currentRenderContext_id = .Some(renderContextIndex)
+    r._currentRenderObjectFunction_id = r._renderObjectFunction_id
+    p.handleObjectFunction = HANDLE_OBJECT_DIRECT
+
+    r.info.calls += 1u64
+    r.info.render.calls += 1u64
+    r.info.render.frameCalls += 1u64
+    let rtKey: u64 = match renderTargetId2 {
+        .Some(id) => id
+        .None => 0u64
+    }
+    r.info.beginRender(sceneRef, req.camera_id, rtKey, activeCubeFace, activeMipmapLevel)
+    p.nodeFrameRenderId = r.info.calls
+    hook_u64(p.hooks.backendUpdateTimeStampUID, renderContextIndex)
+    r.inspector.beginRender()
+
+    if req.matrixWorldAutoUpdate == true {
+        hook_u64(p.hooks.sceneUpdateMatrixWorld, sceneRef)
+    }
+
+    let camInfo = req.camera.clone()
+    camInfo.id = req.camera_id
+    let cameraUpdate = r._updateCamera(mut p, camInfo, useXRCamera)
+    let cameraId = cameraUpdate.camera_id
+
+    // viewport / scissor / pixel ratio
+    let viewport2 = r.canvasTarget._viewport.clone()
+    let scissor2 = r.canvasTarget._scissor.clone()
+    let scissorTest2 = r.canvasTarget._scissorTest
+    let pixelRatio2 = r.canvasTarget._pixelRatio
+    let hasRenderTarget = match renderTargetInfo2 {
+        .Some(_) => true
+        .None => false
+    }
+    if hasRenderTarget == true {
+        let rt = renderTargetInfo2 ?? OutputTargetInfo {}
+        viewport2 = rt.viewport.clone()
+        scissor2 = rt.scissor.clone()
+        scissorTest2 = rt.scissorTest
+        pixelRatio2 = 1.0
+    }
+    let vp = viewport2.clone()
+    vp.multiplyScalar(pixelRatio2)
+    vp.floor()
+    vp.z = shift_mip(vp.z, activeMipmapLevel)
+    vp.w = shift_mip(vp.w, activeMipmapLevel)
+    let sc = scissor2.clone()
+    sc.multiplyScalar(pixelRatio2)
+    sc.floor()
+    sc.z = shift_mip(sc.z, activeMipmapLevel)
+    sc.w = shift_mip(sc.w, activeMipmapLevel)
+    // port note: viewportValue.minDepth / maxDepth have no RenderContext fields (gap).
+    r._renderContexts.contexts[renderContextIndex].viewportValue = vp
+    r._renderContexts.contexts[renderContextIndex].scissorValue = sc
+
+    // clipping context
+    if r._renderContexts.contexts[renderContextIndex].clippingContext == .None {
+        let cc = ClippingContext.new()
+        cc.id = p.nextClippingContextId
+        p.nextClippingContextId += 1u64
+        p.clippingContexts.push(move cc)
+        r._renderContexts.contexts[renderContextIndex].clippingContext = .Some(p.clippingContexts.len())
+    }
+    let ccId = r._renderContexts.contexts[renderContextIndex].clippingContext
+    let ccIndex = (ccId ?? 1u64) - 1u64
+    {
+        let cc = p.clippingContexts[ccIndex].clone()
+        cc.updateGlobal(req.overrideIsShadowPass, req.camera.isArrayCamera, req.cameraMatrixWorldInverse)
+        p.clippingContexts[ccIndex] = cc
+    }
+
+    match p.hooks.sceneOnBeforeRender {
+        .Some(h) => h(SceneCallbackQuery { renderer_id: 0u64, scene_id: req.scene_id, camera_id: cameraId, render_target_id: renderTargetId2 }),
+        .None => {}
+    }
+    hook_u64_u64(p.hooks.drawingPipelineBegin, cameraId, renderContextIndex)
+
+    p.renderLists.update(r.info.frame.to_i64())
+    let lightsNodeId = r.lighting.getNode(sceneRef, req.isSceneOrGroup)
+    let mut_renderList = p.renderLists.get(sceneRef, cameraId, LIGHTING_KEY, lightsNodeId)
+    let renderList = mut_renderList
+    renderList.begin()
+    match p.hooks.drawingPipelineProject {
+        .Some(h) => {
+            let projected = h(ProjectQuery { scene_id: req.scene_id, camera_id: cameraId, pass: 0u64, clippingContext_id: ccId }, renderList)
+            renderList = projected.clone()
+        }
+        .None => {}
+    }
+    renderList.finish()
+    let lightsToSet = if r.lighting.enabled == true { renderList.lightsArray.clone() } else { Vec.new() }
+    r.lighting.setLights(renderList.lightsNode_id, move lightsToSet)
+
+    if r.sortObjects == true {
+        let opaqueSort: Option<fn(RenderItem, RenderItem) -> std.Ordering> = p.hooks.opaqueSort
+        let transparentSort: Option<fn(RenderItem, RenderItem) -> std.Ordering> = p.hooks.transparentSort
+        renderList.sort(opaqueSort, transparentSort)
+    }
+
+    // render target data / drawing buffer size
+    if hasRenderTarget == true {
+        let rt = renderTargetInfo2 ?? OutputTargetInfo {}
+        let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(rt), activeMipmapLevel)
+        let data = p.textures.renderTargetData.get(rt.id) ?? RenderTargetData {}
+        let rc = r._renderContexts.contexts[renderContextIndex].clone()
+        rc.textures = data.textures.clone()
+        rc.depthTexture = data.depthTexture_id
+        rc.width = data.width
+        rc.height = data.height
+        rc.renderTarget = .Some(rt.id)
+        rc.depth = rt.depthBuffer
+        rc.stencil = rt.stencilBuffer
+        r._renderContexts.contexts[renderContextIndex] = rc
+    } else {
+        let v2 = three.math.Vector2.new(0.0, 0.0)
+        r.getDrawingBufferSize(mut v2)
+        let rc = r._renderContexts.contexts[renderContextIndex].clone()
+        rc.textures = Vec.new()
+        rc.depthTexture = .None
+        rc.width = v2.x
+        rc.height = v2.y
+        rc.depth = r.depth
+        rc.stencil = r.stencil
+        r._renderContexts.contexts[renderContextIndex] = rc
+    }
+
+    {
+        let rc = r._renderContexts.contexts[renderContextIndex].clone()
+        rc.width = shift_mip(rc.width, activeMipmapLevel)
+        rc.height = shift_mip(rc.height, activeMipmapLevel)
+        rc.activeCubeFace = activeCubeFace
+        rc.activeMipmapLevel = activeMipmapLevel
+        rc.occlusionQueryCount = renderList.occlusionQueryCount
+        rc.fullscreenPass = req.isQuadMesh
+        let scv = rc.scissorValue.clone()
+        scv.max(three.math.Vector4.new(0.0, 0.0, 0.0, 0.0))
+        if scv.x + scv.z > rc.width {
+            scv.z = max_f64(rc.width - scv.x, 0.0)
+        }
+        if scv.y + scv.w > rc.height {
+            scv.w = max_f64(rc.height - scv.y, 0.0)
+        }
+        rc.scissorValue = scv.clone()
+        let screen = three.math.Vector4.new(0.0, 0.0, rc.width, rc.height)
+        rc.viewport = rc.viewportValue.equals(screen) == false
+        rc.scissor = scissorTest2 && scv.equals(screen) == false
+        rc.camera = .Some(cameraId)
+        r._renderContexts.contexts[renderContextIndex] = rc
+    }
+
+    // background.update(sceneRef, renderList, renderContext)
+    let _bg = p.background.update(sceneRef, req.background, r._clearColor.clone(), req.environmentBlendMode.clone(), r.autoClear, r.alpha, p.isWebGLBackend, r.autoClearColor, r.autoClearDepth, r.autoClearStencil, r.getClearDepth(), r.getClearStencil(), mut r._renderContexts, renderContextIndex)
+
+    hook_u64(p.hooks.backendBeginRender, renderContextIndex)
+
+    let bundles: Vec<u64> = renderList.bundles.clone()
+    let opaqueObjects: Vec<RenderItem> = renderList.opaque.clone()
+    let transparentObjects: Vec<RenderItem> = renderList.transparent.clone()
+    let transparentDoublePassObjects: Vec<RenderItem> = renderList.transparentDoublePass.clone()
+    let listLightsNodeId = renderList.lightsNode_id
+
+    if bundles.len() > 0u64 {
+        // port note: RenderList.bundles only stores bundle-group ids; hand each bundle an empty
+        // list carrying the current scene/camera/lights ids (see header).
+        let bundleRefs: Vec<BundleRef> = Vec.new()
+        for i in 0..bundles.len() {
+            bundleRefs.push(BundleRef {
+                bundleGroup_id: bundles[i],
+                bundleGroupVersion: 0u64,
+                camera_id: cameraId,
+                renderList: RenderList.new(LIGHTING_KEY, sceneRef, cameraId, listLightsNodeId)
+            })
+        }
+        let _ = r._renderBundles(mut p, bundleRefs, sceneRef, listLightsNodeId)
+    }
+    if r.opaque == true && opaqueObjects.len() > 0u64 {
+        let _ = r._renderObjects(mut p, opaqueObjects, cameraId, sceneRef, listLightsNodeId, .None)
+    }
+    if r.transparent == true && transparentObjects.len() > 0u64 {
+        let _ = r._renderTransparents(mut p, transparentObjects, transparentDoublePassObjects, cameraId, sceneRef, listLightsNodeId)
+    }
+
+    hook_u64(p.hooks.backendFinishRender, renderContextIndex)
+
+    p.nodeFrameRenderId = previousRenderId
+    r._currentRenderContext_id = previousRenderContext
+    r._currentRenderObjectFunction_id = previousRenderObjectFunction
+    p.handleObjectFunction = previousHandleObjectFunction
+    r._currentRenderBundle_id = previousRenderBundle
+    r.lighting.finishRender(sceneRef, req.isSceneOrGroup)
+    r._callDepth -= 1
+
+    p.renderLists.put(sceneRef, cameraId, LIGHTING_KEY, renderList.clone())
+
+    if usedFrameBufferTarget == true {
+        let fbt = frameBufferTarget ?? FrameBufferTarget {}
+        r.setRenderTarget(outputRenderTarget, activeCubeFace, activeMipmapLevel)
+        let _ = r._renderOutput(mut p, fbt.asOutputTarget(), req.outputTarget)
+    }
+
+    match p.hooks.sceneOnAfterRender {
+        .Some(h) => h(SceneCallbackQuery { renderer_id: 0u64, scene_id: req.scene_id, camera_id: cameraId, render_target_id: renderTargetId2 }),
+        .None => {}
+    }
+    r.inspector.finishRender()
+    r.info.finishRender()
+    return .Some(renderContextIndex)
+}
+
+// ---------------------------------------------------------------------------
+// _renderOutput / _renderOutputLayers
+// ---------------------------------------------------------------------------
+
+/// `_renderOutput(renderTarget)`: renders the tone-mapping / color-space output quad into
+/// `outputTarget` (`_renderTarget || _outputRenderTarget`). `renderTarget` is the frame-buffer
+/// target whose texture is read by the output node.
+pub fn Renderer._renderOutput(mut r: Renderer, mut p: RendererPipeline, renderTarget: OutputTargetInfo, outputTarget: Option<OutputTargetInfo>) -> RenderOutputRecord {
+    let cacheKey = match p.hooks.nodesGetOutputCacheKey {
+        .Some(h) => h()
+        .None => 0u64
+    }
+    let textureId = renderTarget.texture_id
+    let quadId2: u64 = 0u64
+    let created2: bool = false
+    let fragmentNodeUpdated2: bool = false
+    let hasQuad = p.quadCache.contains(renderTarget.id)
+    if hasQuad == false {
+        quadId2 = hook_u64_u64_u64(p.hooks.quadCreate, renderTarget.id, textureId, 0u64)
+        let fragmentNodeId = match p.hooks.nodesGetOutputNode {
+            .Some(h) => h(textureId)
+            .None => 0u64
+        }
+        hook_u64_u64(p.hooks.quadSetFragmentNode, quadId2, fragmentNodeId)
+        p.quadCache.insert(renderTarget.id, OutputQuad { quad_id: quadId2, cacheKey: cacheKey, fragmentNode_id: fragmentNodeId, materialNeedsUpdate: false })
+        created2 = true
+    } else {
+        let qd = p.quadCache.get(renderTarget.id) ?? OutputQuad {}
+        quadId2 = qd.quad_id
+        if qd.cacheKey != cacheKey {
+            let fragmentNodeId = match p.hooks.nodesGetOutputNode {
+                .Some(h) => h(textureId)
+                .None => 0u64
+            }
+            hook_u64_u64(p.hooks.quadSetFragmentNode, quadId2, fragmentNodeId)
+            hook_u64(p.hooks.quadMarkNeedsUpdate, quadId2)
+            p.quadCache.insert(renderTarget.id, OutputQuad { quad_id: quadId2, cacheKey: cacheKey, fragmentNode_id: fragmentNodeId, materialNeedsUpdate: true })
+            fragmentNodeUpdated2 = true
+        }
+    }
+    let currentAutoClear = r.autoClear
+    let currentXR = r.xrEnabled
+    r.autoClear = false
+    r.xrEnabled = false
+    let calls = r._renderOutputLayers(mut p, quadId2, renderTarget, outputTarget)
+    r.autoClear = currentAutoClear
+    r.xrEnabled = currentXR
+    let record = RenderOutputRecord {
+        called: true,
+        renderTargetId: renderTarget.id,
+        quad_id: quadId2,
+        created: created2,
+        cacheKey: cacheKey,
+        fragmentNodeUpdated: fragmentNodeUpdated2,
+        sceneCalls: calls,
+        autoClearRestored: r.autoClear == currentAutoClear,
+        xrEnabledRestored: r.xrEnabled == currentXR
+    }
+    p.lastRenderOutput = record
+    return record
+}
+
+/// `_renderOutputLayers(quad, renderTarget)`: one quad pass, or one pass per array-texture
+/// layer with `nodes.setOutputLayerIndex(layer)` and `_activeCubeFace = layer`.
+pub fn Renderer._renderOutputLayers(mut r: Renderer, mut p: RendererPipeline, quad_id: u64, renderTarget: OutputTargetInfo, outputTarget: Option<OutputTargetInfo>) -> u64 {
+    let useMultiview = p.isWebGLBackend == true && renderTarget.multiview == true
+    let calls: u64 = 0u64
+    if useMultiview == true || renderTarget.isArrayTexture == false || renderTarget.layers <= 1u64 {
+        let req = quadSceneRequest(quad_id, 0u64, outputTarget)
+        let _ = r._renderScene(mut p, req)
+        calls += 1u64
+        return calls
+    }
+    let currentActiveCubeFace = r._activeCubeFace
+    let layers = renderTarget.layers
+    let layer: u64 = 0u64
+    while layer < layers {
+        hook_u64(p.hooks.nodesSetOutputLayerIndex, layer)
+        r._activeCubeFace = layer
+        let req = quadSceneRequest(quad_id, 0u64, outputTarget)
+        let _ = r._renderScene(mut p, req)
+        calls += 1u64
+        layer += 1u64
+    }
+    hook_u64(p.hooks.nodesSetOutputLayerIndex, 0u64)
+    r._activeCubeFace = currentActiveCubeFace
+    return calls
+}
+
+// ---------------------------------------------------------------------------
+// clear
+// ---------------------------------------------------------------------------
+
+/// `clear(color, depth, stencil)`: clears the active render target (or the frame-buffer target
+/// when `_renderTarget` is null and the output needs one) and outputs the frame-buffer target.
+/// `activeTarget` describes `_renderTarget` when set, otherwise `_outputRenderTarget`
+/// (`.None` = canvas target). Returns `false` before init (three.js throws).
+pub fn Renderer.pipelineClear(mut r: Renderer, mut p: RendererPipeline, activeTarget: Option<OutputTargetInfo>, color: bool, depth: bool, stencil: bool) -> bool {
+    if r._initialized == false {
+        p.lastClear = ClearRecord { called: true, initialized: false, color: color, depth: depth, stencil: stencil }
+        return false
+    }
+    let renderTarget2: Option<OutputTargetInfo> = .None
+    let usedFrameBufferTarget2: bool = false
+    if r._renderTarget_id != .None {
+        match activeTarget {
+            .Some(t) => { renderTarget2 = .Some(t) }
+            .None => {
+                let boundId = r._renderTarget_id ?? 0u64
+                if p.frameBufferTargets.contains(boundId) == true {
+                    let fbt = p.frameBufferTargets.get(boundId) ?? FrameBufferTarget {}
+                    renderTarget2 = .Some(fbt.asOutputTarget())
+                }
+            }
+        }
+    } else {
+        match r._getFrameBufferTarget(mut p, activeTarget) {
+            .Some(fbt) => {
+                renderTarget2 = .Some(fbt.asOutputTarget())
+                usedFrameBufferTarget2 = true
+            }
+            .None => {}
+        }
+    }
+    let renderContextIndex2: Option<u64> = .None
+    let renderTargetId2: Option<u64> = .None
+    let hasClearTarget = match renderTarget2 {
+        .Some(_) => true
+        .None => false
+    }
+    if hasClearTarget == true {
+        let rt = renderTarget2 ?? OutputTargetInfo {}
+        let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(rt), 0u64)
+        let data = p.textures.renderTargetData.get(rt.id) ?? RenderTargetData {}
+        let idx = r._renderContexts.get(.Some(outputTargetRenderTargetState(rt)), .None, CLEAR_CALL_DEPTH, false, r.getClearDepth(), r.getClearStencil())
+        renderContextIndex2 = .Some(idx)
+        renderTargetId2 = .Some(rt.id)
+        let rc = r._renderContexts.contexts[idx].clone()
+        rc.textures = data.textures.clone()
+        rc.depthTexture = data.depthTexture_id
+        rc.width = data.width
+        rc.height = data.height
+        rc.renderTarget = .Some(rt.id)
+        rc.depth = rt.depthBuffer
+        rc.stencil = rt.stencilBuffer
+        let clearColor = match p.hooks.backendGetClearColor {
+            .Some(h) => h()
+            .None => r._clearColor.clone()
+        }
+        rc.clearColorValue = clearColor.clone()
+        rc.clearDepthValue = r.getClearDepth()
+        rc.clearStencilValue = r.getClearStencil()
+        rc.activeCubeFace = r._activeCubeFace
+        rc.activeMipmapLevel = r._activeMipmapLevel
+        if rt.depthBuffer == true { p.depthInitializedTargets.insert(rt.id, true) }
+        r._renderContexts.contexts[idx] = rc
+    }
+    match p.hooks.backendClear {
+        .Some(h) => h(ClearQuery { color: color, depth: depth, stencil: stencil, renderContextIndex: renderContextIndex2 }),
+        .None => {}
+    }
+    let renderOutputCalled2: bool = false
+    if hasClearTarget == true && r._renderTarget_id == .None {
+        let rt = renderTarget2 ?? OutputTargetInfo {}
+        let _ = r._renderOutput(mut p, rt, activeTarget)
+        renderOutputCalled2 = true
+    }
+    p.lastClear = ClearRecord {
+        called: true,
+        initialized: true,
+        color: color,
+        depth: depth,
+        stencil: stencil,
+        renderContextIndex: renderContextIndex2,
+        renderTargetId: renderTargetId2,
+        usedFrameBufferTarget: usedFrameBufferTarget2,
+        renderOutputCalled: renderOutputCalled2
+    }
+    return true
+}
+
+pub fn Renderer.pipelineClearColor(mut r: Renderer, mut p: RendererPipeline, activeTarget: Option<OutputTargetInfo>) -> bool {
+    return r.pipelineClear(mut p, activeTarget, true, false, false)
+}
+
+pub fn Renderer.pipelineClearDepth(mut r: Renderer, mut p: RendererPipeline, activeTarget: Option<OutputTargetInfo>) -> bool {
+    return r.pipelineClear(mut p, activeTarget, false, true, false)
+}
+
+pub fn Renderer.pipelineClearStencil(mut r: Renderer, mut p: RendererPipeline, activeTarget: Option<OutputTargetInfo>) -> bool {
+    return r.pipelineClear(mut p, activeTarget, false, false, true)
+}
+
+// ---------------------------------------------------------------------------
+// _renderBundles / _renderBundle / _bundleNeedsUpdate
+// ---------------------------------------------------------------------------
+
+/// `_bundleNeedsUpdate(bundleGroup, renderBundleData)`: true when the bundle has no GPU data,
+/// its version or drawing pipeline changed, or one of its render objects references a disposed
+/// attribute (the per-render-object attribute check is `hooks.bundleAttributeDisposed`).
+pub fn Renderer._bundleNeedsUpdate(mut r: Renderer, mut p: RendererPipeline, bundleGroup_id: u64, bundleGroupVersion: u64) -> bool {
+    let data = p.bundleData.get(bundleGroup_id) ?? BundleData {}
+    if data.bundleGPU == false || bundleGroupVersion != data.version || data.drawingPipeline_id != r.drawingPipeline_id {
+        return true
+    }
+    if data.attributesDisposeVersion == p.attributeDisposeVersion {
+        return false
+    }
+    let updated = data.clone()
+    updated.attributesDisposeVersion = p.attributeDisposeVersion
+    for i in 0..updated.renderObjects.len() {
+        let disposed = match p.hooks.bundleAttributeDisposed {
+            .Some(h) => h(updated.renderObjects[i])
+            .None => false
+        }
+        if disposed == true {
+            updated.version = 0u64
+            updated.versionInvalidated = true
+            p.bundleData.insert(bundleGroup_id, updated)
+            return true
+        }
+    }
+    p.bundleData.insert(bundleGroup_id, updated)
+    return false
+}
+
+pub fn Renderer._renderBundles(mut r: Renderer, mut p: RendererPipeline, bundles: Vec<BundleRef>, scene_id: u64, lights_node_id: u64) -> u64 {
+    let count = bundles.len()
+    for i in 0..count {
+        let _ = r._renderBundle(mut p, bundles[i].clone(), scene_id, lights_node_id)
+    }
+    return count
+}
+
+/// `_renderBundle(bundle, sceneRef, lightsNode)`: builds the bundle (beginBundle, render its
+/// opaque/transparent lists, finishBundle) when it needs an update, otherwise refreshes its
+/// render objects; then `backend.addBundle`. Returns true when the bundle was rebuilt.
+pub fn Renderer._renderBundle(mut r: Renderer, mut p: RendererPipeline, bundle: BundleRef, scene_id: u64, lights_node_id: u64) -> bool {
+    let renderContextIndex = r._currentRenderContext_id ?? 0u64
+    let renderBundle = p.bundles.get(bundle.bundleGroup_id, bundle.camera_id, renderContextIndex)
+    let key = bundle.bundleGroup_id
+    let needsUpdate = r._bundleNeedsUpdate(mut p, bundle.bundleGroup_id, bundle.bundleGroupVersion)
+    if needsUpdate == true {
+        hook_u64(p.hooks.backendBeginBundle, renderContextIndex)
+        let previousRenderBundle = r._currentRenderBundle_id
+        r._currentRenderBundle_id = .Some(renderBundle.bundleGroup_id)
+        let data = p.bundleData.get(key) ?? BundleData {}
+        data.version = bundle.bundleGroupVersion
+        data.versionInvalidated = false
+        data.drawingPipeline_id = r.drawingPipeline_id
+        data.renderObjects = Vec.new()
+        p.bundleData.insert(key, data)
+        let opaqueObjects = bundle.renderList.opaque.clone()
+        let transparentObjects = bundle.renderList.transparent.clone()
+        let transparentDoublePassObjects = bundle.renderList.transparentDoublePass.clone()
+        if r.opaque == true && opaqueObjects.len() > 0u64 {
+            let _ = r._renderObjects(mut p, opaqueObjects, bundle.camera_id, scene_id, lights_node_id, .None)
+        }
+        if r.transparent == true && transparentObjects.len() > 0u64 {
+            let _ = r._renderTransparents(mut p, transparentObjects, transparentDoublePassObjects, bundle.camera_id, scene_id, lights_node_id)
+        }
+        r._currentRenderBundle_id = previousRenderBundle
+        hook_u64_u64(p.hooks.backendFinishBundle, renderContextIndex, renderBundle.bundleGroup_id)
+        let done = p.bundleData.get(key) ?? BundleData {}
+        done.bundleGPU = true
+        p.bundleData.insert(key, done)
+    } else {
+        let data = p.bundleData.get(key) ?? BundleData {}
+        for i in 0..data.renderObjects.len() {
+            let renderObjectId = data.renderObjects[i]
+            let refreshType = hook_u64_i64(p.hooks.nodesNeedsRefresh, renderObjectId, three.constants.RenderObjectRefreshType_NONE)
+            if refreshType == three.constants.RenderObjectRefreshType_FULL {
+                hook_u64(p.hooks.nodesUpdateBefore, renderObjectId)
+                let _ = hook_u64_bool(p.hooks.geometriesUpdateForRender, renderObjectId)
+                hook_u64(p.hooks.nodesUpdateForRender, renderObjectId)
+                hook_u64(p.hooks.bindingsUpdateForRender, renderObjectId)
+                hook_u64(p.hooks.nodesUpdateAfter, renderObjectId)
+            } else if refreshType == three.constants.RenderObjectRefreshType_SHARED {
+                hook_u64(p.hooks.nodesUpdateBefore, renderObjectId)
+                hook_u64(p.hooks.nodesUpdateForRender, renderObjectId)
+                hook_u64(p.hooks.bindingsUpdateSharedForRender, renderObjectId)
+                hook_u64(p.hooks.nodesUpdateAfter, renderObjectId)
+            }
+        }
+    }
+    hook_u64_u64(p.hooks.backendAddBundle, renderContextIndex, renderBundle.bundleGroup_id)
+    return needsUpdate
+}
+
+// ---------------------------------------------------------------------------
+// _renderTransparents / _renderObjects
+// ---------------------------------------------------------------------------
+
+/// `_renderTransparents(renderList, doublePassList, camera, scene, lightsNode)`: when the list
+/// has double-pass (transmission + DoubleSide) items, renders them with `side = BackSide` and
+/// pass id `backSide`, then the full list with `side = FrontSide`, then restores `DoubleSide`.
+pub fn Renderer._renderTransparents(mut r: Renderer, mut p: RendererPipeline, renderList: Vec<RenderItem>, doublePassList: Vec<RenderItem>, camera_id: u64, scene_id: u64, lights_node_id: u64) -> TransparentPasses {
+    let passes = TransparentPasses {
+        doublePass: doublePassList.len() > 0u64,
+        doublePassListCount: doublePassList.len(),
+        renderListCount: renderList.len(),
+        finalSide: three.constants.DoubleSide
+    }
+    if doublePassList.len() > 0u64 {
+        for i in 0..doublePassList.len() {
+            p.setMaterialSide(doublePassList[i].material_id, three.constants.BackSide)
+        }
+        passes.backSidePassItems = r._renderObjects(mut p, doublePassList.clone(), camera_id, scene_id, lights_node_id, .Some(PASS_ID_BACK_SIDE))
+        for i in 0..doublePassList.len() {
+            p.setMaterialSide(doublePassList[i].material_id, three.constants.FrontSide)
+        }
+        passes.frontSidePassItems = r._renderObjects(mut p, renderList.clone(), camera_id, scene_id, lights_node_id, .None)
+        for i in 0..doublePassList.len() {
+            p.setMaterialSide(doublePassList[i].material_id, three.constants.DoubleSide)
+        }
+    } else {
+        passes.frontSidePassItems = r._renderObjects(mut p, renderList.clone(), camera_id, scene_id, lights_node_id, .None)
+    }
+    p.lastTransparentPasses = passes
+    return passes
+}
+
+/// `_renderObjects(renderList, camera, scene, lightsNode, passId = null)`: dispatches each item
+/// to `_currentRenderObjectFunction` (`_renderObjectFunction` when set, otherwise
+/// `renderObject`). Returns the number of items visited.
+pub fn Renderer._renderObjects(mut r: Renderer, mut p: RendererPipeline, renderList: Vec<RenderItem>, camera_id: u64, scene_id: u64, lights_node_id: u64, passId: Option<u64>) -> u64 {
+    let count = renderList.len()
+    for i in 0..count {
+        let it = renderList[i]
+        let call = RenderObjectCall {
+            object_id: it.object_id,
+            scene_id: scene_id,
+            camera_id: camera_id,
+            geometry_id: it.geometry_id,
+            material_id: it.material_id,
+            group_id: it.group_id,
+            lightsNode_id: lights_node_id,
+            clippingContext_id: it.clippingContext_id,
+            passId: passId
+        }
+        match r._currentRenderObjectFunction_id {
+            .None => {
+                let material = match p.hooks.materialGetState {
+                    .Some(h) => h(call.material_id)
+                    .None => MaterialState { id: call.material_id }
+                }
+                let override = match p.hooks.sceneGetOverride {
+                    .Some(h) => h(scene_id)
+                    .None => OverrideMaterialInfo {}
+                }
+                let _ = r.pipelineRenderObject(mut p, call, material, override)
+            }
+            .Some(_) => {
+                match p.hooks.callRenderObjectFunction {
+                    .Some(h) => { let _ = h(call) }
+                    .None => {}
+                }
+            }
+        }
+    }
+    return count
+}
+
+// ---------------------------------------------------------------------------
+// renderObject / _handleObject / _renderObjectDirect / _createObjectPipeline
+// ---------------------------------------------------------------------------
+
+/// `_getShadowNodes(material)`: cache of the shadow-pass node overrides per material version.
+pub fn Renderer._getShadowNodes(mut r: Renderer, mut p: RendererPipeline, material: MaterialState) -> ShadowNodeCacheEntry {
+    let _ = r
+    let version = material.version
+    if p.shadowNodeCache.contains(material.id) == true {
+        let cached = p.shadowNodeCache.get(material.id) ?? ShadowNodeCacheEntry {}
+        if cached.version == version { return cached }
+    }
+    let usesAlpha = material.transparent == true || material.alphaTest > 0.0 || material.alphaHash == true
+    let hasMap = usesAlpha == true && material.hasMap == true
+    let hasColorNode = usesAlpha == true && material.hasColorNode == true
+    let hasCastShadowNode = material.hasCastShadowNode == true
+    let hasMaskNode = material.hasMaskNode == true
+    let colorNodeId2: Option<u64> = .None
+    let colorNodeImplicit2: bool = false
+    let depthNodeId2: Option<u64> = .None
+    let positionNodeId2: Option<u64> = .None
+    if hasMap == true || hasColorNode == true || hasCastShadowNode == true || hasMaskNode == true {
+        // port note: the TSL graph `vec4(shadowRGB, shadowAlpha)` (castShadowNode.rgb/.a, map.a,
+        // colorNode.a, maskNode.not().discard()) cannot be built without the node system; the
+        // castShadowNode id is kept as the colour node, an implicit node is flagged otherwise.
+        if hasCastShadowNode == true {
+            colorNodeId2 = material.castShadowNode_id
+        } else {
+            colorNodeImplicit2 = true
+        }
+    }
+    if material.hasDepthNode == true {
+        depthNodeId2 = material.depthNode_id
+    }
+    if material.hasCastShadowPositionNode == true {
+        positionNodeId2 = material.castShadowPositionNode_id
+    } else if material.hasPositionNode == true {
+        positionNodeId2 = material.positionNode_id
+    }
+    let entry = ShadowNodeCacheEntry {
+        version: version,
+        colorNode_id: colorNodeId2,
+        colorNodeImplicit: colorNodeImplicit2,
+        depthNode_id: depthNodeId2,
+        positionNode_id: positionNodeId2
+    }
+    p.shadowNodeCache.insert(material.id, entry)
+    return entry
+}
+
+/// `renderObject(object, scene, camera, geometry, material, group, lightsNode, clippingContext,
+/// passId = null)`: applies `scene.overrideMaterial` (saving/restoring its fields), runs the
+/// transparent + DoubleSide double pass (BackSide with pass id `backSide`, then the default
+/// pass), and calls the current handle-object function. Returns what was done.
+pub fn Renderer.pipelineRenderObject(mut r: Renderer, mut p: RendererPipeline, call: RenderObjectCall, material: MaterialState, sceneOverride: OverrideMaterialInfo) -> RenderObjectPasses {
+    let previousSourceMaterial = r._currentSourceMaterial_id
+    match p.hooks.objectOnBeforeRender {
+        .Some(h) => h(ObjectCallbackQuery { renderer_id: 0u64, object_id: call.object_id, scene_id: call.scene_id, camera_id: call.camera_id, geometry_id: call.geometry_id, material_id: call.material_id, group_id: call.group_id }),
+        .None => {}
+    }
+
+    let result = RenderObjectPasses {}
+    let mut_effective = material.clone()
+    let effective = mut_effective
+    let mut_effectiveCall = call.clone()
+    let effectiveCall = mut_effectiveCall
+    let materialOverride: bool = false
+    let effectiveMaterialId: u64 = call.material_id
+    let effectiveSide: i64 = material.side
+    let doublePass: bool = false
+    let backSideCalls: u64 = 0u64
+    let frontSideCalls: u64 = 0u64
+    let shadowNodesVersion: u64 = 0u64
+
+    if material.allowOverride == true && sceneOverride.enabled == true {
+        r._currentSourceMaterial_id = .Some(material.id)
+        let om = sceneOverride.material.clone()
+        materialOverride = true
+        p.overrideMaterialSaved = OverrideMaterialSaved {
+            active: true,
+            colorNode_id: om.colorNode_id,
+            depthNode_id: om.depthNode_id,
+            positionNode_id: om.positionNode_id,
+            side: om.side,
+            hasDisplacementMap: om.hasDisplacementMap
+        }
+        if material.hasPositionNode == true {
+            om.positionNode_id = material.positionNode_id
+        }
+        // overrideMaterial._alphaTest = material.alphaTest (bypasses the setter)
+        om.alphaTest = material.alphaTest
+        om.hasAlphaMap = material.hasAlphaMap
+        om.hasDisplacementMap = material.hasDisplacementMap
+        om.transparent = material.transparent == true || material.hasTransmission == true || material.hasTransmissionNode == true || material.hasBackdropNode == true
+        if sceneOverride.isShadowPassMaterial == true {
+            let shadowNodes = r._getShadowNodes(mut p, material)
+            shadowNodesVersion = shadowNodes.version
+            if r.shadowMap.type == three.constants.VSMShadowMap {
+                om.side = match material.shadowSide {
+                    .Some(s) => s
+                    .None => material.side
+                }
+            } else {
+                om.side = match material.shadowSide {
+                    .Some(s) => s
+                    .None => shadow_side_for(material.side)
+                }
+            }
+            match shadowNodes.colorNode_id {
+                .Some(id) => { om.colorNode_id = .Some(id) }
+                .None => {}
+            }
+            match shadowNodes.depthNode_id {
+                .Some(id) => { om.depthNode_id = .Some(id) }
+                .None => {}
+            }
+            match shadowNodes.positionNode_id {
+                .Some(id) => { om.positionNode_id = .Some(id) }
+                .None => {}
+            }
+        }
+        effective = om.clone()
+        effectiveMaterialId = om.id
+        effectiveCall.material_id = om.id
+    }
+
+    let isSinglePass = effective.forceSinglePass == true || effective.isShadowPassMaterial == true
+    if effective.transparent == true && effective.side == three.constants.DoubleSide && isSinglePass == false {
+        doublePass = true
+        // material.side = BackSide; handleObjectFunction(..., 'backSide')
+        p.setMaterialSide(effectiveMaterialId, three.constants.BackSide)
+        effective.side = three.constants.BackSide
+        effectiveCall.passId = .Some(PASS_ID_BACK_SIDE)
+        let _ = r._handleObject(mut p, effectiveCall.clone(), effective.clone())
+        backSideCalls += 1u64
+        // material.side = FrontSide; handleObjectFunction(..., passId)
+        p.setMaterialSide(effectiveMaterialId, three.constants.FrontSide)
+        effective.side = three.constants.FrontSide
+        effectiveCall.passId = call.passId
+        let _ = r._handleObject(mut p, effectiveCall.clone(), effective.clone())
+        frontSideCalls += 1u64
+        // material.side = DoubleSide
+        p.setMaterialSide(effectiveMaterialId, three.constants.DoubleSide)
+        effective.side = three.constants.DoubleSide
+    } else {
+        let _ = r._handleObject(mut p, effectiveCall.clone(), effective.clone())
+        frontSideCalls += 1u64
+    }
+
+    if materialOverride == true {
+        // restore scene.overrideMaterial fields (three.js restores color/depth/position node,
+        // side and displacementMap; alphaTest / alphaMap / transparent stay as mutated)
+        let saved = p.overrideMaterialSaved
+        let om = sceneOverride.material.clone()
+        om.colorNode_id = saved.colorNode_id
+        om.depthNode_id = saved.depthNode_id
+        om.positionNode_id = saved.positionNode_id
+        om.side = saved.side
+        om.hasDisplacementMap = saved.hasDisplacementMap
+        p.overrideMaterialRestored = om
+    }
+
+    r._currentSourceMaterial_id = previousSourceMaterial
+    match p.hooks.objectOnAfterRender {
+        .Some(h) => h(ObjectCallbackQuery { renderer_id: 0u64, object_id: call.object_id, scene_id: call.scene_id, camera_id: call.camera_id, geometry_id: call.geometry_id, material_id: call.material_id, group_id: call.group_id }),
+        .None => {}
+    }
+
+    effectiveSide = effective.side
+    result.materialOverride = materialOverride
+    result.doublePass = doublePass
+    result.backSideCalls = backSideCalls
+    result.frontSideCalls = frontSideCalls
+    result.effectiveMaterialId = effectiveMaterialId
+    result.effectiveSide = effectiveSide
+    result.shadowNodesVersion = shadowNodesVersion
+    p.lastRenderObjectPasses = result
+    return result
+}
+
+/// `_handleObjectFunction(object, material, scene, camera, lightsNode, group, clippingContext,
+/// passId)`: `_renderObjectDirect` or `_createObjectPipeline` (during compile).
+pub fn Renderer._handleObject(mut r: Renderer, mut p: RendererPipeline, call: RenderObjectCall, material: MaterialState) -> u64 {
+    if p.handleObjectFunction == HANDLE_OBJECT_CREATE_PIPELINE {
+        return r._createObjectPipeline(mut p, call, material)
+    }
+    return r._renderObjectDirect(mut p, call, material)
+}
+
+/// `_renderObjectDirect(...)`: gets the RenderObject, pushes it to the current bundle, refreshes
+/// nodes/geometries/bindings by `needsRefresh`, updates the pipeline, draws when ready and runs
+/// `updateAfter`. Returns the render object id (0 when no RenderObjects hook is installed).
+pub fn Renderer._renderObjectDirect(mut r: Renderer, mut p: RendererPipeline, call: RenderObjectCall, material: MaterialState) -> u64 {
+    let renderContextIndex = r._currentRenderContext_id ?? 0u64
+    let renderObjectId = match p.hooks.getRenderObject {
+        .Some(h) => h(RenderObjectQuery {
+            object_id: call.object_id,
+            material_id: call.material_id,
+            scene_id: call.scene_id,
+            camera_id: call.camera_id,
+            lightsNode_id: call.lightsNode_id,
+            renderContextIndex: renderContextIndex,
+            clippingContext_id: call.clippingContext_id,
+            passId: call.passId,
+            group_id: call.group_id
+        })
+        .None => 0u64
+    }
+    let _ = material
+    // port note: renderObject.drawRange = object.geometry.drawRange is not reachable from ids.
+    match p.hooks.setRenderObjectGroup {
+        .Some(h) => h(renderObjectId, call.group_id),
+        .None => {}
+    }
+    if r._currentRenderBundle_id != .None {
+        let bundleGroupId = r._currentRenderBundle_id ?? 0u64
+        let data = p.bundleData.get(bundleGroupId) ?? BundleData {}
+        data.renderObjects.push(renderObjectId)
+        p.bundleData.insert(bundleGroupId, data)
+        match p.hooks.setRenderObjectBundle {
+            .Some(h) => h(renderObjectId, .Some(bundleGroupId)),
+            .None => {}
+        }
+    }
+    let refreshType = hook_u64_i64(p.hooks.nodesNeedsRefresh, renderObjectId, three.constants.RenderObjectRefreshType_NONE)
+    if refreshType == three.constants.RenderObjectRefreshType_FULL {
+        hook_u64(p.hooks.nodesUpdateBefore, renderObjectId)
+        let _ = hook_u64_bool(p.hooks.geometriesUpdateForRender, renderObjectId)
+        hook_u64(p.hooks.nodesUpdateForRender, renderObjectId)
+        hook_u64(p.hooks.bindingsUpdateForRender, renderObjectId)
+    } else if refreshType == three.constants.RenderObjectRefreshType_SHARED {
+        hook_u64(p.hooks.nodesUpdateBefore, renderObjectId)
+        hook_u64(p.hooks.nodesUpdateForRender, renderObjectId)
+        hook_u64(p.hooks.bindingsUpdateSharedForRender, renderObjectId)
+    }
+    hook_u64(p.hooks.pipelinesUpdateForRender, renderObjectId)
+    if hook_u64_bool(p.hooks.pipelinesIsReady, renderObjectId) == true {
+        hook_u64(p.hooks.backendDraw, renderObjectId)
+        if refreshType != three.constants.RenderObjectRefreshType_NONE {
+            hook_u64(p.hooks.nodesUpdateAfter, renderObjectId)
+        }
+    } else if r._currentRenderBundle_id != .None {
+        let bundleGroupId = r._currentRenderBundle_id ?? 0u64
+        let data = p.bundleData.get(bundleGroupId) ?? BundleData {}
+        data.version = 0u64
+        data.versionInvalidated = true
+        p.bundleData.insert(bundleGroupId, data)
+    }
+    return renderObjectId
+}
+
+/// `_createObjectPipeline(...)`: queues a `CompilationItem` for the second `compileAsync` loop.
+pub fn Renderer._createObjectPipeline(mut r: Renderer, mut p: RendererPipeline, call: RenderObjectCall, material: MaterialState) -> u64 {
+    let state = r._getPrecompilationState()
+    p.compilationPromises.push(CompilationItem {
+        object_id: call.object_id,
+        material_id: call.material_id,
+        side: material.side,
+        scene_id: call.scene_id,
+        camera_id: call.camera_id,
+        lightsNode_id: call.lightsNode_id,
+        group_id: call.group_id,
+        clippingContext_id: call.clippingContext_id,
+        passId: call.passId,
+        renderContextIndex: r._currentRenderContext_id ?? 0u64,
+        precompilationState: state
+    })
+    return p.compilationPromises.len()
+}
+
+// ---------------------------------------------------------------------------
+// Precompile state
+// ---------------------------------------------------------------------------
+
+/// `_getPrecompilationState()`.
+pub fn Renderer._getPrecompilationState(r: Renderer) -> PrecompilationState {
+    return PrecompilationState {
+        renderTarget_id: r._renderTarget_id,
+        activeCubeFace: r._activeCubeFace,
+        activeMipmapLevel: r._activeMipmapLevel,
+        mrt_id: r._mrt_id,
+        renderContextIndex: r._currentRenderContext_id
+    }
+}
+
+/// `_beginPreCompile(precompilationState)`: saves the current renderer state on the pipeline's
+/// precompile stack and applies the precompilation state (render target, MRT, call depth,
+/// render context, item material side).
+pub fn Renderer._beginPreCompile(mut r: Renderer, mut p: RendererPipeline, state: PrecompilationState) {
+    let s = state.clone()
+    s.previousRenderTarget_id = r._renderTarget_id
+    s.previousActiveCubeFace = r._activeCubeFace
+    s.previousActiveMipmapLevel = r._activeMipmapLevel
+    s.previousMRT_id = r._mrt_id
+    s.previousRenderContextIndex = r._currentRenderContext_id
+    s.previousRenderObjectFunction_id = r._currentRenderObjectFunction_id
+    s.previousHandleObjectFunction = p.handleObjectFunction
+    s.previousCompilationPromisesLen = p.compilationPromises.len()
+    s.previousNodeFrameRenderId = p.nodeFrameRenderId
+    s.hasPreviousState = true
+    r.setRenderTarget(s.renderTarget_id, s.activeCubeFace, s.activeMipmapLevel)
+    r.setMRT(s.mrt_id)
+    match s.item_material_id {
+        .Some(mid) => {
+            s.item_saved_side = p.getMaterialSide(mid)
+            p.setMaterialSide(mid, s.item_side)
+        }
+        .None => {}
+    }
+    r._callDepth += 1
+    r._currentRenderContext_id = s.renderContextIndex
+    p.precompilationStack.push(s)
+}
+
+/// `_finishPreCompile()`: pops the precompile stack and restores the saved renderer state.
+/// Returns `false` when the stack is empty.
+pub fn Renderer._finishPreCompile(mut r: Renderer, mut p: RendererPipeline) -> bool {
+    if p.precompilationStack.len() == 0u64 { return false }
+    let n = p.precompilationStack.len() - 1u64
+    let s = p.precompilationStack[n].clone()
+    let _popped = p.precompilationStack.remove(n) ?? PrecompilationState {}
+    r.setRenderTarget(s.previousRenderTarget_id, s.previousActiveCubeFace, s.previousActiveMipmapLevel)
+    r.setMRT(s.previousMRT_id)
+    match s.item_material_id {
+        .Some(mid) => { p.setMaterialSide(mid, s.item_saved_side) }
+        .None => {}
+    }
+    r._currentRenderContext_id = s.previousRenderContextIndex
+    r._currentRenderObjectFunction_id = s.previousRenderObjectFunction_id
+    p.handleObjectFunction = s.previousHandleObjectFunction
+    p.nodeFrameRenderId = s.previousNodeFrameRenderId
+    r._callDepth -= 1
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// compileAsync / compileComputeAsync
+// ---------------------------------------------------------------------------
+
+/// `compileAsync(scene, camera, targetScene = null, options = {})`: synchronous equivalent.
+/// Runs the precompile pass with `_handleObjectFunction = _createObjectPipeline`, then builds
+/// every queued render object (nodes/geometries/bindings/pipelines). The promise pool, yield
+/// scheduler and `onProgress` (`ProgressEvent`) are replaced by the returned counters.
+/// `targetSceneId`/`targetIsScene`/`targetIsDifferent` describe `targetScene` (pass
+/// `targetIsDifferent = false` when `targetScene` is the scene or `null`).
+pub fn Renderer.pipelineCompileAsync(mut r: Renderer, mut p: RendererPipeline, req: RenderSceneRequest, targetSceneId: u64, targetIsScene: bool, targetIsDifferent: bool, targetBackground: BackgroundKind) -> CompileResult {
+    let result = CompileResult {}
+    if r._isDeviceLost == true {
+        result.deviceLost = true
+        return result
+    }
+    if r._initialized == false { return result }
+    result.initialized = true
+    let precompilationState = r._getPrecompilationState()
+    hook_u64_u64(p.hooks.drawingPipelinePrepare, req.scene_id, req.camera_id)
+    if r.shadowMap.type == three.constants.PCFSoftShadowMap {
+        r.shadowMap.type = three.constants.PCFShadowMap
+    }
+    let sceneRef = if req.isScene == true {
+        req.scene_id
+    } else if targetIsScene == true {
+        targetSceneId
+    } else {
+        DEFAULT_SCENE_ID
+    }
+    p.compilationPromises = Vec.new()
+    r._beginPreCompile(mut p, precompilationState)
+    let useFrameBufferTarget = r._needsFrameBufferTarget() == true && r._renderTarget_id == .None
+    let outputRenderTarget = if r._renderTarget_id != .None { r._renderTarget_id } else { r._outputRenderTarget_id }
+    let useXRCamera = r.xrPresenting == true && r._isOutputTarget()
+    let frameBufferTarget: Option<FrameBufferTarget> = if useFrameBufferTarget == true {
+        r._getFrameBufferTarget(mut p, req.outputTarget)
+    } else {
+        .None
+    }
+    let activeMipmapLevel = precompilationState.activeMipmapLevel
+    let renderTargetInfo: Option<OutputTargetInfo> = req.outputTarget
+    let renderTargetInfo2 = renderTargetInfo
+    let hasFrameBufferTarget = match frameBufferTarget {
+        .Some(_) => true
+        .None => false
+    }
+    if hasFrameBufferTarget == true {
+        let fbt = frameBufferTarget ?? FrameBufferTarget {}
+        renderTargetInfo2 = .Some(fbt.asOutputTarget())
+        if useFrameBufferTarget == true {
+            r.setRenderTarget(.Some(fbt.id), 0u64, 0u64)
+        }
+    }
+    let rtState: Option<RenderTargetState> = match renderTargetInfo2 {
+        .Some(rt) => .Some(outputTargetRenderTargetState(rt))
+        .None => .None
+    }
+    let renderContextIndex = r._renderContexts.get(rtState, r._mrt_id, r._callDepth.to_u64(), req.camera.isOrthographicCamera, r.getClearDepth(), r.getClearStencil())
+    p.nodeFrameRenderId += 1u64
+    {
+        let rc = r._renderContexts.contexts[renderContextIndex].clone()
+        rc.depth = r.depth
+        rc.stencil = r.stencil
+        r._renderContexts.contexts[renderContextIndex] = rc
+    }
+    r._currentRenderContext_id = .Some(renderContextIndex)
+    r._currentRenderObjectFunction_id = .None
+    p.handleObjectFunction = HANDLE_OBJECT_CREATE_PIPELINE
+    if r._renderContexts.contexts[renderContextIndex].clippingContext == .None {
+        let cc = ClippingContext.new()
+        cc.id = p.nextClippingContextId
+        p.nextClippingContextId += 1u64
+        p.clippingContexts.push(move cc)
+        r._renderContexts.contexts[renderContextIndex].clippingContext = .Some(p.clippingContexts.len())
+    }
+    let ccId = r._renderContexts.contexts[renderContextIndex].clippingContext
+    let ccIndex = (ccId ?? 1u64) - 1u64
+    {
+        let cc = p.clippingContexts[ccIndex].clone()
+        cc.updateGlobal(req.overrideIsShadowPass, req.camera.isArrayCamera, req.cameraMatrixWorldInverse)
+        p.clippingContexts[ccIndex] = cc
+    }
+    if req.matrixWorldAutoUpdate == true {
+        hook_u64(p.hooks.sceneUpdateMatrixWorld, sceneRef)
+    }
+    let camInfo = req.camera.clone()
+    camInfo.id = req.camera_id
+    let cameraUpdate = r._updateCamera(mut p, camInfo, useXRCamera)
+    let cameraId = cameraUpdate.camera_id
+    let renderTargetId: Option<u64> = match renderTargetInfo2 {
+        .Some(rt) => .Some(rt.id)
+        .None => outputRenderTarget
+    }
+    match p.hooks.sceneOnBeforeRender {
+        .Some(h) => h(SceneCallbackQuery { renderer_id: 0u64, scene_id: req.scene_id, camera_id: cameraId, render_target_id: renderTargetId }),
+        .None => {}
+    }
+    hook_u64_u64(p.hooks.drawingPipelineBegin, cameraId, renderContextIndex)
+    let lightsNodeId = r.lighting.getNode(sceneRef, req.isSceneOrGroup)
+    let mut_renderList = p.renderLists.get(sceneRef, cameraId, LIGHTING_KEY, lightsNodeId)
+    let renderList = mut_renderList
+    renderList.begin()
+    match p.hooks.drawingPipelineProject {
+        .Some(h) => {
+            let projected = h(ProjectQuery { scene_id: req.scene_id, camera_id: cameraId, pass: 0u64, clippingContext_id: ccId }, renderList)
+            renderList = projected.clone()
+        }
+        .None => {}
+    }
+    if targetIsDifferent == true {
+        // targetScene.traverseVisible(object => if (object.isLight && object.layers.test(camera.layers)) renderList.pushLight(object))
+        let lights: Vec<u64> = match p.hooks.collectTargetSceneLights {
+            .Some(h) => h(targetSceneId, cameraId)
+            .None => Vec.new()
+        }
+        for i in 0..lights.len() {
+            renderList.pushLight(lights[i])
+        }
+    }
+    renderList.finish()
+    let lightsToSet = if r.lighting.enabled == true { renderList.lightsArray.clone() } else { Vec.new() }
+    r.lighting.setLights(renderList.lightsNode_id, move lightsToSet)
+    let hasCompileRenderTarget = match renderTargetInfo2 {
+        .Some(_) => true
+        .None => false
+    }
+    if hasCompileRenderTarget == true {
+        let rt = renderTargetInfo2 ?? OutputTargetInfo {}
+        let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(rt), activeMipmapLevel)
+        let data = p.textures.renderTargetData.get(rt.id) ?? RenderTargetData {}
+        let rc = r._renderContexts.contexts[renderContextIndex].clone()
+        rc.textures = data.textures.clone()
+        rc.depthTexture = data.depthTexture_id
+        rc.width = data.width
+        rc.height = data.height
+        rc.renderTarget = .Some(rt.id)
+        rc.depth = rt.depthBuffer
+        rc.stencil = rt.stencilBuffer
+        r._renderContexts.contexts[renderContextIndex] = rc
+    } else {
+        let rc = r._renderContexts.contexts[renderContextIndex].clone()
+        rc.textures = Vec.new()
+        rc.depthTexture = .None
+        rc.width = 0.0
+        rc.height = 0.0
+        r._renderContexts.contexts[renderContextIndex] = rc
+    }
+    let bgScene = if targetIsDifferent == true { targetSceneId } else { sceneRef }
+    let bg = if targetIsDifferent == true { targetBackground } else { req.background.clone() }
+    let _bg = p.background.update(bgScene, bg, r._clearColor.clone(), req.environmentBlendMode.clone(), r.autoClear, r.alpha, p.isWebGLBackend, r.autoClearColor, r.autoClearDepth, r.autoClearStencil, r.getClearDepth(), r.getClearStencil(), mut r._renderContexts, renderContextIndex)
+    let opaqueObjects: Vec<RenderItem> = renderList.opaque.clone()
+    let transparentObjects: Vec<RenderItem> = renderList.transparent.clone()
+    let transparentDoublePassObjects: Vec<RenderItem> = renderList.transparentDoublePass.clone()
+    let listLightsNodeId = renderList.lightsNode_id
+    let opaqueItems = opaqueObjects.len()
+    let transparentItems = transparentObjects.len()
+    if r.opaque == true && opaqueItems > 0u64 {
+        let _ = r._renderObjects(mut p, opaqueObjects, cameraId, sceneRef, listLightsNodeId, .None)
+    }
+    if r.transparent == true && transparentItems > 0u64 {
+        let _ = r._renderTransparents(mut p, transparentObjects, transparentDoublePassObjects, cameraId, sceneRef, listLightsNodeId)
+    }
+    let _ = r._finishPreCompile(mut p)
+
+    // second loop: build the queued render objects
+    let items = p.compilationPromises.clone()
+    let processed: u64 = 0u64
+    let pipelinesRequested: u64 = 0u64
+    for i in 0..items.len() {
+        let item = items[i]
+        let itemState = item.precompilationState.clone()
+        itemState.item_index = .Some(i)
+        itemState.item_material_id = .Some(item.material_id)
+        itemState.item_side = item.side
+        r._beginPreCompile(mut p, itemState)
+        let renderObjectId = match p.hooks.getRenderObject {
+            .Some(h) => h(RenderObjectQuery {
+                object_id: item.object_id,
+                material_id: item.material_id,
+                scene_id: item.scene_id,
+                camera_id: item.camera_id,
+                lightsNode_id: item.lightsNode_id,
+                renderContextIndex: item.renderContextIndex,
+                clippingContext_id: item.clippingContext_id,
+                passId: item.passId,
+                group_id: item.group_id
+            })
+            .None => 0u64
+        }
+        match p.hooks.setRenderObjectGroup {
+            .Some(h) => h(renderObjectId, item.group_id),
+            .None => {}
+        }
+        hook_u64(p.hooks.nodesUpdateBefore, renderObjectId)
+        let _ = hook_u64_bool(p.hooks.geometriesUpdateForRender, renderObjectId)
+        hook_u64(p.hooks.nodesUpdateForRender, renderObjectId)
+        hook_u64(p.hooks.bindingsUpdateForRender, renderObjectId)
+        match p.hooks.pipelinesGetForRender {
+            .Some(h) => {
+                h(renderObjectId)
+                processed += 1u64
+            }
+            .None => {}
+        }
+        hook_u64(p.hooks.nodesUpdateAfter, renderObjectId)
+        let _ = r._finishPreCompile(mut p)
+    }
+    result.items = items.len()
+    result.processed = processed
+    result.pipelinesRequested = pipelinesRequested
+    result.opaqueItems = opaqueItems
+    result.transparentItems = transparentItems
+    result.renderContextIndex = .Some(renderContextIndex)
+    result.usedFrameBufferTarget = hasFrameBufferTarget
+    return result
+}
+
+/// `compileComputeAsync(computeNodes, options = {})`: synchronous equivalent; validates the
+/// nodes, queues each not-yet-compiled compute node, builds its bindings/pipeline and returns
+/// the number processed (the promise dedupe / yield scheduler / onProgress are dropped).
+pub fn Renderer.pipelineCompileComputeAsync(mut r: Renderer, mut p: RendererPipeline, compute_nodes: Vec<u64>) -> ComputeResult {
+    let result = ComputeResult {}
+    if r._isDeviceLost == true {
+        result.deviceLost = true
+        return result
+    }
+    if r._initialized == false { return result }
+    result.initialized = true
+    if compute_nodes.len() == 0u64 {
+        result.error = COMPUTE_ERROR_INVALID_NODE
+        return result
+    }
+    for i in 0..compute_nodes.len() {
+        if hook_present(p.hooks.computeNodeIsComputeNode) == true && hook_u64_bool(p.hooks.computeNodeIsComputeNode, compute_nodes[i]) == false {
+            result.error = COMPUTE_ERROR_INVALID_NODE
+            return result
+        }
+    }
+    for i in 0..compute_nodes.len() {
+        let cn = compute_nodes[i]
+        let has = hook_u64_bool(p.hooks.pipelinesHas, cn)
+        if has == false {
+            hook_u64(p.hooks.computeNodeAddDisposeListener, cn)
+            hook_u64(p.hooks.computeNodeOnInit, cn)
+        }
+        hook_u64(p.hooks.nodesUpdateBeforeForCompute, cn)
+        hook_u64(p.hooks.nodesUpdateForCompute, cn)
+        hook_u64(p.hooks.bindingsUpdateForCompute, cn)
+        let computeBindings = match p.hooks.bindingsGetForCompute {
+            .Some(h) => h(cn)
+            .None => 0u64
+        }
+        match p.hooks.pipelinesGetForCompute {
+            .Some(h) => {
+                let _ = h(cn, computeBindings)
+                result.pipelinesRequested += 1u64
+            }
+            .None => {}
+        }
+        hook_u64(p.hooks.nodesUpdateAfterForCompute, cn)
+        result.processed += 1u64
+    }
+    result.dispatched = result.processed
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// compute
+// ---------------------------------------------------------------------------
+
+/// `_updateDispatchSize(computeNode, dispatchSize)`: updates an indirect storage buffer
+/// attribute used as dispatch size (`hooks.attributesUpdateIndirect`).
+pub fn Renderer._updateDispatchSize(mut r: Renderer, mut p: RendererPipeline, compute_node_id: u64, dispatch_size: Option<u64>, compute_dispatch_size_id: Option<u64>, indirectIsIndirectAttribute: bool) {
+    let _ = r
+    let _ = compute_node_id
+    let hasDispatchSize = match dispatch_size {
+        .Some(_) => true
+        .None => false
+    }
+    let indirect: Option<u64> = if hasDispatchSize == true { dispatch_size } else { compute_dispatch_size_id }
+    let hasIndirect = match indirect {
+        .Some(_) => true
+        .None => false
+    }
+    if hasIndirect == true && indirectIsIndirectAttribute == true {
+        hook_u64(p.hooks.attributesUpdateIndirect, indirect ?? 0u64)
+    }
+}
+
+/// `compute(computeNodes, dispatchSize = null)`: validates, bumps the compute info counters and
+/// runs each compute node (updateBeforeForCompute -> updateForCompute -> bindings ->
+/// pipeline -> dispatch size -> backend.compute -> updateAfterForCompute). Returns the counters
+/// and validation errors (`error = 1` invalid node, `2` dispatch size passed for a sized node).
+pub fn Renderer.pipelineCompute(mut r: Renderer, mut p: RendererPipeline, compute_nodes: Vec<u64>, dispatch_size: Option<u64>, compute_dispatch_size_id: Option<u64>, indirectIsIndirectAttribute: bool) -> ComputeResult {
+    let result = ComputeResult {}
+    if r._isDeviceLost == true {
+        result.deviceLost = true
+        return result
+    }
+    if r._initialized == false { return result }
+    result.initialized = true
+    if compute_nodes.len() == 0u64 {
+        result.error = COMPUTE_ERROR_INVALID_NODE
+        return result
+    }
+    if hook_present(p.hooks.computeNodeIsComputeNode) == true {
+        for i in 0..compute_nodes.len() {
+            if hook_u64_bool(p.hooks.computeNodeIsComputeNode, compute_nodes[i]) == false {
+                result.error = COMPUTE_ERROR_INVALID_NODE
+                return result
+            }
+        }
+    }
+    if match dispatch_size { .Some(_) => true, .None => false } == true {
+        for i in 0..compute_nodes.len() {
+            if hook_u64_bool(p.hooks.computeNodeHasDispatchSize, compute_nodes[i]) == true {
+                result.error = COMPUTE_ERROR_DISPATCH_SIZE
+                return result
+            }
+        }
+    }
+    hook0(p.hooks.animationStart)
+    let previousRenderId = p.nodeFrameRenderId
+    r.info.calls += 1u64
+    r.info.compute.calls += 1u64
+    r.info.compute.frameCalls += 1u64
+    r.info.beginCompute(compute_nodes[0])
+    p.nodeFrameRenderId = r.info.calls
+    hook_u64(p.hooks.backendUpdateTimeStampUID, compute_nodes[0])
+    r.inspector.beginCompute()
+    match p.hooks.backendBeginCompute {
+        .Some(h) => h(compute_nodes.clone()),
+        .None => {}
+    }
+    let dispatched: u64 = 0u64
+    let pipelinesRequested: u64 = 0u64
+    for i in 0..compute_nodes.len() {
+        let cn = compute_nodes[i]
+        let has = hook_u64_bool(p.hooks.pipelinesHas, cn)
+        if has == false {
+            // computeNode.addEventListener('dispose', ...); onInitFunction.call(computeNode, {renderer})
+            hook_u64(p.hooks.computeNodeAddDisposeListener, cn)
+            hook_u64(p.hooks.computeNodeOnInit, cn)
+        }
+        hook_u64(p.hooks.nodesUpdateBeforeForCompute, cn)
+        hook_u64(p.hooks.nodesUpdateForCompute, cn)
+        hook_u64(p.hooks.bindingsUpdateForCompute, cn)
+        let computeBindings = match p.hooks.bindingsGetForCompute {
+            .Some(h) => h(cn)
+            .None => 0u64
+        }
+        let computePipeline = hook_u64_u64_u64(p.hooks.pipelinesGetForCompute, cn, computeBindings, 0u64)
+        if hook_present2(p.hooks.pipelinesGetForCompute) == true { pipelinesRequested += 1u64 }
+        let _ = r._updateDispatchSize(mut p, cn, dispatch_size, compute_dispatch_size_id, indirectIsIndirectAttribute)
+        hook_u64_u64(p.hooks.backendCompute, cn, computePipeline)
+        hook_u64(p.hooks.nodesUpdateAfterForCompute, cn)
+        dispatched += 1u64
+    }
+    match p.hooks.backendFinishCompute {
+        .Some(h) => h(compute_nodes.clone()),
+        .None => {}
+    }
+    p.nodeFrameRenderId = previousRenderId
+    r.inspector.finishCompute()
+    r.info.finishCompute()
+    result.calls = r.info.compute.calls
+    result.computeCalls = r.info.compute.calls
+    result.dispatched = dispatched
+    result.pipelinesRequested = pipelinesRequested
+    result.nodeFrameRenderId = p.nodeFrameRenderId
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// copyFramebufferToTexture / copyTextureToTexture / readRenderTargetPixelsAsync
+// ---------------------------------------------------------------------------
+
+/// `copyFramebufferToTexture(framebufferTexture, rectangle = null)`: resolves the rectangle
+/// (`Vector2` → x,y,image w,h; `Vector4` → floored copy; `null` → full image), finds the
+/// current render context (or the active/frame-buffer render target), updates the texture and
+/// calls `backend.copyFramebufferToTexture`. `rectangleIsVector2` selects the Vector2 form.
+pub fn Renderer.pipelineCopyFramebufferToTexture(mut r: Renderer, mut p: RendererPipeline, texture: TextureInfo, rectangle: Option<three.math.Vector4>, rectangleIsVector2: bool, outputTarget: Option<OutputTargetInfo>) -> CopyFramebufferResult {
+    let result = CopyFramebufferResult {}
+    let rect = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+    match rectangle {
+        .Some(v) => {
+            if rectangleIsVector2 == true {
+                rect.set(v.x, v.y, texture.width, texture.height)
+                rect.floor()
+            } else {
+                rect.to_copy(v)
+                rect.floor()
+            }
+        }
+        .None => {
+            rect.set(0.0, 0.0, texture.width, texture.height)
+        }
+    }
+    result.rectangle = rect
+    let renderContextIndex2: Option<u64> = r._currentRenderContext_id
+    let renderTargetId2: Option<u64> = .None
+    let renderTargetUpdated: bool = false
+    if renderContextIndex2 != .None {
+        let idx = renderContextIndex2 ?? 0u64
+        renderTargetId2 = r._renderContexts.contexts[idx].renderTarget
+        result.renderContextSource = 1
+    } else {
+        // renderTarget = this._renderTarget || this._getFrameBufferTarget()
+        if r._renderTarget_id != .None {
+            renderTargetId2 = r._renderTarget_id
+            let rtId = renderTargetId2 ?? 0u64
+            match active_target_info(rtId, outputTarget) {
+                .Some(t) => {
+                    let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(t), 0u64)
+                    renderTargetUpdated = true
+                }
+                .None => {
+                    if p.frameBufferTargets.contains(rtId) == true {
+                        let fbt = p.frameBufferTargets.get(rtId) ?? FrameBufferTarget {}
+                        let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(fbt.asOutputTarget()), 0u64)
+                        renderTargetUpdated = true
+                    }
+                }
+            }
+        } else {
+            match r._getFrameBufferTarget(mut p, outputTarget) {
+                .Some(fbt) => {
+                    renderTargetId2 = .Some(fbt.id)
+                    let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(fbt.asOutputTarget()), 0u64)
+                    renderTargetUpdated = true
+                }
+                .None => {}
+            }
+        }
+        if renderTargetId2 != .None { result.renderContextSource = 2 }
+    }
+    result.renderContextIndex = renderContextIndex2
+    result.renderTargetId = renderTargetId2
+    result.renderTargetUpdated = renderTargetUpdated
+    // this._textures.updateTexture(framebufferTexture, { renderTarget })
+    let info = texture.clone()
+    info.renderTarget_id = renderTargetId2
+    let opts = textureUpdateOptions(p.textures, info)
+    let _update = p.textures.updateTexture(info, opts)
+    result.textureUpdated = true
+    match p.hooks.backendCopyFramebufferToTexture {
+        .Some(h) => h(info.id, renderContextIndex2, rect.clone()),
+        .None => {}
+    }
+    r.inspector.copyFramebufferToTexture()
+    result.valid = true
+    return result
+}
+
+fn active_target_info(target_id: u64, outputTarget: Option<OutputTargetInfo>) -> Option<OutputTargetInfo> {
+    match outputTarget {
+        .Some(t) => {
+            if t.id == target_id { return .Some(t) }
+            return .None
+        }
+        .None => { return .None }
+    }
+}
+
+/// `copyTextureToTexture(srcTexture, dstTexture, ...)`: updates both textures and forwards to
+/// `backend.copyTextureToTexture(src, dst, srcRegion, dstPosition, srcLevel, dstLevel)`.
+pub fn Renderer.pipelineCopyTextureToTexture(mut r: Renderer, mut p: RendererPipeline, src: TextureInfo, dst: TextureInfo) -> bool {
+    let srcOpts = textureUpdateOptions(p.textures, src)
+    let _u1 = p.textures.updateTexture(src, srcOpts)
+    let dstOpts = textureUpdateOptions(p.textures, dst)
+    let _u2 = p.textures.updateTexture(dst, dstOpts)
+    hook_u64_u64(p.hooks.backendCopyTextureToTexture, src.id, dst.id)
+    r.inspector.copyTextureToTexture()
+    return true
+}
+
+/// `readRenderTargetPixelsAsync(renderTarget, x, y, width, height, textureIndex = 0,
+/// faceIndex = 0)`: `backend.copyTextureToBuffer(renderTarget.textures[textureIndex], x, y,
+/// width, height, faceIndex)`. The texture is resolved by the caller (`texture_id`).
+pub fn Renderer.pipelineReadRenderTargetPixelsAsync(r: Renderer, p: RendererPipeline, texture_id: u64, x: f64, y: f64, width: f64, height: f64, face_index: u64) -> Option<Vec<u8>> {
+    match p.hooks.backendCopyTextureToBuffer {
+        .Some(h) => {
+            let q = ReadbackQuery { texture_id: texture_id, x: x, y: y, width: width, height: height, faceIndex: face_index }
+            let out = h(q)
+            return out.clone()
+        }
+        .None => { return .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// initTexture / initRenderTarget / hasFeature / hasCompatibility
+// ---------------------------------------------------------------------------
+
+/// `initTexture(texture)`: updates the texture through the Textures cache. Returns `false`
+/// before init (three.js throws).
+pub fn Renderer.pipelineInitTexture(mut r: Renderer, mut p: RendererPipeline, texture: TextureInfo) -> bool {
+    if r._initialized == false { return false }
+    let opts = textureUpdateOptions(p.textures, texture)
+    let _update = p.textures.updateTexture(texture, opts)
+    return true
+}
+
+/// `initRenderTarget(renderTarget)`: updates the render target, fills its render context and
+/// calls `backend.initRenderTarget(renderContext)`. Returns the render context index (`.None`
+/// before init).
+pub fn Renderer.pipelineInitRenderTarget(mut r: Renderer, mut p: RendererPipeline, renderTarget: OutputTargetInfo) -> Option<u64> {
+    if r._initialized == false { return .None }
+    let _update = p.textures.updateRenderTarget(outputTargetRenderTargetInfo(renderTarget), 0u64)
+    let data = p.textures.renderTargetData.get(renderTarget.id) ?? RenderTargetData {}
+    let idx = r._renderContexts.get(.Some(outputTargetRenderTargetState(renderTarget)), .None, CLEAR_CALL_DEPTH, false, r.getClearDepth(), r.getClearStencil())
+    let rc = r._renderContexts.contexts[idx].clone()
+    rc.textures = data.textures.clone()
+    rc.depthTexture = data.depthTexture_id
+    rc.width = data.width
+    rc.height = data.height
+    rc.renderTarget = .Some(renderTarget.id)
+    rc.depth = renderTarget.depthBuffer
+    rc.stencil = renderTarget.stencilBuffer
+    r._renderContexts.contexts[idx] = rc
+    hook_u64(p.hooks.backendInitRenderTarget, idx)
+    return .Some(idx)
+}
+
+/// `hasFeature(name)`: `backend.hasFeature(name)`. Returns `false` before init (three.js throws).
+pub fn Renderer.pipelineHasFeature(r: Renderer, p: RendererPipeline, name: str) -> bool {
+    if r._initialized == false { return false }
+    match p.hooks.backendHasFeature {
+        .Some(h) => { return h(name) }
+        .None => { return false }
+    }
+}
+
+/// `hasCompatibility(name)`: `backend.hasCompatibility(name)`. Returns `false` before init.
+pub fn Renderer.pipelineHasCompatibility(r: Renderer, p: RendererPipeline, name: str) -> bool {
+    if r._initialized == false { return false }
+    match p.hooks.backendHasCompatibility {
+        .Some(h) => { return h(name) }
+        .None => { return false }
+    }
+}

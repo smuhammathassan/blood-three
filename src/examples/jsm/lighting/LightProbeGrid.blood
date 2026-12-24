@@ -1,0 +1,223 @@
+/// Port of three/examples/jsm/lighting/LightProbeGrid.js (three.js r189dev).
+/// A `Light` that bakes an L2 spherical-harmonics irradiance probe grid (x-fastest) into a
+/// 3D atlas texture, using `ArrayCamera` cubemap captures + SH projection + 7-texture
+/// repacking (WebGPURenderer only).
+///
+/// Port notes:
+/// - Blood has no inheritance: the base `three.lights.Light` is embedded as
+///   `pub light: three.lights.Light`; callers reach Object3D fields through
+///   `grid.light.object` (`grid.position()` helper forwards to `light.object.position`).
+/// - `new LightProbeGrid(width, height, depth, widthProbes?, heightProbes?, depthProbes?)`:
+///   Blood has no optional args, so `new` takes `Option<u64>` probe counts (`None` uses
+///   `max(1, round(dimension))` like JS `undefined`). `default()` is 1x1x1.
+/// - Data ported: width/height/depth, resolution, boundingBox, priority, texture handle
+///   (`Option<three.textures.Texture>`), probe position and bounding box math.
+/// - The bake pipeline (`bake`, `_updateBounceGrid`, `_captureProbes`, `_repackProbes`) needs
+///   the WebGPU renderer, TSL node materials, RenderTarget3D/ArrayCamera and module-level
+///   GPU resource caches; those are documented stubs here. The range validation of `bake()`
+///   is ported as `validate_bake_range` (returns the JS error message or `None`), and the
+///   SH projection math of `projectSHNode` is ported as pure helpers
+///   (`sh_basis`, `sh_solid_angle`, `packed_sh_texture_index`).
+/// - `dispose()` releases the texture handle and nested bounce grid.
+/// - `LightProbeGrid.registerNode( LightProbeGridNode )` (static prototype hook) is JS class
+///   machinery and is not ported.
+namespace three.examples.lighting
+
+/// Probes captured per render batch.
+pub const PROBES_PER_BATCH: u64 = 8u64
+/// Face columns per SH coefficient block.
+pub const FACE_BLOCKS: u64 = 4u64
+
+/// Cube-face forward vectors (px, nx, py, ny, pz, nz).
+pub const FACE_FORWARD: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+/// Cube-face right vectors.
+pub const FACE_RIGHT: [[f64; 3]; 6] = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+/// Cube-face up vectors.
+pub const FACE_UP: [[f64; 3]; 6] = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+
+pub struct LightProbeGrid {
+    pub light: three.lights.Light = three.lights.Light {}
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    /// Probe counts per axis (x-fastest ordering).
+    pub resolution: three.math.Vector3 = three.math.Vector3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub boundingBox: three.math.Box3 = three.math.Box3.empty()
+    pub priority: i64 = 0i64
+    /// `texture` — the 3D atlas texture once created by `_ensureTextures`.
+    pub texture: Option<three.textures.Texture> = .None
+    /// Whether `_ensureTextures` has allocated the atlas (stand-in for `_renderTarget !== null`).
+    pub textures_allocated: bool = false
+    /// `_bouncePass`.
+    pub bounce_pass: i64 = -1i64
+    /// Whether a nested bounce grid exists (`_bounceGrid !== null`).
+    pub has_bounce_grid: bool = false
+}
+
+/// `new LightProbeGrid(width, height, depth, widthProbes?, heightProbes?, depthProbes?)`.
+pub fn LightProbeGrid.new(
+    width: f64,
+    height: f64,
+    depth: f64,
+    widthProbes: Option<u64>,
+    heightProbes: Option<u64>,
+    depthProbes: Option<u64>,
+) -> LightProbeGrid {
+    let light = three.lights.Light.new(three.math.Color {}, 1.0)
+    light.object.isLight = true
+    light.object.type = "LightProbeGrid"
+    let rx = match widthProbes {
+        .Some(v) => v.to_f64()
+        .None => std.f64.max(1.0, std.f64.floor(width + 0.5))
+    }
+    let ry = match heightProbes {
+        .Some(v) => v.to_f64()
+        .None => std.f64.max(1.0, std.f64.floor(height + 0.5))
+    }
+    let rz = match depthProbes {
+        .Some(v) => v.to_f64()
+        .None => std.f64.max(1.0, std.f64.floor(depth + 0.5))
+    }
+    let g = LightProbeGrid {
+        light: light,
+        width: width,
+        height: height,
+        depth: depth,
+        resolution: three.math.Vector3.new(rx, ry, rz),
+        boundingBox: three.math.Box3.empty(),
+        priority: 0i64,
+        texture: .None,
+        textures_allocated: false,
+        bounce_pass: -1i64,
+        has_bounce_grid: false,
+    }
+    g.updateBoundingBox()
+    g._ensureTextures()
+    return g
+}
+
+/// `new LightProbeGrid()` — 1x1x1 box, 1x1x1 probes.
+pub fn LightProbeGrid.default() -> LightProbeGrid {
+    return LightProbeGrid.new(1.0, 1.0, 1.0, .None, .None, .None)
+}
+
+/// `getProbePosition(ix, iy, iz, target)` — probe centre in world space.
+pub fn LightProbeGrid.getProbePosition(g: LightProbeGrid, ix: u64, iy: u64, iz: u64, mut target: three.math.Vector3) {
+    let pos = g.light.object.position
+    let res = g.resolution
+    let w = g.width
+    let h = g.height
+    let d = g.depth
+    target.set(
+        pos.x - w / 2.0 + (ix.to_f64() + 0.5) * w / res.x,
+        pos.y - h / 2.0 + (iy.to_f64() + 0.5) * h / res.y,
+        pos.z - d / 2.0 + (iz.to_f64() + 0.5) * d / res.z,
+    )
+}
+
+/// `updateBoundingBox()` — `boundingBox` = box centred on the light position with the grid size.
+pub fn LightProbeGrid.updateBoundingBox(mut g: LightProbeGrid) {
+    let size = three.math.Vector3.new(g.width, g.height, g.depth)
+    g.boundingBox.setFromCenterAndSize(g.light.object.position, size)
+}
+
+/// `_ensureTextures()` — allocates the 3D atlas texture handle. In three.js this creates a
+/// `RenderTarget3D(nx, ny, 7 * (nz + 2 * ATLAS_PADDING))` with HalfFloat RGBA linear
+/// filtering and no mipmaps/depth. port note: no GPU render target here; records the
+/// allocation and leaves `texture` as the caller-supplied handle.
+pub fn LightProbeGrid._ensureTextures(mut g: LightProbeGrid) {
+    if g.textures_allocated {
+        return
+    }
+    g.textures_allocated = true
+}
+
+/// `dispose()`.
+pub fn LightProbeGrid.dispose(mut g: LightProbeGrid) {
+    match g.texture {
+        .Some(t) => t.clone().dispose()
+        .None => {}
+    }
+    g.texture = .None
+    g.textures_allocated = false
+    g.has_bounce_grid = false
+    g.bounce_pass = -1i64
+    three.lights.Light.dispose(mut g.light)
+}
+
+/// `bake(renderer, scene, options)` — requires WebGPURenderer, an initialised renderer, and
+/// the TSL capture/projection/repack pipeline. port note: stubbed; returns `None` on success
+/// path and `Some(message)` when the arguments would make three.js throw.
+/// Arguments are the option fields: `start`, `count`, `pass`, `bounces`; `totalProbes` is
+/// computed from `g.resolution`.
+pub fn LightProbeGrid.validate_bake_range(g: LightProbeGrid, start: i64, count: i64, firstPass: i64, bounces: i64) -> Option<str> {
+    let totalProbes = g.resolution.x.to_i64() * g.resolution.y.to_i64() * g.resolution.z.to_i64()
+    let end = start + count
+    if start < 0i64 || count < 0i64 || end > totalProbes {
+        return .Some("THREE.LightProbeGrid: Invalid probe range.")
+    }
+    if firstPass < 0i64 || bounces < 0i64 {
+        return .Some("THREE.LightProbeGrid: Pass and bounce counts must be non-negative integers.")
+    }
+    if bounces > 0i64 && count != totalProbes {
+        return .Some("THREE.LightProbeGrid: For ranged baking, use pass instead of bounces.")
+    }
+    if firstPass > 0i64 && start > 0i64 && g.bounce_pass != firstPass {
+        return .Some("THREE.LightProbeGrid: Start each indirect pass at probe 0.")
+    }
+    return .None
+}
+
+/// SH texel solid angle used in `projectSHNode`:
+///   area(x, y) = atan( x*y / sqrt( x*x + y*y + 1 ) )
+///   solidAngle = | area(x0,y0) - area(x0,y1) - area(x1,y0) + area(x1,y1) |
+pub fn sh_solid_angle(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let a00 = sh_area(x0, y0)
+    let a01 = sh_area(x0, y1)
+    let a10 = sh_area(x1, y0)
+    let a11 = sh_area(x1, y1)
+    return (a00 - a01 - a10 + a11).abs()
+}
+
+fn sh_area(x: f64, y: f64) -> f64 {
+    return std.f64.atan(x * y / std.f64.sqrt(x * x + y * y + 1.0))
+}
+
+/// L2 SH basis for unit direction (dx, dy, dz), in the exact order used by `projectSHNode`:
+///   0.282095,
+///   dy*0.488603, dz*0.488603, dx*0.488603,
+///   dx*dy*1.092548, dy*dz*1.092548, (dz*dz*3 - 1)*0.315392, dx*dz*1.092548,
+///   (dx*dx - dy*dy)*0.546274
+pub fn sh_basis(dx: f64, dy: f64, dz: f64) -> [f64; 9] {
+    return [
+        0.282095,
+        dy * 0.488603,
+        dz * 0.488603,
+        dx * 0.488603,
+        dx * dy * 1.092548,
+        dy * dz * 1.092548,
+        (dz * dz * 3.0 - 1.0) * 0.315392,
+        dx * dz * 1.092548,
+        (dx * dx - dy * dy) * 0.546274,
+    ]
+}
+
+/// `repackNode` packing: for texture index `t` (0..6) returns which SH coefficients
+/// (c0..c8) go into the 4 RGBA lanes:
+///   0: c0.xyz, c1.x
+///   1: c1.yz, c2.xy
+///   2: c2.z, c3.xyz
+///   3: c4.xyz, c5.x
+///   4: c5.yz, c6.xy
+///   5: c6.z, c7.xyz
+///   6: c8.xyz, 0
+pub fn packed_sh_lanes(textureIndex: u64) -> [[i64; 3]; 4] {
+    // Each lane: [coefficient index, component (0=x,1=y,2=z,3=w), unused]
+    if textureIndex == 0u64 { return [[0, 0, 0], [0, 1, 0], [0, 2, 0], [1, 0, 0]] }
+    if textureIndex == 1u64 { return [[1, 1, 0], [1, 2, 0], [2, 0, 0], [2, 1, 0]] }
+    if textureIndex == 2u64 { return [[2, 2, 0], [3, 0, 0], [3, 1, 0], [3, 2, 0]] }
+    if textureIndex == 3u64 { return [[4, 0, 0], [4, 1, 0], [4, 2, 0], [5, 0, 0]] }
+    if textureIndex == 4u64 { return [[5, 1, 0], [5, 2, 0], [6, 0, 0], [6, 1, 0]] }
+    if textureIndex == 5u64 { return [[6, 2, 0], [7, 0, 0], [7, 1, 0], [7, 2, 0]] }
+    return [[8, 0, 0], [8, 1, 0], [8, 2, 0], [-1, 3, 0]]
+}
