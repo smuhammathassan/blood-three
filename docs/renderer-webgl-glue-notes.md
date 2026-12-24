@@ -8,7 +8,7 @@ does and exactly what was (and was not) verified.
 
 | File | Purpose |
 |---|---|
-| `web/gl_glue.js` | ES module. `createGlue()` → import object with all 148 `gl_*` functions over a `WebGL2RenderingContext`; `loadBloodThree(wasmUrl, canvas, options)` fetches + instantiates the Blood wasm and calls its exported entry. |
+| `web/gl_glue.js` | ES module. `createGlue()` → import object with all 173 `gl_*` functions over a `WebGL2RenderingContext`; `loadBloodThree(wasmUrl, canvas, options)` fetches + instantiates the Blood wasm and calls its exported entry. |
 | `web/demo.html` | Canvas + module script. Self-checks the glue / WebGL2, then tries to load `./three.wasm` (override with `?wasm=…&entry=…`) and shows a graceful message when it is not built. |
 | `web/build.sh` | Builds the package for `wasm32-unknown-unknown` (`--emit cdylib`) into `web/three.wasm`. |
 
@@ -18,9 +18,9 @@ No `src/` file and no `package.blood` was edited.
 
 - `glue.imports` — import object for `WebAssembly.instantiate`. The wasm import
   module name is not fixed by the contract (`env` for `wasm32-unknown-unknown`),
-  so it is a `Proxy` that answers **any** module name with the same 148-function
+  so it is a `Proxy` that answers **any** module name with the same 173-function
   table (`glue.funcs`).
-- `glue.funcs` — the `gl_*` table (148 functions, exact names from `Gl.blood`).
+- `glue.funcs` — the `gl_*` table (173 functions, exact names from `Gl.blood`).
 - `glue.createContext(canvas, attributes?) -> u64 handle` (`0n` if WebGL2 is
   unavailable); `getContext(handle)`, `getCanvas(handle)`, `destroyContext(handle)`,
   `registerElement(el) -> u64 handle` (WeakMap-cached; used for `texImage2DSource`,
@@ -130,13 +130,13 @@ Requirements / known blockers, all reported by the script with a message:
 ## What was verified
 
 - `node --check web/gl_glue.js` → OK (Node v22).
-- Symbol coverage: the 148 `= "gl_*"` names extracted from `Gl.blood` match
-  `Object.keys(createGlue().funcs)` exactly (148/148, no missing, no extra, all
+- Symbol coverage: the 173 `= "gl_*"` names extracted from `Gl.blood` match
+  `Object.keys(createGlue().funcs)` exactly (173/173, no missing, no extra, all
   functions).
-- Mock runtime test (Node, temporary script, not committed): parsed all 148
+- Mock runtime test (Node, temporary script, not committed): parsed all 173
   signatures from `Gl.blood`, built a fake `WebGL2RenderingContext` Proxy and a
   fake 64 KiB `WebAssembly.Memory`, and called **every** `gl_*` import once with
-  correctly typed arguments (BigInt ctx/handles, `(ptr, len)` slices). All 148
+  correctly typed arguments (BigInt ctx/handles, `(ptr, len)` slices). All 173
   calls succeeded with the expected return types (`BigInt` for `i64`/`u64`,
   `number` for `i32`). Additionally asserted:
   - `createShader` → handle; `shaderSource` decodes UTF-8 from memory;

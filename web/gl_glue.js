@@ -4,7 +4,7 @@
 // (src/renderers/gl/Gl.blood, contract in docs/renderer-webgl.md).
 //
 // `createGlue()` returns an object with `imports` — an import object holding
-// all 148 `gl_*` functions the Blood wasm module (wasm32-unknown-unknown,
+// all 173 `gl_*` functions the Blood wasm module (wasm32-unknown-unknown,
 // --emit cdylib, --export-memory) imports. Every function forwards to a real
 // WebGL2RenderingContext looked up from the `GlContext { handle: u64 }` first
 // argument.
@@ -504,6 +504,19 @@ export function createGlue() {
     },
 
     // ---- queries ----
+    gl_createQuery(ctx) { return reg(C(ctx).createQuery()); },
+    gl_deleteQuery(ctx, query) { C(ctx).deleteQuery(objOf(query)); forget(query); },
+    gl_beginQuery(ctx, target, query) { C(ctx).beginQuery(target, objOf(query)); },
+    gl_endQuery(ctx, target) { C(ctx).endQuery(target); },
+    gl_getQueryParameter(ctx, query, pname) { return big(C(ctx).getQueryParameter(objOf(query), pname)); },
+    // ---- transform feedback ----
+    gl_beginTransformFeedback(ctx, primitiveMode) { C(ctx).beginTransformFeedback(primitiveMode); },
+    gl_endTransformFeedback(ctx) { C(ctx).endTransformFeedback(); },
+    gl_transformFeedbackVaryings(ctx, program, ptr, len, bufferMode) {
+      const s = readStr(ptr, len);
+      const varyings = s.length === 0 ? [] : s.split('\0');
+      C(ctx).transformFeedbackVaryings(objOf(program), varyings, bufferMode);
+    },
     gl_getError(ctx) { return C(ctx).getError() | 0; },
     gl_getParameter(ctx, pname) { return big(C(ctx).getParameter(pname)); },
     gl_getParameterInts(ctx, pname, outPtr, outLen) {
@@ -541,7 +554,33 @@ export function createGlue() {
     },
     gl_deleteSync(ctx, sync) { C(ctx).deleteSync(objOf(sync)); forget(sync); },
 
+    // ---- context attributes / XR ----
+    gl_getContextAttributes(ctx, outPtr, outLen) {
+      const a = C(ctx).getContextAttributes() || {};
+      const vals = [
+        a.alpha, a.depth, a.stencil, a.antialias,
+        a.premultipliedAlpha, a.preserveDrawingBuffer,
+        a.failIfMajorPerformanceCaveat, a.desynchronized,
+      ].map((x) => (x ? 1 : 0));
+      return writeI32(outPtr, outLen, vals);
+    },
+    gl_makeXRCompatible(ctx) {
+      const gl = C(ctx);
+      if (typeof gl.makeXRCompatible !== 'function') return 0;
+      try {
+        const p = gl.makeXRCompatible();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+        return 1;
+      } catch (err) {
+        return 0;
+      }
+    },
+
     // ---- extensions ----
+    gl_getSupportedExtensions(ctx, outPtr, outLen) {
+      const ext = C(ctx).getSupportedExtensions() || [];
+      return writeStr(outPtr, outLen, ext.join('\n'));
+    },
     gl_getExtension(ctx, namePtr, nameLen) {
       return reg(C(ctx).getExtension(readStr(namePtr, nameLen)));
     },

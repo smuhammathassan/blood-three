@@ -152,6 +152,14 @@ void gl_drawArrays(GlContext ctx, int32_t mode, int32_t first, int32_t count) {}
 void gl_drawArraysInstanced(GlContext ctx, int32_t mode, int32_t first, int32_t count, int32_t instance_count) {}
 void gl_drawElements(GlContext ctx, int32_t mode, int32_t count, int32_t kind, int64_t offset) {}
 void gl_drawElementsInstanced(GlContext ctx, int32_t mode, int32_t count, int32_t kind, int64_t offset, int32_t instance_count) {}
+uint64_t gl_createQuery(GlContext ctx) { return 0; }
+void gl_deleteQuery(GlContext ctx, uint64_t query) {}
+void gl_beginQuery(GlContext ctx, int32_t target, uint64_t query) {}
+void gl_endQuery(GlContext ctx, int32_t target) {}
+int64_t gl_getQueryParameter(GlContext ctx, uint64_t query, int32_t pname) { return 0; }
+void gl_beginTransformFeedback(GlContext ctx, int32_t primitive_mode) {}
+void gl_endTransformFeedback(GlContext ctx) {}
+void gl_transformFeedbackVaryings(GlContext ctx, uint64_t program, uint8_t* varyings, size_t varyings_len, int32_t buffer_mode) {}
 int32_t gl_getError(GlContext ctx) { return 0; }
 int64_t gl_getParameter(GlContext ctx, int32_t pname) { return 0; }
 int32_t gl_getParameterInts(GlContext ctx, int32_t pname, int32_t* out, size_t out_len) { return 0; }
@@ -161,6 +169,9 @@ void gl_getBufferSubData(GlContext ctx, int32_t target, int64_t src_byte_offset,
 uint64_t gl_fenceSync(GlContext ctx, int32_t condition, int32_t flags) { return 0; }
 int32_t gl_clientWaitSync(GlContext ctx, uint64_t sync, int32_t flags, int64_t timeout) { return 0; }
 void gl_deleteSync(GlContext ctx, uint64_t sync) {}
+int32_t gl_getContextAttributes(GlContext ctx, int32_t* out, size_t out_len) { return 0; }
+int32_t gl_makeXRCompatible(GlContext ctx) { return 0; }
+int64_t gl_getSupportedExtensions(GlContext ctx, uint8_t* out, size_t out_len) { return 0; }
 uint64_t gl_getExtension(GlContext ctx, uint8_t* name, size_t name_len) { return 0; }
 int32_t gl_getExtensionEnum(GlContext ctx, uint64_t ext, uint8_t* name, size_t name_len) { return 0; }
 void gl_multiDrawArraysWEBGL(GlContext ctx, uint64_t ext, int32_t mode, int32_t* firsts, size_t firsts_len, int32_t firsts_offset, int32_t* counts, size_t counts_len, int32_t counts_offset, int32_t drawcount) {}
