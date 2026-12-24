@@ -9,27 +9,34 @@ doubles.
 
 ## Status
 
-**Milestone 1 — `src/math` (in progress).** Ported / being ported:
+**Milestone 1 — `src/math` — ported, 214 tests passing, `blood check` clean.**
 
-| three.js file | Blood file | Status |
-|---|---|---|
-| `MathUtils.js` | `src/math/MathUtils.blood` | ported |
-| `Vector3.js` | `src/math/Vector3.blood` | ported |
-| `Vector2.js` | `src/math/Vector2.blood` | in progress |
-| `Vector4.js` | `src/math/Vector4.blood` | in progress |
-| `Quaternion.js` | `src/math/Quaternion.blood` | in progress |
-| `Euler.js` | `src/math/Euler.blood` | in progress |
-| `Matrix3.js` | `src/math/Matrix3.blood` | in progress |
-| `Matrix4.js` | `src/math/Matrix4.blood` | in progress |
-| `Box2.js`, `Box3.js` | `src/math/Box2.blood`, `Box3.blood` | in progress |
-| `Sphere.js`, `Plane.js` | `src/math/Sphere.blood`, `Plane.blood` | in progress |
-| `Ray.js`, `Line3.js` | `src/math/Ray.blood`, `Line3.blood` | in progress |
-| `Triangle.js`, `Frustum.js` | `src/math/Triangle.blood`, `Frustum.blood` | in progress |
-| `Spherical.js`, `Cylindrical.js` | `src/math/Spherical.blood`, `Cylindrical.blood` | in progress |
-| `SphericalHarmonics3.js` | `src/math/SphericalHarmonics3.blood` | in progress |
-| `Color.js`, `ColorManagement.js` | `src/math/Color.blood`, `ColorManagement.blood` | in progress |
-| `Interpolant.js`, `interpolants/*` | — | not started (needs `BufferAttribute`) |
-| `FrustumArray.js` | — | not started |
+| three.js file | Blood file |
+|---|---|
+| `MathUtils.js` | `src/math/MathUtils.blood` |
+| `Vector2.js`, `Vector3.js`, `Vector4.js` | `src/math/Vector2.blood`, `Vector3.blood`, `Vector4.blood` |
+| `Euler.js`, `Quaternion.js` | `src/math/Euler.blood`, `Quaternion.blood` |
+| `Matrix3.js`, `Matrix4.js` | `src/math/Matrix3.blood`, `Matrix4.blood` |
+| `Box2.js`, `Box3.js`, `Sphere.js`, `Plane.js` | `src/math/Box2.blood`, `Box3.blood`, `Sphere.blood`, `Plane.blood` |
+| `Ray.js`, `Line3.js`, `Triangle.js`, `Frustum.js` | `src/math/Ray.blood`, `Line3.blood`, `Triangle.blood`, `Frustum.blood` |
+| `Spherical.js`, `Cylindrical.js`, `SphericalHarmonics3.js` | `src/math/Spherical.blood`, `Cylindrical.blood`, `SphericalHarmonics3.blood` |
+| `Color.js`, `ColorManagement.js` | `src/math/Color.blood`, `ColorManagement.blood` |
+| `Interpolant.js`, `interpolants/*` | not started (needs `BufferAttribute`) |
+| `FrustumArray.js` | not started |
+
+Known deviations from three.js r188 in this module (all documented in each file's
+port notes):
+
+- `copy()` is `to_copy()`; `clone()` is Blood's built-in for `Copy` types.
+- Out-parameter methods (`getCenter`, `clampPoint`, `toArray`, …) mutate the target and
+  require `mut target` at the call site.
+- Random methods take a `std.rand.Rng` instead of using global `Math.random`.
+- `Euler.order` is a `str`; `Euler` is therefore not `Copy` (it has `to_copy`).
+- `ColorManagement` fixes the working color space to linear-sRGB (no registry);
+  `Color.copy` is `Color.copyFrom`.
+- `BufferAttribute` / object / camera dependent methods are deferred to the layers that
+  define those types (`fromBufferAttribute`, `project`, `unproject`, `expandByObject`,
+  `setFromObject`, `toJSON`/`fromJSON`).
 
 After the math module, the port order mirrors three.js's own dependency layers:
 
