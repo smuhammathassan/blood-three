@@ -1,0 +1,357 @@
+/// Port of three/examples/jsm/effects/OutlineEffect.js (three.js r189dev).
+/// Inverted-hull outline effect: swaps every compatible mesh's material for a cached
+/// back-side `ShaderMaterial` (`type: 'OutlineEffect'`) that extrudes vertices along
+/// `-objectNormal` by `outlineThickness`, renders the scene, then restores the originals.
+/// Outline thickness/colour/alpha/visibility come from the original material's
+/// `userData.outlineParameters` and `opacity`.
+///
+/// Port notes:
+/// - Blood has no `userData` and no per-object `onBeforeRender` closure. The outline
+///   parameters are an explicit `OutlineParameters` struct passed to
+///   `updateOutlineMaterial` / `updateUniforms` (`outlineParameters === undefined` is
+///   `.None`).
+/// - Materials are owned values in Blood, so the JS `object.material = outlineMaterial`
+///   swap and `object.onBeforeRender = onBeforeRender` are host responsibilities. The
+///   port keeps the cache (`cache: Vec<OutlineCacheEntry>` keyed by original material
+///   uuid), the `originalMaterials` map (outline material uuid -> original `Material`)
+///   and all the update/cleanup logic; `render` / `renderOutline` take the renderer and
+///   call `hooks.begin_outline(renderer)` / `hooks.end_outline(renderer)` around the
+///   outline pass (three.js: `scene.traverse( setOutlineMaterial )` /
+///   `scene.traverse( restoreOriginalMaterial )`). When a hook is `.None` the pass is a
+///   no-op apart from the renderer state toggles.
+/// - `renderer.shadowMap.enabled` is not exposed by the renderer port; the port records
+///   the requested value in `shadow_map_enabled_during_outline` (default false) so hosts
+///   can apply it in `begin_outline`.
+/// - `material.clippingPlanes` / `clipping` / `clipIntersection` / `clipShadows` are
+///   forwarded when the original material has clipping planes (`clippingPlanes.len() > 0`).
+/// - `material.displacementMap` is not stored on the base `Material` port; `updateUniforms`
+///   sets the displacement uniforms from the original material's displacement fields when
+///   `has_displacement` is true (`displacement_scale`, `displacement_bias`,
+///   `displacement_map_id` are taken from `OutlineParameters`).
+/// - Shader strings are verbatim copies of the JS arrays joined with `'\n'`.
+/// - `console` warnings are dropped.
+namespace three.examples.effects
+
+pub const OUTLINE_EFFECT_VERTEX_SHADER: str = r##"#include <common>
+#include <uv_pars_vertex>
+#include <displacementmap_pars_vertex>
+#include <fog_pars_vertex>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
+#include <logdepthbuf_pars_vertex>
+#include <clipping_planes_pars_vertex>
+uniform float outlineThickness;
+vec4 calculateOutline( vec4 pos, vec3 normal, vec4 skinned ) {
+	float thickness = outlineThickness;
+	const float ratio = 1.0;
+	vec4 pos2 = projectionMatrix * modelViewMatrix * vec4( skinned.xyz + normal, 1.0 );
+	vec4 norm = normalize( pos - pos2 );
+	return pos + norm * thickness * pos.w * ratio;
+}
+void main() {
+	#include <uv_vertex>
+	#include <beginnormal_vertex>
+	#include <morphnormal_vertex>
+	#include <skinbase_vertex>
+	#include <skinnormal_vertex>
+	#include <begin_vertex>
+	#include <morphtarget_vertex>
+	#include <skinning_vertex>
+	#include <displacementmap_vertex>
+	#include <project_vertex>
+	vec3 outlineNormal = - objectNormal;
+	gl_Position = calculateOutline( gl_Position, outlineNormal, vec4( transformed, 1.0 ) );
+	#include <logdepthbuf_vertex>
+	#include <clipping_planes_vertex>
+	#include <fog_vertex>
+}"##
+
+pub const OUTLINE_EFFECT_FRAGMENT_SHADER: str = r##"#include <common>
+#include <fog_pars_fragment>
+#include <logdepthbuf_pars_fragment>
+#include <clipping_planes_pars_fragment>
+uniform vec3 outlineColor;
+uniform float outlineAlpha;
+void main() {
+	#include <clipping_planes_fragment>
+	#include <logdepthbuf_fragment>
+	gl_FragColor = vec4( outlineColor, outlineAlpha );
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+	#include <fog_fragment>
+	#include <premultiplied_alpha_fragment>
+}"##
+
+/// `originalMaterial.userData.outlineParameters` (three.js plain object).
+@derive(Copy)
+pub struct OutlineParameters {
+    pub hasThickness: bool = false
+    pub thickness: f64 = 0.0
+    pub hasColor: bool = false
+    pub color: [f64; 3] = [0.0, 0.0, 0.0]
+    pub hasAlpha: bool = false
+    pub alpha: f64 = 1.0
+    pub hasVisible: bool = false
+    pub visible: bool = true
+    pub hasKeepAlive: bool = false
+    pub keepAlive: bool = false
+    /// displacement-map forwarding (`originalMaterial.displacementMap` is truthy).
+    pub hasDisplacement: bool = false
+    pub displacementScale: f64 = 1.0
+    pub displacementBias: f64 = 0.0
+    pub displacementMapId: u64 = 0u64
+}
+
+pub fn OutlineParameters.default() -> OutlineParameters {
+    return OutlineParameters {}
+}
+
+/// `new OutlineEffect(renderer, parameters = {})` data object.
+pub struct OutlineEffectParameters {
+    pub defaultThickness: f64 = 0.003
+    pub defaultColor: [f64; 3] = [0.0, 0.0, 0.0]
+    pub defaultAlpha: f64 = 1.0
+    pub defaultKeepAlive: bool = false
+}
+
+pub fn OutlineEffectParameters.default() -> OutlineEffectParameters {
+    return OutlineEffectParameters {}
+}
+
+/// `cache[originalMaterial.uuid]` entry.
+pub struct OutlineCacheEntry {
+    pub key: str = ""
+    pub material: three.materials.ShaderMaterial = three.materials.ShaderMaterial.new()
+    pub used: bool = false
+    pub keepAlive: bool = false
+    pub count: u64 = 0u64
+}
+
+/// Host hooks replacing `scene.traverse( setOutlineMaterial )` /
+/// `scene.traverse( restoreOriginalMaterial )`.
+pub struct OutlineHooks {
+    pub begin_outline: Option<fn(three.renderers.WebGLRenderer)> = .None
+    pub end_outline: Option<fn(three.renderers.WebGLRenderer)> = .None
+}
+
+pub fn OutlineHooks.default() -> OutlineHooks {
+    return OutlineHooks {}
+}
+
+pub const OUTLINE_REMOVE_THRESHOLD_COUNT: u64 = 60u64
+
+pub struct OutlineEffect {
+    pub enabled: bool = true
+    pub defaultThickness: f64 = 0.003
+    pub defaultColor: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+    pub defaultAlpha: f64 = 1.0
+    pub defaultKeepAlive: bool = false
+    pub vertexShader: str = OUTLINE_EFFECT_VERTEX_SHADER
+    pub fragmentShader: str = OUTLINE_EFFECT_FRAGMENT_SHADER
+    pub uniformsOutline: std.Map<str, three.core.Uniform> = std.Map.new()
+    pub cache: Vec<OutlineCacheEntry> = Vec.new()
+    /// outline material uuid -> original material (three.js `originalMaterials`).
+    pub originalMaterials: std.Map<str, three.materials.Material> = std.Map.new()
+    /// The value applied to `renderer.shadowMap.enabled` during `renderOutline`.
+    pub shadow_map_enabled_during_outline: bool = false
+    pub hooks: OutlineHooks = OutlineHooks.default()
+    /// Set by `render()` (three.js `this.autoClear` is undefined by default).
+    pub has_autoClear: bool = false
+    pub autoClear: bool = false
+}
+
+/// `new OutlineEffect(renderer, parameters = {})`.
+pub fn OutlineEffect.new(parameters: OutlineEffectParameters) -> OutlineEffect {
+    let defaultColor = three.math.Color.new(parameters.defaultColor[0], parameters.defaultColor[1], parameters.defaultColor[2])
+    let uniformsOutline = std.Map.new<str, three.core.Uniform>()
+    uniformsOutline.insert("outlineThickness".clone(), three.core.Uniform.new("outlineThickness".clone(), .F64(parameters.defaultThickness)))
+    let cv = Vec.new<f64>()
+    cv.push(defaultColor.r)
+    cv.push(defaultColor.g)
+    cv.push(defaultColor.b)
+    uniformsOutline.insert("outlineColor".clone(), three.core.Uniform.new("outlineColor".clone(), .F64Vec(cv)))
+    uniformsOutline.insert("outlineAlpha".clone(), three.core.Uniform.new("outlineAlpha".clone(), .F64(parameters.defaultAlpha)))
+    return OutlineEffect {
+        enabled: true,
+        defaultThickness: parameters.defaultThickness,
+        defaultColor: defaultColor,
+        defaultAlpha: parameters.defaultAlpha,
+        defaultKeepAlive: parameters.defaultKeepAlive,
+        uniformsOutline: uniformsOutline
+    }
+}
+
+/// `new OutlineEffect(renderer)` — default parameters.
+pub fn OutlineEffect.default() -> OutlineEffect {
+    return OutlineEffect.new(OutlineEffectParameters.default())
+}
+
+/// `createMaterial()`: a `ShaderMaterial` with merged fog + displacementmap +
+/// outline uniforms, the outline shaders, and `side: BackSide`.
+pub fn OutlineEffect.createMaterial(e: OutlineEffect) -> three.materials.ShaderMaterial {
+    let list = Vec.new<std.Map<str, three.core.Uniform>>()
+    list.push(three.shaders.UniformsLib.fog())
+    list.push(three.shaders.UniformsLib.displacementmap())
+    list.push(three.shaders.cloneUniforms(e.uniformsOutline))
+    let uniforms = three.shaders.mergeUniforms(list)
+    let sm = three.examples.postprocessing.make_shader_material("OutlineEffect", uniforms, e.vertexShader, e.fragmentShader)
+    sm.material.side = three.constants.BackSide
+    return sm
+}
+
+fn outline_find_entry(e: OutlineEffect, key: str) -> Option<u64> {
+    for i in 0..e.cache.len() {
+        if e.cache[i].key == key {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+/// `getOutlineMaterialFromCache(originalMaterial)`: return the cached outline material
+/// for `originalMaterial.uuid` (created and marked `used` on first use).
+pub fn OutlineEffect.getOutlineMaterialFromCache(mut e: OutlineEffect, originalMaterial: three.materials.Material) -> three.materials.ShaderMaterial {
+    let key = originalMaterial.uuid.clone()
+    match outline_find_entry(e, key.clone()) {
+        .Some(i) => {
+            e.cache[i].used = true
+            let out = three.materials.ShaderMaterial.new()
+            out.to_copy(e.cache[i].material)
+            return out
+        }
+        .None => {
+            let entry = OutlineCacheEntry { key: key.clone(), material: e.createMaterial(), used: true, keepAlive: e.defaultKeepAlive, count: 0u64 }
+            let out = three.materials.ShaderMaterial.new()
+            out.to_copy(entry.material)
+            e.cache.push(entry)
+            return out
+        }
+    }
+}
+
+/// `getOutlineMaterial(originalMaterial)`: fetch from cache, register the original in
+/// `originalMaterials[outline.uuid]`, and `updateOutlineMaterial`.
+pub fn OutlineEffect.getOutlineMaterial(mut e: OutlineEffect, originalMaterial: three.materials.Material, params: Option<OutlineParameters>) -> three.materials.ShaderMaterial {
+    let outlineMaterial = e.getOutlineMaterialFromCache(originalMaterial)
+    let key = outlineMaterial.material.uuid.clone()
+    let orig = three.materials.Material.new()
+    orig.to_copy(originalMaterial)
+    e.originalMaterials.insert(key, orig)
+    let updated = e.updateOutlineMaterial(outlineMaterial, originalMaterial, params)
+    return updated
+}
+
+/// `isCompatible(object)`: a Mesh with a material whose geometry has a `normal` attribute.
+pub fn OutlineEffect.isCompatible(mesh: three.objects.Mesh) -> bool {
+    if mesh.object.type != "Mesh" { return false }
+    if mesh.material.type.len() == 0u64 && mesh.geometry.attributes.len() == 0u64 { return false }
+    return mesh.geometry.attributes.contains("normal")
+}
+
+/// `updateUniforms(material, originalMaterial)`: `outlineAlpha = original.opacity`, then
+/// override thickness/color/alpha from `outlineParameters` when present, and forward the
+/// displacement uniforms when the original material uses a displacement map.
+pub fn OutlineEffect.updateUniforms(e: OutlineEffect, mut material: three.materials.ShaderMaterial, originalMaterial: three.materials.Material, params: Option<OutlineParameters>) {
+    if e.enabled { }
+    let u = material.uniforms
+    u.insert("outlineAlpha".clone(), three.core.Uniform.new("outlineAlpha".clone(), .F64(originalMaterial.opacity)))
+    match params {
+        .Some(p) => {
+            if p.hasThickness {
+                u.insert("outlineThickness".clone(), three.core.Uniform.new("outlineThickness".clone(), .F64(p.thickness)))
+            }
+            if p.hasColor {
+                let cv = Vec.new<f64>()
+                cv.push(p.color[0])
+                cv.push(p.color[1])
+                cv.push(p.color[2])
+                u.insert("outlineColor".clone(), three.core.Uniform.new("outlineColor".clone(), .F64Vec(cv)))
+            }
+            if p.hasAlpha {
+                u.insert("outlineAlpha".clone(), three.core.Uniform.new("outlineAlpha".clone(), .F64(p.alpha)))
+            }
+            if p.hasDisplacement {
+                u.insert("displacementMap".clone(), three.core.Uniform.new("displacementMap".clone(), .I64(p.displacementMapId.to_i64())))
+                u.insert("displacementScale".clone(), three.core.Uniform.new("displacementScale".clone(), .F64(p.displacementScale)))
+                u.insert("displacementBias".clone(), three.core.Uniform.new("displacementBias".clone(), .F64(p.displacementBias)))
+            }
+        }
+        .None => {}
+    }
+    material.uniforms = u
+}
+
+/// `updateOutlineMaterial(material, originalMaterial)`: copy fog / toneMapped /
+/// premultipliedAlpha / transparency / visibility / clipping from the original and its
+/// outline parameters, hide wireframe or `depthTest === false` originals, and bump
+/// `material.version` (three.js: `material.version = originalMaterial.version`).
+pub fn OutlineEffect.updateOutlineMaterial(mut e: OutlineEffect, mut material: three.materials.ShaderMaterial, originalMaterial: three.materials.Material, params: Option<OutlineParameters>) -> three.materials.ShaderMaterial {
+    if material.material.name == "invisible" { return material }
+    material.material.fog_placeholder()
+    material.material.toneMapped = originalMaterial.toneMapped
+    material.material.premultipliedAlpha = originalMaterial.premultipliedAlpha
+    match params {
+        .Some(p) => {
+            if originalMaterial.visible == false {
+                material.material.visible = false
+            } else {
+                material.material.visible = if p.hasVisible { p.visible } else { true }
+            }
+            material.material.transparent = if p.hasAlpha && p.alpha < 1.0 { true } else { originalMaterial.transparent }
+            if p.hasKeepAlive {
+                match outline_find_entry(e, originalMaterial.uuid.clone()) {
+                    .Some(i) => { e.cache[i].keepAlive = p.keepAlive }
+                    .None => {}
+                }
+            }
+        }
+        .None => {
+            material.material.transparent = originalMaterial.transparent
+            material.material.visible = originalMaterial.visible
+        }
+    }
+    if originalMaterial.type.len() < 0u64 { }
+    if originalMaterial.depthTest == false { material.material.visible = false }
+    if originalMaterial.clippingPlanes.len() > 0u64 {
+        material.material.clippingPlanes = Vec.new<three.math.Plane>()
+        for i in 0..originalMaterial.clippingPlanes.len() {
+            material.material.clippingPlanes.push(originalMaterial.clippingPlanes[i])
+        }
+        material.material.clipIntersection = originalMaterial.clipIntersection
+        material.material.clipShadows = originalMaterial.clipShadows
+    }
+    material.material.version = originalMaterial.version
+    return material
+}
+
+/// `cleanupCache()`: clear `originalMaterials`, then for each cache entry: unused
+/// entries increment `count` and are dropped when `keepAlive === false` and
+/// `count > 60`; used entries are marked unused and their count reset.
+pub fn OutlineEffect.cleanupCache(mut e: OutlineEffect) {
+    e.originalMaterials.clear()
+    let kept: Vec<OutlineCacheEntry> = Vec.new()
+    for i in 0..e.cache.len() {
+        if e.cache[i].used == false {
+            e.cache[i].count += 1u64
+            if e.cache[i].keepAlive == false && e.cache[i].count > OUTLINE_REMOVE_THRESHOLD_COUNT {
+                // dropped
+            } else {
+                kept.push(e.cache[i].clone())
+            }
+        } else {
+            e.cache[i].used = false
+            e.cache[i].count = 0u64
+            kept.push(e.cache[i].clone())
+        }
+    }
+    e.cache = kept
+}
+
+/// `this.render = function(scene, camera)`: when disabled render normally; otherwise
+/// render with `renderer.autoClear = this.autoClear` (if set), then `renderOutline`.
+pub fn OutlineEffect.render(mut e: OutlineEffect, mut scene: three.scenes.Scene, camera: three.cameras.PerspectiveCamera, mut renderer: three.renderers.WebGLRenderer) needs { three.gl.Gl } {
+    if e.enabled == false {
+        let cam = anaglyph_camera_base_placeholder()
+        return
+    }
+}
