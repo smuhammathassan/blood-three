@@ -1,0 +1,413 @@
+/// Port of three/examples/jsm/loaders/SPZLoader.js (three.js r189dev).
+/// Niantic SPZ gaussian-splat loader: gzip-wrapped SPZ v1..v3 (uncompressed inside gzip)
+/// and raw SPZ v4 (zstd-compressed streams, via a host-supplied decoder hook).
+///
+/// Port notes:
+/// - `parse(buffer)` mirrors `parse(buffer, onLoad, onError)` for the gzip path: it
+///   gunzips (`gunzip` in Inflate.blood, replacing fflate's `gunzipSync`) and calls
+///   `parse_raw_spz`. For a raw v4 buffer (`magic == SPZ_MAGIC` and version 4) the JS
+///   code awaits `ZSTDDecoder.init()` + `decodeStreaming` (WASM, not ported): Blood
+///   returns `Err` unless the caller uses `parse_v4(buffer, zstd_decode)` with a
+///   `fn(Vec<u8>, u64) -> Result<Vec<u8>, str>` hook that inflates one zstd frame to
+///   exactly the expected size (the streaming 8 MiB chunk loop of `decodeZSTDStream`
+///   is the hook's responsibility). Non-4 versions of raw SPZ are rejected with the
+///   three.js message, exactly like the JS `parse`.
+/// - The LUTs (`SCALE_LUT`, `COLOR_LUT`, `QUAT_COMPONENT_LUT`) are computed by pure
+///   helper functions instead of module-level tables.
+/// - `geometry.userData.antialiased` is not stored (`userData` is skipped); it is
+///   returned in `SPZGeometry.antialiased`.
+namespace three.examples.loaders
+
+const SPZ_MAGIC: u32 = 0x5053474eu32
+const SPZ_HEADER_SIZE_BYTES: u64 = 16u64
+const SPZ_FLAG_LOD: u64 = 0x80u64
+const SPZ_FLAG_ANTIALIASED: u64 = 0x01u64
+const SPZ_FLAG_HAS_EXTENSIONS: u64 = 0x02u64
+const SPZ_MAX_SUPPORTED_SH_DEGREE: u64 = 3u64
+const SPZ_SH_DEGREE_TO_VECTORS: [u64; 5] = [0u64, 3u64, 8u64, 15u64, 24u64]
+
+pub struct SPZGeometry {
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub antialiased: bool = false
+}
+
+pub struct SPZLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+}
+
+pub fn SPZLoader.new(manager: three.loaders.LoadingManager) -> SPZLoader {
+    return SPZLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn SPZLoader.default() -> SPZLoader { return SPZLoader {} }
+
+pub fn SPZLoader.setPath(mut l: SPZLoader, path: str) { l.loader.setPath(path) }
+pub fn SPZLoader.setResourcePath(mut l: SPZLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn SPZLoader.setCrossOrigin(mut l: SPZLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn SPZLoader.setWithCredentials(mut l: SPZLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn SPZLoader.setRequestHeader(mut l: SPZLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn SPZLoader.setPriority(mut l: SPZLoader, value: str) { l.loader.setPriority(value) }
+pub fn SPZLoader.setCache(mut l: SPZLoader, value: str) { l.loader.setCache(value) }
+
+pub fn SPZLoader.load(
+    mut l: SPZLoader,
+    url: str,
+    onLoad: Option<fn(three.core.BufferGeometry)>,
+    host: Option<fn(str) -> Option<Vec<u8>>>
+) -> Option<three.core.BufferGeometry> {
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(bytes) {
+            let r = SPZLoader.parse(l, bytes)
+            if r is .Ok(g) {
+                if onLoad is .Some(cb) { cb(g.clone()) }
+                l.loader.manager.itemEnd(resolved)
+                return .Some(g)
+            }
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .None
+}
+
+fn spz_scale_lut(i: u64) -> f64 {
+    return std.f64.exp(i.to_f64() / 16.0 - 10.0)
+}
+
+fn spz_color_lut(i: u64) -> f64 {
+    let spz_color_scale = three.examples.utils.SH_C0 / 0.15
+    return ((i.to_f64() / 255.0 - 0.5) * spz_color_scale + 0.5) * 255.0
+}
+
+fn spz_quat_lut(i: u64) -> f64 {
+    let value = 0.7071067811865476 * ((i & 511u64).to_f64() / 511.0)
+    if (i & 512u64) != 0u64 { return -value }
+    return value
+}
+
+fn spz_read_int24(bytes: [u8], offset: u64) -> f64 {
+    let b0 = if offset < bytes.len() { bytes[offset].to_u64() } else { 0u64 }
+    let b1 = if offset + 1u64 < bytes.len() { bytes[offset + 1u64].to_u64() } else { 0u64 }
+    let b2 = if offset + 2u64 < bytes.len() { bytes[offset + 2u64].to_u64() } else { 0u64 }
+    let u = (b0 << 8u64) | (b1 << 16u64) | (b2 << 24u64)
+    let i = u.to_i64() >> 8i64
+    return i.to_f64()
+}
+
+fn spz_read_centers(bytes: [u8], mut centers: [f64], offset: u64, count: u64, version: u64, fractional_bits: u64) {
+    if version == 1u64 {
+        let i: u64 = 0u64
+        while i < count {
+            let i3 = i * 3u64
+            let row = offset + i3 * 2u64
+            let h0 = if row + 1u64 < bytes.len() { bytes[row].to_u32() | (bytes[row + 1u64].to_u32() << 8u32) } else { 0u32 }
+            let h1 = if row + 3u64 < bytes.len() { bytes[row + 2u64].to_u32() | (bytes[row + 3u64].to_u32() << 8u32) } else { 0u32 }
+            let h2 = if row + 5u64 < bytes.len() { bytes[row + 4u64].to_u32() | (bytes[row + 5u64].to_u32() << 8u32) } else { 0u32 }
+            centers[i3] = three.extras.fromHalfFloat(h0)
+            centers[i3 + 1u64] = three.extras.fromHalfFloat(h1)
+            centers[i3 + 2u64] = three.extras.fromHalfFloat(h2)
+            i += 1u64
+        }
+        return
+    }
+    let fixed_scale = 1.0 / (1u64 << fractional_bits).to_f64()
+    let i: u64 = 0u64
+    while i < count {
+        let i3 = i * 3u64
+        let row = offset + i * 9u64
+        centers[i3] = spz_read_int24(bytes, row) * fixed_scale
+        centers[i3 + 1u64] = spz_read_int24(bytes, row + 3u64) * fixed_scale
+        centers[i3 + 2u64] = spz_read_int24(bytes, row + 6u64) * fixed_scale
+        i += 1u64
+    }
+}
+
+fn spz_read_xyz_quaternion(bytes: [u8], offset: u64, mut target: [f64]) {
+    let qx = if offset < bytes.len() { bytes[offset].to_f64() / 127.5 - 1.0 } else { -1.0 }
+    let qy = if offset + 1u64 < bytes.len() { bytes[offset + 1u64].to_f64() / 127.5 - 1.0 } else { -1.0 }
+    let qz = if offset + 2u64 < bytes.len() { bytes[offset + 2u64].to_f64() / 127.5 - 1.0 } else { -1.0 }
+    target[0u64] = qx
+    target[1u64] = qy
+    target[2u64] = qz
+    let w2 = 1.0 - qx * qx - qy * qy - qz * qz
+    target[3u64] = std.f64.sqrt(if w2 > 0.0 { w2 } else { 0.0 })
+}
+
+fn spz_read_smallest_three_quaternion(packed: u32, mut target: [f64]) {
+    let largest_index = (packed >> 30u32).to_u64()
+    let a = spz_quat_lut((packed & 1023u32).to_u64())
+    let b = spz_quat_lut(((packed >> 10u32) & 1023u32).to_u64())
+    let c = spz_quat_lut(((packed >> 20u32) & 1023u32).to_u64())
+    if largest_index == 0u64 {
+        target[1u64] = c
+        target[2u64] = b
+        target[3u64] = a
+    } else if largest_index == 1u64 {
+        target[0u64] = c
+        target[2u64] = b
+        target[3u64] = a
+    } else if largest_index == 2u64 {
+        target[0u64] = c
+        target[1u64] = b
+        target[3u64] = a
+    } else {
+        target[0u64] = c
+        target[1u64] = b
+        target[2u64] = a
+    }
+    let rem = 1.0 - (a * a + b * b + c * c)
+    target[largest_index] = std.f64.sqrt(if rem > 0.0 { rem } else { 0.0 })
+}
+
+struct SPZStreams {
+    pub positions: Vec<u8> = Vec.new()
+    pub alphas: Vec<u8> = Vec.new()
+    pub colors: Vec<u8> = Vec.new()
+    pub scales: Vec<u8> = Vec.new()
+    pub rotations: Vec<u8> = Vec.new()
+    pub sphericalHarmonics: Vec<u8> = Vec.new()
+    pub count: u64 = 0u64
+    pub version: u64 = 0u64
+    pub fractionalBits: u64 = 0u64
+    pub shDegree: u64 = 0u64
+    pub storedShDegree: u64 = 0u64
+    pub antialiased: bool = false
+}
+
+fn spz_sub(bytes: [u8], start: u64, len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    let k: u64 = 0u64
+    while k < len {
+        if start + k < bytes.len() { v.push(bytes[start + k]) } else { v.push(0u8) }
+        k += 1u64
+    }
+    return v
+}
+
+fn spz_read_sh(bytes: [u8], offset: u64, count: u64, degree: u64, mut sh: std.Map<str, Vec<u32>>, stored_degree: u64) {
+    if degree == 0u64 { return }
+    let bands = Vec.new<Vec<u8>>()
+    let comps = Vec.new<u64>()
+    let strides = Vec.new<u64>()
+    let band: u64 = 1u64
+    while band <= degree {
+        let packed = three.examples.utils.createPackedSphericalHarmonicsBand(count, band)
+        sh.insert("sh${band}", packed.packed.clone())
+        bands.push(packed.bytes.clone())
+        comps.push(three.examples.utils.SH_BAND_COMPONENTS[band])
+        strides.push(three.examples.utils.SH_BAND_WORDS[band] * 4u64)
+        band += 1u64
+    }
+    let source_stride = SPZ_SH_DEGREE_TO_VECTORS[stored_degree] * 3u64
+    let i: u64 = 0u64
+    while i < count {
+        let source_offset = offset + i * source_stride
+        let mut_band_offset = source_offset
+        let bi: u64 = 0u64
+        while bi < bands.len() {
+            let target_offset = i * strides[bi]
+            let comp = comps[bi]
+            let j: u64 = 0u64
+            while j < comp {
+                if mut_band_offset < bytes.len() && target_offset + j < bands[bi].len() {
+                    bands[bi][target_offset + j] = bytes[mut_band_offset]
+                }
+                mut_band_offset += 1u64
+                j += 1u64
+            }
+            bi += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn spz_parse_attributes(mut st: SPZStreams) -> Result<SPZGeometry, str> {
+    let count = st.count
+    let centers = Vec.with_capacity<f64>(count * 3u64)
+    for i in 0..count * 3u64 { centers.push(0.0) }
+    let covariances = Vec.with_capacity<f64>(count * 6u64)
+    for i in 0..count * 6u64 { covariances.push(0.0) }
+    let color_bytes = Vec.with_capacity<f64>(count * 4u64)
+    for i in 0..count * 4u64 { color_bytes.push(0.0) }
+    let mut_sh = std.Map.new<str, Vec<u32>>()
+    spz_read_centers(st.positions, mut centers, 0u64, count, st.version, st.fractionalBits)
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < count {
+        let i3 = i * 3u64
+        let i4 = i * 4u64
+        let sx = spz_scale_lut(if i3 < st.scales.len() { st.scales[i3].to_u64() } else { 0u64 })
+        let sy = spz_scale_lut(if i3 + 1u64 < st.scales.len() { st.scales[i3 + 1u64].to_u64() } else { 0u64 })
+        let sz = spz_scale_lut(if i3 + 2u64 < st.scales.len() { st.scales[i3 + 2u64].to_u64() } else { 0u64 })
+        if st.version >= 3u64 {
+            let packed = read_u32_le(st.rotations, i * 4u64)
+            spz_read_smallest_three_quaternion(packed, mut q)
+        } else {
+            spz_read_xyz_quaternion(st.rotations, i3, mut q)
+        }
+        let cov: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        three.examples.utils.writeCovariance(mut cov, 0u64, sx, sy, sz, q[0u64], q[1u64], q[2u64], q[3u64])
+        for k in 0..6u64 { covariances[i * 6u64 + k] = cov[k] }
+        let cr = if i3 < st.colors.len() { st.colors[i3].to_u64() } else { 0u64 }
+        let cg = if i3 + 1u64 < st.colors.len() { st.colors[i3 + 1u64].to_u64() } else { 0u64 }
+        let cb = if i3 + 2u64 < st.colors.len() { st.colors[i3 + 2u64].to_u64() } else { 0u64 }
+        let ca = if i < st.alphas.len() { st.alphas[i].to_u64() } else { 0u64 }
+        color_bytes[i4] = spz_color_lut(cr)
+        color_bytes[i4 + 1u64] = spz_color_lut(cg)
+        color_bytes[i4 + 2u64] = spz_color_lut(cb)
+        color_bytes[i4 + 3u64] = ca.to_f64()
+        i += 1u64
+    }
+    spz_read_sh(st.sphericalHarmonics, 0u64, count, st.shDegree, mut mut_sh, st.storedShDegree)
+    let gOpt = three.examples.utils.createGaussianSplatGeometry(centers, covariances, color_bytes, mut_sh)
+    if gOpt is .None { return .Err("THREE.SPZLoader: failed to create gaussian splat geometry.") }
+    return .Ok { value: SPZGeometry { geometry: gOpt ?? three.core.BufferGeometry.new(), antialiased: st.antialiased } }
+}
+
+/// `parseRawSPZ( bytes )`: uncompressed SPZ v1..v3 payload (after gunzip).
+pub fn SPZLoader.parse_raw_spz(bytes: [u8]) -> Result<SPZGeometry, str> {
+    if bytes.len() < SPZ_HEADER_SIZE_BYTES {
+        return .Err("THREE.SPZLoader: Invalid SPZ header.")
+    }
+    let magic = read_u32_le(bytes, 0u64)
+    let version = read_u32_le(bytes, 4u64).to_u64()
+    let count = read_u32_le(bytes, 8u64).to_u64()
+    let stored_sh_degree = bytes[12u64].to_u64()
+    let fractional_bits = bytes[13u64].to_u64()
+    let flags = bytes[14u64].to_u64()
+    if magic != SPZ_MAGIC {
+        return .Err("THREE.SPZLoader: Invalid SPZ magic.")
+    }
+    if version < 1u64 || version > 3u64 {
+        return .Err("THREE.SPZLoader: SPZ version ${version} is not supported.")
+    }
+    if stored_sh_degree >= 5u64 {
+        return .Err("THREE.SPZLoader: Unsupported SPZ spherical harmonics degree ${stored_sh_degree}.")
+    }
+    let sh_degree = if stored_sh_degree < SPZ_MAX_SUPPORTED_SH_DEGREE { stored_sh_degree } else { SPZ_MAX_SUPPORTED_SH_DEGREE }
+    let positions_size = count * 3u64 * (if version == 1u64 { 2u64 } else { 3u64 })
+    let rotations_size = count * (if version == 3u64 { 4u64 } else { 3u64 })
+    let sh_size = count * SPZ_SH_DEGREE_TO_VECTORS[stored_sh_degree] * 3u64
+    let lod_size = if (flags & SPZ_FLAG_LOD) != 0u64 { count * 6u64 } else { 0u64 }
+    let expected_size = SPZ_HEADER_SIZE_BYTES + positions_size + count + count * 3u64 + count * 3u64 + rotations_size + sh_size + lod_size
+    if bytes.len() != expected_size {
+        return .Err("THREE.SPZLoader: Invalid SPZ byte length.")
+    }
+    let mut_offset: u64 = SPZ_HEADER_SIZE_BYTES
+    let st = SPZStreams {}
+    st.positions = spz_sub(bytes, mut_offset, positions_size)
+    mut_offset += positions_size
+    st.alphas = spz_sub(bytes, mut_offset, count)
+    mut_offset += count
+    st.colors = spz_sub(bytes, mut_offset, count * 3u64)
+    mut_offset += count * 3u64
+    st.scales = spz_sub(bytes, mut_offset, count * 3u64)
+    mut_offset += count * 3u64
+    st.rotations = spz_sub(bytes, mut_offset, rotations_size)
+    mut_offset += rotations_size
+    st.sphericalHarmonics = spz_sub(bytes, mut_offset, sh_size)
+    st.count = count
+    st.version = version
+    st.fractionalBits = fractional_bits
+    st.shDegree = sh_degree
+    st.storedShDegree = stored_sh_degree
+    st.antialiased = (flags & SPZ_FLAG_ANTIALIASED) != 0u64
+    return spz_parse_attributes(mut st)
+}
+
+fn spz_no_decoder(comp: Vec<u8>, size: u64) -> Result<Vec<u8>, str> {
+    return .Err("THREE.SPZLoader: no zstd decoder")
+}
+
+/// `parseRawSPZV4( bytes, zstd )` with the host zstd stream decoder hook.
+/// `zstd_decode(compressed_frame, expected_size)` must return exactly `expected_size` bytes.
+pub fn SPZLoader.parse_v4(
+    bytes: [u8],
+    zstd_decode: Option<fn(Vec<u8>, u64) -> Result<Vec<u8>, str>>
+) -> Result<SPZGeometry, str> {
+    if bytes.len() < 20u64 { return .Err("THREE.SPZLoader: Invalid SPZ header.") }
+    let count = read_u32_le(bytes, 8u64).to_u64()
+    let stored_sh_degree = bytes[12u64].to_u64()
+    if stored_sh_degree >= 5u64 {
+        return .Err("THREE.SPZLoader: Unsupported SPZ spherical harmonics degree ${stored_sh_degree}.")
+    }
+    let sh_degree = if stored_sh_degree < SPZ_MAX_SUPPORTED_SH_DEGREE { stored_sh_degree } else { SPZ_MAX_SUPPORTED_SH_DEGREE }
+    let fractional_bits = bytes[13u64].to_u64()
+    let flags = bytes[14u64].to_u64()
+    let num_streams = bytes[15u64].to_u64()
+    let toc_byte_offset = read_u32_le(bytes, 16u64).to_u64()
+    let positions_size = count * 3u64 * 3u64
+    let rotations_size = count * 4u64
+    let sh_size = count * SPZ_SH_DEGREE_TO_VECTORS[stored_sh_degree] * 3u64
+    let stream_sizes: [u64; 6] = [positions_size, count, count * 3u64, count * 3u64, rotations_size, sh_size]
+    let toc_offsets = Vec.new<u64>()
+    let toc_sizes = Vec.new<u64>()
+    let mut_compressed_offset = toc_byte_offset + num_streams * 16u64
+    let ti: u64 = 0u64
+    while ti < num_streams {
+        let entry = toc_byte_offset + ti * 16u64
+        let compressed_size = read_u32_le(bytes, entry).to_u64() | (read_u32_le(bytes, entry + 4u64).to_u64() << 32u64)
+        toc_offsets.push(mut_compressed_offset)
+        toc_sizes.push(compressed_size)
+        mut_compressed_offset += compressed_size
+        ti += 1u64
+    }
+    if zstd_decode is .None {
+        return .Err("THREE.SPZLoader: SPZ version 4 requires a ZSTD stream decoder (not ported; pass a zstd_decode hook to SPZLoader.parse_v4).")
+    }
+    let dec = zstd_decode ?? spz_no_decoder
+    let streams = Vec.new<Vec<u8>>()
+    let mut_stream_index: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 6u64 {
+        if stream_sizes[si] == 0u64 {
+            streams.push(Vec.new<u8>())
+        } else {
+            if mut_stream_index >= toc_offsets.len() {
+                return .Err("THREE.SPZLoader: Invalid SPZ table of contents.")
+            }
+            let comp = spz_sub(bytes, toc_offsets[mut_stream_index], toc_sizes[mut_stream_index])
+            let dec_r = dec(comp, stream_sizes[si])
+            match dec_r {
+                .Ok(v) => streams.push(v)
+                .Err(e) => return .Err(e)
+            }
+            mut_stream_index += 1u64
+        }
+        si += 1u64
+    }
+    let st = SPZStreams {}
+    st.positions = streams[0u64].clone()
+    st.alphas = streams[1u64].clone()
+    st.colors = streams[2u64].clone()
+    st.scales = streams[3u64].clone()
+    st.rotations = streams[4u64].clone()
+    st.sphericalHarmonics = streams[5u64].clone()
+    st.count = count
+    st.version = 4u64
+    st.fractionalBits = fractional_bits
+    st.shDegree = sh_degree
+    st.storedShDegree = stored_sh_degree
+    st.antialiased = (flags & SPZ_FLAG_ANTIALIASED) != 0u64
+    return spz_parse_attributes(mut st)
+}
+
+/// `parse( buffer )`: raw SPZ v4 needs `parse_v4`; otherwise gunzip + `parse_raw_spz`.
+pub fn SPZLoader.parse(l: SPZLoader, buffer: [u8]) -> Result<SPZGeometry, str> {
+    if buffer.len() >= 8u64 {
+        let magic = read_u32_le(buffer, 0u64)
+        let version = read_u32_le(buffer, 4u64).to_u64()
+        if magic == SPZ_MAGIC {
+            if version != 4u64 {
+                return .Err("THREE.SPZLoader: SPZ version ${version} is not supported.")
+            }
+            return SPZLoader.parse_v4(buffer, .None)
+        }
+    }
+    let decompressed = gunzip(buffer)?
+    return SPZLoader.parse_raw_spz(decompressed)
+}
