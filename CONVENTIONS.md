@@ -108,3 +108,73 @@ three.js) and note it in your report.
 
 Every file you write must have at least a few tests covering the main methods,
 ported from three.js's `test/unit/src/math/<File>.tests.js` where practical.
+
+## Wave 2: `src/core` conventions
+
+- Namespace: `namespace three.core` for every file in `src/core/`; tests stay in the
+  same namespace, `src/core/<Name>_tests.blood`.
+- Constants from `three/src/constants.js` live in `src/constants.blood`
+  (`namespace three.constants`): `three.constants.StaticDrawUsage`,
+  `three.constants.TrianglesDrawMode`, `three.constants.FrontSide`, … JS object
+  constants are flattened (`three.constants.MOUSE_LEFT`, `TOUCH_ROTATE`, …).
+  Use them instead of magic numbers.
+- `BufferAttribute` arrays: three.js takes a TypedArray (`Float32Array`, `Uint16Array`,
+  `Uint32Array`, `Int8Array`, …). In Blood use `Vec<f64>` for Float32 arrays,
+  `Vec<u32>` for Uint32 arrays and `Vec<u16>` for Uint16 arrays, with a small
+  `pub enum AttributeArray { F64(Vec<f64>), U32(Vec<u32>), U16(Vec<u16>), U8(Vec<u8>), I8(Vec<i8>), I16(Vec<i16>), I32(Vec<i32>) }`
+  (or an equivalent typed enum) owned by the attribute. `getX/getY/getZ/getW` return
+  `f64`; `setX/...` take `f64`. `normalized`, `usage`, `count`, `itemSize`, `name`
+  stay as in three.js. `updateRanges: Vec<{start: u64, count: u64}>`.
+  `toJSON`/`fromJSON` are skipped.
+- `BufferGeometry.index` is `Option<BufferAttribute>`, `attributes` is
+  `std.Map<str, BufferAttribute>` (interleaved attributes are a separate map or an
+  enum — document the choice), `morphAttributes` is
+  `std.Map<str, Vec<BufferAttribute>>`, `groups: Vec<GeometryGroup>` where
+  `GeometryGroup { start: u64, count: u64, materialIndex: Option<u64> }`,
+  `drawRange { start: u64, count: u64 }`, `boundingBox: Option<Box3>`,
+  `boundingSphere: Option<Sphere>`, `userData` is skipped (no dynamic values).
+- `EventDispatcher`: three.js stores closures; Blood closures are second-class and
+  cannot be stored in fields. Store function pointers (`fn(Event)` or
+  `fn(Event) -> ()`) keyed by event type, where `pub struct Event { pub kind: str }`.
+  Document the deviation (listeners cannot capture local state; attach context through
+  the event or a struct the callback receives).
+- `Object3D`: no inheritance in Blood. `Object3D` owns an `EventDispatcher` (field
+  `dispatcher` or forwarded methods `addEventListener`/`dispatchEvent`/…), and its
+  children are `Vec<Object3D>`. `parent: Option<Box<Object3D>>` is not workable in a
+  value type; use `parent: Option<u64>` (the parent's `id`) and document it, or
+  `parent_id: Option<u64>`. Keep all transforms (`position`, `rotation`, `quaternion`,
+  `scale`, `matrix`, `matrixWorld`, `modelViewMatrix`, `normalMatrix`,
+  `matrixAutoUpdate`, `matrixWorldAutoUpdate`, `matrixWorldNeedsUpdate`, `visible`,
+  `castShadow`, `receiveShadow`, `frustumCulled`, `renderOrder`, `name`, `type`,
+  `up`, `userData` skipped, `layers`, `quaternion`/`rotation` sync via the same
+  `_onChange` logic as three.js: `rotation` change updates `quaternion`, `quaternion`
+  change updates `rotation` — in Blood write explicit `setRotationFromEuler`-style
+  helpers plus a `syncQuaternionFromEuler`/`syncEulerFromQuaternion` call where
+  three.js relies on the callback). `id` is `u64` defaulting to 0 (no module-level
+  mutable counter); `uuid` is a `str` generated with `MathUtils.generateUUID`-style
+  helper or left empty — document it.
+  For raycasting, give `Object3D` a field
+  `pub raycast_fn: Option<fn(Object3D, Raycaster, mut Vec<Intersection>)> = .None`
+  (a function pointer, since Blood has no virtual methods) and a
+  `raycast(object, raycaster, mut intersects)` method that calls it when present.
+  Coordinate the exact `Intersection` struct with `Raycaster.blood`
+  (`distance: f64`, `point: Vector3`, `object_id: u64`, `uv: Option<Vector2>`).
+- `Raycaster`: `intersectObject` / `intersectObjects` walk children recursively when
+  `recursive` is true, check `object.layers.test(raycaster.layers)`, call
+  `object.raycast(...)` (the hook above), and sort by `distance` ascending.
+- `Clock` / `Timer` need `std.time` / `std.perf.now_ns()` (`needs { std.sys.Clock }`
+  only if three.js reads the wall clock; use `std.time.millis()` or
+  `std.perf.now_ns() / 1_000_000` — check `blood show --sig std.time.*` and
+  `blood guide std`). Prefer `std.perf.now_ns()` (no capability needed) for elapsed
+  time. Document the choice.
+- `RenderTarget`: plain data struct (width, height, depth, scissor, viewport, texture,
+  options struct with the three.js defaults). Texture is a `three.textures.Texture`
+  in three.js — that layer does not exist yet, so store a placeholder
+  `texture: Option<str>`/generic id, or define a minimal `RenderTarget` without the
+  texture and document it. Keep all scalar options (`samples`, `depthBuffer`,
+  `stencilBuffer`, `resolveDepthBuffer`, `generateMipmaps`, `multiview`, …) with the
+  three.js defaults.
+- No `isX` flags, no `toJSON`/`fromJSON`, no `dispose()` side effects (keep `dispose()`
+  as a method that dispatches the `'dispose'` event where three.js does).
+- Update `README.md` status table only if you finish a whole file (optional; the
+  integrator does it).
