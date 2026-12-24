@@ -1,0 +1,401 @@
+/// Port of three/src/audio/Audio.js (three.js r189dev).
+/// Non-positional audio: buffer/source state, gain node, filter chain and playback control.
+///
+/// Port notes (no Web Audio API in Blood):
+/// - No inheritance: `Audio` embeds `pub object: three.core.Object3D` (with
+///   `object.type == "Audio"`); use `audio.object` for Object3D fields/methods.
+/// - Web Audio nodes are `AudioNode` value descriptors (see AudioContext.blood). `gain`,
+///   `source` and `filters` are stored as values; `getOutput()` returns a copy of `gain`.
+/// - `buffer` is `Option<AudioBuffer>` metadata (duration); no PCM data is held.
+/// - `setMediaElementSource(mediaElement)` / `setMediaStreamSource(mediaStream)` take an
+///   opaque host id (`u64`) instead of a DOM element/stream.
+/// - `setTargetAtTime` smoothing (0.01 s) is modelled as an immediate param assignment.
+/// - `play(delay)` returns `bool` (`true` when playback started) instead of `this`/undefined;
+///   `play_default()` is `play(0)`. `stop_default()` is `stop(0)`.
+/// - `setFilter(filter)` takes `Option<AudioNode>` (three.js allows `null`); `.None`
+///   clears the filter chain. `setFilters` takes a `Vec<AudioNode>`.
+/// - `clone()` is the built-in copy; `to_copy(source)` is three.js `copy(source)`
+///   (non-buffer sources are not copied, as in three.js).
+/// - Actual sound output needs an FFI host; this file tracks the graph and state.
+namespace three.audio
+
+pub struct Audio {
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub listener: AudioListener = AudioListener.new_default()
+    pub context: AudioContext = AudioContext.new()
+    pub gain: AudioNode = AudioNode.new(0, "GainNode")
+    pub autoplay: bool = false
+    pub buffer: Option<AudioBuffer> = .None
+    pub detune: f64 = 0.0
+    pub loop_enabled: bool = false
+    pub loopStart: f64 = 0.0
+    pub loopEnd: f64 = 0.0
+    pub offset: f64 = 0.0
+    pub duration: Option<f64> = .None
+    pub playbackRate: f64 = 1.0
+    pub isPlaying: bool = false
+    pub hasPlaybackControl: bool = true
+    pub source: Option<AudioNode> = .None
+    pub sourceType: str = "empty"
+    pub _startedAt: f64 = 0.0
+    pub _progress: f64 = 0.0
+    pub _connected: bool = false
+    pub filters: Vec<AudioNode> = []
+}
+
+/// `new Audio(listener)`.
+pub fn Audio.new(listener: AudioListener) -> Audio {
+    let l = AudioListener.duplicate(listener)
+    let audio = Audio { listener: l }
+    audio.object.type = "Audio"
+    audio.context = listener.context.clone()
+    audio.gain_init()
+    audio
+}
+
+fn Audio.gain_init(mut audio: Audio) {
+    audio.gain = audio.context.createGain()
+    audio.gain.connect(audio.listener.getInput().id)
+}
+
+/// `new Audio(listener)` with a fresh default listener.
+pub fn Audio.new_default() -> Audio {
+    Audio.new(AudioListener.new_default())
+}
+
+/// Alias of `new_default()`.
+pub fn Audio.default() -> Audio {
+    Audio.new_default()
+}
+
+/// three.js `getOutput()`.
+pub fn Audio.getOutput(audio: Audio) -> AudioNode {
+    audio.gain.clone()
+}
+
+/// three.js `setNodeSource(audioNode)`.
+pub fn Audio.setNodeSource(mut audio: Audio, audioNode: AudioNode) {
+    audio.hasPlaybackControl = false
+    audio.sourceType = "audioNode"
+    audio.source = .Some(audioNode.clone())
+    audio.connect()
+}
+
+/// three.js `setMediaElementSource(mediaElement)`; `media_element_id` is an opaque host id.
+pub fn Audio.setMediaElementSource(mut audio: Audio, media_element_id: u64) {
+    audio.hasPlaybackControl = false
+    audio.sourceType = "mediaNode"
+    audio.source = .Some(audio.context.createMediaElementSource(media_element_id))
+    audio.connect()
+}
+
+/// three.js `setMediaStreamSource(mediaStream)`; `media_stream_id` is an opaque host id.
+pub fn Audio.setMediaStreamSource(mut audio: Audio, media_stream_id: u64) {
+    audio.hasPlaybackControl = false
+    audio.sourceType = "mediaStreamNode"
+    audio.source = .Some(audio.context.createMediaStreamSource(media_stream_id))
+    audio.connect()
+}
+
+/// three.js `setBuffer(audioBuffer)`.
+pub fn Audio.setBuffer(mut audio: Audio, audioBuffer: AudioBuffer) {
+    audio.buffer = .Some(audioBuffer)
+    audio.sourceType = "buffer"
+    if audio.autoplay { let started = audio.play_default() }
+}
+
+/// three.js `play(delay = 0)`. Returns true when playback started.
+pub fn Audio.play(mut audio: Audio, delay: f64) -> bool {
+    if audio.isPlaying == true {
+        return false
+    }
+    if audio.hasPlaybackControl == false {
+        return false
+    }
+    audio._startedAt = audio.context.currentTime + delay
+    let source = audio.context.createBufferSource()
+    source.buffer = audio.buffer
+    source.loop_enabled = audio.loop_enabled
+    source.loop_start = audio.loopStart
+    source.loop_end = audio.loopEnd
+    source.start_time = audio._startedAt
+    source.started = true
+    audio.isPlaying = true
+    audio.source = .Some(source)
+    audio.setDetune(audio.detune)
+    audio.setPlaybackRate(audio.playbackRate)
+    audio.connect()
+    true
+}
+
+/// `play(0)`.
+pub fn Audio.play_default(mut audio: Audio) -> bool {
+    audio.play(0.0)
+}
+
+fn Audio._loopDenominator(audio: Audio) -> f64 {
+    // JS: this.duration || this.buffer.duration
+    let d = match audio.duration {
+        .Some(v) => v
+        .None => 0.0
+    }
+    if d != 0.0 {
+        return d
+    }
+    match audio.buffer {
+        .Some(b) => b.duration
+        .None => 0.0
+    }
+}
+
+/// three.js `pause()`.
+pub fn Audio.pause(mut audio: Audio) {
+    if audio.hasPlaybackControl == false {
+        return
+    }
+    if audio.isPlaying == true {
+        let dt = audio.context.currentTime - audio._startedAt
+        let elapsed = if dt > 0.0 { dt } else { 0.0 }
+        audio._progress += elapsed * audio.playbackRate
+        if audio.loop_enabled == true {
+            let denom = audio._loopDenominator()
+            if denom != 0.0 {
+                audio._progress = audio._progress % denom
+            }
+        }
+        match audio.source.clone() {
+            .Some(source) => {
+                let s = source.clone()
+                s.stop_time = audio.context.currentTime
+                s.stopped = true
+                audio.source = .Some(s)
+            }
+            .None => {}
+        }
+        audio.isPlaying = false
+    }
+}
+
+/// three.js `stop(delay = 0)`.
+pub fn Audio.stop(mut audio: Audio, delay: f64) {
+    if audio.hasPlaybackControl == false {
+        return
+    }
+    audio._progress = 0.0
+    match audio.source.clone() {
+        .Some(source) => {
+            let s = source.clone()
+            s.stop_time = audio.context.currentTime + delay
+            s.stopped = true
+            audio.source = .Some(s)
+        }
+        .None => {}
+    }
+    audio.isPlaying = false
+}
+
+/// `stop(0)`.
+pub fn Audio.stop_default(mut audio: Audio) {
+    audio.stop(0.0)
+}
+
+/// three.js `connect()`: source -> filters... -> output.
+pub fn Audio.connect(mut audio: Audio) {
+    let src = match audio.source.clone() {
+        .Some(s) => s.clone()
+        .None => { return }
+    }
+    if audio.filters.len() > 0 {
+        src.connect(audio.filters[0u64].id)
+        let l = audio.filters.len()
+        let i: u64 = 1
+        while i < l {
+            audio.filters[i - 1u64].connect(audio.filters[i].id)
+            i += 1
+        }
+        audio.filters[l - 1u64].connect(audio.getOutput().id)
+    } else {
+        src.connect(audio.getOutput().id)
+    }
+    audio.source = .Some(src)
+    audio._connected = true
+}
+
+/// three.js `disconnect()`.
+pub fn Audio.disconnect(mut audio: Audio) {
+    if audio._connected == false {
+        return
+    }
+    let src = match audio.source.clone() {
+        .Some(s) => s.clone()
+        .None => { return }
+    }
+    if audio.filters.len() > 0 {
+        src.disconnect(audio.filters[0u64].id)
+        let l = audio.filters.len()
+        let i: u64 = 1
+        while i < l {
+            audio.filters[i - 1u64].disconnect(audio.filters[i].id)
+            i += 1
+        }
+        audio.filters[l - 1u64].disconnect(audio.getOutput().id)
+    } else {
+        src.disconnect(audio.getOutput().id)
+    }
+    audio.source = .Some(src)
+    audio._connected = false
+}
+
+/// three.js `getFilters()`.
+pub fn Audio.getFilters(audio: Audio) -> Vec<AudioNode> {
+    audio.filters.clone()
+}
+
+/// three.js `setFilters(value)`. Reconnects the chain when currently connected.
+pub fn Audio.setFilters(mut audio: Audio, filters: Vec<AudioNode>) {
+    if audio._connected == true {
+        audio.disconnect()
+        audio.filters = filters.clone()
+        audio.connect()
+    } else {
+        audio.filters = filters.clone()
+    }
+}
+
+/// three.js `setDetune(value)`.
+pub fn Audio.setDetune(mut audio: Audio, value: f64) {
+    audio.detune = value
+    if audio.isPlaying == true {
+        match audio.source.clone() {
+            .Some(source) => {
+                let s = source.clone()
+                s.detune = audio.detune
+                audio.source = .Some(s)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// three.js `getDetune()`.
+pub fn Audio.getDetune(audio: Audio) -> f64 {
+    audio.detune
+}
+
+/// three.js `getFilter()`.
+pub fn Audio.getFilter(audio: Audio) -> Option<AudioNode> {
+    if audio.filters.len() > 0 {
+        return .Some(audio.filters[0u64].clone())
+    }
+    .None
+}
+
+/// three.js `setFilter(filter)` (`filter ? [filter] : []`).
+pub fn Audio.setFilter(mut audio: Audio, filter: Option<AudioNode>) {
+    match filter {
+        .Some(f) => {
+            let list: Vec<AudioNode> = []
+            list.push(f.clone())
+            audio.setFilters(list)
+        }
+        .None => {
+            let list: Vec<AudioNode> = []
+            audio.setFilters(list)
+        }
+    }
+}
+
+/// three.js `setPlaybackRate(value)`.
+pub fn Audio.setPlaybackRate(mut audio: Audio, value: f64) {
+    if audio.hasPlaybackControl == false {
+        return
+    }
+    audio.playbackRate = value
+    if audio.isPlaying == true {
+        match audio.source.clone() {
+            .Some(source) => {
+                let s = source.clone()
+                s.playback_rate = audio.playbackRate
+                audio.source = .Some(s)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// three.js `getPlaybackRate()`.
+pub fn Audio.getPlaybackRate(audio: Audio) -> f64 {
+    audio.playbackRate
+}
+
+/// three.js `onEnded()`.
+pub fn Audio.onEnded(mut audio: Audio) {
+    audio.isPlaying = false
+    audio._progress = 0.0
+}
+
+/// three.js `getLoop()`.
+pub fn Audio.getLoop(audio: Audio) -> bool {
+    if audio.hasPlaybackControl == false {
+        return false
+    }
+    audio.loop_enabled
+}
+
+/// three.js `setLoop(value)`.
+pub fn Audio.setLoop(mut audio: Audio, value: bool) {
+    if audio.hasPlaybackControl == false {
+        return
+    }
+    audio.loop_enabled = value
+    if audio.isPlaying == true {
+        match audio.source.clone() {
+            .Some(source) => {
+                let s = source.clone()
+                s.loop_enabled = audio.loop_enabled
+                audio.source = .Some(s)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// three.js `setLoopStart(value)`.
+pub fn Audio.setLoopStart(mut audio: Audio, value: f64) {
+    audio.loopStart = value
+}
+
+/// three.js `setLoopEnd(value)`.
+pub fn Audio.setLoopEnd(mut audio: Audio, value: f64) {
+    audio.loopEnd = value
+}
+
+/// three.js `getVolume()`.
+pub fn Audio.getVolume(audio: Audio) -> f64 {
+    audio.gain.gain
+}
+
+/// three.js `setVolume(value)`.
+pub fn Audio.setVolume(mut audio: Audio, value: f64) {
+    audio.gain.gain = value
+}
+
+/// three.js `copy(source, recursive)` (called `to_copy` in Blood).
+pub fn Audio.to_copy(mut audio: Audio, source: Audio) {
+    audio.object.to_copy(source.object)
+    if source.sourceType != "buffer" {
+        return
+    }
+    audio.autoplay = source.autoplay
+    audio.buffer = source.buffer.clone()
+    audio.detune = source.detune
+    audio.loop_enabled = source.loop_enabled
+    audio.loopStart = source.loopStart
+    audio.loopEnd = source.loopEnd
+    audio.offset = source.offset
+    audio.duration = source.duration
+    audio.playbackRate = source.playbackRate
+    audio.hasPlaybackControl = source.hasPlaybackControl
+    audio.sourceType = source.sourceType.clone()
+    audio.filters = source.filters.clone()
+}

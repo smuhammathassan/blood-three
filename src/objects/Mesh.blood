@@ -1,0 +1,350 @@
+/// Port of three/src/objects/Mesh.js (three.js r189dev).
+/// Triangle mesh: embeds an `Object3D`, a `BufferGeometry` and a `Material`, plus
+/// morph target state, vertex reads and raycasting.
+///
+/// Port notes:
+/// - Blood has no inheritance: `Mesh` embeds `pub object: three.core.Object3D`
+///   (`object.type == "Mesh"`). Callers use `mesh.object` for Object3D methods.
+/// - `material` is a single `three.materials.Material` (three.js also allows an array
+///   of materials per group; that branch is omitted — geometry groups are ignored for
+///   raycasting, matching three.js's single-material path).
+/// - `morphTargetInfluences: Option<Vec<f64>>` and
+///   `morphTargetDictionary: Option<std.Map<str, u64>>` (JS `undefined` -> `.None`).
+/// - `three.core.Intersection` carries only distance / point / object_id / uv, so
+///   `face`, `faceIndex`, `barycoord`, `normal` and `uv1` are not reported.
+/// - `copy(source, recursive)` -> `to_copy` / `to_copyRecursive`; since values are
+///   owned, `geometry` and `material` are deep-copied via `to_copy` (three.js aliases
+///   them). `clone()` is not defined.
+/// - `intersectsFrustum(frustum)` computes the geometry bounding sphere inline
+///   (three.js `Frustum.intersectsObject`).
+/// - `Object3D.raycast_fn` only receives the base object, so Mesh raycasting is called
+///   directly as `mesh.raycast(raycaster, mut intersects)`.
+namespace three.objects
+
+fn mesh_attr(attributes: std.Map<str, three.core.BufferAttribute>, name: str) -> three.core.BufferAttribute {
+    return attributes.get(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+}
+
+fn mesh_bounding_sphere(geometry: three.core.BufferGeometry) -> three.math.Sphere {
+    if geometry.boundingSphere is .Some(_) {
+        return geometry.boundingSphere ?? three.math.Sphere.empty()
+    }
+    let g = three.core.BufferGeometry.new()
+    g.to_copy(geometry)
+    g.computeBoundingSphere()
+    return g.boundingSphere ?? three.math.Sphere.empty()
+}
+
+fn mesh_saturating_end(start: u64, count: u64) -> u64 {
+    if count > std.u64.MAX - start {
+        return std.u64.MAX
+    }
+    return start + count
+}
+
+fn mesh_index_name(m: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(m)
+    return b.to_str()
+}
+
+pub struct Mesh {
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub material: three.materials.Material = three.materials.Material.new()
+    pub morphTargetInfluences: Option<Vec<f64>> = .None
+    pub morphTargetDictionary: Option<std.Map<str, u64>> = .None
+    pub count: u64 = 1
+}
+
+/// `new Mesh(geometry, material)`.
+pub fn Mesh.new(move geometry: three.core.BufferGeometry, move material: three.materials.Material) -> Mesh {
+    let o = three.core.Object3D.new_default()
+    o.type = "Mesh"
+    let m = Mesh {
+        object: o,
+        geometry,
+        material,
+        morphTargetInfluences: .None,
+        morphTargetDictionary: .None,
+        count: 1
+    }
+    m.updateMorphTargets()
+    return m
+}
+
+/// JS `new Mesh()` defaults: empty BufferGeometry, MeshBasicMaterial.
+pub fn Mesh.new_default() -> Mesh {
+    let g = three.core.BufferGeometry.new()
+    let m = three.materials.MeshBasicMaterial.new().material
+    return Mesh.new(move g, move m)
+}
+
+/// Alias of `new_default()`.
+pub fn Mesh.default() -> Mesh {
+    return Mesh.new_default()
+}
+
+/// three.js `copy(source, recursive = true)`.
+pub fn Mesh.to_copy(mut mesh: Mesh, source: Mesh) {
+    Mesh.to_copyRecursive(mut mesh, source, true)
+}
+
+/// three.js `copy(source, recursive)`.
+pub fn Mesh.to_copyRecursive(mut mesh: Mesh, source: Mesh, recursive: bool) {
+    mesh.object.to_copyRecursive(source.object, recursive)
+    if source.morphTargetInfluences is .Some(_) {
+        let v = source.morphTargetInfluences ?? Vec.new<f64>()
+        mesh.morphTargetInfluences = .Some(v.clone())
+    } else {
+        mesh.morphTargetInfluences = .None
+    }
+    if source.morphTargetDictionary is .Some(_) {
+        let d = source.morphTargetDictionary ?? std.Map.new()
+        mesh.morphTargetDictionary = .Some(d.clone())
+    } else {
+        mesh.morphTargetDictionary = .None
+    }
+    mesh.material.to_copy(source.material)
+    mesh.geometry.to_copy(source.geometry)
+    mesh.count = source.count
+}
+
+/// three.js `updateMorphTargets()`.
+pub fn Mesh.updateMorphTargets(mut mesh: Mesh) {
+    let keys = mesh.geometry.morphAttributes.keys_view()
+    if keys.len() > 0u64 {
+        let morphAttribute = mesh.geometry.morphAttributes.get(keys[0].clone()) ?? Vec.new<three.core.BufferAttribute>()
+        if morphAttribute.len() > 0u64 {
+            let influences = Vec.new<f64>()
+            let dict = std.Map.new()
+            let m: u64 = 0u64
+            while m < morphAttribute.len() {
+                let rawName = morphAttribute[m].name
+                let name = if rawName == "" { mesh_index_name(m) } else { rawName }
+                influences.push(0.0)
+                dict.insert(name.clone(), m)
+                m += 1u64
+            }
+            mesh.morphTargetInfluences = .Some(influences)
+            mesh.morphTargetDictionary = .Some(dict)
+        }
+    }
+}
+
+/// three.js `getVertexPosition(index, target)` (out-param form).
+pub fn Mesh.getVertexPosition(mesh: Mesh, index: u64, mut target: three.math.Vector3) {
+    Mesh.getVertexAttribute(mesh, "position", index, mut target)
+}
+
+/// three.js `getVertexAttribute(name, index, target)` (out-param form).
+pub fn Mesh.getVertexAttribute(mesh: Mesh, name: str, index: u64, mut target: three.math.Vector3) {
+    let geometry = mesh.geometry
+    let attribute = mesh_attr(geometry.attributes, name)
+    target.set(
+        attribute.getX(index),
+        attribute.getY(index),
+        if attribute.itemSize > 2u64 { attribute.getZ(index) } else { 0.0 }
+    )
+
+    let morphAttribute = geometry.morphAttributes.get(name) ?? Vec.new<three.core.BufferAttribute>()
+    if morphAttribute.len() > 0u64 {
+        if mesh.morphTargetInfluences is .Some(_) {
+            let morphInfluences = mesh.morphTargetInfluences ?? Vec.new<f64>()
+            let morphA = three.math.Vector4.new(0.0, 0.0, 0.0, 0.0)
+            morphA.setScalar(0.0)
+            let i: u64 = 0u64
+            while i < morphAttribute.len() {
+                let influence = morphInfluences[i]
+                if influence != 0.0 {
+                    let ma = morphAttribute[i]
+                    let tempA = three.math.Vector4.new(
+                        ma.getX(index),
+                        ma.getY(index),
+                        if ma.itemSize > 2u64 { ma.getZ(index) } else { 0.0 },
+                        if ma.itemSize > 3u64 { ma.getW(index) } else { 0.0 }
+                    )
+                    if geometry.morphTargetsRelative {
+                        morphA.addScaledVector(tempA, influence)
+                    } else {
+                        tempA.x -= target.x
+                        tempA.y -= target.y
+                        tempA.z -= target.z
+                        morphA.addScaledVector(tempA, influence)
+                    }
+                }
+                i += 1u64
+            }
+            target.x += morphA.x
+            target.y += morphA.y
+            target.z += morphA.z
+        }
+    }
+}
+
+/// three.js `intersectsFrustum(frustum)` -> `frustum.intersectsObject(this)`.
+pub fn Mesh.intersectsFrustum(mesh: Mesh, frustum: three.math.Frustum) -> bool {
+    let sphere = mesh_bounding_sphere(mesh.geometry)
+    sphere.applyMatrix4(mesh.object.matrixWorld)
+    return frustum.intersectsSphere(sphere)
+}
+
+/// three.js `raycast(raycaster, intersects)`.
+pub fn Mesh.raycast(mesh: Mesh, raycaster: three.core.Raycaster, mut intersects: Vec<three.core.Intersection>) {
+    let geometry = mesh.geometry
+    let matrixWorld = mesh.object.matrixWorld
+
+    let sphere = mesh_bounding_sphere(geometry)
+    sphere.applyMatrix4(matrixWorld)
+
+    let ray = raycaster.ray.clone()
+    ray.recast(raycaster.near)
+
+    if sphere.containsPoint(ray.origin) == false {
+        let hit = ray.intersectSphere(sphere)
+        if hit is .None { return }
+        let sphereHitAt = hit ?? three.math.Vector3.ZERO
+        let range = raycaster.far - raycaster.near
+        if ray.origin.distanceToSquared(sphereHitAt) > range * range { return }
+    }
+
+    let inverseMatrix = three.math.Matrix4.IDENTITY.clone()
+    inverseMatrix.to_copy(matrixWorld)
+    inverseMatrix.invert()
+
+    let localRay = raycaster.ray.clone()
+    localRay.applyMatrix4(inverseMatrix)
+
+    if geometry.boundingBox is .Some(_) {
+        let box = geometry.boundingBox ?? three.math.Box3.empty()
+        if localRay.intersectsBox(box) == false { return }
+    }
+
+    Mesh._computeIntersections(mesh, raycaster, mut intersects, localRay)
+}
+
+/// three.js `_computeIntersections(raycaster, intersects, rayLocalSpace)`.
+pub fn Mesh._computeIntersections(
+    mesh: Mesh,
+    raycaster: three.core.Raycaster,
+    mut intersects: Vec<three.core.Intersection>,
+    rayLocalSpace: three.math.Ray
+) {
+    let geometry = mesh.geometry
+    let material = mesh.material
+    let indexLookup = geometry.index
+    let hasPosition = geometry.hasAttribute("position")
+    let hasUv = geometry.hasAttribute("uv")
+    let hasNormal = geometry.hasAttribute("normal")
+    let uvAttribute = mesh_attr(geometry.attributes, "uv")
+    let normalAttribute = mesh_attr(geometry.attributes, "normal")
+    let drawRange = geometry.drawRange
+    let drEnd = mesh_saturating_end(drawRange.start, drawRange.count)
+
+    if indexLookup is .Some(_) {
+        let index = indexLookup ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let start = drawRange.start
+        let end = if index.count < drEnd { index.count } else { drEnd }
+        let i = start
+        while i < end {
+            let a = index.getX(i).to_u64()
+            let b = index.getX(i + 1u64).to_u64()
+            let c = index.getX(i + 2u64).to_u64()
+            let hit = mesh_checkGeometryIntersection(
+                mesh, material, raycaster, rayLocalSpace, hasUv, uvAttribute, hasNormal, normalAttribute, a, b, c
+            )
+            if hit is .Some(_) {
+                intersects.push(hit ?? three.core.Intersection.new(0.0, three.math.Vector3.ZERO, 0u64, .None))
+            }
+            i += 3u64
+        }
+    } else if hasPosition {
+        let position = mesh_attr(geometry.attributes, "position")
+        let start = drawRange.start
+        let end = if position.count < drEnd { position.count } else { drEnd }
+        let i = start
+        while i < end {
+            let a = i
+            let b = i + 1u64
+            let c = i + 2u64
+            let hit = mesh_checkGeometryIntersection(
+                mesh, material, raycaster, rayLocalSpace, hasUv, uvAttribute, hasNormal, normalAttribute, a, b, c
+            )
+            if hit is .Some(_) {
+                intersects.push(hit ?? three.core.Intersection.new(0.0, three.math.Vector3.ZERO, 0u64, .None))
+            }
+            i += 3u64
+        }
+    }
+}
+
+fn mesh_checkIntersection(
+    mesh: Mesh,
+    material: three.materials.Material,
+    raycaster: three.core.Raycaster,
+    ray: three.math.Ray,
+    pA: three.math.Vector3,
+    pB: three.math.Vector3,
+    pC: three.math.Vector3,
+    mut point: three.math.Vector3
+) -> Option<three.core.Intersection> {
+    let intersect = if material.side == three.constants.BackSide {
+        ray.intersectTriangle(pC, pB, pA, true)
+    } else {
+        ray.intersectTriangle(pA, pB, pC, material.side == three.constants.FrontSide)
+    }
+    if intersect is .None { return .None }
+    let localPoint = intersect ?? three.math.Vector3.ZERO
+    point.set(localPoint.x, localPoint.y, localPoint.z)
+
+    let world = point.clone()
+    world.applyMatrix4(mesh.object.matrixWorld)
+    let distance = raycaster.ray.origin.distanceTo(world)
+    if distance < raycaster.near || distance > raycaster.far { return .None }
+    return .Some(three.core.Intersection.new(distance, world, mesh.object.id, .None))
+}
+
+fn mesh_checkGeometryIntersection(
+    mesh: Mesh,
+    material: three.materials.Material,
+    raycaster: three.core.Raycaster,
+    ray: three.math.Ray,
+    hasUv: bool,
+    uv: three.core.BufferAttribute,
+    hasNormal: bool,
+    normal: three.core.BufferAttribute,
+    a: u64,
+    b: u64,
+    c: u64
+) -> Option<three.core.Intersection> {
+    let vA = three.math.Vector3.ZERO
+    let vB = three.math.Vector3.ZERO
+    let vC = three.math.Vector3.ZERO
+    let intersectionPoint = three.math.Vector3.ZERO
+    mesh.getVertexAttribute("position", a, mut vA)
+    mesh.getVertexAttribute("position", b, mut vB)
+    mesh.getVertexAttribute("position", c, mut vC)
+
+    let found = mesh_checkIntersection(mesh, material, raycaster, ray, vA, vB, vC, mut intersectionPoint)
+    if found is .None { return .None }
+    let intersection = found ?? three.core.Intersection.new(0.0, three.math.Vector3.ZERO, 0u64, .None)
+
+    let barycoord = three.math.Vector3.ZERO
+    three.math.Triangle.getBarycoordStatic(intersectionPoint, vA, vB, vC, mut barycoord)
+
+    if hasUv {
+        let uA = three.math.Vector3.ZERO
+        let uB = three.math.Vector3.ZERO
+        let uC = three.math.Vector3.ZERO
+        mesh.getVertexAttribute("uv", a, mut uA)
+        mesh.getVertexAttribute("uv", b, mut uB)
+        mesh.getVertexAttribute("uv", c, mut uC)
+        let result = three.math.Vector2.new(0.0, 0.0)
+        result.addScaledVector(three.math.Vector2.new(uA.x, uA.y), barycoord.x)
+        result.addScaledVector(three.math.Vector2.new(uB.x, uB.y), barycoord.y)
+        result.addScaledVector(three.math.Vector2.new(uC.x, uC.y), barycoord.z)
+        intersection.uv = .Some(result)
+    }
+
+    return .Some(intersection)
+}

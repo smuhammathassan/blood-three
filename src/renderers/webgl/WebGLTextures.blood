@@ -1,0 +1,2348 @@
+/// Port of three/src/renderers/webgl/WebGLTextures.js (three.js r189dev).
+/// Texture / render-target upload, allocation, parameter and framebuffer management.
+///
+/// Port notes / deviations (Blood has no DOM, no classes, no shared references):
+/// - GL calls go through the `three.gl.Gl` extern service (`Gl.xxx(move ctx, ...)`);
+///   every public method that touches GL carries `needs { TexGl }`.
+///   GL enum values are `TexGL.*` i32 constants (spec-fixed numbers).
+/// - three.js textures are owned values (`three.textures.Texture`). Polymorphic
+///   `is*Texture` flags become `TextureRef { texture, kind, images, wrapR, ... }`;
+///   `from_*` constructors adapt the ported texture subtypes (DataTexture, DepthTexture,
+///   CubeTexture, CompressedTexture, ...). DOM image elements are `TextureSource`
+///   (`Vec<u8>` pixel bytes + width/height/depth); `resizeImage` resamples raw RGBA
+///   bytes with nearest-neighbour sampling instead of drawing to a canvas, and never
+///   resizes DataTextures (only warns, as in three.js).
+/// - `properties` (WeakMap in JS) is a `std.Map<u64, TextureProperties>` keyed by the
+///   texture's `id`; render-target properties are a second map keyed by the render
+///   target's `id`. `_sources` is keyed by the owning texture id (TextureSource has no
+///   uuid in the port, so `sourceUuid` is always empty). Callers must give textures and
+///   render targets a unique non-zero `id`.
+/// - Render targets: `three.core.RenderTarget` stores placeholder texture ids, so this
+///   file operates on `TextureRenderTarget`, a view carrying the owned `Texture`s and
+///   depth texture (see the struct).
+/// - `__webglFramebuffer` is unified as `framebuffers[face_or_0][level]` (cube: 6 faces,
+///   otherwise 1 face); `depthbuffer` is `Vec<u64>` (6 entries for cube, 1 otherwise).
+/// - No WeakRef/FinalizationRegistry: `track`/`untrack` push/remove ids in
+///   `trackedTextures` / `trackedRenderTargets`, and `dispose()` destroys them.
+///   Event-listener registration becomes explicit `destroyTexture(id)` /
+///   `destroyRenderTarget(id)` calls (dispose hooks on textures cannot capture state).
+/// - No console: `warn`/`warnOnce`/`error` push strings into `WebGLTextures.warnings`
+///   (`warnOnce` de-duplicates). `throw new Error(...)` paths record an error string and
+///   return early instead of throwing (setupDepthTexture).
+/// - `getInternalFormat` takes `internalFormatName: Option<i64>`; a non-zero value is
+///   returned as the GL internal format (three.js looks up a string on `_gl`). The
+///   `EXT_texture_norm16` enums are the spec constants. `ColorManagement.getTransfer`
+///   is `colorSpace == SRGBColorSpace` → SRGBTransfer; primaries match for sRGB /
+///   linear-sRGB.
+/// - `extensions`, `state`, `capabilities` are the minimal contracts this file needs
+///   (`TextureExtensions`, `TextureState`, `TextureCapabilities`); `state` forwards
+///   straight to `Gl`. `info` is `three.webgl.WebGLInfo`; `utils` is the free function
+///   `WebGLUtils.convert(ctx, format, colorSpace)`.
+/// - `setTextureCubeDynamic` and `isPowerOfTwo`-like helpers do not exist in r189dev;
+///   `isPowerOfTwo` and `clampToMaxSize` are provided as pure helpers per the port spec.
+/// - HTMLTexture's DOM canvas painting branch (`texElementSubImage2D`) has no DOM
+///   counterpart and is skipped (noted inline).
+namespace three.webgl
+
+/// WebGL enum values used by WebGLTextures (spec-fixed).
+pub struct TexGL {}
+
+pub const TexGL.NONE: i32 = 0
+pub const TexGL.TEXTURE_2D: i32 = 3553
+pub const TexGL.TEXTURE_CUBE_MAP: i32 = 34067
+pub const TexGL.TEXTURE_3D: i32 = 32879
+pub const TexGL.TEXTURE_2D_ARRAY: i32 = 35866
+pub const TexGL.TEXTURE_CUBE_MAP_POSITIVE_X: i32 = 34069
+pub const TexGL.TEXTURE_CUBE_MAP_NEGATIVE_X: i32 = 34070
+pub const TexGL.TEXTURE_CUBE_MAP_POSITIVE_Y: i32 = 34071
+pub const TexGL.TEXTURE_CUBE_MAP_NEGATIVE_Y: i32 = 34072
+pub const TexGL.TEXTURE_CUBE_MAP_POSITIVE_Z: i32 = 34073
+pub const TexGL.TEXTURE_CUBE_MAP_NEGATIVE_Z: i32 = 34074
+pub const TexGL.TEXTURE0: i32 = 33984
+pub const TexGL.REPEAT: i32 = 10497
+pub const TexGL.CLAMP_TO_EDGE: i32 = 33071
+pub const TexGL.MIRRORED_REPEAT: i32 = 33648
+pub const TexGL.NEAREST: i32 = 9728
+pub const TexGL.NEAREST_MIPMAP_NEAREST: i32 = 9984
+pub const TexGL.NEAREST_MIPMAP_LINEAR: i32 = 9986
+pub const TexGL.LINEAR: i32 = 9729
+pub const TexGL.LINEAR_MIPMAP_NEAREST: i32 = 9985
+pub const TexGL.LINEAR_MIPMAP_LINEAR: i32 = 9987
+pub const TexGL.NEVER: i32 = 512
+pub const TexGL.LESS: i32 = 513
+pub const TexGL.EQUAL: i32 = 514
+pub const TexGL.LEQUAL: i32 = 515
+pub const TexGL.GREATER: i32 = 516
+pub const TexGL.NOTEQUAL: i32 = 517
+pub const TexGL.GEQUAL: i32 = 518
+pub const TexGL.ALWAYS: i32 = 519
+pub const TexGL.TEXTURE_MAG_FILTER: i32 = 10240
+pub const TexGL.TEXTURE_MIN_FILTER: i32 = 10241
+pub const TexGL.TEXTURE_WRAP_S: i32 = 10242
+pub const TexGL.TEXTURE_WRAP_T: i32 = 10243
+pub const TexGL.TEXTURE_WRAP_R: i32 = 32882
+pub const TexGL.TEXTURE_COMPARE_MODE: i32 = 34892
+pub const TexGL.TEXTURE_COMPARE_FUNC: i32 = 34893
+pub const TexGL.COMPARE_REF_TO_TEXTURE: i32 = 34894
+pub const TexGL.TEXTURE_MAX_LEVEL: i32 = 33085
+pub const TexGL.TEXTURE_MAX_ANISOTROPY_EXT: i32 = 34046
+pub const TexGL.RED: i32 = 6403
+pub const TexGL.RED_INTEGER: i32 = 36244
+pub const TexGL.RG: i32 = 33319
+pub const TexGL.RG_INTEGER: i32 = 33320
+pub const TexGL.RGB_INTEGER: i32 = 36248
+pub const TexGL.RGBA_INTEGER: i32 = 36249
+pub const TexGL.RGB: i32 = 6407
+pub const TexGL.RGBA: i32 = 6408
+pub const TexGL.FLOAT: i32 = 5126
+pub const TexGL.HALF_FLOAT: i32 = 5131
+pub const TexGL.UNSIGNED_BYTE: i32 = 5121
+pub const TexGL.UNSIGNED_SHORT: i32 = 5123
+pub const TexGL.UNSIGNED_INT: i32 = 5125
+pub const TexGL.SHORT: i32 = 5122
+pub const TexGL.BYTE: i32 = 5120
+pub const TexGL.INT: i32 = 5124
+pub const TexGL.UNSIGNED_SHORT_4_4_4_4: i32 = 33669
+pub const TexGL.UNSIGNED_SHORT_5_5_5_1: i32 = 33670
+pub const TexGL.UNSIGNED_INT_5_9_9_9_REV: i32 = 35902
+pub const TexGL.UNSIGNED_INT_10F_11F_11F_REV: i32 = 35899
+pub const TexGL.R32F: i32 = 33330
+pub const TexGL.R16F: i32 = 33329
+pub const TexGL.R8: i32 = 33321
+pub const TexGL.R8UI: i32 = 33330 + 2
+pub const TexGL.R16UI: i32 = 33332
+pub const TexGL.R32UI: i32 = 33334
+pub const TexGL.R8I: i32 = 33329 + 2
+pub const TexGL.R16I: i32 = 33331
+pub const TexGL.R32I: i32 = 33333
+pub const TexGL.RG32F: i32 = 33328
+pub const TexGL.RG16F: i32 = 33327
+pub const TexGL.RG8: i32 = 33323
+pub const TexGL.RG8UI: i32 = 33336
+pub const TexGL.RG16UI: i32 = 33338
+pub const TexGL.RG32UI: i32 = 33340
+pub const TexGL.RG8I: i32 = 33335
+pub const TexGL.RG16I: i32 = 33337
+pub const TexGL.RG32I: i32 = 33339
+pub const TexGL.RGB8UI: i32 = 36221
+pub const TexGL.RGB16UI: i32 = 36215
+pub const TexGL.RGB32UI: i32 = 36209
+pub const TexGL.RGB8I: i32 = 36239
+pub const TexGL.RGB16I: i32 = 36233
+pub const TexGL.RGB32I: i32 = 36227
+pub const TexGL.RGBA8UI: i32 = 36220
+pub const TexGL.RGBA16UI: i32 = 36214
+pub const TexGL.RGBA32UI: i32 = 36208
+pub const TexGL.RGBA8I: i32 = 36238
+pub const TexGL.RGBA16I: i32 = 36232
+pub const TexGL.RGBA32I: i32 = 36226
+pub const TexGL.RGB9_E5: i32 = 35901
+pub const TexGL.R11F_G11F_B10F: i32 = 35898
+pub const TexGL.RGBA32F: i32 = 34836
+pub const TexGL.RGBA16F: i32 = 34842
+pub const TexGL.RGBA8: i32 = 32856
+pub const TexGL.SRGB8_ALPHA8: i32 = 35907
+pub const TexGL.RGBA4: i32 = 32854
+pub const TexGL.RGB5_A1: i32 = 32855
+pub const TexGL.DEPTH24_STENCIL8: i32 = 35056
+pub const TexGL.DEPTH32F_STENCIL8: i32 = 36013
+pub const TexGL.DEPTH_COMPONENT24: i32 = 33190
+pub const TexGL.DEPTH_COMPONENT32F: i32 = 36012
+pub const TexGL.DEPTH_COMPONENT16: i32 = 33189
+// EXT_texture_norm16 enums
+pub const TexGL.R16_EXT: i32 = 33322
+pub const TexGL.RG16_EXT: i32 = 33324
+pub const TexGL.RGB16_EXT: i32 = 32852
+pub const TexGL.RGBA16_EXT: i32 = 32859
+pub const TexGL.R16_SNORM_EXT: i32 = 36760
+pub const TexGL.RG16_SNORM_EXT: i32 = 36761
+pub const TexGL.RGB16_SNORM_EXT: i32 = 36762
+pub const TexGL.RGBA16_SNORM_EXT: i32 = 36763
+// framebuffer / renderbuffer
+pub const TexGL.FRAMEBUFFER: i32 = 36160
+pub const TexGL.READ_FRAMEBUFFER: i32 = 36008
+pub const TexGL.DRAW_FRAMEBUFFER: i32 = 36009
+pub const TexGL.RENDERBUFFER: i32 = 36161
+pub const TexGL.DEPTH_ATTACHMENT: i32 = 36096
+pub const TexGL.DEPTH_STENCIL_ATTACHMENT: i32 = 33306
+pub const TexGL.COLOR_ATTACHMENT0: i32 = 36064
+pub const TexGL.COLOR_BUFFER_BIT: i32 = 16384
+pub const TexGL.DEPTH_BUFFER_BIT: i32 = 256
+pub const TexGL.STENCIL_BUFFER_BIT: i32 = 1024
+pub const TexGL.BROWSER_DEFAULT_WEBGL: i32 = 37444
+// pixel store
+pub const TexGL.UNPACK_FLIP_Y_WEBGL: i32 = 37440
+pub const TexGL.UNPACK_PREMULTIPLY_ALPHA_WEBGL: i32 = 37441
+pub const TexGL.UNPACK_ALIGNMENT: i32 = 3317
+pub const TexGL.UNPACK_COLORSPACE_CONVERSION_WEBGL: i32 = 37443
+pub const TexGL.UNPACK_ROW_LENGTH: i32 = 3314
+pub const TexGL.UNPACK_SKIP_ROWS: i32 = 3315
+pub const TexGL.UNPACK_SKIP_PIXELS: i32 = 3316
+
+/// GL subset used by WebGLTextures (same op names/signatures as `three.gl.Gl`).
+/// The default layer `TexGl.Live` forwards to the `three.gl.Gl` extern service;
+/// tests provide a recording stub layer instead.
+pub service TexGl {
+    fn activeTexture(ctx: three.gl.GlContext, texture: i32)
+    fn bindFramebuffer(ctx: three.gl.GlContext, target: i32, framebuffer: u64)
+    fn bindRenderbuffer(ctx: three.gl.GlContext, target: i32, renderbuffer: u64)
+    fn bindTexture(ctx: three.gl.GlContext, target: i32, texture: u64)
+    fn blitFramebuffer(ctx: three.gl.GlContext, src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32, dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32, mask: i32, filter: i32)
+    fn compressedTexImage2D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, border: i32, data: [u8], src_offset: i64, src_length: i64)
+    fn compressedTexImage3D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, depth: i32, border: i32, data: [u8], src_offset: i64, src_length: i64)
+    fn compressedTexSubImage2D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, data: [u8], src_offset: i64, src_length: i64)
+    fn compressedTexSubImage3D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: i32, data: [u8], src_offset: i64, src_length: i64)
+    fn createFramebuffer(ctx: three.gl.GlContext) -> u64
+    fn createRenderbuffer(ctx: three.gl.GlContext) -> u64
+    fn createTexture(ctx: three.gl.GlContext) -> u64
+    fn deleteFramebuffer(ctx: three.gl.GlContext, framebuffer: u64)
+    fn deleteRenderbuffer(ctx: three.gl.GlContext, renderbuffer: u64)
+    fn deleteTexture(ctx: three.gl.GlContext, texture: u64)
+    fn framebufferRenderbuffer(ctx: three.gl.GlContext, target: i32, attachment: i32, renderbuffer_target: i32, renderbuffer: u64)
+    fn framebufferTexture2D(ctx: three.gl.GlContext, target: i32, attachment: i32, textarget: i32, texture: u64, level: i32)
+    fn framebufferTexture2DMultisampleEXT(ctx: three.gl.GlContext, ext: u64, target: i32, attachment: i32, textarget: i32, texture: u64, level: i32, samples: i32)
+    fn generateMipmap(ctx: three.gl.GlContext, target: i32)
+    fn getExtension(ctx: three.gl.GlContext, name: [u8]) -> u64
+    fn getExtensionEnum(ctx: three.gl.GlContext, ext: u64, name: [u8]) -> i32
+    fn getParameter(ctx: three.gl.GlContext, pname: i32) -> i64
+    fn invalidateFramebuffer(ctx: three.gl.GlContext, target: i32, attachments: [i32])
+    fn pixelStorei(ctx: three.gl.GlContext, pname: i32, param: i32)
+    fn renderbufferStorage(ctx: three.gl.GlContext, target: i32, internalformat: i32, width: i32, height: i32)
+    fn renderbufferStorageMultisample(ctx: three.gl.GlContext, target: i32, samples: i32, internalformat: i32, width: i32, height: i32)
+    fn renderbufferStorageMultisampleEXT(ctx: three.gl.GlContext, ext: u64, target: i32, samples: i32, internalformat: i32, width: i32, height: i32)
+    fn texImage2D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, border: i32, format: i32, kind: i32, pixels: [u8])
+    fn texImage3D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, depth: i32, border: i32, format: i32, kind: i32, pixels: [u8])
+    fn texParameterf(ctx: three.gl.GlContext, target: i32, pname: i32, param: f64)
+    fn texParameteri(ctx: three.gl.GlContext, target: i32, pname: i32, param: i32)
+    fn texStorage2D(ctx: three.gl.GlContext, target: i32, levels: i32, internalformat: i32, width: i32, height: i32)
+    fn texStorage3D(ctx: three.gl.GlContext, target: i32, levels: i32, internalformat: i32, width: i32, height: i32, depth: i32)
+    fn texSubImage2D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, kind: i32, pixels: [u8])
+    fn texSubImage3D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: i32, kind: i32, pixels: [u8])
+}
+
+/// Production layer: forwards every TexGl op to the `three.gl.Gl` extern service.
+pub layer TexGl.Live: TexGl needs { three.gl.Gl } {
+    fn activeTexture(ctx: three.gl.GlContext, texture: i32) { three.gl.Gl.activeTexture(move ctx, texture) }
+    fn bindFramebuffer(ctx: three.gl.GlContext, target: i32, framebuffer: u64) { three.gl.Gl.bindFramebuffer(move ctx, target, framebuffer) }
+    fn bindRenderbuffer(ctx: three.gl.GlContext, target: i32, renderbuffer: u64) { three.gl.Gl.bindRenderbuffer(move ctx, target, renderbuffer) }
+    fn bindTexture(ctx: three.gl.GlContext, target: i32, texture: u64) { three.gl.Gl.bindTexture(move ctx, target, texture) }
+    fn blitFramebuffer(ctx: three.gl.GlContext, src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32, dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32, mask: i32, filter: i32) { three.gl.Gl.blitFramebuffer(move ctx, src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter) }
+    fn compressedTexImage2D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, border: i32, data: [u8], src_offset: i64, src_length: i64) { three.gl.Gl.compressedTexImage2D(move ctx, target, level, internalformat, width, height, border, data, src_offset, src_length) }
+    fn compressedTexImage3D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, depth: i32, border: i32, data: [u8], src_offset: i64, src_length: i64) { three.gl.Gl.compressedTexImage3D(move ctx, target, level, internalformat, width, height, depth, border, data, src_offset, src_length) }
+    fn compressedTexSubImage2D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, data: [u8], src_offset: i64, src_length: i64) { three.gl.Gl.compressedTexSubImage2D(move ctx, target, level, xoffset, yoffset, width, height, format, data, src_offset, src_length) }
+    fn compressedTexSubImage3D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: i32, data: [u8], src_offset: i64, src_length: i64) { three.gl.Gl.compressedTexSubImage3D(move ctx, target, level, xoffset, yoffset, zoffset, width, height, depth, format, data, src_offset, src_length) }
+    fn createFramebuffer(ctx: three.gl.GlContext) -> u64 { three.gl.Gl.createFramebuffer(move ctx) }
+    fn createRenderbuffer(ctx: three.gl.GlContext) -> u64 { three.gl.Gl.createRenderbuffer(move ctx) }
+    fn createTexture(ctx: three.gl.GlContext) -> u64 { three.gl.Gl.createTexture(move ctx) }
+    fn deleteFramebuffer(ctx: three.gl.GlContext, framebuffer: u64) { three.gl.Gl.deleteFramebuffer(move ctx, framebuffer) }
+    fn deleteRenderbuffer(ctx: three.gl.GlContext, renderbuffer: u64) { three.gl.Gl.deleteRenderbuffer(move ctx, renderbuffer) }
+    fn deleteTexture(ctx: three.gl.GlContext, texture: u64) { three.gl.Gl.deleteTexture(move ctx, texture) }
+    fn framebufferRenderbuffer(ctx: three.gl.GlContext, target: i32, attachment: i32, renderbuffer_target: i32, renderbuffer: u64) { three.gl.Gl.framebufferRenderbuffer(move ctx, target, attachment, renderbuffer_target, renderbuffer) }
+    fn framebufferTexture2D(ctx: three.gl.GlContext, target: i32, attachment: i32, textarget: i32, texture: u64, level: i32) { three.gl.Gl.framebufferTexture2D(move ctx, target, attachment, textarget, texture, level) }
+    fn framebufferTexture2DMultisampleEXT(ctx: three.gl.GlContext, ext: u64, target: i32, attachment: i32, textarget: i32, texture: u64, level: i32, samples: i32) { three.gl.Gl.framebufferTexture2DMultisampleEXT(move ctx, ext, target, attachment, textarget, texture, level, samples) }
+    fn generateMipmap(ctx: three.gl.GlContext, target: i32) { three.gl.Gl.generateMipmap(move ctx, target) }
+    fn getExtension(ctx: three.gl.GlContext, name: [u8]) -> u64 { three.gl.Gl.getExtension(move ctx, name) }
+    fn getExtensionEnum(ctx: three.gl.GlContext, ext: u64, name: [u8]) -> i32 { three.gl.Gl.getExtensionEnum(move ctx, ext, name) }
+    fn getParameter(ctx: three.gl.GlContext, pname: i32) -> i64 { three.gl.Gl.getParameter(move ctx, pname) }
+    fn invalidateFramebuffer(ctx: three.gl.GlContext, target: i32, attachments: [i32]) { three.gl.Gl.invalidateFramebuffer(move ctx, target, attachments) }
+    fn pixelStorei(ctx: three.gl.GlContext, pname: i32, param: i32) { three.gl.Gl.pixelStorei(move ctx, pname, param) }
+    fn renderbufferStorage(ctx: three.gl.GlContext, target: i32, internalformat: i32, width: i32, height: i32) { three.gl.Gl.renderbufferStorage(move ctx, target, internalformat, width, height) }
+    fn renderbufferStorageMultisample(ctx: three.gl.GlContext, target: i32, samples: i32, internalformat: i32, width: i32, height: i32) { three.gl.Gl.renderbufferStorageMultisample(move ctx, target, samples, internalformat, width, height) }
+    fn renderbufferStorageMultisampleEXT(ctx: three.gl.GlContext, ext: u64, target: i32, samples: i32, internalformat: i32, width: i32, height: i32) { three.gl.Gl.renderbufferStorageMultisampleEXT(move ctx, ext, target, samples, internalformat, width, height) }
+    fn texImage2D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, border: i32, format: i32, kind: i32, pixels: [u8]) { three.gl.Gl.texImage2D(move ctx, target, level, internalformat, width, height, border, format, kind, pixels) }
+    fn texImage3D(ctx: three.gl.GlContext, target: i32, level: i32, internalformat: i32, width: i32, height: i32, depth: i32, border: i32, format: i32, kind: i32, pixels: [u8]) { three.gl.Gl.texImage3D(move ctx, target, level, internalformat, width, height, depth, border, format, kind, pixels) }
+    fn texParameterf(ctx: three.gl.GlContext, target: i32, pname: i32, param: f64) { three.gl.Gl.texParameterf(move ctx, target, pname, param) }
+    fn texParameteri(ctx: three.gl.GlContext, target: i32, pname: i32, param: i32) { three.gl.Gl.texParameteri(move ctx, target, pname, param) }
+    fn texStorage2D(ctx: three.gl.GlContext, target: i32, levels: i32, internalformat: i32, width: i32, height: i32) { three.gl.Gl.texStorage2D(move ctx, target, levels, internalformat, width, height) }
+    fn texStorage3D(ctx: three.gl.GlContext, target: i32, levels: i32, internalformat: i32, width: i32, height: i32, depth: i32) { three.gl.Gl.texStorage3D(move ctx, target, levels, internalformat, width, height, depth) }
+    fn texSubImage2D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, kind: i32, pixels: [u8]) { three.gl.Gl.texSubImage2D(move ctx, target, level, xoffset, yoffset, width, height, format, kind, pixels) }
+    fn texSubImage3D(ctx: three.gl.GlContext, target: i32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, width: i32, height: i32, depth: i32, format: i32, kind: i32, pixels: [u8]) { three.gl.Gl.texSubImage3D(move ctx, target, level, xoffset, yoffset, zoffset, width, height, depth, format, kind, pixels) }
+}
+
+/// Texture subtype discriminator (three.js `is*Texture` flags).
+@derive(Copy, Eq)
+pub enum TextureKind {
+    Regular
+    Data
+    DataArray
+    Data3D
+    Compressed
+    CompressedArray
+    Depth
+    Video
+    Framebuffer
+    HTML
+    External
+    Cube
+}
+
+/// A texture plus the subtype data WebGLTextures reads (three.js texture object view).
+pub struct TextureRef {
+    pub texture: three.textures.Texture = three.textures.Texture.default()
+    pub kind: TextureKind = .Regular
+    /// Cube faces (three.js `texture.image[i]` for CubeTexture).
+    pub images: Vec<three.textures.TextureSource> = Vec.new()
+    /// three.js `texture.wrapR` (DataArrayTexture / Data3DTexture / CompressedArrayTexture).
+    pub wrapR: i64 = 1001
+    /// three.js `texture.layerUpdates` (`Set<number>` → `Vec<u64>`).
+    pub layerUpdates: Vec<u64> = Vec.new()
+    /// three.js `texture.sourceTexture` handle for ExternalTexture.
+    pub sourceTexture: u64 = 0
+    /// VideoTexture.update() readiness (readyState >= HAVE_CURRENT_DATA).
+    pub videoReady: bool = true
+}
+
+pub fn TextureRef.from_texture(move texture: three.textures.Texture) -> TextureRef {
+    TextureRef { texture: texture }
+}
+
+pub fn TextureRef.from_data(move t: three.textures.DataTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .Data }
+}
+
+pub fn TextureRef.from_data_array(move t: three.textures.DataArrayTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .DataArray, wrapR: t.wrapR, layerUpdates: t.layerUpdates.clone() }
+}
+
+pub fn TextureRef.from_data3d(move t: three.textures.Data3DTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .Data3D, wrapR: t.wrapR }
+}
+
+pub fn TextureRef.from_depth(move t: three.textures.DepthTexture) -> TextureRef {
+    let tx = t.texture.clone()
+    match t.compareFunction {
+        .Some(cf) => {
+            if tx.compareFunction is .None { tx.compareFunction = .Some(cf) }
+        }
+        .None => {}
+    }
+    TextureRef { texture: tx, kind: .Depth }
+}
+
+pub fn TextureRef.from_cube(move t: three.textures.CubeTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .Cube, images: t.images.clone() }
+}
+
+pub fn TextureRef.from_compressed(move t: three.textures.CompressedTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .Compressed }
+}
+
+pub fn TextureRef.from_compressed_array(move t: three.textures.CompressedArrayTexture) -> TextureRef {
+    TextureRef {
+        texture: t.texture.texture,
+        kind: .CompressedArray,
+        wrapR: t.wrapR,
+        layerUpdates: t.layerUpdates.clone()
+    }
+}
+
+pub fn TextureRef.from_video(move t: three.textures.VideoTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .Video, videoReady: t.hasVideoFrameCallback || t.readyState >= three.textures.HAVE_CURRENT_DATA }
+}
+
+pub fn TextureRef.from_framebuffer(move t: three.textures.FramebufferTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .Framebuffer }
+}
+
+pub fn TextureRef.from_html(move t: three.textures.HTMLTexture) -> TextureRef {
+    TextureRef { texture: t.texture, kind: .HTML }
+}
+
+pub fn TextureRef.from_external(move t: three.textures.ExternalTexture) -> TextureRef {
+    let h = match t.sourceTexture {
+        .Some(st) => st.id
+        .None => 0u64
+    }
+    TextureRef { texture: t.texture, kind: .External, sourceTexture: h }
+}
+
+/// Minimal `WebGLExtensions` contract used by WebGLTextures: a set of supported
+/// extension names plus opaque handles (0 = unsupported).
+pub struct TextureExtensions {
+    pub supported: Vec<str> = Vec.new()
+    pub handles: std.Map<str, u64> = std.Map.new()
+}
+
+pub fn TextureExtensions.new(move supported: Vec<str>) -> TextureExtensions {
+    TextureExtensions { supported: supported, handles: std.Map.new<str, u64>() }
+}
+
+pub fn TextureExtensions.has(e: TextureExtensions, name: str) -> bool {
+    if e.handles.contains(name) {
+        return (e.handles.lookup(name) ?? 0u64) != 0u64
+    }
+    e.supported.contains(name)
+}
+
+pub fn TextureExtensions.get(e: TextureExtensions, name: str) -> u64 {
+    if e.handles.contains(name) {
+        return e.handles.lookup(name) ?? 0u64
+    }
+    if e.supported.contains(name) { 1u64 } else { 0u64 }
+}
+
+/// Minimal `WebGLCapabilities` contract used by WebGLTextures.
+@derive(Copy)
+pub struct TextureCapabilities {
+    pub maxTextures: u64 = 16
+    pub maxTextureSize: f64 = 4096.0
+    pub maxCubemapSize: f64 = 4096.0
+    pub maxSamples: u64 = 4
+    pub maxAnisotropy: f64 = 16.0
+}
+
+pub fn TextureCapabilities.new() -> TextureCapabilities {
+    TextureCapabilities {}
+}
+
+pub fn TextureCapabilities.getMaxAnisotropy(c: TextureCapabilities) -> f64 {
+    c.maxAnisotropy
+}
+
+/// Minimal `WebGLState` contract used by WebGLTextures: forwards straight to `Gl`.
+/// `three.webgl.WebGLState` (when present) can replace this struct field.
+pub struct TextureState {
+    pub unused: u64 = 0
+}
+
+pub fn TextureState.new() -> TextureState {
+    TextureState {}
+}
+
+/// state.bindTexture(textureType, webglTexture, textureUnit) — `textureUnit` is the
+/// full GL enum (`TEXTURE0 + slot`), or a negative value to bind without switching.
+pub fn TextureState.bindTexture(mut s: TextureState, ctx: three.gl.GlContext, textureType: i32, webglTexture: u64, textureUnit: i32) needs { TexGl } {
+    if textureUnit >= 0 {
+        TexGl.activeTexture(ctx, textureUnit)
+    }
+    TexGl.bindTexture(ctx, textureType, webglTexture)
+}
+
+pub fn TextureState.bindTextureNoUnit(mut s: TextureState, ctx: three.gl.GlContext, textureType: i32, webglTexture: u64) needs { TexGl } {
+    TexGl.bindTexture(ctx, textureType, webglTexture)
+}
+
+pub fn TextureState.unbindTexture(mut s: TextureState, ctx: three.gl.GlContext) needs { TexGl } {
+    TexGl.bindTexture(ctx, TexGL.TEXTURE_2D, 0u64)
+    TexGl.bindTexture(ctx, TexGL.TEXTURE_CUBE_MAP, 0u64)
+    TexGl.bindTexture(ctx, TexGL.TEXTURE_3D, 0u64)
+    TexGl.bindTexture(ctx, TexGL.TEXTURE_2D_ARRAY, 0u64)
+}
+
+pub fn TextureState.activeTexture(mut s: TextureState, ctx: three.gl.GlContext, glTexture: i32) needs { TexGl } {
+    TexGl.activeTexture(ctx, glTexture)
+}
+
+pub fn TextureState.pixelStorei(mut s: TextureState, ctx: three.gl.GlContext, pname: i32, param: i32) needs { TexGl } {
+    TexGl.pixelStorei(ctx, pname, param)
+}
+
+pub fn TextureState.getParameter(s: TextureState, ctx: three.gl.GlContext, pname: i32) -> i64 needs { TexGl } {
+    TexGl.getParameter(ctx, pname)
+}
+
+pub fn TextureState.bindFramebuffer(mut s: TextureState, ctx: three.gl.GlContext, target: i32, framebuffer: u64) needs { TexGl } {
+    TexGl.bindFramebuffer(ctx, target, framebuffer)
+}
+
+pub fn TextureState.texImage2D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, width: i32, height: i32, border: i32, format: i32, kind: i32, data: [u8]) needs { TexGl } {
+    TexGl.texImage2D(ctx, target, level, internalFormat, width, height, border, format, kind, data)
+}
+
+pub fn TextureState.texImage2DNull(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, width: i32, height: i32, border: i32, format: i32, kind: i32) needs { TexGl } {
+    let empty: Vec<u8> = Vec.new()
+    TexGl.texImage2D(ctx, target, level, internalFormat, width, height, border, format, kind, empty)
+}
+
+/// state.texSubImage2D(target, level, x, y, width, height, format, type, pixels).
+pub fn TextureState.texSubImage2D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, x: i32, y: i32, width: i32, height: i32, format: i32, kind: i32, data: [u8]) needs { TexGl } {
+    TexGl.texSubImage2D(ctx, target, level, x, y, width, height, format, kind, data)
+}
+
+/// state.texImage2D(target, level, internalFormat, format, type, source) where the
+/// Blood source is a `TextureSource` (raw bytes + dimensions).
+pub fn TextureState.texImage2DSource(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, format: i32, kind: i32, source: three.textures.TextureSource) needs { TexGl } {
+    TexGl.texImage2D(ctx, target, level, internalFormat, source.width.to_i32(), source.height.to_i32(), 0, format, kind, source.data)
+}
+
+/// state.texSubImage2D(target, level, 0, 0, format, type, source).
+pub fn TextureState.texSubImage2DSource(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, format: i32, kind: i32, source: three.textures.TextureSource) needs { TexGl } {
+    TexGl.texSubImage2D(ctx, target, level, 0, 0, source.width.to_i32(), source.height.to_i32(), format, kind, source.data)
+}
+
+pub fn TextureState.texImage3D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, width: i32, height: i32, depth: i32, border: i32, format: i32, kind: i32, data: [u8]) needs { TexGl } {
+    TexGl.texImage3D(ctx, target, level, internalFormat, width, height, depth, border, format, kind, data)
+}
+
+pub fn TextureState.texImage3DNull(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, width: i32, height: i32, depth: i32, border: i32, format: i32, kind: i32) needs { TexGl } {
+    let empty: Vec<u8> = Vec.new()
+    TexGl.texImage3D(ctx, target, level, internalFormat, width, height, depth, border, format, kind, empty)
+}
+
+pub fn TextureState.texSubImage3D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, x: i32, y: i32, z: i32, width: i32, height: i32, depth: i32, format: i32, kind: i32, data: [u8]) needs { TexGl } {
+    TexGl.texSubImage3D(ctx, target, level, x, y, z, width, height, depth, format, kind, data)
+}
+
+pub fn TextureState.texStorage2D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, levels: i32, internalFormat: i32, width: i32, height: i32) needs { TexGl } {
+    TexGl.texStorage2D(ctx, target, levels, internalFormat, width, height)
+}
+
+pub fn TextureState.texStorage3D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, levels: i32, internalFormat: i32, width: i32, height: i32, depth: i32) needs { TexGl } {
+    TexGl.texStorage3D(ctx, target, levels, internalFormat, width, height, depth)
+}
+
+pub fn TextureState.compressedTexImage2D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, width: i32, height: i32, border: i32, data: [u8]) needs { TexGl } {
+    TexGl.compressedTexImage2D(ctx, target, level, internalFormat, width, height, border, data, 0, 0)
+}
+
+pub fn TextureState.compressedTexImage3D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, internalFormat: i32, width: i32, height: i32, depth: i32, border: i32, data: [u8]) needs { TexGl } {
+    TexGl.compressedTexImage3D(ctx, target, level, internalFormat, width, height, depth, border, data, 0, 0)
+}
+
+pub fn TextureState.compressedTexSubImage2D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, x: i32, y: i32, width: i32, height: i32, format: i32, data: [u8]) needs { TexGl } {
+    TexGl.compressedTexSubImage2D(ctx, target, level, x, y, width, height, format, data, 0, 0)
+}
+
+pub fn TextureState.compressedTexSubImage3D(mut s: TextureState, ctx: three.gl.GlContext, target: i32, level: i32, x: i32, y: i32, z: i32, width: i32, height: i32, depth: i32, format: i32, data: [u8]) needs { TexGl } {
+    TexGl.compressedTexSubImage3D(ctx, target, level, x, y, z, width, height, depth, format, data, 0, 0)
+}
+
+/// `{ texture, usedTimes }` entry of the per-source texture cache.
+pub struct WebGLTextureEntry {
+    pub texture: u64 = 0
+    pub usedTimes: u64 = 0
+}
+
+/// Per-texture property bag (three.js `properties.get(texture)`).
+pub struct TextureProperties {
+    pub webglInit: bool = false
+    pub webglTexture: u64 = 0
+    pub hasWebglTexture: bool = false
+    pub version: Option<u64> = .None
+    pub cacheKey: str = ""
+    pub sourceUuid: str = ""
+    pub sourceVersion: Option<u64> = .None
+    pub currentAnisotropy: f64 = 0.0
+    pub renderTargetId: Option<u64> = .None
+    pub webglTextures: std.Map<str, WebGLTextureEntry> = std.Map.new<str, WebGLTextureEntry>()
+    pub hasWebglTextures: bool = false
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub hasDimensions: bool = false
+}
+
+/// Minimal render-target record kept for `deallocateRenderTarget` (three.js keeps the
+/// target object alive in its WeakMap; Blood copies the ids it needs).
+pub struct RenderTargetRecord {
+    pub isCube: bool = false
+    pub textureIds: Vec<u64> = Vec.new()
+    pub depthTextureId: Option<u64> = .None
+}
+
+/// Per-render-target property bag (three.js `properties.get(renderTarget)`).
+pub struct RenderTargetProperties {
+    /// `__webglFramebuffer`: `framebuffers[face_or_0][level]`.
+    pub framebuffers: Vec<Vec<u64>> = Vec.new()
+    pub hasFramebuffer: bool = false
+    /// `__webglDepthbuffer`: 6 entries for cube targets, 1 otherwise.
+    pub depthbuffer: Vec<u64> = Vec.new()
+    pub hasDepthbuffer: bool = false
+    pub multisampledFramebuffer: u64 = 0
+    pub hasMultisampledFramebuffer: bool = false
+    pub colorRenderbuffer: Vec<u64> = Vec.new()
+    pub depthRenderbuffer: u64 = 0
+    pub hasDepthRenderbuffer: bool = false
+    pub hasExternalTextures: bool = false
+    pub autoAllocateDepthBuffer: bool = false
+    pub useRenderToTexture: Option<bool> = .None
+    pub boundDepthTextureId: Option<u64> = .None
+    pub depthDisposeCallback: bool = false
+}
+
+/// Render-target view consumed by WebGLTextures (three.js WebGLRenderTarget object):
+/// owns its textures and optional depth texture.
+pub struct TextureRenderTarget {
+    pub id: u64 = 0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+    pub textures: Vec<TextureRef> = Vec.new()
+    pub depthTexture: Option<three.textures.DepthTexture> = .None
+    pub depthBuffer: bool = true
+    pub stencilBuffer: bool = false
+    pub resolveDepthBuffer: bool = true
+    pub resolveStencilBuffer: bool = true
+    pub storeMultisampledDepthBuffer: bool = true
+    pub samples: u64 = 0
+    pub isCube: bool = false
+    pub is3D: bool = false
+    pub isArray: bool = false
+    pub isXR: bool = false
+}
+
+/// Result of `clampToMaxSize`.
+@derive(Copy)
+pub struct Dimensions {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub struct WebGLTextures {
+    pub gl: three.gl.GlContext = three.gl.GlContext {}
+    pub extensions: TextureExtensions = TextureExtensions {}
+    pub state: TextureState = TextureState {}
+    pub properties: std.Map<u64, TextureProperties> = std.Map.new<u64, TextureProperties>()
+    pub rtProperties: std.Map<u64, RenderTargetProperties> = std.Map.new<u64, RenderTargetProperties>()
+    pub capabilities: TextureCapabilities = TextureCapabilities {}
+    pub info: three.webgl.WebGLInfo = three.webgl.WebGLInfo {}
+    pub warnings: Vec<str> = Vec.new()
+    pub warnOnceSeen: Vec<str> = Vec.new()
+    pub textureUnits: u64 = 0
+    pub trackedTextures: Vec<u64> = Vec.new()
+    pub trackedRenderTargets: Vec<u64> = Vec.new()
+    /// `_sources`: owning texture id → (cacheKey → entry).
+    pub sources: std.Map<u64, std.Map<str, WebGLTextureEntry>> = std.Map.new<u64, std.Map<str, WebGLTextureEntry>>()
+    /// render targets seen by setupRenderTarget (for deallocateRenderTarget).
+    pub renderTargets: std.Map<u64, RenderTargetRecord> = std.Map.new<u64, RenderTargetRecord>()
+    /// `_videoTextures`: texture id → last updated frame.
+    pub videoTextures: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    pub htmlTextures: Vec<u64> = Vec.new()
+    pub multisampledRTTExt: u64 = 0
+    pub supportsInvalidateFramebuffer: bool = false
+}
+
+pub fn WebGLTextures.new(
+    gl: three.gl.GlContext,
+    move extensions: TextureExtensions,
+    move state: TextureState,
+    capabilities: TextureCapabilities
+) -> WebGLTextures {
+    let multisampled = extensions.get("WEBGL_multisampled_render_to_texture")
+    WebGLTextures {
+        gl: gl,
+        extensions: extensions,
+        state: state,
+        capabilities: capabilities,
+        multisampledRTTExt: multisampled
+    }
+}
+
+pub fn WebGLTextures.default() -> WebGLTextures {
+    WebGLTextures.new(three.gl.GlContext {}, TextureExtensions.new(Vec.new()), TextureState.new(), TextureCapabilities.new())
+}
+
+
+/// three.js `utils.convert(p, colorSpace)` — same logic as `WebGLUtils.convert`
+/// but routed through `TexGl` so tests can stub the GL calls.
+pub fn WebGLTextures.convert(mut t: WebGLTextures, p: i64, colorSpace: str) -> i64 needs { TexGl } {
+    match WebGLUtils.convertUncompressed(p) {
+        .Some(v) => return v
+        .None => {}
+    }
+    let srgb = colorSpace == three.constants.SRGBColorSpace
+    let ext_name = match WebGLUtils.compressedExtension(p, srgb) {
+        .Some(n) => n
+        .None => return 0
+    }
+    let ext = TexGl.getExtension(t.gl, std.bytes.of_str(ext_name))
+    if ext == 0 { return 0 }
+    let enum_name = match WebGLUtils.compressedEnum(p, srgb) {
+        .Some(n) => n
+        .None => return 0
+    }
+    TexGl.getExtensionEnum(t.gl, ext, std.bytes.of_str(enum_name)).to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// internal helpers
+// ---------------------------------------------------------------------------
+
+fn WebGLTextures.warn(mut t: WebGLTextures, msg: str) {
+    t.warnings.push(msg.clone())
+}
+
+fn WebGLTextures.warnOnce(mut t: WebGLTextures, msg: str) {
+    if !t.warnOnceSeen.contains(msg) {
+        t.warnOnceSeen.push(msg.clone())
+        t.warnings.push(msg.clone())
+    }
+}
+
+fn WebGLTextures.getTextureProperties(mut t: WebGLTextures, id: u64) -> TextureProperties {
+    if !t.properties.contains(id) {
+        t.properties.insert(id, TextureProperties {})
+    }
+    t.properties.lookup(id) ?? TextureProperties {}
+}
+
+fn WebGLTextures.putTextureProperties(mut t: WebGLTextures, id: u64, p: TextureProperties) {
+    t.properties.insert(id, p.clone())
+}
+
+fn WebGLTextures.getRenderTargetProperties(mut t: WebGLTextures, id: u64) -> RenderTargetProperties {
+    if !t.rtProperties.contains(id) {
+        t.rtProperties.insert(id, RenderTargetProperties {})
+    }
+    t.rtProperties.lookup(id) ?? RenderTargetProperties {}
+}
+
+fn WebGLTextures.putRenderTargetProperties(mut t: WebGLTextures, id: u64, p: RenderTargetProperties) {
+    t.rtProperties.insert(id, p.clone())
+}
+
+fn WebGLTextures.setTextureVersion(mut t: WebGLTextures, id: u64, v: Option<u64>) {
+    let p = t.getTextureProperties(id)
+    p.version = v
+    t.putTextureProperties(id, p)
+}
+
+fn WebGLTextures.setSourceVersion(mut t: WebGLTextures, id: u64, v: Option<u64>) {
+    let p = t.getTextureProperties(id)
+    p.sourceVersion = v
+    t.putTextureProperties(id, p)
+}
+
+fn WebGLTextures.setWebglTexture(mut t: WebGLTextures, id: u64, tex: u64) {
+    let p = t.getTextureProperties(id)
+    p.webglTexture = tex
+    p.hasWebglTexture = true
+    t.putTextureProperties(id, p)
+}
+
+fn texMaxU64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn texBstr(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+fn texEmptyBytes() -> Vec<u8> {
+    Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// pure helpers
+// ---------------------------------------------------------------------------
+
+/// `isPowerOfTwo`: three.js `MathUtils.isPowerOfTwo` (positive integers only).
+pub fn WebGLTextures.isPowerOfTwo(value: f64) -> bool {
+    if value < 1.0 { return false }
+    let v = value.to_i64()
+    if value != v.to_f64() { return false }
+    v > 0 && (v & (v - 1)) == 0
+}
+
+/// Scales (width, height) down uniformly so neither side exceeds `maxSize`
+/// (floor-rounded, as the canvas path in three.js `resizeImage`).
+pub fn WebGLTextures.clampToMaxSize(width: f64, height: f64, maxSize: f64) -> Dimensions {
+    let scale = 1.0
+    if width > maxSize || height > maxSize {
+        scale = maxSize / std.f64.max(width, height)
+    }
+    if scale < 1.0 {
+        return Dimensions { width: std.f64.floor(scale * width), height: std.f64.floor(scale * height) }
+    }
+    Dimensions { width: width, height: height }
+}
+
+/// three.js `getDimensions(image)` for a `TextureSource`.
+pub fn WebGLTextures.getDimensions(image: three.textures.TextureSource) -> Dimensions {
+    Dimensions { width: image.width, height: image.height }
+}
+
+/// three.js `ColorManagement.getTransfer(colorSpace)`.
+pub fn WebGLTextures.getTransfer(colorSpace: str) -> str {
+    if colorSpace == three.constants.SRGBColorSpace { three.constants.SRGBTransfer } else { three.constants.LinearTransfer }
+}
+
+/// three.js `ColorManagement.getPrimaries(colorSpace)` (None = `null`). The ported
+/// ColorManagement only knows sRGB and linear-sRGB, which share the sRGB primaries.
+pub fn WebGLTextures.getPrimaries(colorSpace: str) -> Option<str> {
+    if colorSpace == three.constants.NoColorSpace { return .None }
+    if colorSpace == three.constants.SRGBColorSpace || colorSpace == three.constants.LinearSRGBColorSpace {
+        return .Some("srgb")
+    }
+    .Some("other")
+}
+
+/// three.js `wrappingToGL[ wrapping ]`.
+pub fn WebGLTextures.wrappingToGL(wrapping: i64) -> i32 {
+    if wrapping == three.constants.RepeatWrapping { return TexGL.REPEAT }
+    if wrapping == three.constants.ClampToEdgeWrapping { return TexGL.CLAMP_TO_EDGE }
+    if wrapping == three.constants.MirroredRepeatWrapping { return TexGL.MIRRORED_REPEAT }
+    TexGL.CLAMP_TO_EDGE
+}
+
+/// three.js `filterToGL[ filter ]`.
+pub fn WebGLTextures.filterToGL(filter: i64) -> i32 {
+    if filter == three.constants.NearestFilter { return TexGL.NEAREST }
+    if filter == three.constants.NearestMipmapNearestFilter { return TexGL.NEAREST_MIPMAP_NEAREST }
+    if filter == three.constants.NearestMipmapLinearFilter { return TexGL.NEAREST_MIPMAP_LINEAR }
+    if filter == three.constants.LinearFilter { return TexGL.LINEAR }
+    if filter == three.constants.LinearMipmapNearestFilter { return TexGL.LINEAR_MIPMAP_NEAREST }
+    if filter == three.constants.LinearMipmapLinearFilter { return TexGL.LINEAR_MIPMAP_LINEAR }
+    TexGL.LINEAR
+}
+
+/// three.js `compareToGL[ compareFunction ]`.
+pub fn WebGLTextures.compareToGL(compare: i64) -> i32 {
+    if compare == three.constants.NeverCompare { return TexGL.NEVER }
+    if compare == three.constants.AlwaysCompare { return TexGL.ALWAYS }
+    if compare == three.constants.LessCompare { return TexGL.LESS }
+    if compare == three.constants.LessEqualCompare { return TexGL.LEQUAL }
+    if compare == three.constants.EqualCompare { return TexGL.EQUAL }
+    if compare == three.constants.GreaterEqualCompare { return TexGL.GEQUAL }
+    if compare == three.constants.GreaterCompare { return TexGL.GREATER }
+    if compare == three.constants.NotEqualCompare { return TexGL.NOTEQUAL }
+    TexGL.LEQUAL
+}
+
+/// three.js `textureNeedsGenerateMipmaps(texture)`.
+pub fn WebGLTextures.textureNeedsGenerateMipmaps(texture: TextureRef, extensions: TextureExtensions) -> bool {
+    if texture.texture.type == three.constants.FloatType &&
+        (extensions.has("OES_texture_float_linear") == false || extensions.has("EXT_color_buffer_float") == false) {
+        return false
+    }
+    texture.texture.generateMipmaps
+}
+
+/// three.js `getTargetType(renderTarget)`.
+pub fn WebGLTextures.getTargetType(rt: TextureRenderTarget) -> i32 {
+    if rt.isCube { return TexGL.TEXTURE_CUBE_MAP }
+    if rt.is3D { return TexGL.TEXTURE_3D }
+    if rt.isArray { return TexGL.TEXTURE_2D_ARRAY }
+    TexGL.TEXTURE_2D
+}
+
+/// three.js `getInternalFormat(internalFormatName, glFormat, glType, normalized,
+/// colorSpace, forceLinearTransfer = false)`.
+pub fn WebGLTextures.getInternalFormat(
+    extensions: TextureExtensions,
+    internalFormatName: Option<i64>,
+    glFormat: i64,
+    glType: i64,
+    normalized: bool,
+    colorSpace: str,
+    forceLinearTransfer: bool
+) -> i64 {
+    match internalFormatName {
+        .Some(v) => {
+            if v != 0 { return v }
+        }
+        .None => {}
+    }
+    let ext_texture_norm16 = false
+    if normalized {
+        ext_texture_norm16 = extensions.has("EXT_texture_norm16")
+    }
+    let internalFormat: i64 = glFormat
+    if glFormat == TexGL.RED.to_i64() {
+        if glType == TexGL.FLOAT.to_i64() { internalFormat = TexGL.R32F.to_i64() }
+        if glType == TexGL.HALF_FLOAT.to_i64() { internalFormat = TexGL.R16F.to_i64() }
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() { internalFormat = TexGL.R8.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.R16_EXT.to_i64() }
+        if glType == TexGL.SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.R16_SNORM_EXT.to_i64() }
+    }
+    if glFormat == TexGL.RED_INTEGER.to_i64() {
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() { internalFormat = TexGL.R8UI.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() { internalFormat = TexGL.R16UI.to_i64() }
+        if glType == TexGL.UNSIGNED_INT.to_i64() { internalFormat = TexGL.R32UI.to_i64() }
+        if glType == TexGL.BYTE.to_i64() { internalFormat = TexGL.R8I.to_i64() }
+        if glType == TexGL.SHORT.to_i64() { internalFormat = TexGL.R16I.to_i64() }
+        if glType == TexGL.INT.to_i64() { internalFormat = TexGL.R32I.to_i64() }
+    }
+    if glFormat == TexGL.RG.to_i64() {
+        if glType == TexGL.FLOAT.to_i64() { internalFormat = TexGL.RG32F.to_i64() }
+        if glType == TexGL.HALF_FLOAT.to_i64() { internalFormat = TexGL.RG16F.to_i64() }
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() { internalFormat = TexGL.RG8.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.RG16_EXT.to_i64() }
+        if glType == TexGL.SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.RG16_SNORM_EXT.to_i64() }
+    }
+    if glFormat == TexGL.RG_INTEGER.to_i64() {
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() { internalFormat = TexGL.RG8UI.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() { internalFormat = TexGL.RG16UI.to_i64() }
+        if glType == TexGL.UNSIGNED_INT.to_i64() { internalFormat = TexGL.RG32UI.to_i64() }
+        if glType == TexGL.BYTE.to_i64() { internalFormat = TexGL.RG8I.to_i64() }
+        if glType == TexGL.SHORT.to_i64() { internalFormat = TexGL.RG16I.to_i64() }
+        if glType == TexGL.INT.to_i64() { internalFormat = TexGL.RG32I.to_i64() }
+    }
+    if glFormat == TexGL.RGB_INTEGER.to_i64() {
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() { internalFormat = TexGL.RGB8UI.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() { internalFormat = TexGL.RGB16UI.to_i64() }
+        if glType == TexGL.UNSIGNED_INT.to_i64() { internalFormat = TexGL.RGB32UI.to_i64() }
+        if glType == TexGL.BYTE.to_i64() { internalFormat = TexGL.RGB8I.to_i64() }
+        if glType == TexGL.SHORT.to_i64() { internalFormat = TexGL.RGB16I.to_i64() }
+        if glType == TexGL.INT.to_i64() { internalFormat = TexGL.RGB32I.to_i64() }
+    }
+    if glFormat == TexGL.RGBA_INTEGER.to_i64() {
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() { internalFormat = TexGL.RGBA8UI.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() { internalFormat = TexGL.RGBA16UI.to_i64() }
+        if glType == TexGL.UNSIGNED_INT.to_i64() { internalFormat = TexGL.RGBA32UI.to_i64() }
+        if glType == TexGL.BYTE.to_i64() { internalFormat = TexGL.RGBA8I.to_i64() }
+        if glType == TexGL.SHORT.to_i64() { internalFormat = TexGL.RGBA16I.to_i64() }
+        if glType == TexGL.INT.to_i64() { internalFormat = TexGL.RGBA32I.to_i64() }
+    }
+    if glFormat == TexGL.RGB.to_i64() {
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.RGB16_EXT.to_i64() }
+        if glType == TexGL.SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.RGB16_SNORM_EXT.to_i64() }
+        if glType == TexGL.UNSIGNED_INT_5_9_9_9_REV.to_i64() { internalFormat = TexGL.RGB9_E5.to_i64() }
+        if glType == TexGL.UNSIGNED_INT_10F_11F_11F_REV.to_i64() { internalFormat = TexGL.R11F_G11F_B10F.to_i64() }
+    }
+    if glFormat == TexGL.RGBA.to_i64() {
+        let transfer = if forceLinearTransfer { three.constants.LinearTransfer } else { WebGLTextures.getTransfer(colorSpace) }
+        if glType == TexGL.FLOAT.to_i64() { internalFormat = TexGL.RGBA32F.to_i64() }
+        if glType == TexGL.HALF_FLOAT.to_i64() { internalFormat = TexGL.RGBA16F.to_i64() }
+        if glType == TexGL.UNSIGNED_BYTE.to_i64() {
+            internalFormat = if transfer == three.constants.SRGBTransfer { TexGL.SRGB8_ALPHA8.to_i64() } else { TexGL.RGBA8.to_i64() }
+        }
+        if glType == TexGL.UNSIGNED_SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.RGBA16_EXT.to_i64() }
+        if glType == TexGL.SHORT.to_i64() && ext_texture_norm16 { internalFormat = TexGL.RGBA16_SNORM_EXT.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT_4_4_4_4.to_i64() { internalFormat = TexGL.RGBA4.to_i64() }
+        if glType == TexGL.UNSIGNED_SHORT_5_5_5_1.to_i64() { internalFormat = TexGL.RGB5_A1.to_i64() }
+    }
+    internalFormat
+}
+
+/// three.js `getInternalDepthFormat(useStencil, depthType)`.
+pub fn WebGLTextures.getInternalDepthFormat(useStencil: bool, depthType: Option<i64>) -> i64 {
+    let dt = match depthType {
+        .Some(v) => v
+        .None => -1
+    }
+    let none_or = dt == -1
+    if useStencil {
+        if none_or || dt == three.constants.UnsignedIntType || dt == three.constants.UnsignedInt248Type {
+            return TexGL.DEPTH24_STENCIL8.to_i64()
+        }
+        if dt == three.constants.FloatType {
+            return TexGL.DEPTH32F_STENCIL8.to_i64()
+        }
+        if dt == three.constants.UnsignedShortType {
+            return TexGL.DEPTH24_STENCIL8.to_i64()
+        }
+        return TexGL.DEPTH24_STENCIL8.to_i64()
+    } else {
+        if none_or || dt == three.constants.UnsignedIntType || dt == three.constants.UnsignedInt248Type {
+            return TexGL.DEPTH_COMPONENT24.to_i64()
+        }
+        if dt == three.constants.FloatType {
+            return TexGL.DEPTH_COMPONENT32F.to_i64()
+        }
+        if dt == three.constants.UnsignedShortType {
+            return TexGL.DEPTH_COMPONENT16.to_i64()
+        }
+        return TexGL.DEPTH_COMPONENT24.to_i64()
+    }
+}
+
+/// three.js `getMipLevels(texture, image)`.
+pub fn WebGLTextures.getMipLevels(texture: TextureRef, image: three.textures.TextureSource, extensions: TextureExtensions) -> u64 {
+    let needs = WebGLTextures.textureNeedsGenerateMipmaps(texture, extensions)
+    let is_fb = texture.kind == .Framebuffer && texture.texture.minFilter != three.constants.NearestFilter && texture.texture.minFilter != three.constants.LinearFilter
+    if needs == true || is_fb {
+        let m = std.f64.max(image.width, image.height)
+        if m <= 1.0 { return 1u64 }
+        return (std.f64.log2(m) + 1.0).to_u64()
+    } else if texture.texture.mipmaps.len() > 0 {
+        return texture.texture.mipmaps.len()
+    }
+    1u64
+}
+
+/// three.js `getRenderTargetSamples(renderTarget)`.
+pub fn WebGLTextures.getRenderTargetSamples(rt: TextureRenderTarget, capabilities: TextureCapabilities) -> i32 {
+    (if capabilities.maxSamples < rt.samples { capabilities.maxSamples } else { rt.samples }).to_i32()
+}
+
+/// three.js `getTextureCacheKey(texture)` (`array.join()`).
+pub fn WebGLTextures.getTextureCacheKey(texture: TextureRef) -> str {
+    let tx = texture.texture.clone()
+    let wrapR = texture.wrapR
+    let cmp = match tx.compareFunction {
+        .Some(v) => v
+        .None => 0
+    }
+    let internal = match tx.internalFormat {
+        .Some(v) => v
+        .None => 0
+    }
+    return "${tx.wrapS},${tx.wrapT},${wrapR},${tx.magFilter},${tx.minFilter},${tx.anisotropy},${internal},${tx.format},${tx.type},${texBstr(tx.generateMipmaps)},${texBstr(tx.mipmapsAutoUpdate)},${texBstr(tx.premultiplyAlpha)},${texBstr(tx.flipY)},${tx.unpackAlignment},${tx.colorSpace},${cmp}"
+}
+
+/// three.js `getRow(index, rowLength, componentStride)`.
+pub fn WebGLTextures.getRow(index: f64, rowLength: f64, componentStride: f64) -> f64 {
+    std.f64.floor(std.f64.floor(index / componentStride) / rowLength)
+}
+
+// ---------------------------------------------------------------------------
+// resize / color space
+// ---------------------------------------------------------------------------
+
+/// three.js `resizeImage(image, needsNewCanvas, maxSize)`. For TextureSource the
+/// canvas drawImage path becomes a nearest-neighbour resample of RGBA bytes; a
+/// DataTexture is never resized (warned only), matching three.js.
+pub fn WebGLTextures.resizeImage(mut t: WebGLTextures, move image: three.textures.TextureSource, needsNewCanvas: bool, maxSize: f64) -> three.textures.TextureSource {
+    let dims = WebGLTextures.getDimensions(image)
+    let scale = 1.0
+    if dims.width > maxSize || dims.height > maxSize {
+        scale = maxSize / std.f64.max(dims.width, dims.height)
+    }
+    if scale < 1.0 {
+        if image.isDataTexture {
+            t.warn("WebGLRenderer: Image in DataTexture is too big (${dims.width}x${dims.height}).")
+            return image
+        }
+        let width = std.f64.floor(scale * dims.width)
+        let height = std.f64.floor(scale * dims.height)
+        if width < 1.0 || height < 1.0 {
+            return image
+        }
+        t.warn("WebGLRenderer: Texture has been resized from (${dims.width}x${dims.height}) to (${width}x${height}).")
+        let out = image.clone()
+        out.width = width
+        out.height = height
+        let sw = dims.width.to_u64()
+        let sh = dims.height.to_u64()
+        let dw = width.to_u64()
+        let dh = height.to_u64()
+        if sw > 0 && sh > 0 && image.data.len() >= sw * sh * 4u64 {
+            let pixels: Vec<u8> = Vec.new()
+            let y: u64 = 0
+            while y < dh {
+                let sy = y * sh / dh
+                let x: u64 = 0
+                while x < dw {
+                    let sx = x * sw / dw
+                    let si = (sy * sw + sx) * 4u64
+                    let k: u64 = 0
+                    while k < 4u64 {
+                        pixels.push(image.data[si + k])
+                        k += 1u64
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            out.data = pixels
+        }
+        return out
+    }
+    image
+}
+
+/// three.js `verifyColorSpace(texture, image)` — returns image unchanged; invalid
+/// sRGB/format combinations are recorded as warnings.
+pub fn WebGLTextures.verifyColorSpace(mut t: WebGLTextures, texture: TextureRef, move image: three.textures.TextureSource) -> three.textures.TextureSource {
+    let colorSpace = texture.texture.colorSpace
+    let format = texture.texture.format
+    let kind = texture.texture.type
+    if texture.kind == .Compressed || texture.kind == .CompressedArray || texture.kind == .Video { return image }
+    if colorSpace != three.constants.LinearSRGBColorSpace && colorSpace != three.constants.NoColorSpace {
+        if WebGLTextures.getTransfer(colorSpace) == three.constants.SRGBTransfer {
+            if format != three.constants.RGBAFormat || kind != three.constants.UnsignedByteType {
+                t.warn("WebGLTextures: sRGB encoded textures have to use RGBAFormat and UnsignedByteType.")
+            }
+        } else {
+            t.warn("WebGLTextures: Unsupported texture color space: ${colorSpace}")
+        }
+    }
+    image
+}
+
+/// Whether the TextureSource carries image data (three.js `texture.image !== null`).
+fn texHasImage(src: three.textures.TextureSource) -> bool {
+    src.width > 0.0 || src.height > 0.0 || src.depth > 0.0 || src.data.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// texture units
+// ---------------------------------------------------------------------------
+
+pub fn WebGLTextures.resetTextureUnits(mut t: WebGLTextures) {
+    t.textureUnits = 0
+}
+
+pub fn WebGLTextures.getTextureUnits(t: WebGLTextures) -> u64 {
+    t.textureUnits
+}
+
+pub fn WebGLTextures.setTextureUnits(mut t: WebGLTextures, value: u64) {
+    t.textureUnits = value
+}
+
+pub fn WebGLTextures.allocateTextureUnit(mut t: WebGLTextures) -> u64 {
+    let textureUnit = t.textureUnits
+    if textureUnit >= t.capabilities.maxTextures {
+        t.warn("WebGLTextures: Trying to use ${textureUnit + 1u64} texture units while this GPU supports only ${t.capabilities.maxTextures}")
+    }
+    t.textureUnits += 1u64
+    textureUnit
+}
+
+// ---------------------------------------------------------------------------
+// dispose / deallocate
+// ---------------------------------------------------------------------------
+
+pub fn WebGLTextures.deleteTexture(mut t: WebGLTextures, textureId: u64) needs { TexGl } {
+    let p = t.getTextureProperties(textureId)
+    TexGl.deleteTexture(t.gl, p.webglTexture)
+    p.webglTextures.remove(p.cacheKey)
+    p.webglTexture = 0u64
+    p.hasWebglTexture = false
+    if t.info.memory.textures > 0u64 { t.info.memory.textures -= 1u64 }
+    t.putTextureProperties(textureId, p)
+}
+
+pub fn WebGLTextures.deallocateTexture(mut t: WebGLTextures, textureId: u64) needs { TexGl } {
+    let p = t.getTextureProperties(textureId)
+    if !p.webglInit { return }
+    match p.webglTextures.lookup(p.cacheKey) {
+        .Some(entry) => {
+            let e = entry
+            if e.usedTimes > 0u64 { e.usedTimes -= 1u64 }
+            let used = e.usedTimes
+            p.webglTextures.insert(p.cacheKey.clone(), e)
+            t.putTextureProperties(textureId, p)
+            if used == 0u64 {
+                t.deleteTexture(textureId)
+            }
+        }
+        .None => {}
+    }
+    let _ = t.properties.remove(textureId)
+    let _ = t.sources.remove(textureId)
+}
+
+pub fn WebGLTextures.destroyTexture(mut t: WebGLTextures, textureId: u64) needs { TexGl } {
+    t.untrackTexture(textureId)
+    t.deallocateTexture(textureId)
+    t.videoTextures.remove(textureId)
+    texRemoveValue(mut t.htmlTextures, textureId)
+}
+
+pub fn WebGLTextures.deallocateRenderTarget(mut t: WebGLTextures, rtId: u64) needs { TexGl } {
+    let rp = t.getRenderTargetProperties(rtId)
+    if rp.depthDisposeCallback {
+        rp.depthDisposeCallback = false
+    }
+    let rt = t.renderTargets.lookup(rtId)
+    match rt {
+        .Some(target) => {
+            match target.depthTextureId {
+                .Some(dtId) => {
+                    let dtProps = t.getTextureProperties(dtId)
+                    match dtProps.renderTargetId {
+                        .Some(id) => {
+                            if id == rtId { t.destroyTexture(dtId) }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            if target.isCube {
+                let i: u64 = 0
+                while i < 6u64 {
+                    if i < rp.framebuffers.len() {
+                        for l in 0..rp.framebuffers[i].len() {
+                            TexGl.deleteFramebuffer(t.gl, rp.framebuffers[i][l])
+                        }
+                    }
+                    if rp.hasDepthbuffer && i < rp.depthbuffer.len() {
+                        TexGl.deleteRenderbuffer(t.gl, rp.depthbuffer[i])
+                    }
+                    i += 1u64
+                }
+            } else {
+                if rp.hasFramebuffer {
+                    for face in 0..rp.framebuffers.len() {
+                        for l in 0..rp.framebuffers[face].len() {
+                            TexGl.deleteFramebuffer(t.gl, rp.framebuffers[face][l])
+                        }
+                    }
+                }
+                if rp.hasDepthbuffer && rp.depthbuffer.len() > 0u64 {
+                    TexGl.deleteRenderbuffer(t.gl, rp.depthbuffer[0])
+                }
+                if rp.hasMultisampledFramebuffer {
+                    TexGl.deleteFramebuffer(t.gl, rp.multisampledFramebuffer)
+                }
+                for i in 0..rp.colorRenderbuffer.len() {
+                    if rp.colorRenderbuffer[i] != 0u64 {
+                        TexGl.deleteRenderbuffer(t.gl, rp.colorRenderbuffer[i])
+                    }
+                }
+                if rp.hasDepthRenderbuffer {
+                    TexGl.deleteRenderbuffer(t.gl, rp.depthRenderbuffer)
+                }
+            }
+            for i in 0..target.textureIds.len() {
+                let tid = target.textureIds[i]
+                let ap = t.getTextureProperties(tid)
+                if ap.hasWebglTexture {
+                    TexGl.deleteTexture(t.gl, ap.webglTexture)
+                    if t.info.memory.textures > 0u64 { t.info.memory.textures -= 1u64 }
+                }
+                let _ = t.properties.remove(tid)
+            }
+        }
+        .None => {}
+    }
+    let _ = t.rtProperties.remove(rtId)
+    let _ = t.renderTargets.remove(rtId)
+}
+
+pub fn WebGLTextures.destroyRenderTarget(mut t: WebGLTextures, rtId: u64) needs { TexGl } {
+    t.untrackRenderTarget(rtId)
+    t.deallocateRenderTarget(rtId)
+}
+
+pub fn WebGLTextures.trackTexture(mut t: WebGLTextures, textureId: u64) {
+    if !t.trackedTextures.contains(textureId) {
+        t.trackedTextures.push(textureId)
+    }
+}
+
+pub fn WebGLTextures.trackRenderTarget(mut t: WebGLTextures, rtId: u64) {
+    if !t.trackedRenderTargets.contains(rtId) {
+        t.trackedRenderTargets.push(rtId)
+    }
+}
+
+pub fn WebGLTextures.untrackTexture(mut t: WebGLTextures, textureId: u64) {
+    texRemoveValue(mut t.trackedTextures, textureId)
+}
+
+pub fn WebGLTextures.untrackRenderTarget(mut t: WebGLTextures, rtId: u64) {
+    texRemoveValue(mut t.trackedRenderTargets, rtId)
+}
+
+fn texRemoveValue(mut v: Vec<u64>, x: u64) {
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        if v[i] == x {
+            try { let _ = v.remove(i)? } catch { std.NotFound { .. } => {} }
+            return ()
+        }
+        i += 1u64
+    }
+}
+
+/// three.js `dispose()` — destroys every tracked texture and render target.
+pub fn WebGLTextures.dispose(mut t: WebGLTextures) needs { TexGl } {
+    let texIds = t.trackedTextures.clone()
+    for i in 0..texIds.len() {
+        t.destroyTexture(texIds[i])
+    }
+    t.trackedTextures.clear()
+    let rtIds = t.trackedRenderTargets.clone()
+    for i in 0..rtIds.len() {
+        t.destroyRenderTarget(rtIds[i])
+    }
+    t.trackedRenderTargets.clear()
+    t.htmlTextures.clear()
+}
+
+// ---------------------------------------------------------------------------
+// parameters
+// ---------------------------------------------------------------------------
+
+/// three.js `setTextureParameters(textureType, texture)`.
+pub fn WebGLTextures.setTextureParameters(mut t: WebGLTextures, textureType: i32, texture: TextureRef) needs { TexGl } {
+    let tx = texture.texture.clone()
+    let id = tx.id
+    let magFilter = tx.magFilter
+    let minFilter = tx.minFilter
+    if tx.type == three.constants.FloatType && tx.format != three.constants.DepthFormat && tx.format != three.constants.DepthStencilFormat && t.extensions.has("OES_texture_float_linear") == false {
+        if magFilter != three.constants.NearestFilter || (minFilter != three.constants.NearestFilter && minFilter != three.constants.NearestMipmapNearestFilter) {
+            t.warnOnce("WebGLRenderer: Unable to use linear filtering with floating point textures. OES_texture_float_linear not supported on this device. Falling back to nearest filtering.")
+        }
+        magFilter = three.constants.NearestFilter
+        minFilter = if minFilter != three.constants.NearestFilter && minFilter != three.constants.LinearFilter && tx.mipmaps.len() > 0u64 {
+            three.constants.NearestMipmapNearestFilter
+        } else {
+            three.constants.NearestFilter
+        }
+    }
+    TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_WRAP_S, WebGLTextures.wrappingToGL(tx.wrapS))
+    TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_WRAP_T, WebGLTextures.wrappingToGL(tx.wrapT))
+    if textureType == TexGL.TEXTURE_3D || textureType == TexGL.TEXTURE_2D_ARRAY {
+        TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_WRAP_R, WebGLTextures.wrappingToGL(texture.wrapR))
+    }
+    TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_MAG_FILTER, WebGLTextures.filterToGL(magFilter))
+    TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_MIN_FILTER, WebGLTextures.filterToGL(minFilter))
+    match tx.compareFunction {
+        .Some(cf) => {
+            if cf != 0 {
+                TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_COMPARE_MODE, TexGL.COMPARE_REF_TO_TEXTURE)
+                TexGl.texParameteri(t.gl, textureType, TexGL.TEXTURE_COMPARE_FUNC, WebGLTextures.compareToGL(cf))
+            }
+        }
+        .None => {}
+    }
+    if t.extensions.has("EXT_texture_filter_anisotropic") == true {
+        if tx.magFilter == three.constants.NearestFilter { return }
+        if tx.minFilter != three.constants.NearestMipmapLinearFilter && tx.minFilter != three.constants.LinearMipmapLinearFilter { return }
+        if tx.type == three.constants.FloatType && t.extensions.has("OES_texture_float_linear") == false { return }
+        let props = t.getTextureProperties(id)
+        if tx.anisotropy > 1.0 || props.currentAnisotropy != 0.0 {
+            TexGl.texParameterf(t.gl, textureType, TexGL.TEXTURE_MAX_ANISOTROPY_EXT, std.f64.min(tx.anisotropy, t.capabilities.getMaxAnisotropy()))
+            props.currentAnisotropy = tx.anisotropy
+            t.putTextureProperties(id, props)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// initTexture / updateTexture
+// ---------------------------------------------------------------------------
+
+/// three.js `initTexture(textureProperties, texture)` — returns `forceUpload`.
+pub fn WebGLTextures.initTexture(mut t: WebGLTextures, texture: TextureRef) -> bool needs { TexGl } {
+    let id = texture.texture.id
+    let props = t.getTextureProperties(id)
+    let forceUpload = false
+    if !props.webglInit {
+        props.webglInit = true
+        t.trackTexture(id)
+    }
+    let webglTextures = match t.sources.lookup(id) {
+        .Some(m) => m
+        .None => std.Map.new<str, WebGLTextureEntry>()
+    }
+    let cacheKey = WebGLTextures.getTextureCacheKey(texture)
+    let sourceUuid = ""
+    if cacheKey != props.cacheKey || sourceUuid != props.sourceUuid {
+        let entry = match webglTextures.lookup(cacheKey) {
+            .Some(e) => e
+            .None => {
+                let e = WebGLTextureEntry { texture: TexGl.createTexture(t.gl), usedTimes: 0 }
+                t.info.memory.textures += 1u64
+                forceUpload = true
+                e
+            }
+        }
+        entry.usedTimes += 1u64
+        let entryTexture = entry.texture
+        webglTextures.insert(cacheKey.clone(), entry)
+        if props.hasWebglTextures {
+            match props.webglTextures.lookup(props.cacheKey) {
+                .Some(old) => {
+                    let o = old
+                    if o.usedTimes > 0u64 { o.usedTimes -= 1u64 }
+                    let oldUsed = o.usedTimes
+                    props.webglTextures.insert(props.cacheKey.clone(), o)
+                    if oldUsed == 0u64 {
+                        TexGl.deleteTexture(t.gl, props.webglTexture)
+                        props.webglTextures.remove(props.cacheKey.clone())
+                        if t.info.memory.textures > 0u64 { t.info.memory.textures -= 1u64 }
+                    }
+                }
+                .None => {}
+            }
+        }
+        props.sourceUuid = sourceUuid
+        props.webglTextures = webglTextures.clone()
+        props.hasWebglTextures = true
+        props.cacheKey = cacheKey
+        props.webglTexture = entryTexture
+        props.hasWebglTexture = true
+    }
+    t.sources.insert(id, webglTextures)
+    t.putTextureProperties(id, props)
+    forceUpload
+}
+
+/// three.js `updateTexture(texture, image, glFormat, glType)` — uploads the whole
+/// image or the merged `updateRanges`.
+pub fn WebGLTextures.updateTexture(mut t: WebGLTextures, mut texture: TextureRef, image: three.textures.TextureSource, glFormat: i32, glType: i32) needs { TexGl } {
+    let componentStride = 4.0
+    let ranges = texture.texture.updateRanges.clone()
+    if ranges.len() == 0u64 {
+        t.state.texSubImage2D(t.gl, TexGL.TEXTURE_2D, 0, 0, 0, image.width.to_i32(), image.height.to_i32(), glFormat, glType, image.data)
+    } else {
+        // insertion sort by start (JS: updateRanges.sort((a, b) => a.start - b.start))
+        let i: u64 = 1u64
+        while i < ranges.len() {
+            let key = ranges[i].clone()
+            let j = i
+            while j > 0u64 && ranges[j - 1u64].start > key.start {
+                ranges[j] = ranges[j - 1u64].clone()
+                j -= 1u64
+            }
+            ranges[j] = key
+            i += 1u64
+        }
+        let mergeIndex: u64 = 0
+        i = 1u64
+        while i < ranges.len() {
+            let previousRange = ranges[mergeIndex].clone()
+            let range = ranges[i].clone()
+            let previousEnd = previousRange.start + previousRange.count
+            let currentRow = WebGLTextures.getRow(range.start.to_f64(), image.width, componentStride)
+            let previousRow = WebGLTextures.getRow(previousRange.start.to_f64(), image.width, componentStride)
+            let lastRow = WebGLTextures.getRow((range.start + range.count - 1u64).to_f64(), image.width, componentStride)
+            if range.start <= previousEnd + 1u64 && currentRow == previousRow && lastRow == currentRow {
+                let merged = texMaxU64(previousRange.count, range.start + range.count - previousRange.start)
+                ranges[mergeIndex].count = merged
+            } else {
+                mergeIndex += 1u64
+                ranges[mergeIndex] = range
+            }
+            i += 1u64
+        }
+        while ranges.len() > mergeIndex + 1u64 {
+            try { let _ = ranges.pop()? } catch { std.NotFound { .. } => {} }
+        }
+        let currentUnpackRowLen = t.state.getParameter(t.gl, TexGL.UNPACK_ROW_LENGTH)
+        let currentUnpackSkipPixels = t.state.getParameter(t.gl, TexGL.UNPACK_SKIP_PIXELS)
+        let currentUnpackSkipRows = t.state.getParameter(t.gl, TexGL.UNPACK_SKIP_ROWS)
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_ROW_LENGTH, image.width.to_i32())
+        for k in 0..ranges.len() {
+            let range = ranges[k].clone()
+            let pixelStart = std.f64.floor(range.start.to_f64() / componentStride)
+            let pixelCount = std.f64.ceil(range.count.to_f64() / componentStride)
+            let x = (pixelStart % image.width).to_i32()
+            let y = std.f64.floor(pixelStart / image.width).to_i32()
+            t.state.pixelStorei(t.gl, TexGL.UNPACK_SKIP_PIXELS, x)
+            t.state.pixelStorei(t.gl, TexGL.UNPACK_SKIP_ROWS, y)
+            t.state.texSubImage2D(t.gl, TexGL.TEXTURE_2D, 0, x, y, pixelCount.to_i32(), 1, glFormat, glType, image.data)
+        }
+        texture.texture.updateRanges.clear()
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_ROW_LENGTH, currentUnpackRowLen.to_i32())
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_SKIP_PIXELS, currentUnpackSkipPixels.to_i32())
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_SKIP_ROWS, currentUnpackSkipRows.to_i32())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// uploadTexture / uploadCubeTexture
+// ---------------------------------------------------------------------------
+
+/// three.js `uploadTexture(textureProperties, texture, slot)`.
+pub fn WebGLTextures.uploadTexture(mut t: WebGLTextures, mut texture: TextureRef, slot: u64) needs { TexGl } {
+    let id = texture.texture.id
+    let textureType = TexGL.TEXTURE_2D
+    if texture.kind == .DataArray || texture.kind == .CompressedArray { textureType = TexGL.TEXTURE_2D_ARRAY }
+    if texture.kind == .Data3D { textureType = TexGL.TEXTURE_3D }
+    let forceUpload = t.initTexture(texture)
+    let props = t.getTextureProperties(id)
+    let source = texture.texture.source.clone()
+    let gl_unit = TexGL.TEXTURE0 + slot.to_i32()
+    t.state.bindTexture(t.gl, textureType, props.webglTexture, gl_unit)
+    if source.version != (props.sourceVersion ?? 0u64) || props.sourceVersion is .None || forceUpload == true {
+        t.state.activeTexture(t.gl, gl_unit)
+        let workingPrimaries = WebGLTextures.getPrimaries(three.constants.LinearSRGBColorSpace)
+        let texturePrimaries: Option<str> = .None
+        if texture.texture.colorSpace != three.constants.NoColorSpace {
+            texturePrimaries = WebGLTextures.getPrimaries(texture.texture.colorSpace)
+        }
+        let unpackConversion = TexGL.BROWSER_DEFAULT_WEBGL
+        if texture.texture.colorSpace == three.constants.NoColorSpace || workingPrimaries == texturePrimaries {
+            unpackConversion = TexGL.NONE
+        }
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_FLIP_Y_WEBGL, if texture.texture.flipY { 1i32 } else { 0i32 })
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, if texture.texture.premultiplyAlpha { 1i32 } else { 0i32 })
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_COLORSPACE_CONVERSION_WEBGL, unpackConversion)
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_ALIGNMENT, texture.texture.unpackAlignment.to_i32())
+        let image = t.resizeImage(texture.texture.source.clone(), false, t.capabilities.maxTextureSize)
+        image = t.verifyColorSpace(texture, move image)
+        let glFormat = t.convert(texture.texture.format, texture.texture.colorSpace).to_i32()
+        let glType = t.convert(texture.texture.type, three.constants.NoColorSpace).to_i32()
+        let glInternalFormat = WebGLTextures.getInternalFormat(t.extensions, texture.texture.internalFormat, glFormat.to_i64(), glType.to_i64(), texture.texture.normalized, texture.texture.colorSpace, texture.kind == .Video).to_i32()
+        t.setTextureParameters(textureType, texture)
+        let mipmaps = texture.texture.mipmaps.clone()
+        let useTexStorage = texture.kind != .Video
+        let allocateMemory = props.sourceVersion is .None || forceUpload == true
+        let dataReady = source.dataReady
+        let levels = WebGLTextures.getMipLevels(texture, image, t.extensions).to_i32()
+        if texture.kind == .Depth {
+            let useStencil = texture.texture.format == three.constants.DepthStencilFormat
+            glInternalFormat = WebGLTextures.getInternalDepthFormat(useStencil, .Some(texture.texture.type)).to_i32()
+            if allocateMemory {
+                if useTexStorage {
+                    t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, 1, glInternalFormat, image.width.to_i32(), image.height.to_i32())
+                } else {
+                    t.state.texImage2DNull(t.gl, TexGL.TEXTURE_2D, 0, glInternalFormat, image.width.to_i32(), image.height.to_i32(), 0, glFormat, glType)
+                }
+            }
+        } else if texture.kind == .Data {
+            if mipmaps.len() > 0u64 {
+                if useTexStorage && allocateMemory {
+                    t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, levels, glInternalFormat, mipmaps[0u64].width.to_i32(), mipmaps[0u64].height.to_i32())
+                }
+                for i in 0..mipmaps.len() {
+                    let mipmap = mipmaps[i].clone()
+                    if useTexStorage {
+                        if dataReady {
+                            t.state.texSubImage2D(t.gl, TexGL.TEXTURE_2D, i.to_i32(), 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), glFormat, glType, mipmap.data)
+                        }
+                    } else {
+                        t.state.texImage2D(t.gl, TexGL.TEXTURE_2D, i.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), 0, glFormat, glType, mipmap.data)
+                    }
+                }
+                texture.texture.generateMipmaps = false
+            } else {
+                if useTexStorage {
+                    if allocateMemory {
+                        t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, levels, glInternalFormat, image.width.to_i32(), image.height.to_i32())
+                    }
+                    if dataReady {
+                        t.updateTexture(mut texture, image, glFormat, glType)
+                    }
+                } else {
+                    t.state.texImage2D(t.gl, TexGL.TEXTURE_2D, 0, glInternalFormat, image.width.to_i32(), image.height.to_i32(), 0, glFormat, glType, image.data)
+                }
+            }
+        } else if texture.kind == .Compressed || texture.kind == .CompressedArray {
+            if texture.kind == .CompressedArray {
+                if useTexStorage && allocateMemory {
+                    t.state.texStorage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, levels, glInternalFormat, mipmaps[0u64].width.to_i32(), mipmaps[0u64].height.to_i32(), image.depth.to_i32())
+                }
+                for i in 0..mipmaps.len() {
+                    let mipmap = mipmaps[i].clone()
+                    if texture.texture.format != three.constants.RGBAFormat {
+                        if glFormat != 0 {
+                            if useTexStorage {
+                                if dataReady {
+                                    if texture.layerUpdates.len() > 0u64 {
+                                        let layerByteLength = three.extras.getByteLength(mipmap.width, mipmap.height, texture.texture.format, texture.texture.type) ?? 0.0
+                                        for li in 0..texture.layerUpdates.len() {
+                                            let layerIndex = texture.layerUpdates[li]
+                                            let b = (layerIndex.to_f64() * layerByteLength).to_u64()
+                                            let e = ((layerIndex + 1u64).to_f64() * layerByteLength).to_u64()
+                                            t.state.compressedTexSubImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, i.to_i32(), 0, 0, layerIndex.to_i32(), mipmap.width.to_i32(), mipmap.height.to_i32(), 1, glFormat, mipmap.data[b..e])
+                                        }
+                                    } else {
+                                        t.state.compressedTexSubImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, i.to_i32(), 0, 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), image.depth.to_i32(), glFormat, mipmap.data)
+                                    }
+                                }
+                            } else {
+                                t.state.compressedTexImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, i.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), image.depth.to_i32(), 0, mipmap.data)
+                            }
+                        } else {
+                            t.warn("WebGLRenderer: Attempt to load unsupported compressed texture format in .uploadTexture()")
+                        }
+                    } else {
+                        if useTexStorage {
+                            if dataReady {
+                                t.state.texSubImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, i.to_i32(), 0, 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), image.depth.to_i32(), glFormat, glType, mipmap.data)
+                            }
+                        } else {
+                            t.state.texImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, i.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), image.depth.to_i32(), 0, glFormat, glType, mipmap.data)
+                        }
+                    }
+                }
+                if texture.layerUpdates.len() > 0u64 { texture.layerUpdates.clear() }
+            } else {
+                if useTexStorage && allocateMemory {
+                    t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, levels, glInternalFormat, mipmaps[0u64].width.to_i32(), mipmaps[0u64].height.to_i32())
+                }
+                for i in 0..mipmaps.len() {
+                    let mipmap = mipmaps[i].clone()
+                    if texture.texture.format != three.constants.RGBAFormat {
+                        if glFormat != 0 {
+                            if useTexStorage {
+                                if dataReady {
+                                    t.state.compressedTexSubImage2D(t.gl, TexGL.TEXTURE_2D, i.to_i32(), 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), glFormat, mipmap.data)
+                                }
+                            } else {
+                                t.state.compressedTexImage2D(t.gl, TexGL.TEXTURE_2D, i.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), 0, mipmap.data)
+                            }
+                        } else {
+                            t.warn("WebGLRenderer: Attempt to load unsupported compressed texture format in .uploadTexture()")
+                        }
+                    } else {
+                        if useTexStorage {
+                            if dataReady {
+                                t.state.texSubImage2D(t.gl, TexGL.TEXTURE_2D, i.to_i32(), 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), glFormat, glType, mipmap.data)
+                            }
+                        } else {
+                            t.state.texImage2D(t.gl, TexGL.TEXTURE_2D, i.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), 0, glFormat, glType, mipmap.data)
+                        }
+                    }
+                }
+            }
+        } else if texture.kind == .DataArray {
+            if useTexStorage {
+                if allocateMemory {
+                    t.state.texStorage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, levels, glInternalFormat, image.width.to_i32(), image.height.to_i32(), image.depth.to_i32())
+                }
+                if dataReady {
+                    if texture.layerUpdates.len() > 0u64 {
+                        let layerByteLength = three.extras.getByteLength(image.width, image.height, texture.texture.format, texture.texture.type) ?? 0.0
+                        for li in 0..texture.layerUpdates.len() {
+                            let layerIndex = texture.layerUpdates[li]
+                            let b = (layerIndex.to_f64() * layerByteLength).to_u64()
+                            let e = ((layerIndex + 1u64).to_f64() * layerByteLength).to_u64()
+                            t.state.texSubImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, 0, 0, 0, layerIndex.to_i32(), image.width.to_i32(), image.height.to_i32(), 1, glFormat, glType, image.data[b..e])
+                        }
+                        texture.layerUpdates.clear()
+                    } else {
+                        t.state.texSubImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, 0, 0, 0, 0, image.width.to_i32(), image.height.to_i32(), image.depth.to_i32(), glFormat, glType, image.data)
+                    }
+                }
+            } else {
+                t.state.texImage3D(t.gl, TexGL.TEXTURE_2D_ARRAY, 0, glInternalFormat, image.width.to_i32(), image.height.to_i32(), image.depth.to_i32(), 0, glFormat, glType, image.data)
+            }
+        } else if texture.kind == .Data3D {
+            if useTexStorage {
+                if allocateMemory {
+                    t.state.texStorage3D(t.gl, TexGL.TEXTURE_3D, levels, glInternalFormat, image.width.to_i32(), image.height.to_i32(), image.depth.to_i32())
+                }
+                if dataReady {
+                    t.state.texSubImage3D(t.gl, TexGL.TEXTURE_3D, 0, 0, 0, 0, image.width.to_i32(), image.height.to_i32(), image.depth.to_i32(), glFormat, glType, image.data)
+                }
+            } else {
+                t.state.texImage3D(t.gl, TexGL.TEXTURE_3D, 0, glInternalFormat, image.width.to_i32(), image.height.to_i32(), image.depth.to_i32(), 0, glFormat, glType, image.data)
+            }
+        } else if texture.kind == .Framebuffer {
+            if allocateMemory {
+                if useTexStorage {
+                    t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, levels, glInternalFormat, image.width.to_i32(), image.height.to_i32())
+                } else {
+                    let width = image.width
+                    let height = image.height
+                    for i in 0..levels.to_u64() {
+                        t.state.texImage2DNull(t.gl, TexGL.TEXTURE_2D, i.to_i32(), glInternalFormat, width.to_i32(), height.to_i32(), 0, glFormat, glType)
+                        width = (width.to_u64() >> 1u64).to_f64()
+                        height = (height.to_u64() >> 1u64).to_f64()
+                    }
+                }
+            }
+        } else if texture.kind == .HTML {
+            // port note: HTMLTexture needs a DOM canvas (texElementSubImage2D / requestPaint);
+            // no DOM in Blood, so this branch uploads nothing.
+            if allocateMemory {
+                t.state.texImage2DNull(t.gl, TexGL.TEXTURE_2D, 0, glInternalFormat, image.width.to_i32(), image.height.to_i32(), 0, glFormat, glType)
+            }
+        } else {
+            if mipmaps.len() > 0u64 {
+                if useTexStorage && allocateMemory {
+                    let dimensions = WebGLTextures.getDimensions(texSourceOfMipmap(mipmaps[0u64]))
+                    t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, levels, glInternalFormat, dimensions.width.to_i32(), dimensions.height.to_i32())
+                }
+                for i in 0..mipmaps.len() {
+                    let mipmap = mipmaps[i].clone()
+                    let mipmapSource = texSourceOfMipmap(mipmap)
+                    if useTexStorage {
+                        if dataReady {
+                            t.state.texSubImage2DSource(t.gl, TexGL.TEXTURE_2D, i.to_i32(), glFormat, glType, mipmapSource)
+                        }
+                    } else {
+                        t.state.texImage2DSource(t.gl, TexGL.TEXTURE_2D, i.to_i32(), glInternalFormat, glFormat, glType, mipmapSource)
+                    }
+                }
+                texture.texture.generateMipmaps = false
+            } else {
+                if useTexStorage {
+                    if allocateMemory {
+                        let dimensions = WebGLTextures.getDimensions(image)
+                        t.state.texStorage2D(t.gl, TexGL.TEXTURE_2D, levels, glInternalFormat, dimensions.width.to_i32(), dimensions.height.to_i32())
+                    }
+                    if dataReady {
+                        t.state.texSubImage2DSource(t.gl, TexGL.TEXTURE_2D, 0, glFormat, glType, image)
+                    }
+                } else {
+                    t.state.texImage2DSource(t.gl, TexGL.TEXTURE_2D, 0, glInternalFormat, glFormat, glType, image)
+                }
+            }
+        }
+        if WebGLTextures.textureNeedsGenerateMipmaps(texture, t.extensions) && texture.texture.mipmapsAutoUpdate == true {
+            TexGl.generateMipmap(t.gl, textureType)
+        }
+        t.setSourceVersion(id, .Some(source.version))
+        match texture.texture.onUpdate {
+            .Some(f) => f()
+            .None => {}
+        }
+    }
+    t.setTextureVersion(id, .Some(texture.texture.version))
+}
+
+/// Adapts a `CompressedTextureMipmap` to a `TextureSource` for source uploads.
+fn texSourceOfMipmap(m: three.textures.CompressedTextureMipmap) -> three.textures.TextureSource {
+    let s = three.textures.TextureSource.new(m.data, m.width, m.height)
+    s.depth = m.depth
+    s
+}
+
+/// three.js `uploadCubeTexture(textureProperties, texture, slot)`.
+pub fn WebGLTextures.uploadCubeTexture(mut t: WebGLTextures, mut texture: TextureRef, slot: u64) needs { TexGl } {
+    if texture.images.len() != 6u64 { return }
+    let id = texture.texture.id
+    let forceUpload = t.initTexture(texture)
+    let props = t.getTextureProperties(id)
+    let source = texture.texture.source.clone()
+    let gl_unit = TexGL.TEXTURE0 + slot.to_i32()
+    t.state.bindTexture(t.gl, TexGL.TEXTURE_CUBE_MAP, props.webglTexture, gl_unit)
+    if source.version != (props.sourceVersion ?? 0u64) || props.sourceVersion is .None || forceUpload == true {
+        t.state.activeTexture(t.gl, gl_unit)
+        let workingPrimaries = WebGLTextures.getPrimaries(three.constants.LinearSRGBColorSpace)
+        let texturePrimaries: Option<str> = .None
+        if texture.texture.colorSpace != three.constants.NoColorSpace {
+            texturePrimaries = WebGLTextures.getPrimaries(texture.texture.colorSpace)
+        }
+        let unpackConversion = TexGL.BROWSER_DEFAULT_WEBGL
+        if texture.texture.colorSpace == three.constants.NoColorSpace || workingPrimaries == texturePrimaries {
+            unpackConversion = TexGL.NONE
+        }
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_FLIP_Y_WEBGL, if texture.texture.flipY { 1i32 } else { 0i32 })
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, if texture.texture.premultiplyAlpha { 1i32 } else { 0i32 })
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_ALIGNMENT, texture.texture.unpackAlignment.to_i32())
+        t.state.pixelStorei(t.gl, TexGL.UNPACK_COLORSPACE_CONVERSION_WEBGL, unpackConversion)
+        let isCompressed = texture.kind == .Compressed
+        let isDataTexture = texture.images[0u64].isDataTexture
+        let cubeImage: Vec<three.textures.TextureSource> = Vec.new()
+        for i in 0..6u64 {
+            let img = texture.images[i].clone()
+            if !isCompressed && !isDataTexture {
+                img = t.resizeImage(move img, true, t.capabilities.maxCubemapSize)
+            }
+            img = t.verifyColorSpace(texture, move img)
+            cubeImage.push(img)
+        }
+        let image = cubeImage[0u64].clone()
+        let glFormat = t.convert(texture.texture.format, texture.texture.colorSpace).to_i32()
+        let glType = t.convert(texture.texture.type, three.constants.NoColorSpace).to_i32()
+        let glInternalFormat = WebGLTextures.getInternalFormat(t.extensions, texture.texture.internalFormat, glFormat.to_i64(), glType.to_i64(), texture.texture.normalized, texture.texture.colorSpace, false).to_i32()
+        let useTexStorage = texture.kind != .Video
+        let allocateMemory = props.sourceVersion is .None || forceUpload == true
+        let dataReady = source.dataReady
+        let levels = WebGLTextures.getMipLevels(texture, image, t.extensions)
+        t.setTextureParameters(TexGL.TEXTURE_CUBE_MAP, texture)
+        if texture.kind == .Depth {
+            let useStencil = texture.texture.format == three.constants.DepthStencilFormat
+            glInternalFormat = WebGLTextures.getInternalDepthFormat(useStencil, .Some(texture.texture.type)).to_i32()
+            if allocateMemory {
+                if useTexStorage {
+                    t.state.texStorage2D(t.gl, TexGL.TEXTURE_CUBE_MAP, 1, glInternalFormat, image.width.to_i32(), image.height.to_i32())
+                } else {
+                    for i in 0..6u64 {
+                        t.state.texImage2DNull(t.gl, TexGL.TEXTURE_CUBE_MAP_POSITIVE_X + i.to_i32(), 0, glInternalFormat, image.width.to_i32(), image.height.to_i32(), 0, glFormat, glType)
+                    }
+                }
+            }
+        } else if isCompressed {
+            let mipmaps = texture.texture.mipmaps.clone()
+            if useTexStorage && allocateMemory {
+                t.state.texStorage2D(t.gl, TexGL.TEXTURE_CUBE_MAP, levels.to_i32(), glInternalFormat, image.width.to_i32(), image.height.to_i32())
+            }
+            for i in 0..6u64 {
+                for j in 0..mipmaps.len() {
+                    let mipmap = mipmaps[j].clone()
+                    let target = TexGL.TEXTURE_CUBE_MAP_POSITIVE_X + i.to_i32()
+                    if texture.texture.format != three.constants.RGBAFormat {
+                        if glFormat != 0 {
+                            if useTexStorage {
+                                if dataReady {
+                                    t.state.compressedTexSubImage2D(t.gl, target, j.to_i32(), 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), glFormat, mipmap.data)
+                                }
+                            } else {
+                                t.state.compressedTexImage2D(t.gl, target, j.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), 0, mipmap.data)
+                            }
+                        } else {
+                            t.warn("WebGLRenderer: Attempt to load unsupported compressed texture format in .setTextureCube()")
+                        }
+                    } else {
+                        if useTexStorage {
+                            if dataReady {
+                                t.state.texSubImage2D(t.gl, target, j.to_i32(), 0, 0, mipmap.width.to_i32(), mipmap.height.to_i32(), glFormat, glType, mipmap.data)
+                            }
+                        } else {
+                            t.state.texImage2D(t.gl, target, j.to_i32(), glInternalFormat, mipmap.width.to_i32(), mipmap.height.to_i32(), 0, glFormat, glType, mipmap.data)
+                        }
+                    }
+                }
+            }
+        } else {
+            let mipmaps = texture.texture.mipmaps.clone()
+            if useTexStorage && allocateMemory {
+                if mipmaps.len() > 0u64 { levels += 1u64 }
+                let dimensions = WebGLTextures.getDimensions(cubeImage[0u64])
+                t.state.texStorage2D(t.gl, TexGL.TEXTURE_CUBE_MAP, levels.to_i32(), glInternalFormat, dimensions.width.to_i32(), dimensions.height.to_i32())
+            }
+            for i in 0..6u64 {
+                let target = TexGL.TEXTURE_CUBE_MAP_POSITIVE_X + i.to_i32()
+                if isDataTexture {
+                    let ci = cubeImage[i].clone()
+                    if useTexStorage {
+                        if dataReady {
+                            t.state.texSubImage2D(t.gl, target, 0, 0, 0, ci.width.to_i32(), ci.height.to_i32(), glFormat, glType, ci.data)
+                        }
+                    } else {
+                        t.state.texImage2D(t.gl, target, 0, glInternalFormat, ci.width.to_i32(), ci.height.to_i32(), 0, glFormat, glType, ci.data)
+                    }
+                    for j in 0..mipmaps.len() {
+                        let mipmap = mipmaps[j].clone()
+                        let mipmapImage = mipmap
+                        if useTexStorage {
+                            if dataReady {
+                                t.state.texSubImage2D(t.gl, target, (j + 1u64).to_i32(), 0, 0, mipmapImage.width.to_i32(), mipmapImage.height.to_i32(), glFormat, glType, mipmapImage.data)
+                            }
+                        } else {
+                            t.state.texImage2D(t.gl, target, (j + 1u64).to_i32(), glInternalFormat, mipmapImage.width.to_i32(), mipmapImage.height.to_i32(), 0, glFormat, glType, mipmapImage.data)
+                        }
+                    }
+                } else {
+                    let ci = cubeImage[i].clone()
+                    if useTexStorage {
+                        if dataReady {
+                            t.state.texSubImage2DSource(t.gl, target, 0, glFormat, glType, ci)
+                        }
+                    } else {
+                        t.state.texImage2DSource(t.gl, target, 0, glInternalFormat, glFormat, glType, ci)
+                    }
+                    for j in 0..mipmaps.len() {
+                        let mipmap = mipmaps[j].clone()
+                        let ms = texSourceOfMipmap(mipmap)
+                        if useTexStorage {
+                            if dataReady {
+                                t.state.texSubImage2DSource(t.gl, target, (j + 1u64).to_i32(), glFormat, glType, ms)
+                            }
+                        } else {
+                            t.state.texImage2DSource(t.gl, target, (j + 1u64).to_i32(), glInternalFormat, glFormat, glType, ms)
+                        }
+                    }
+                }
+            }
+        }
+        if WebGLTextures.textureNeedsGenerateMipmaps(texture, t.extensions) && texture.texture.mipmapsAutoUpdate == true {
+            TexGl.generateMipmap(t.gl, TexGL.TEXTURE_CUBE_MAP)
+        }
+        t.setSourceVersion(id, .Some(source.version))
+        match texture.texture.onUpdate {
+            .Some(f) => f()
+            .None => {}
+        }
+    }
+    t.setTextureVersion(id, .Some(texture.texture.version))
+}
+
+// ---------------------------------------------------------------------------
+// setTexture* entry points
+// ---------------------------------------------------------------------------
+
+pub fn WebGLTextures.updateVideoTexture(mut t: WebGLTextures, mut texture: TextureRef) {
+    let id = texture.texture.id
+    let frame = t.info.render.frame
+    if (t.videoTextures.lookup(id) ?? 0u64) != frame || !t.videoTextures.contains(id) {
+        t.videoTextures.insert(id, frame)
+        if texture.videoReady {
+            texture.texture.needsUpdate()
+        }
+    }
+}
+
+/// three.js `setTexture2D(texture, slot)`.
+pub fn WebGLTextures.setTexture2D(mut t: WebGLTextures, mut texture: TextureRef, slot: u64) needs { TexGl } {
+    let id = texture.texture.id
+    if texture.kind == .Video {
+        t.updateVideoTexture(mut texture)
+    }
+    let props = t.getTextureProperties(id)
+    if texture.texture.isRenderTargetTexture == false && texture.kind != .External && texture.texture.version > 0u64 && props.version != .Some(texture.texture.version) {
+        if !texHasImage(texture.texture.source) {
+            t.warn("WebGLRenderer: Texture marked for update but no image data found.")
+        } else {
+            t.uploadTexture(mut texture, slot)
+            return
+        }
+    } else if texture.kind == .External {
+        let p = t.getTextureProperties(id)
+        p.webglTexture = texture.sourceTexture
+        p.hasWebglTexture = texture.sourceTexture != 0u64
+        t.putTextureProperties(id, p)
+    }
+    let p = t.getTextureProperties(id)
+    t.state.bindTexture(t.gl, TexGL.TEXTURE_2D, p.webglTexture, TexGL.TEXTURE0 + slot.to_i32())
+}
+
+/// three.js `setTexture2DArray(texture, slot)`.
+pub fn WebGLTextures.setTexture2DArray(mut t: WebGLTextures, mut texture: TextureRef, slot: u64) needs { TexGl } {
+    let id = texture.texture.id
+    let props = t.getTextureProperties(id)
+    if texture.texture.isRenderTargetTexture == false && texture.texture.version > 0u64 && props.version != .Some(texture.texture.version) {
+        t.uploadTexture(mut texture, slot)
+        return
+    } else if texture.kind == .External {
+        let p = t.getTextureProperties(id)
+        p.webglTexture = texture.sourceTexture
+        p.hasWebglTexture = texture.sourceTexture != 0u64
+        t.putTextureProperties(id, p)
+    }
+    let p = t.getTextureProperties(id)
+    t.state.bindTexture(t.gl, TexGL.TEXTURE_2D_ARRAY, p.webglTexture, TexGL.TEXTURE0 + slot.to_i32())
+}
+
+/// three.js `setTexture3D(texture, slot)`.
+pub fn WebGLTextures.setTexture3D(mut t: WebGLTextures, mut texture: TextureRef, slot: u64) needs { TexGl } {
+    let id = texture.texture.id
+    let props = t.getTextureProperties(id)
+    if texture.texture.isRenderTargetTexture == false && texture.texture.version > 0u64 && props.version != .Some(texture.texture.version) {
+        t.uploadTexture(mut texture, slot)
+        return
+    }
+    let p = t.getTextureProperties(id)
+    t.state.bindTexture(t.gl, TexGL.TEXTURE_3D, p.webglTexture, TexGL.TEXTURE0 + slot.to_i32())
+}
+
+/// three.js `setTextureCube(texture, slot)`.
+pub fn WebGLTextures.setTextureCube(mut t: WebGLTextures, mut texture: TextureRef, slot: u64) needs { TexGl } {
+    let id = texture.texture.id
+    let props = t.getTextureProperties(id)
+    if texture.texture.version > 0u64 && props.version != .Some(texture.texture.version) {
+        t.uploadCubeTexture(mut texture, slot)
+        return
+    }
+    let p = t.getTextureProperties(id)
+    t.state.bindTexture(t.gl, TexGL.TEXTURE_CUBE_MAP, p.webglTexture, TexGL.TEXTURE0 + slot.to_i32())
+}
+
+// ---------------------------------------------------------------------------
+// framebuffers / renderbuffers / render targets
+// ---------------------------------------------------------------------------
+
+pub fn WebGLTextures.useMultisampledRTT(mut t: WebGLTextures, rt: TextureRenderTarget) -> bool {
+    let rp = t.getRenderTargetProperties(rt.id)
+    let mutex = rp.useRenderToTexture != .Some(false)
+    rt.samples > 0u64 && t.extensions.has("WEBGL_multisampled_render_to_texture") == true && mutex
+}
+
+/// three.js `setupFrameBufferTexture(framebuffer, renderTarget, texture, attachment,
+/// textureTarget, level)`.
+pub fn WebGLTextures.setupFrameBufferTexture(mut t: WebGLTextures, framebuffer: u64, rt: TextureRenderTarget, texture: TextureRef, attachment: i32, textureTarget: i32, level: i32) needs { TexGl } {
+    let glFormat = t.convert(texture.texture.format, texture.texture.colorSpace).to_i32()
+    let glType = t.convert(texture.texture.type, three.constants.NoColorSpace).to_i32()
+    let glInternalFormat = WebGLTextures.getInternalFormat(t.extensions, texture.texture.internalFormat, glFormat.to_i64(), glType.to_i64(), texture.texture.normalized, texture.texture.colorSpace, false).to_i32()
+    let rp = t.getRenderTargetProperties(rt.id)
+    let tp = t.getTextureProperties(texture.texture.id)
+    tp.renderTargetId = .Some(rt.id)
+    t.putTextureProperties(texture.texture.id, tp)
+    if !rp.hasExternalTextures {
+        let width = texMaxU64(1u64, rt.width.to_u64() >> level.to_u64()).to_f64()
+        let height = texMaxU64(1u64, rt.height.to_u64() >> level.to_u64()).to_f64()
+        if textureTarget == TexGL.TEXTURE_3D || textureTarget == TexGL.TEXTURE_2D_ARRAY {
+            t.state.texImage3DNull(t.gl, textureTarget, level, glInternalFormat, width.to_i32(), height.to_i32(), rt.depth.to_i32(), 0, glFormat, glType)
+        } else {
+            t.state.texImage2DNull(t.gl, textureTarget, level, glInternalFormat, width.to_i32(), height.to_i32(), 0, glFormat, glType)
+        }
+    }
+    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, framebuffer)
+    if t.useMultisampledRTT(rt) {
+        TexGl.framebufferTexture2DMultisampleEXT(t.gl, t.multisampledRTTExt, TexGL.FRAMEBUFFER, attachment, textureTarget, tp.webglTexture, 0, WebGLTextures.getRenderTargetSamples(rt, t.capabilities))
+    } else if textureTarget == TexGL.TEXTURE_2D || (textureTarget >= TexGL.TEXTURE_CUBE_MAP_POSITIVE_X && textureTarget <= TexGL.TEXTURE_CUBE_MAP_NEGATIVE_Z) {
+        TexGl.framebufferTexture2D(t.gl, TexGL.FRAMEBUFFER, attachment, textureTarget, tp.webglTexture, level)
+    }
+    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, 0u64)
+}
+
+/// three.js `setupRenderBufferStorage(renderbuffer, renderTarget, useMultisample)`.
+pub fn WebGLTextures.setupRenderBufferStorage(mut t: WebGLTextures, renderbuffer: u64, rt: TextureRenderTarget, useMultisample: bool) needs { TexGl } {
+    TexGl.bindRenderbuffer(t.gl, TexGL.RENDERBUFFER, renderbuffer)
+    if rt.depthBuffer {
+        let depthType: Option<i64> = .None
+        match rt.depthTexture {
+            .Some(dt) => { depthType = .Some(dt.texture.type) }
+            .None => {}
+        }
+        let glInternalFormat = WebGLTextures.getInternalDepthFormat(rt.stencilBuffer, depthType).to_i32()
+        let glAttachmentType = if rt.stencilBuffer { TexGL.DEPTH_STENCIL_ATTACHMENT } else { TexGL.DEPTH_ATTACHMENT }
+        if t.useMultisampledRTT(rt) {
+            TexGl.renderbufferStorageMultisampleEXT(t.gl, t.multisampledRTTExt, TexGL.RENDERBUFFER, WebGLTextures.getRenderTargetSamples(rt, t.capabilities), glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+        } else if useMultisample {
+            TexGl.renderbufferStorageMultisample(t.gl, TexGL.RENDERBUFFER, WebGLTextures.getRenderTargetSamples(rt, t.capabilities), glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+        } else {
+            TexGl.renderbufferStorage(t.gl, TexGL.RENDERBUFFER, glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+        }
+        TexGl.framebufferRenderbuffer(t.gl, TexGL.FRAMEBUFFER, glAttachmentType, TexGL.RENDERBUFFER, renderbuffer)
+    } else {
+        for i in 0..rt.textures.len() {
+            let texture = rt.textures[i].clone()
+            let glFormat = t.convert(texture.texture.format, texture.texture.colorSpace).to_i32()
+            let glType = t.convert(texture.texture.type, three.constants.NoColorSpace).to_i32()
+            let glInternalFormat = WebGLTextures.getInternalFormat(t.extensions, texture.texture.internalFormat, glFormat.to_i64(), glType.to_i64(), texture.texture.normalized, texture.texture.colorSpace, false).to_i32()
+            if t.useMultisampledRTT(rt) {
+                TexGl.renderbufferStorageMultisampleEXT(t.gl, t.multisampledRTTExt, TexGL.RENDERBUFFER, WebGLTextures.getRenderTargetSamples(rt, t.capabilities), glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+            } else if useMultisample {
+                TexGl.renderbufferStorageMultisample(t.gl, TexGL.RENDERBUFFER, WebGLTextures.getRenderTargetSamples(rt, t.capabilities), glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+            } else {
+                TexGl.renderbufferStorage(t.gl, TexGL.RENDERBUFFER, glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+            }
+        }
+    }
+    TexGl.bindRenderbuffer(t.gl, TexGL.RENDERBUFFER, 0u64)
+}
+
+/// three.js `setupDepthTexture(framebuffer, renderTarget, cubeFace)`.
+pub fn WebGLTextures.setupDepthTexture(mut t: WebGLTextures, framebuffer: u64, rt: TextureRenderTarget, cubeFace: u64) needs { TexGl } {
+    let isCube = rt.isCube
+    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, framebuffer)
+    let depthTex: three.textures.DepthTexture = three.textures.DepthTexture.default()
+    match rt.depthTexture.clone() {
+        .Some(dt) => { depthTex = dt }
+        .None => {
+            t.warn("THREE.WebGLTextures: renderTarget.depthTexture must be an instance of THREE.DepthTexture.")
+            return ()
+        }
+    }
+    let dtId = depthTex.texture.id
+    let depthFormat = depthTex.texture.format
+    let tp = t.getTextureProperties(dtId)
+    tp.renderTargetId = .Some(rt.id)
+    t.putTextureProperties(dtId, tp)
+    let image = depthTex.texture.source.clone()
+    if !tp.hasWebglTexture || image.width != rt.width || image.height != rt.height {
+        let s = depthTex.texture.source.clone()
+        s.width = rt.width
+        s.height = rt.height
+        depthTex.texture.source = s
+        depthTex.texture.needsUpdate()
+    }
+    let dtRef = TextureRef.from_depth(move depthTex)
+    if isCube {
+        t.setTextureCube(mut dtRef, 0)
+    } else {
+        t.setTexture2D(mut dtRef, 0)
+    }
+    // write the (possibly version-bumped) depth texture state back to the target
+    let tp2 = t.getTextureProperties(dtId)
+    let webglDepthTexture = tp2.webglTexture
+    let samples = WebGLTextures.getRenderTargetSamples(rt, t.capabilities)
+    let glTextureType = if isCube { TexGL.TEXTURE_CUBE_MAP_POSITIVE_X + cubeFace.to_i32() } else { TexGL.TEXTURE_2D }
+    let glAttachmentType = if depthFormat == three.constants.DepthStencilFormat { TexGL.DEPTH_STENCIL_ATTACHMENT } else { TexGL.DEPTH_ATTACHMENT }
+    if depthFormat == three.constants.DepthFormat || depthFormat == three.constants.DepthStencilFormat {
+        if t.useMultisampledRTT(rt) {
+            TexGl.framebufferTexture2DMultisampleEXT(t.gl, t.multisampledRTTExt, TexGL.FRAMEBUFFER, glAttachmentType, glTextureType, webglDepthTexture, 0, samples)
+        } else {
+            TexGl.framebufferTexture2D(t.gl, TexGL.FRAMEBUFFER, glAttachmentType, glTextureType, webglDepthTexture, 0)
+        }
+    } else {
+        t.warn("THREE.WebGLTextures: Unknown depthTexture format.")
+    }
+}
+
+/// three.js `setupDepthRenderbuffer(renderTarget)`.
+pub fn WebGLTextures.setupDepthRenderbuffer(mut t: WebGLTextures, rt: TextureRenderTarget) needs { TexGl } {
+    let rp = t.getRenderTargetProperties(rt.id)
+    let isCube = rt.isCube
+    let depthId: Option<u64> = match rt.depthTexture {
+        .Some(dt) => .Some(dt.texture.id)
+        .None => .None
+    }
+    if rp.boundDepthTextureId != depthId {
+        if rp.depthDisposeCallback {
+            rp.depthDisposeCallback = false
+        }
+        match depthId {
+            .Some(_) => { rp.depthDisposeCallback = true }
+            .None => {}
+        }
+        rp.boundDepthTextureId = depthId
+    }
+    t.putRenderTargetProperties(rt.id, rp)
+    if rt.depthTexture is .Some(_) && !rp.autoAllocateDepthBuffer {
+        if isCube {
+            for i in 0..6u64 {
+                let fb = rp.framebuffers[i][0u64]
+                t.setupDepthTexture(fb, rt, i)
+            }
+        } else {
+            let fb = rp.framebuffers[0u64][0u64]
+            t.setupDepthTexture(fb, rt, 0)
+        }
+    } else {
+        if isCube {
+            rp.depthbuffer = Vec.new()
+            rp.hasDepthbuffer = true
+            for i in 0..6u64 {
+                let fb = rp.framebuffers[i][0u64]
+                t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, fb)
+                if i >= rp.depthbuffer.len() {
+                    let rb = TexGl.createRenderbuffer(t.gl)
+                    rp.depthbuffer.push(rb)
+                    t.putRenderTargetProperties(rt.id, rp)
+                    t.setupRenderBufferStorage(rb, rt, false)
+                    rp = t.getRenderTargetProperties(rt.id)
+                } else {
+                    let glAttachmentType = if rt.stencilBuffer { TexGL.DEPTH_STENCIL_ATTACHMENT } else { TexGL.DEPTH_ATTACHMENT }
+                    let renderbuffer = rp.depthbuffer[i]
+                    TexGl.bindRenderbuffer(t.gl, TexGL.RENDERBUFFER, renderbuffer)
+                    TexGl.framebufferRenderbuffer(t.gl, TexGL.FRAMEBUFFER, glAttachmentType, TexGL.RENDERBUFFER, renderbuffer)
+                }
+            }
+            t.putRenderTargetProperties(rt.id, rp)
+        } else {
+            let fb = rp.framebuffers[0u64][0u64]
+            t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, fb)
+            if !rp.hasDepthbuffer {
+                let rb = TexGl.createRenderbuffer(t.gl)
+                rp.depthbuffer = [rb]
+                rp.hasDepthbuffer = true
+                t.putRenderTargetProperties(rt.id, rp)
+                t.setupRenderBufferStorage(rb, rt, false)
+            } else {
+                let glAttachmentType = if rt.stencilBuffer { TexGL.DEPTH_STENCIL_ATTACHMENT } else { TexGL.DEPTH_ATTACHMENT }
+                let renderbuffer = rp.depthbuffer[0u64]
+                TexGl.bindRenderbuffer(t.gl, TexGL.RENDERBUFFER, renderbuffer)
+                TexGl.framebufferRenderbuffer(t.gl, TexGL.FRAMEBUFFER, glAttachmentType, TexGL.RENDERBUFFER, renderbuffer)
+            }
+        }
+    }
+    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, 0u64)
+}
+
+/// three.js `rebindTextures(renderTarget, colorTexture, depthTexture)` — the optional
+/// arguments become booleans.
+pub fn WebGLTextures.rebindTextures(mut t: WebGLTextures, rt: TextureRenderTarget, colorTexture: bool, depthTexture: bool) needs { TexGl } {
+    let rp = t.getRenderTargetProperties(rt.id)
+    if colorTexture {
+        let fb = rp.framebuffers[0u64][0u64]
+        t.setupFrameBufferTexture(fb, rt, rt.textures[0u64].clone(), TexGL.COLOR_ATTACHMENT0, TexGL.TEXTURE_2D, 0)
+    }
+    if depthTexture {
+        t.setupDepthRenderbuffer(rt)
+    }
+}
+
+/// three.js `setupRenderTarget(renderTarget)`.
+pub fn WebGLTextures.setupRenderTarget(mut t: WebGLTextures, rt: TextureRenderTarget) needs { TexGl } {
+    let texture = rt.textures[0u64].clone()
+    let tid = texture.texture.id
+    let tp = t.getTextureProperties(tid)
+    let rp = t.getRenderTargetProperties(rt.id)
+    t.trackRenderTarget(rt.id)
+    let recTextureIds: Vec<u64> = Vec.new()
+    for i in 0..rt.textures.len() {
+        recTextureIds.push(rt.textures[i].texture.id)
+    }
+    let recDepthId: Option<u64> = match rt.depthTexture {
+        .Some(dt) => .Some(dt.texture.id)
+        .None => .None
+    }
+    t.renderTargets.insert(rt.id, RenderTargetRecord { isCube: rt.isCube, textureIds: recTextureIds, depthTextureId: recDepthId })
+    let isCube = rt.isCube
+    let isMultipleRenderTargets = rt.textures.len() > 1u64
+    if !isMultipleRenderTargets {
+        if !tp.hasWebglTexture {
+            tp.webglTexture = TexGl.createTexture(t.gl)
+            tp.hasWebglTexture = true
+        }
+        tp.version = .Some(texture.texture.version)
+        t.info.memory.textures += 1u64
+    }
+    t.putTextureProperties(tid, tp)
+    let mipCount = texture.texture.mipmaps.len()
+    if isCube {
+        rp.framebuffers = Vec.new()
+        for i in 0..6u64 {
+            let levels: Vec<u64> = Vec.new()
+            if mipCount > 0u64 {
+                for l in 0..mipCount {
+                    levels.push(TexGl.createFramebuffer(t.gl))
+                }
+            } else {
+                levels.push(TexGl.createFramebuffer(t.gl))
+            }
+            rp.framebuffers.push(levels)
+        }
+        rp.hasFramebuffer = true
+    } else {
+        let levels: Vec<u64> = Vec.new()
+        if mipCount > 0u64 {
+            for l in 0..mipCount {
+                levels.push(TexGl.createFramebuffer(t.gl))
+            }
+        } else {
+            levels.push(TexGl.createFramebuffer(t.gl))
+        }
+        rp.framebuffers = [levels]
+        rp.hasFramebuffer = true
+        if isMultipleRenderTargets {
+            for i in 0..rt.textures.len() {
+                let aid = rt.textures[i].texture.id
+                let ap = t.getTextureProperties(aid)
+                if !ap.hasWebglTexture {
+                    ap.webglTexture = TexGl.createTexture(t.gl)
+                    ap.hasWebglTexture = true
+                    t.info.memory.textures += 1u64
+                    t.putTextureProperties(aid, ap)
+                }
+            }
+        }
+        t.putRenderTargetProperties(rt.id, rp)
+        if rt.samples > 0u64 && t.useMultisampledRTT(rt) == false {
+            rp.multisampledFramebuffer = TexGl.createFramebuffer(t.gl)
+            rp.hasMultisampledFramebuffer = true
+            rp.colorRenderbuffer = Vec.new()
+            t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, rp.multisampledFramebuffer)
+            for i in 0..rt.textures.len() {
+                let att = rt.textures[i].clone()
+                let rb = TexGl.createRenderbuffer(t.gl)
+                rp.colorRenderbuffer.push(rb)
+                TexGl.bindRenderbuffer(t.gl, TexGL.RENDERBUFFER, rb)
+                let glFormat = t.convert(att.texture.format, att.texture.colorSpace).to_i32()
+                let glType = t.convert(att.texture.type, three.constants.NoColorSpace).to_i32()
+                let glInternalFormat = WebGLTextures.getInternalFormat(t.extensions, att.texture.internalFormat, glFormat.to_i64(), glType.to_i64(), att.texture.normalized, att.texture.colorSpace, rt.isXR).to_i32()
+                let samples = WebGLTextures.getRenderTargetSamples(rt, t.capabilities)
+                TexGl.renderbufferStorageMultisample(t.gl, TexGL.RENDERBUFFER, samples, glInternalFormat, rt.width.to_i32(), rt.height.to_i32())
+                TexGl.framebufferRenderbuffer(t.gl, TexGL.FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0 + i.to_i32(), TexGL.RENDERBUFFER, rb)
+            }
+            TexGl.bindRenderbuffer(t.gl, TexGL.RENDERBUFFER, 0u64)
+            if rt.depthBuffer {
+                rp.depthRenderbuffer = TexGl.createRenderbuffer(t.gl)
+                rp.hasDepthRenderbuffer = true
+                t.putRenderTargetProperties(rt.id, rp)
+                t.setupRenderBufferStorage(rp.depthRenderbuffer, rt, true)
+                rp = t.getRenderTargetProperties(rt.id)
+            }
+            t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, 0u64)
+        }
+    }
+    t.putRenderTargetProperties(rt.id, rp)
+    if isCube {
+        t.state.bindTextureNoUnit(t.gl, TexGL.TEXTURE_CUBE_MAP, tp.webglTexture)
+        t.setTextureParameters(TexGL.TEXTURE_CUBE_MAP, texture)
+        for i in 0..6u64 {
+            if mipCount > 0u64 {
+                for level in 0..mipCount {
+                    let fb = rp.framebuffers[i][level]
+                    t.setupFrameBufferTexture(fb, rt, texture, TexGL.COLOR_ATTACHMENT0, TexGL.TEXTURE_CUBE_MAP_POSITIVE_X + i.to_i32(), level.to_i32())
+                }
+            } else {
+                let fb = rp.framebuffers[i][0u64]
+                t.setupFrameBufferTexture(fb, rt, texture, TexGL.COLOR_ATTACHMENT0, TexGL.TEXTURE_CUBE_MAP_POSITIVE_X + i.to_i32(), 0)
+            }
+        }
+        if WebGLTextures.textureNeedsGenerateMipmaps(texture, t.extensions) {
+            TexGl.generateMipmap(t.gl, TexGL.TEXTURE_CUBE_MAP)
+        } else if mipCount > 0u64 {
+            TexGl.texParameteri(t.gl, TexGL.TEXTURE_CUBE_MAP, TexGL.TEXTURE_MAX_LEVEL, (mipCount - 1u64).to_i32())
+        }
+        t.state.unbindTexture(t.gl)
+    } else if isMultipleRenderTargets {
+        for i in 0..rt.textures.len() {
+            let attachment = rt.textures[i].clone()
+            let ap = t.getTextureProperties(attachment.texture.id)
+            let glTextureType = TexGL.TEXTURE_2D
+            if rt.is3D || rt.isArray {
+                glTextureType = if rt.is3D { TexGL.TEXTURE_3D } else { TexGL.TEXTURE_2D_ARRAY }
+            }
+            t.state.bindTextureNoUnit(t.gl, glTextureType, ap.webglTexture)
+            t.setTextureParameters(glTextureType, attachment)
+            let fb = rp.framebuffers[0u64][0u64]
+            t.setupFrameBufferTexture(fb, rt, attachment, TexGL.COLOR_ATTACHMENT0 + i.to_i32(), glTextureType, 0)
+            if WebGLTextures.textureNeedsGenerateMipmaps(attachment, t.extensions) {
+                TexGl.generateMipmap(t.gl, glTextureType)
+            }
+        }
+        t.state.unbindTexture(t.gl)
+    } else {
+        let glTextureType = TexGL.TEXTURE_2D
+        if rt.is3D || rt.isArray {
+            glTextureType = if rt.is3D { TexGL.TEXTURE_3D } else { TexGL.TEXTURE_2D_ARRAY }
+        }
+        t.state.bindTextureNoUnit(t.gl, glTextureType, tp.webglTexture)
+        t.setTextureParameters(glTextureType, texture)
+        if mipCount > 0u64 {
+            for level in 0..mipCount {
+                let fb = rp.framebuffers[0u64][level]
+                t.setupFrameBufferTexture(fb, rt, texture, TexGL.COLOR_ATTACHMENT0, glTextureType, level.to_i32())
+            }
+        } else {
+            let fb = rp.framebuffers[0u64][0u64]
+            t.setupFrameBufferTexture(fb, rt, texture, TexGL.COLOR_ATTACHMENT0, glTextureType, 0)
+        }
+        if WebGLTextures.textureNeedsGenerateMipmaps(texture, t.extensions) {
+            TexGl.generateMipmap(t.gl, glTextureType)
+        } else if mipCount > 0u64 {
+            TexGl.texParameteri(t.gl, glTextureType, TexGL.TEXTURE_MAX_LEVEL, (mipCount - 1u64).to_i32())
+        }
+        t.state.unbindTexture(t.gl)
+    }
+    if rt.depthBuffer {
+        t.setupDepthRenderbuffer(rt)
+    }
+}
+
+/// three.js `updateRenderTargetMipmap(renderTarget)`.
+pub fn WebGLTextures.updateRenderTargetMipmap(mut t: WebGLTextures, rt: TextureRenderTarget) needs { TexGl } {
+    for i in 0..rt.textures.len() {
+        let texture = rt.textures[i].clone()
+        if WebGLTextures.textureNeedsGenerateMipmaps(texture, t.extensions) && texture.texture.mipmapsAutoUpdate == true {
+            let targetType = WebGLTextures.getTargetType(rt)
+            let tp = t.getTextureProperties(texture.texture.id)
+            t.state.bindTextureNoUnit(t.gl, targetType, tp.webglTexture)
+            TexGl.generateMipmap(t.gl, targetType)
+            t.state.unbindTexture(t.gl)
+        }
+    }
+}
+
+/// three.js `updateMultisampleRenderTarget(renderTarget)`.
+pub fn WebGLTextures.updateMultisampleRenderTarget(mut t: WebGLTextures, rt: TextureRenderTarget) needs { TexGl } {
+    if rt.samples > 0u64 {
+        if t.useMultisampledRTT(rt) == false {
+            let width = rt.width.to_i32()
+            let height = rt.height.to_i32()
+            let mask = TexGL.COLOR_BUFFER_BIT
+            let depthStyle = if rt.stencilBuffer { TexGL.DEPTH_STENCIL_ATTACHMENT } else { TexGL.DEPTH_ATTACHMENT }
+            let rp = t.getRenderTargetProperties(rt.id)
+            let isMultipleRenderTargets = rt.textures.len() > 1u64
+            if isMultipleRenderTargets {
+                for i in 0..rt.textures.len() {
+                    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, rp.multisampledFramebuffer)
+                    TexGl.framebufferRenderbuffer(t.gl, TexGL.FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0 + i.to_i32(), TexGL.RENDERBUFFER, 0u64)
+                    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, rp.framebuffers[0u64][0u64])
+                    TexGl.framebufferTexture2D(t.gl, TexGL.DRAW_FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0 + i.to_i32(), TexGL.TEXTURE_2D, 0u64, 0)
+                }
+            }
+            t.state.bindFramebuffer(t.gl, TexGL.READ_FRAMEBUFFER, rp.multisampledFramebuffer)
+            if true {
+                t.state.bindFramebuffer(t.gl, TexGL.DRAW_FRAMEBUFFER, rp.framebuffers[0u64][0u64])
+            } else {
+                t.state.bindFramebuffer(t.gl, TexGL.DRAW_FRAMEBUFFER, rp.framebuffers[0u64][0u64])
+            }
+            for i in 0..rt.textures.len() {
+                if rt.resolveDepthBuffer {
+                    if rt.depthBuffer { mask |= TexGL.DEPTH_BUFFER_BIT }
+                    if rt.stencilBuffer && rt.resolveStencilBuffer { mask |= TexGL.STENCIL_BUFFER_BIT }
+                }
+                if isMultipleRenderTargets {
+                    TexGl.framebufferRenderbuffer(t.gl, TexGL.READ_FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0, TexGL.RENDERBUFFER, rp.colorRenderbuffer[i])
+                    let wtp = t.getTextureProperties(rt.textures[i].texture.id)
+                    TexGl.framebufferTexture2D(t.gl, TexGL.DRAW_FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0, TexGL.TEXTURE_2D, wtp.webglTexture, 0)
+                }
+                TexGl.blitFramebuffer(t.gl, 0, 0, width, height, 0, 0, width, height, mask, TexGL.NEAREST)
+                if t.supportsInvalidateFramebuffer == true {
+                    let invalidation: Vec<i32> = Vec.new()
+                    invalidation.push(TexGL.COLOR_ATTACHMENT0 + i.to_i32())
+                    if rt.depthBuffer && rt.storeMultisampledDepthBuffer == false {
+                        invalidation.push(depthStyle)
+                    }
+                    TexGl.invalidateFramebuffer(t.gl, TexGL.READ_FRAMEBUFFER, invalidation)
+                }
+            }
+            t.state.bindFramebuffer(t.gl, TexGL.READ_FRAMEBUFFER, 0u64)
+            t.state.bindFramebuffer(t.gl, TexGL.DRAW_FRAMEBUFFER, 0u64)
+            if isMultipleRenderTargets {
+                for i in 0..rt.textures.len() {
+                    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, rp.multisampledFramebuffer)
+                    TexGl.framebufferRenderbuffer(t.gl, TexGL.FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0 + i.to_i32(), TexGL.RENDERBUFFER, rp.colorRenderbuffer[i])
+                    let wtp = t.getTextureProperties(rt.textures[i].texture.id)
+                    t.state.bindFramebuffer(t.gl, TexGL.FRAMEBUFFER, rp.framebuffers[0u64][0u64])
+                    TexGl.framebufferTexture2D(t.gl, TexGL.DRAW_FRAMEBUFFER, TexGL.COLOR_ATTACHMENT0 + i.to_i32(), TexGL.TEXTURE_2D, wtp.webglTexture, 0)
+                }
+            }
+            t.state.bindFramebuffer(t.gl, TexGL.DRAW_FRAMEBUFFER, rp.multisampledFramebuffer)
+        } else {
+            if rt.depthBuffer && rt.storeMultisampledDepthBuffer == false && t.supportsInvalidateFramebuffer {
+                let depthStyle = if rt.stencilBuffer { TexGL.DEPTH_STENCIL_ATTACHMENT } else { TexGL.DEPTH_ATTACHMENT }
+                let invalidation = [depthStyle]
+                TexGl.invalidateFramebuffer(t.gl, TexGL.DRAW_FRAMEBUFFER, invalidation)
+            }
+        }
+    }
+}

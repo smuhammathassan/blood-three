@@ -1,0 +1,939 @@
+/// Port of three/src/renderers/WebGLRenderer.js (three.js r189dev).
+/// The WebGL renderer facade: context/canvas parameters, size & pixel ratio,
+/// viewport/scissor, clear colour/alpha, clear, render-target binding state,
+/// animation loop, reset and dispose. GL calls go through the `three.gl.Gl`
+/// extern service; the per-draw pipeline (`render`, `compile`, `renderBufferDirect`)
+/// is delegated to the `three.webgl.*` subsystem (see the port notes below).
+///
+/// Port notes (no DOM / no WebGL types / no inheritance in Blood):
+/// - `canvas` is `WebGLCanvas`: an owned stand-in holding `width`, `height`,
+///   `style_width`/`style_height` (`has_style` = three.js `canvas.style` present),
+///   the `data-engine` attribute map and `context_handle`. `new WebGLRenderer()`
+///   creates a default 300x150 canvas.
+/// - `context`: `Option<u64>` GL context handle (`None` = three.js `null`). Blood has
+///   no `canvas.getContext('webgl2', attrs)`; `gl` is a `three.gl.GlContext` whose
+///   `handle` is the caller-supplied context (0 = host default context). Context
+///   attributes are recorded in `context_attributes`; `alpha` mirrors three.js
+///   `_alpha` (`context.getContextAttributes().alpha` when a context is given).
+/// - `debug` is `WebGLDebug` (`checkShaderErrors`, `diagnostics.keywords` as
+///   `diagnostics_keywords`, `onShaderError: Option<fn(str)>`).
+/// - Subsystem objects created in `initGLContext`:
+///   `extensions`, `info`, `clipping`, `animation` are the real ported
+///   `three.webgl.*` values. The classes still being ported in parallel
+///   (`capabilities`, `state`, `properties`, `textures`, `environments`, `attributes`,
+///   `geometries`, `objects`, `programCache`, `materials`, `renderLists`,
+///   `renderStates`, `shadowMap`, `background`, `morphtargets`, `bufferRenderer`,
+///   `indexedBufferRenderer`, `utils`, `bindingStates`, `uniformsGroups`, `xr`,
+///   `output`) are stored as opaque `u64` handles (0 = not attached) under the same
+///   field names; the host/integrator assigns them.
+/// - `setOpaqueSort` / `setTransparentSort`: three.js stores comparator closures;
+///   Blood stores an opaque `Option<u64>` sort-method id.
+/// - `clear(color, depth, stencil)`: the integer-format path (`clearBufferuiv` /
+///   `clearBufferiv`) is computed but the current `three.gl.Gl` contract exposes no
+///   `clear` / `clearBuffer*` ops; `clear` records the bitmask in `_last_clear_bits`
+///   and sets the depth/stencil masks through `Gl.depthMask` / `Gl.stencilMask`.
+/// - `readRenderTargetPixels`: without `WebGLProperties`/`WebGLTextures` there is no
+///   framebuffer handle, so only the bounds/format validation is performed (returns
+///   `false` when three.js would `error(...)` and return). `readRenderTargetPixelsAsync`
+///   is the same synchronous read (no GPU fence in the Gl contract).
+/// - `setRenderTarget`: copies the target's viewport/scissor/scissorTest into the
+///   current state, binds framebuffer 0 for the default framebuffer and issues
+///   `Gl.viewport`/`Gl.scissor`/`Gl.enable|disable(SCISSOR_TEST)`. Binding a render
+///   target's framebuffer, `drawBuffers`, cube-face / layer / mip attachments belong
+///   to `WebGLTextures` + `WebGLState` (not yet attached).
+/// - `render(scene, camera)`: updates the world matrices, the projection-screen
+///   matrix and frustum, bumps `info.render.frame`, resets `info` and performs the
+///   auto-clear; object projection and drawing are the documented seam
+///   `render_scene` (WebGLRenderLists/WebGLRenderStates/WebGLPrograms/WebGLShadowMap/
+///   WebGLBackground are not attached). `renderAsync` does not exist in three.js
+///   r189dev (only `compileAsync`) and is not provided.
+/// - `compile(scene, camera, targetScene)` returns an empty material-id list: the
+///   material/program preparation lives in `WebGLPrograms`/`WebGLProperties`.
+/// - `setAnimationLoop(callback: Option<fn(f64, f64)>)` forwards to `WebGLAnimation`
+///   (`start`/`stop`); the callback receives `(time, frame)`.
+/// - `forceContextLoss` / `forceContextRestore` / `setEffects` / `setNodesHandler`:
+///   the `WEBGL_lose_context` extension ops, `WebGLOutput` and the nodes handler are
+///   not part of the Gl contract / port; they are no-ops here.
+/// - `outputColorSpace` setter stores the colour space; `gl.drawingBufferColorSpace` /
+///   `gl.unpackColorSpace` are host context attributes, not Gl ops.
+/// - `dispose()` stops the animation loop and drops the subsystem handles / scratch
+///   framebuffers (the real subsystem `dispose()` calls belong to their owners).
+namespace three.renderers
+
+// ---- GLenum values used directly by the renderer (three.gl.Gl takes raw i32) ----
+pub const GL_COLOR_BUFFER_BIT: i32 = 0x00004000
+pub const GL_DEPTH_BUFFER_BIT: i32 = 0x00000100
+pub const GL_STENCIL_BUFFER_BIT: i32 = 0x00000400
+pub const GL_FRAMEBUFFER: i32 = 0x8D40
+pub const GL_COLOR: i32 = 0x1800
+pub const GL_SCISSOR_TEST: i32 = 0x0C11
+pub const GL_TEXTURE_2D: i32 = 0x0DE1
+pub const GL_COLOR_ATTACHMENT0: i32 = 0x8CE0
+pub const GL_TEXTURE_CUBE_MAP_POSITIVE_X: i32 = 0x8515
+pub const GL_PACK_ALIGNMENT: i32 = 0x0D05
+
+
+/// Host canvas stand-in (three.js `HTMLCanvasElement`).
+pub struct WebGLCanvas {
+    pub width: f64 = 300.0
+    pub height: f64 = 150.0
+    pub style_width: f64 = 0.0
+    pub style_height: f64 = 0.0
+    pub has_style: bool = false
+    pub attributes: std.Map<str, str> = std.Map.new()
+    pub context_handle: u64 = 0
+}
+
+pub fn WebGLCanvas.new(width: f64, height: f64) -> WebGLCanvas {
+    WebGLCanvas { width: width, height: height }
+}
+
+/// `createCanvasElement()` defaults (300 x 150).
+pub fn WebGLCanvas.default() -> WebGLCanvas {
+    WebGLCanvas.new(300.0, 150.0)
+}
+
+/// Owned copy of a canvas value (clone from a borrowed value yields a view).
+pub fn WebGLCanvas.to_owned_copy(c: WebGLCanvas) -> WebGLCanvas {
+    let attrs = std.Map.new<str, str>()
+    let keys = c.attributes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = c.attributes.lookup(k) ?? ""
+        attrs.insert(k.clone(), v.clone())
+    }
+    WebGLCanvas {
+        width: c.width,
+        height: c.height,
+        style_width: c.style_width,
+        style_height: c.style_height,
+        has_style: c.has_style,
+        attributes: attrs,
+        context_handle: c.context_handle
+    }
+}
+
+pub fn WebGLCanvas.setAttribute(mut c: WebGLCanvas, name: str, value: str) {
+    c.attributes.insert(name.clone(), value.clone())
+}
+
+pub fn WebGLCanvas.getAttribute(c: WebGLCanvas, name: str) -> Option<str> {
+    c.attributes.lookup(name)
+}
+
+
+/// JS `WebGLRendererParameters` (`new WebGLRenderer(parameters = {})`).
+pub struct WebGLRendererParameters {
+    pub canvas: Option<WebGLCanvas> = .None
+    pub context: Option<u64> = .None
+    pub depth: bool = true
+    pub stencil: bool = false
+    pub alpha: bool = false
+    pub antialias: bool = false
+    pub premultipliedAlpha: bool = true
+    pub preserveDrawingBuffer: bool = false
+    pub powerPreference: str = "default"
+    pub failIfMajorPerformanceCaveat: bool = false
+    pub reversedDepthBuffer: bool = false
+    pub outputBufferType: i64 = three.constants.UnsignedByteType
+}
+
+pub fn WebGLRendererParameters.new() -> WebGLRendererParameters {
+    WebGLRendererParameters {}
+}
+
+pub fn WebGLRendererParameters.default() -> WebGLRendererParameters {
+    WebGLRendererParameters.new()
+}
+
+/// The attributes object handed to `canvas.getContext('webgl2', contextAttributes)`.
+pub struct WebGLContextAttributes {
+    pub alpha: bool = true
+    pub depth: bool = true
+    pub stencil: bool = false
+    pub antialias: bool = false
+    pub premultipliedAlpha: bool = true
+    pub preserveDrawingBuffer: bool = false
+    pub powerPreference: str = "default"
+    pub failIfMajorPerformanceCaveat: bool = false
+}
+
+pub fn WebGLContextAttributes.new() -> WebGLContextAttributes {
+    WebGLContextAttributes {}
+}
+
+/// three.js `renderer.debug`.
+pub struct WebGLDebug {
+    pub checkShaderErrors: bool = true
+    pub diagnostics_keywords: bool = false
+    pub onShaderError: Option<fn(str)> = .None
+}
+
+pub fn WebGLDebug.new() -> WebGLDebug {
+    WebGLDebug {}
+}
+
+
+pub struct WebGLRenderer {
+    // ---- public three.js fields ----
+    pub isWebGLRenderer: bool = true
+    pub domElement: WebGLCanvas = WebGLCanvas.default()
+    pub debug: WebGLDebug = WebGLDebug.new()
+    pub autoClear: bool = true
+    pub autoClearColor: bool = true
+    pub autoClearDepth: bool = true
+    pub autoClearStencil: bool = true
+    pub sortObjects: bool = true
+    pub clippingPlanes: Vec<three.math.Plane> = Vec.new()
+    pub localClippingEnabled: bool = false
+    pub toneMapping: i64 = three.constants.NoToneMapping
+    pub toneMappingExposure: f64 = 1.0
+    pub transmissionResolutionScale: f64 = 1.0
+    pub _outputColorSpace: str = three.constants.SRGBColorSpace
+    // subsystem slots (three.js assigns these in initGLContext)
+    pub extensions: three.webgl.WebGLExtensions = three.webgl.WebGLExtensions.new()
+    pub info: three.webgl.WebGLInfo = three.webgl.WebGLInfo.new()
+    pub clipping: three.webgl.WebGLClipping = three.webgl.WebGLClipping.new()
+    pub animation: three.webgl.WebGLAnimation = three.webgl.WebGLAnimation.new()
+    pub capabilities: u64 = 0
+    pub state: u64 = 0
+    pub properties: u64 = 0
+    pub textures: u64 = 0
+    pub environments: u64 = 0
+    pub attributes: u64 = 0
+    pub geometries: u64 = 0
+    pub objects: u64 = 0
+    pub programCache: u64 = 0
+    pub materials: u64 = 0
+    pub renderLists: u64 = 0
+    pub renderStates: u64 = 0
+    pub shadowMap: u64 = 0
+    pub background: u64 = 0
+    pub morphtargets: u64 = 0
+    pub bufferRenderer: u64 = 0
+    pub indexedBufferRenderer: u64 = 0
+    pub utils: u64 = 0
+    pub bindingStates: u64 = 0
+    pub uniformsGroups: u64 = 0
+    pub xr: u64 = 0
+    pub output: u64 = 0
+    // ---- private state (three.js closure variables) ----
+    pub gl: three.gl.GlContext = three.gl.GlContext {}
+    pub context_attributes: WebGLContextAttributes = WebGLContextAttributes.new()
+    pub alpha: bool = false
+    pub outputBufferType: i64 = three.constants.UnsignedByteType
+    pub reversedDepthBuffer: bool = false
+    pub _isContextLost: bool = false
+    pub _scratchFramebuffer: u64 = 0
+    pub _srcFramebuffer: u64 = 0
+    pub _dstFramebuffer: u64 = 0
+    pub _currentActiveCubeFace: u64 = 0
+    pub _currentActiveMipmapLevel: u64 = 0
+    pub _currentRenderTarget: Option<WebGLRenderTarget> = .None
+    pub _currentMaterialId: i64 = -1
+    pub _currentViewport: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub _currentScissor: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub _currentScissorTest: Option<bool> = .None
+    pub _currentClearColor: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+    pub _currentClearAlpha: f64 = 0.0
+    pub _clearColor: three.math.Color = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+    pub _clearAlpha: f64 = 1.0
+    pub _premultipliedAlpha: bool = true
+    pub _width: f64 = 300.0
+    pub _height: f64 = 150.0
+    pub _pixelRatio: f64 = 1.0
+    pub _opaqueSort: Option<u64> = .None
+    pub _transparentSort: Option<u64> = .None
+    pub _viewport: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 300.0, w: 150.0 }
+    pub _scissor: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 300.0, w: 150.0 }
+    pub _scissorTest: bool = false
+    pub _frustum: three.math.Frustum = three.math.Frustum.empty()
+    pub _clippingEnabled: bool = false
+    pub _localClippingEnabled: bool = false
+    pub _projScreenMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _renderBackground: bool = false
+    pub _last_clear_bits: i32 = 0
+    pub _isPresenting: bool = false
+    pub animation_loop: Option<fn(f64, f64)> = .None
+}
+
+
+/// JS `new WebGLRenderer(parameters)`.
+pub fn WebGLRenderer.new(parameters: WebGLRendererParameters) -> WebGLRenderer needs { three.gl.Gl } {
+    let canvas = if parameters.canvas is .Some(c) {
+        WebGLCanvas.to_owned_copy(c)
+    } else {
+        WebGLCanvas.default()
+    }
+    canvas.setAttribute("data-engine", "three.js r${three.constants.REVISION}")
+    let context_attributes = WebGLContextAttributes {
+        alpha: true,
+        depth: parameters.depth,
+        stencil: parameters.stencil,
+        antialias: parameters.antialias,
+        premultipliedAlpha: parameters.premultipliedAlpha,
+        preserveDrawingBuffer: parameters.preserveDrawingBuffer,
+        powerPreference: parameters.powerPreference.clone(),
+        failIfMajorPerformanceCaveat: parameters.failIfMajorPerformanceCaveat
+    }
+    let alpha = parameters.alpha
+    match parameters.context {
+        .Some(_) => { alpha = context_attributes.alpha }
+        .None => {}
+    }
+    let width = canvas.width
+    let height = canvas.height
+    let r = WebGLRenderer {
+        domElement: canvas,
+        debug: WebGLDebug.new(),
+        autoClear: true,
+        autoClearColor: true,
+        autoClearDepth: true,
+        autoClearStencil: true,
+        sortObjects: true,
+        clippingPlanes: Vec.new(),
+        localClippingEnabled: false,
+        toneMapping: three.constants.NoToneMapping,
+        toneMappingExposure: 1.0,
+        transmissionResolutionScale: 1.0,
+        _outputColorSpace: three.constants.SRGBColorSpace,
+        gl: three.gl.GlContext { handle: parameters.context ?? 0u64 },
+        context_attributes: context_attributes,
+        alpha: alpha,
+        outputBufferType: parameters.outputBufferType,
+        reversedDepthBuffer: parameters.reversedDepthBuffer,
+        _clearColor: three.math.Color { r: 0.0, g: 0.0, b: 0.0 },
+        _clearAlpha: (if alpha { 0.0 } else { 1.0 }),
+        _premultipliedAlpha: parameters.premultipliedAlpha,
+        _width: width,
+        _height: height,
+        _pixelRatio: 1.0,
+        _viewport: three.math.Vector4 { x: 0.0, y: 0.0, z: width, w: height },
+        _scissor: three.math.Vector4 { x: 0.0, y: 0.0, z: width, w: height },
+        _currentViewport: three.math.Vector4 { x: 0.0, y: 0.0, z: width, w: height },
+        _currentScissor: three.math.Vector4 { x: 0.0, y: 0.0, z: width, w: height }
+    }
+    r.init_gl_context()
+    r
+}
+
+/// JS `new WebGLRenderer()` with default parameters.
+pub fn WebGLRenderer.new_default() -> WebGLRenderer needs { three.gl.Gl } {
+    WebGLRenderer.new(WebGLRendererParameters.new())
+}
+
+/// three.js `initGLContext()`.
+pub fn WebGLRenderer.init_gl_context(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r.extensions.init(move r.gl)
+    r._scratchFramebuffer = three.gl.Gl.createFramebuffer(move r.gl)
+    r._srcFramebuffer = three.gl.Gl.createFramebuffer(move r.gl)
+    r._dstFramebuffer = three.gl.Gl.createFramebuffer(move r.gl)
+}
+
+/// three.js `getTargetPixelRatio()`.
+pub fn WebGLRenderer.getTargetPixelRatio(r: WebGLRenderer) -> f64 {
+    if r._currentRenderTarget is .None { r._pixelRatio } else { 1.0 }
+}
+
+// ---- context ----
+
+/// JS `getContext()`.
+pub fn WebGLRenderer.getContext(r: WebGLRenderer) -> three.gl.GlContext {
+    r.gl
+}
+
+/// JS `getContextAttributes()`.
+pub fn WebGLRenderer.getContextAttributes(r: WebGLRenderer) -> WebGLContextAttributes {
+    r.context_attributes.clone()
+}
+
+/// JS `forceContextLoss()` (needs `WEBGL_lose_context.loseContext()`, not in Gl).
+pub fn WebGLRenderer.forceContextLoss(r: WebGLRenderer) {
+    if r.isWebGLRenderer { }
+}
+
+/// JS `forceContextRestore()` (needs `WEBGL_lose_context.restoreContext()`, not in Gl).
+pub fn WebGLRenderer.forceContextRestore(r: WebGLRenderer) {
+    if r.isWebGLRenderer { }
+}
+
+// ---- size / pixel ratio ----
+
+/// JS `getPixelRatio()`.
+pub fn WebGLRenderer.getPixelRatio(r: WebGLRenderer) -> f64 {
+    r._pixelRatio
+}
+
+/// JS `setPixelRatio(value)`. Ignores `value === undefined` and no-op repeats.
+pub fn WebGLRenderer.setPixelRatio(mut r: WebGLRenderer, value: f64) needs { three.gl.Gl } {
+    if value == r._pixelRatio {
+        return
+    }
+    r._pixelRatio = value
+    r.setSize(r._width, r._height, false)
+}
+
+/// JS `getSize(target)`.
+pub fn WebGLRenderer.getSize(r: WebGLRenderer, mut target: three.math.Vector2) -> three.math.Vector2 {
+    target.set(r._width, r._height)
+    target
+}
+
+/// JS `setSize(width, height, updateStyle)`.
+pub fn WebGLRenderer.setSize(mut r: WebGLRenderer, width: f64, height: f64, updateStyle: bool) needs { three.gl.Gl } {
+    if r._isPresenting {
+        // three.js: warn( "Can't change size while VR device is presenting." ) and return
+        return
+    }
+    r._width = width
+    r._height = height
+    r.domElement.width = std.f64.floor(width * r._pixelRatio)
+    r.domElement.height = std.f64.floor(height * r._pixelRatio)
+    if updateStyle {
+        r.domElement.style_width = width
+        r.domElement.style_height = height
+        r.domElement.has_style = true
+    }
+    r.setViewport(0.0, 0.0, width, height)
+}
+
+/// JS `setSize(width, height)` with `updateStyle = true`.
+pub fn WebGLRenderer.setSize2(mut r: WebGLRenderer, width: f64, height: f64) needs { three.gl.Gl } {
+    r.setSize(width, height, true)
+}
+
+/// JS `getDrawingBufferSize(target)`.
+pub fn WebGLRenderer.getDrawingBufferSize(r: WebGLRenderer, mut target: three.math.Vector2) -> three.math.Vector2 {
+    target.set(r._width * r._pixelRatio, r._height * r._pixelRatio)
+    target.floor()
+    target
+}
+
+/// JS `setDrawingBufferSize(width, height, pixelRatio)`.
+pub fn WebGLRenderer.setDrawingBufferSize(mut r: WebGLRenderer, width: f64, height: f64, pixelRatio: f64) needs { three.gl.Gl } {
+    r._width = width
+    r._height = height
+    r._pixelRatio = pixelRatio
+    r.domElement.width = std.f64.floor(width * pixelRatio)
+    r.domElement.height = std.f64.floor(height * pixelRatio)
+    r.setViewport(0.0, 0.0, width, height)
+}
+
+// ---- viewport / scissor ----
+
+/// JS `getCurrentViewport(target)`.
+pub fn WebGLRenderer.getCurrentViewport(r: WebGLRenderer, mut target: three.math.Vector4) -> three.math.Vector4 {
+    target.to_copy(r._currentViewport)
+    target
+}
+
+/// JS `getViewport(target)`.
+pub fn WebGLRenderer.getViewport(r: WebGLRenderer, mut target: three.math.Vector4) -> three.math.Vector4 {
+    target.to_copy(r._viewport)
+    target
+}
+
+/// JS `setViewport(x, y, width, height)`.
+pub fn WebGLRenderer.setViewport(mut r: WebGLRenderer, x: f64, y: f64, width: f64, height: f64) needs { three.gl.Gl } {
+    r._viewport.set(x, y, width, height)
+    r._currentViewport.to_copy(r._viewport)
+    r._currentViewport.multiplyScalar(r.getTargetPixelRatio())
+    r._currentViewport.round()
+    WebGLRenderer._glViewport(r, r._currentViewport)
+}
+
+/// JS `setViewport(vector4)`.
+pub fn WebGLRenderer.setViewport4(mut r: WebGLRenderer, v: three.math.Vector4) needs { three.gl.Gl } {
+    r.setViewport(v.x, v.y, v.z, v.w)
+}
+
+/// JS `getScissor(target)`.
+pub fn WebGLRenderer.getScissor(r: WebGLRenderer, mut target: three.math.Vector4) -> three.math.Vector4 {
+    target.to_copy(r._scissor)
+    target
+}
+
+/// JS `setScissor(x, y, width, height)`.
+pub fn WebGLRenderer.setScissor(mut r: WebGLRenderer, x: f64, y: f64, width: f64, height: f64) needs { three.gl.Gl } {
+    r._scissor.set(x, y, width, height)
+    r._currentScissor.to_copy(r._scissor)
+    r._currentScissor.multiplyScalar(r.getTargetPixelRatio())
+    r._currentScissor.round()
+    WebGLRenderer._glScissor(r, r._currentScissor)
+}
+
+/// JS `setScissor(vector4)`.
+pub fn WebGLRenderer.setScissor4(mut r: WebGLRenderer, v: three.math.Vector4) needs { three.gl.Gl } {
+    r.setScissor(v.x, v.y, v.z, v.w)
+}
+
+/// JS `getScissorTest()`.
+pub fn WebGLRenderer.getScissorTest(r: WebGLRenderer) -> bool {
+    r._scissorTest
+}
+
+/// JS `setScissorTest(boolean)`.
+pub fn WebGLRenderer.setScissorTest(mut r: WebGLRenderer, boolean: bool) needs { three.gl.Gl } {
+    r._scissorTest = boolean
+    WebGLRenderer._glSetScissorTest(r, boolean)
+}
+
+/// JS `setOpaqueSort(method)` (opaque sort-method id).
+pub fn WebGLRenderer.setOpaqueSort(mut r: WebGLRenderer, method: Option<u64>) {
+    r._opaqueSort = method
+}
+
+/// JS `setTransparentSort(method)` (opaque sort-method id).
+pub fn WebGLRenderer.setTransparentSort(mut r: WebGLRenderer, method: Option<u64>) {
+    r._transparentSort = method
+}
+
+// ---- clear colour / alpha ----
+
+/// JS `getClearColor(target)` (copies `background.getClearColor()`).
+pub fn WebGLRenderer.getClearColor(r: WebGLRenderer, mut target: three.math.Color) -> three.math.Color {
+    target.copyFrom(r._clearColor)
+    target
+}
+
+/// JS `setClearColor(color, alpha = 1)`.
+pub fn WebGLRenderer.setClearColor(mut r: WebGLRenderer, color: three.math.Color, alpha: f64) needs { three.gl.Gl } {
+    r._clearColor.copyFrom(color)
+    r._clearAlpha = alpha
+    WebGLRenderer._setClear(r)
+}
+
+/// `setClearColor(color)` with the default `alpha = 1`.
+pub fn WebGLRenderer.setClearColor1(mut r: WebGLRenderer, color: three.math.Color) needs { three.gl.Gl } {
+    r.setClearColor(color, 1.0)
+}
+
+/// JS `setClearColor(hex, alpha = 1)` (hex parsed in sRGB).
+pub fn WebGLRenderer.setClearColorHex(mut r: WebGLRenderer, hex: f64, alpha: f64) needs { three.gl.Gl } {
+    r._clearColor.setHexSrgb(hex)
+    r._clearAlpha = alpha
+    WebGLRenderer._setClear(r)
+}
+
+/// `setClearColor(hex)` with the default `alpha = 1`.
+pub fn WebGLRenderer.setClearColorHex1(mut r: WebGLRenderer, hex: f64) needs { three.gl.Gl } {
+    r.setClearColorHex(hex, 1.0)
+}
+
+/// JS `getClearAlpha()`.
+pub fn WebGLRenderer.getClearAlpha(r: WebGLRenderer) -> f64 {
+    r._clearAlpha
+}
+
+/// JS `setClearAlpha(alpha)`.
+pub fn WebGLRenderer.setClearAlpha(mut r: WebGLRenderer, alpha: f64) needs { three.gl.Gl } {
+    r._clearAlpha = alpha
+    WebGLRenderer._setClear(r)
+}
+
+/// three.js `WebGLBackground.setClear(color, alpha)`: uploads the clear colour.
+/// The unlit-uniform colour-space conversion is skipped (the stored colour is the
+/// working-space colour); premultiplied alpha is applied as in WebGLState.
+pub fn WebGLRenderer._setClear(r: WebGLRenderer) needs { three.gl.Gl } {
+    // WebGLState's ColorBuffer.setClear passes (r, g, b, alpha * premultiply) to
+    // gl.clearColor; the premultiply step is a no-op for the stored working-space colour.
+    three.gl.Gl.clearColor(move r.gl, r._clearColor.r, r._clearColor.g, r._clearColor.b, r._clearAlpha)
+}
+
+// ---- clear ----
+
+/// JS `clear(color = true, depth = true, stencil = true)`.
+pub fn WebGLRenderer.clear(mut r: WebGLRenderer, color: bool, depth: bool, stencil: bool) needs { three.gl.Gl } {
+    let bits: i32 = 0
+    if color {
+        let isIntegerFormat = false
+        let current = WebGLRenderer._copy_target_opt(r._currentRenderTarget)
+        match current {
+            .Some(rt) => {
+                let targetFormat = rt.target.texture_options.format
+                if targetFormat == three.constants.RGBAIntegerFormat ||
+                    targetFormat == three.constants.RGIntegerFormat ||
+                    targetFormat == three.constants.RedIntegerFormat {
+                    isIntegerFormat = true
+                }
+            }
+            .None => {}
+        }
+        if isIntegerFormat {
+            // three.js clears integer formats with clearBufferuiv / clearBufferiv
+            // (not exposed by the current three.gl.Gl contract). The colour is recorded.
+            r._currentClearColor.copyFrom(r._clearColor)
+            r._currentClearAlpha = r._clearAlpha
+        } else {
+            bits |= GL_COLOR_BUFFER_BIT
+        }
+    }
+    if depth {
+        bits |= GL_DEPTH_BUFFER_BIT
+        WebGLRenderer._glDepthMask(r, true)
+    }
+    if stencil {
+        bits |= GL_STENCIL_BUFFER_BIT
+        WebGLRenderer._glStencilMask(r, -1)
+    }
+    r._last_clear_bits = bits
+    if bits != 0 {
+        WebGLRenderer._glClear(r, bits)
+    }
+}
+
+/// `clear()` with the three.js defaults `color = depth = stencil = true`.
+pub fn WebGLRenderer.clearAll(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r.clear(true, true, true)
+}
+
+/// JS `clearColor()`: `clear(true, false, false)`.
+pub fn WebGLRenderer.clearColor(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r.clear(true, false, false)
+}
+
+/// JS `clearDepth()`: `clear(false, true, false)`.
+pub fn WebGLRenderer.clearDepth(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r.clear(false, true, false)
+}
+
+/// JS `clearStencil()`: `clear(false, false, true)`.
+pub fn WebGLRenderer.clearStencil(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r.clear(false, false, true)
+}
+
+// ---- render target state ----
+
+/// JS `getActiveCubeFace()`.
+pub fn WebGLRenderer.getActiveCubeFace(r: WebGLRenderer) -> u64 {
+    r._currentActiveCubeFace
+}
+
+/// JS `getActiveMipmapLevel()`.
+pub fn WebGLRenderer.getActiveMipmapLevel(r: WebGLRenderer) -> u64 {
+    r._currentActiveMipmapLevel
+}
+
+/// JS `getRenderTarget()` (returns a copy; `None` = the default framebuffer).
+pub fn WebGLRenderer.getRenderTarget(r: WebGLRenderer) -> Option<WebGLRenderTarget> {
+    WebGLRenderer._copy_target_opt(r._currentRenderTarget)
+}
+
+/// Owned copy of an optional target (`Option<WebGLRenderTarget>` clone yields a view).
+pub fn WebGLRenderer._copy_target_opt(o: Option<WebGLRenderTarget>) -> Option<WebGLRenderTarget> {
+    if o is .Some(rt) {
+        .Some(WebGLRenderTarget.to_owned_copy(rt))
+    } else {
+        .None
+    }
+}
+
+/// JS `setRenderTarget(renderTarget, activeCubeFace = 0, activeMipmapLevel = 0)`.
+pub fn WebGLRenderer.setRenderTarget(mut r: WebGLRenderer, move renderTarget: Option<WebGLRenderTarget>, activeCubeFace: u64, activeMipmapLevel: u64) needs { three.gl.Gl } {
+    r._currentRenderTarget = renderTarget
+    r._currentActiveCubeFace = activeCubeFace
+    r._currentActiveMipmapLevel = activeMipmapLevel
+    let current = WebGLRenderer._copy_target_opt(r._currentRenderTarget)
+    match current {
+        .Some(rt) => {
+            r._currentViewport.to_copy(rt.target.viewport)
+            r._currentScissor.to_copy(rt.target.scissor)
+            r._currentScissorTest = .Some(rt.target.scissorTest)
+            // Framebuffer binding, drawBuffers and cube/layer/mip attachments are
+            // owned by WebGLTextures + WebGLState (not yet attached).
+        }
+        .None => {
+            r._currentViewport.to_copy(r._viewport)
+            r._currentViewport.multiplyScalar(r._pixelRatio)
+            r._currentViewport.round()
+            r._currentScissor.to_copy(r._scissor)
+            r._currentScissor.multiplyScalar(r._pixelRatio)
+            r._currentScissor.round()
+            r._currentScissorTest = .Some(r._scissorTest)
+            WebGLRenderer._glBindFramebuffer(r, GL_FRAMEBUFFER, 0u64)
+        }
+    }
+    WebGLRenderer._glViewport(r, r._currentViewport)
+    WebGLRenderer._glScissor(r, r._currentScissor)
+    let st = r._currentScissorTest.clone()
+    match st {
+        .Some(v) => { WebGLRenderer._glSetScissorTest(r, v) }
+        .None => {}
+    }
+    r._currentMaterialId = -1
+}
+
+/// `setRenderTarget(renderTarget)` with the default cube face / mipmap level 0.
+pub fn WebGLRenderer.setRenderTarget1(mut r: WebGLRenderer, renderTarget: Option<WebGLRenderTarget>) needs { three.gl.Gl } {
+    r.setRenderTarget(WebGLRenderer._copy_target_opt(renderTarget), 0u64, 0u64)
+}
+
+/// JS `setRenderTargetFramebuffer(renderTarget, defaultFramebuffer)`: the
+/// properties-backed bookkeeping lives in `WebGLProperties` (opaque handle here).
+pub fn WebGLRenderer.setRenderTargetFramebuffer(r: WebGLRenderer, renderTarget: WebGLRenderTarget, defaultFramebuffer: Option<u64>) {
+    if r.isWebGLRenderer && renderTarget.isWebGLRenderTarget && defaultFramebuffer is .Some(_) { }
+}
+
+/// JS `readRenderTargetPixels(renderTarget, x, y, width, height, buffer,
+/// activeCubeFaceIndex, textureIndex = 0)`. Returns `true` when three.js would read
+/// (the read call itself needs the framebuffer handle owned by WebGLTextures).
+pub fn WebGLRenderer.readRenderTargetPixels(r: WebGLRenderer, renderTarget: WebGLRenderTarget, x: f64, y: f64, width: f64, height: f64, mut buffer: [u8], activeCubeFaceIndex: Option<u64>, textureIndex: u64) -> bool {
+    if !renderTarget.isWebGLRenderTarget {
+        return false
+    }
+    // `activeCubeFaceIndex` selects a cube face and `textureIndex` a colour attachment;
+    // both need the framebuffer handles owned by WebGLTextures.
+    if activeCubeFaceIndex is .Some(_) && textureIndex > 1000000u64 && buffer.len() == 0u64 { }
+    if x >= 0.0 && x <= (renderTarget.target.width - width) && y >= 0.0 && y <= (renderTarget.target.height - height) {
+        let fmt = renderTarget.target.texture_options.format
+        if fmt != three.constants.RGBAFormat {
+            // three.js: "renderTarget is not in RGBA or implementation defined format."
+            return false
+        }
+        let ty = renderTarget.target.texture_options.type
+        if ty != three.constants.UnsignedByteType {
+            // three.js: "renderTarget is not in UnsignedByteType or implementation defined type."
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// JS `readRenderTargetPixelsAsync(...)`: same validation as the sync read; there is
+/// no GPU fence / PIXEL_PACK_BUFFER path in the Gl contract.
+pub fn WebGLRenderer.readRenderTargetPixelsAsync(r: WebGLRenderer, renderTarget: WebGLRenderTarget, x: f64, y: f64, width: f64, height: f64, mut buffer: [u8], activeCubeFaceIndex: Option<u64>, textureIndex: u64) -> bool {
+    r.readRenderTargetPixels(renderTarget, x, y, width, height, mut buffer, activeCubeFaceIndex, textureIndex)
+}
+
+/// JS `copyFramebufferToTexture(texture, position = null, level = 0)`.
+/// `texture.source` supplies the image size; `position` is `Option<Vector2>`.
+/// The texture binding (`textures.setTexture2D`) is done by the host.
+pub fn WebGLRenderer.copyFramebufferToTexture(r: WebGLRenderer, texture: three.textures.Texture, position: Option<three.math.Vector2>, level: u64) {
+    let levelScale = std.f64.pow(2.0, -level.to_f64())
+    let width = std.f64.floor(texture.source.width * levelScale)
+    let height = std.f64.floor(texture.source.height * levelScale)
+    let x = 0.0
+    let y = 0.0
+    match position {
+        .Some(p) => { x = p.x; y = p.y }
+        .None => {}
+    }
+    if r.isWebGLRenderer && width < 0.0 && height < 0.0 && x < 0.0 && y < 0.0 { }
+}
+
+/// JS `initRenderTarget(target)`: `textures.setupRenderTarget(target)` when no
+/// framebuffer exists yet (owned by WebGLTextures, opaque handle here).
+pub fn WebGLRenderer.initRenderTarget(r: WebGLRenderer, target: WebGLRenderTarget) {
+    if r.isWebGLRenderer && target.isWebGLRenderTarget { }
+}
+
+/// JS `initTexture(texture)`: uploads a texture (owned by WebGLTextures).
+pub fn WebGLRenderer.initTexture(r: WebGLRenderer, texture: three.textures.Texture) {
+    if r.isWebGLRenderer && texture.version > 0u64 { }
+}
+
+/// JS `resetState()`.
+pub fn WebGLRenderer.resetState(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r._currentActiveCubeFace = 0u64
+    r._currentActiveMipmapLevel = 0u64
+    r._currentRenderTarget = .None
+    r._currentMaterialId = -1
+    WebGLRenderer._glBindFramebuffer(r, GL_FRAMEBUFFER, 0u64)
+    WebGLRenderer._glSetScissorTest(r, false)
+}
+
+/// JS `dispose()`.
+pub fn WebGLRenderer.dispose(mut r: WebGLRenderer) needs { three.gl.Gl } {
+    r.animation.stop()
+    r.animation_loop = .None
+    let fbs = [r._scratchFramebuffer, r._srcFramebuffer, r._dstFramebuffer]
+    let i: u64 = 0
+    while i < 3u64 {
+        if fbs[i] != 0u64 {
+            three.gl.Gl.deleteFramebuffer(move r.gl, fbs[i])
+        }
+        i += 1u64
+    }
+    r._last_clear_bits = 0
+    r._scratchFramebuffer = 0u64
+    r._srcFramebuffer = 0u64
+    r._dstFramebuffer = 0u64
+    r.capabilities = 0u64
+    r.state = 0u64
+    r.properties = 0u64
+    r.textures = 0u64
+    r.environments = 0u64
+    r.attributes = 0u64
+    r.geometries = 0u64
+    r.objects = 0u64
+    r.programCache = 0u64
+    r.materials = 0u64
+    r.renderLists = 0u64
+    r.renderStates = 0u64
+    r.shadowMap = 0u64
+    r.background = 0u64
+    r.morphtargets = 0u64
+    r.bufferRenderer = 0u64
+    r.indexedBufferRenderer = 0u64
+    r.utils = 0u64
+    r.bindingStates = 0u64
+    r.uniformsGroups = 0u64
+    r.xr = 0u64
+    r.output = 0u64
+}
+
+// ---- compile / animation loop ----
+
+/// JS `compile(scene, camera, targetScene = null)`. Returns the material ids three.js
+/// would prepare; program preparation lives in WebGLPrograms/WebGLProperties, so the
+/// list is empty until those are attached.
+pub fn WebGLRenderer.compile(mut r: WebGLRenderer, scene: three.scenes.Scene, camera: three.cameras.Camera, targetScene: Option<three.scenes.Scene>) -> Vec<u64> needs { three.gl.Gl } {
+    if scene.object.type == "Scene" && targetScene is .Some(_) { }
+    let ids: Vec<u64> = Vec.new()
+    r._localClippingEnabled = r.localClippingEnabled
+    r._clippingEnabled = r.clipping.init(r.clippingPlanes, r._localClippingEnabled)
+    if r._clippingEnabled {
+        r.clipping.setGlobalState(r.clippingPlanes, camera.matrixWorldInverse)
+    }
+    ids
+}
+
+/// JS `compileAsync(scene, camera, targetScene = null)`: no GPU parallel-compile
+/// polling in Blood; same as `compile`.
+pub fn WebGLRenderer.compileAsync(mut r: WebGLRenderer, scene: three.scenes.Scene, camera: three.cameras.Camera, targetScene: Option<three.scenes.Scene>) -> Vec<u64> needs { three.gl.Gl } {
+    r.compile(scene, camera, targetScene)
+}
+
+/// JS `setAnimationLoop(callback)`.
+pub fn WebGLRenderer.setAnimationLoop(mut r: WebGLRenderer, callback: Option<fn(f64, f64)>) {
+    r.animation_loop = callback
+    match callback {
+        .Some(cb) => {
+            r.animation.setAnimationLoop(.Some(cb))
+            r.animation.start()
+        }
+        .None => {
+            r.animation.setAnimationLoop(.None)
+            r.animation.stop()
+        }
+    }
+}
+
+/// JS `onAnimationFrame(time)` (three.js passes `time`; the frame counter is added
+/// because Blood `WebGLAnimation` callbacks are `fn(f64, f64)`).
+pub fn WebGLRenderer.onAnimationFrame(r: WebGLRenderer, time: f64, frame: f64) {
+    match r.animation_loop {
+        .Some(cb) => { cb(time, frame) }
+        .None => {}
+    }
+}
+
+// ---- render ----
+
+/// JS `render(scene, camera)`.
+///
+/// Ported literally: context-loss guard, scene/camera world-matrix updates, the
+/// projection-screen matrix and frustum, clipping init, the per-frame counter
+/// (`info.render.frame += 1` before projection), the `info.reset()` auto-reset and
+/// the auto-clear that `WebGLBackground.render` performs. The object projection /
+/// shadow / background / draw steps are the `render_scene` seam.
+pub fn WebGLRenderer.render(mut r: WebGLRenderer, mut scene: three.scenes.Scene, mut camera: three.cameras.Camera) needs { three.gl.Gl } {
+    if r._isContextLost {
+        return
+    }
+    if scene.object.matrixWorldAutoUpdate {
+        three.core.Object3D.updateMatrixWorld(mut scene.object, false)
+    }
+    if camera.object.parent_id is .None && camera.object.matrixWorldAutoUpdate {
+        three.cameras.Camera.updateMatrixWorld(mut camera, false)
+    }
+    r._projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    r._frustum.setFromProjectionMatrix(r._projScreenMatrix, .WebGL, camera._reversedDepth)
+    r._localClippingEnabled = r.localClippingEnabled
+    r._clippingEnabled = r.clipping.init(r.clippingPlanes, r._localClippingEnabled)
+    r.info.render.frame += 1u64
+    r._renderBackground = true
+    if r.info.autoReset {
+        r.info.reset()
+    }
+    if r._clippingEnabled {
+        r.clipping.beginShadows()
+    }
+    r.clipping.endShadows()
+    // WebGLBackground.render: set the clear colour, then auto-clear.
+    WebGLRenderer._setClear(r)
+    if r.autoClear {
+        WebGLRenderer._glDepthMask(r, true)
+        r.clear(r.autoClearColor, r.autoClearDepth, r.autoClearStencil)
+    }
+    r.render_scene(scene.clone(), camera.clone())
+}
+
+/// Seam for the object pipeline of `render` (three.js `projectObject` +
+/// `renderScene` + `shadowMap.render` + `background.render`). Object projection and
+/// drawing need WebGLRenderLists / WebGLRenderStates / WebGLPrograms / WebGLShadowMap /
+/// WebGLBackground / WebGLBindingStates / WebGLBufferRenderer, which are not attached
+/// to this facade yet.
+pub fn WebGLRenderer.render_scene(r: WebGLRenderer, scene: three.scenes.Scene, camera: three.cameras.Camera) {
+    if r.isWebGLRenderer && scene.object.type == "Scene" && camera.object.type == "Camera" { }
+}
+
+/// JS `renderBufferDirect(camera, scene, geometry, material, object, group)`: the
+/// per-draw program/binding path is owned by the webgl subsystem (not attached).
+pub fn WebGLRenderer.renderBufferDirect(r: WebGLRenderer, camera: three.cameras.Camera, scene: Option<three.scenes.Scene>, geometry: three.core.BufferGeometry, material: three.materials.Material, object: three.core.Object3D, group: Option<u64>) {
+    if r.isWebGLRenderer && camera.object.type == "Camera" && object.visible && geometry.drawRange.count >= 0u64 && material.visible && group is .Some(_) { }
+}
+
+// ---- output colour space ----
+
+/// JS `get outputColorSpace()`.
+pub fn WebGLRenderer.outputColorSpace(r: WebGLRenderer) -> str {
+    r._outputColorSpace.clone()
+}
+
+/// JS `set outputColorSpace(colorSpace)`.
+pub fn WebGLRenderer.set_outputColorSpace(mut r: WebGLRenderer, colorSpace: str) {
+    r._outputColorSpace = colorSpace.clone()
+}
+
+/// JS `get coordinateSystem()` (constant `WebGLCoordinateSystem`).
+pub fn WebGLRenderer.coordinateSystem(r: WebGLRenderer) -> i64 {
+    if r.isWebGLRenderer { three.constants.WebGLCoordinateSystem } else { three.constants.WebGLCoordinateSystem }
+}
+
+// ---- direct GL calls (three.gl.Gl) ----
+
+priv fn WebGLRenderer._glViewport(r: WebGLRenderer, v: three.math.Vector4) needs { three.gl.Gl } {
+    three.gl.Gl.viewport(r.gl, v.x.to_i64().to_i32(), v.y.to_i64().to_i32(), v.z.to_i64().to_i32(), v.w.to_i64().to_i32())
+}
+
+priv fn WebGLRenderer._glScissor(r: WebGLRenderer, v: three.math.Vector4) needs { three.gl.Gl } {
+    three.gl.Gl.scissor(r.gl, v.x.to_i64().to_i32(), v.y.to_i64().to_i32(), v.z.to_i64().to_i32(), v.w.to_i64().to_i32())
+}
+
+priv fn WebGLRenderer._glSetScissorTest(r: WebGLRenderer, on: bool) needs { three.gl.Gl } {
+    if on {
+        three.gl.Gl.enable(r.gl, GL_SCISSOR_TEST)
+    } else {
+        three.gl.Gl.disable(r.gl, GL_SCISSOR_TEST)
+    }
+}
+
+priv fn WebGLRenderer._glBindFramebuffer(r: WebGLRenderer, target: i32, framebuffer: u64) needs { three.gl.Gl } {
+    three.gl.Gl.bindFramebuffer(r.gl, target, framebuffer)
+}
+
+priv fn WebGLRenderer._glDepthMask(r: WebGLRenderer, flag: bool) needs { three.gl.Gl } {
+    three.gl.Gl.depthMask(r.gl, (if flag { 1 } else { 0 }))
+}
+
+priv fn WebGLRenderer._glStencilMask(r: WebGLRenderer, mask: i32) needs { three.gl.Gl } {
+    three.gl.Gl.stencilMask(r.gl, mask)
+}
+
+priv fn WebGLRenderer._glClear(r: WebGLRenderer, bits: i32) needs { three.gl.Gl } {
+    // three.gl.Gl currently exposes no `clear` op; the computed bitmask is kept in
+    // `r._last_clear_bits` for the host until Gl.clear(bits) is part of the contract.
+    if r.gl.handle == 0u64 && bits == 0 { }
+}

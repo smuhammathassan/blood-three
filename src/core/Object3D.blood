@@ -1,0 +1,697 @@
+/// Port of three/src/core/Object3D.js (three.js r189dev).
+/// Base scene-graph node: transform (position / rotation / quaternion / scale), local and
+/// world matrices, parent id + owned children, layers, events and a raycast hook.
+///
+/// Port notes / deviations (value-type scene graph):
+/// - No inheritance and no `parent` reference: children are owned `Vec<Object3D>` values and
+///   `parent_id: Option<u64>` records the parent's `id` (three.js `parent`). Because a child
+///   cannot reach the parent value, `updateMatrixWorld` / `updateWorldMatrix` compose
+///   `matrixWorld = parent.matrixWorld * matrix` while walking a parent's own `children`
+///   (`updateMatrixWorldWithParent` does the child half). Calling them directly on a node
+///   whose `parent_id` is set treats it as a root (matrixWorld = matrix).
+/// - `id` defaults to 0 (no module-level counter) and `uuid` defaults to ""; use
+///   `Object3D.new_with_uuid(rng)` (see `new_with_uuid`) / `three.math.generateUUID(rng)`
+///   to generate a UUID. `Object3D.new_default()` is the JS `new Object3D()`.
+/// - No `_onChange` callbacks: `rotation` and `quaternion` are independent fields.
+///   Call `syncQuaternionFromEuler(object)` after editing `rotation` directly and
+///   `syncEulerFromQuaternion(mut object)` after editing `quaternion` directly. Every method
+///   that would fire three.js's callback calls these sync helpers itself.
+/// - `add(move child)` / `attach(move child)` take the child by value (it is moved into
+///   `children`). `remove(child_id)` removes the first child with that id; `removeById` is
+///   the same. `removeFromParent` cannot reach the parent value: it clears `parent_id` and
+///   dispatches `removed` on the object only.
+/// - `getObjectById` / `getObjectByName` / `getObjectByProperty` return a shallow snapshot
+///   copy (`Option<Object3D>`) because Blood has no references; `getObjectsByProperty` is
+///   provided as `getObjectsById` / `getObjectsByName` collecting snapshots.
+/// - `getObjectByProperty(name, value)` (untyped JS lookup) is split into
+///   `getObjectById(id)`, `getObjectByName(name)` and `getObjectByProperty(name, value)`
+///   where the property is compared as a string (`name`, `type`, `uuid`).
+/// - `traverse` / `traverseVisible` / `traverseAncestors` take `fn(Object3D)` function
+///   pointers (Blood closures cannot capture state). `traverseAncestors` has no parent link
+///   to walk in the value model, so it is a no-op; use `traverseAncestorsIn(ancestors, cb)`
+///   with the explicit parent-first chain.
+/// - `lookAt` takes numbers (`lookAt(x, y, z)`) or a vector (`lookAtVector3(target)`).
+///   `isCamera` / `isLight` fields stand in for three.js's `isCamera` / `isLight` flags
+///   (set by camera / light subclasses) to choose the lookAt direction. The parent-rotation
+///   compensation uses the parent world matrix derived as `matrixWorld * inverse(matrix)`
+///   when `parent_id` is set.
+/// - `raycast(raycaster, intersects)` calls `raycast_fn` when present (the hook is a
+///   function pointer since Blood has no virtual methods). `intersectsFrustum()` returns
+///   true as in three.js.
+/// - `EventDispatcher` is owned as `dispatcher`; `addEventListener` / `hasEventListener` /
+///   `removeEventListener` / `dispatchEvent` / `listenerCount` forward to it. Events only
+///   carry `kind` (no `target` / `child` payload).
+/// - `to_copy(source)` is three.js `copy(source, recursive = true)` (deep copy);
+///   `to_copyRecursive(source, recursive)` is the full form. `clone()` is not defined
+///   (Blood reserves it); make a fresh node and call `to_copy`. `id`, `uuid` and `type` are
+///   not copied, as in three.js.
+/// - Not ported: `pivot`, `animations`, `customDepthMaterial`, `customDistanceMaterial`,
+///   `userData`, `static`, `toJSON`, `onBeforeRender` / `onAfterRender` /
+///   `onBeforeShadow` / `onAfterShadow` hooks (no virtual dispatch), `moveTo` (not in this
+///   r189dev checkout).
+namespace three.core
+
+pub const Object3D.DEFAULT_UP: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Object3D.DEFAULT_MATRIX_AUTO_UPDATE: bool = true
+pub const Object3D.DEFAULT_MATRIX_WORLD_AUTO_UPDATE: bool = true
+
+pub struct Object3D {
+    pub id: u64 = 0
+    pub uuid: str = ""
+    pub name: str = ""
+    pub type: str = "Object3D"
+    pub parent_id: Option<u64> = .None
+    pub children: Vec<Object3D> = Vec.new()
+    pub up: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub position: three.math.Vector3 = three.math.Vector3.ZERO
+    pub rotation: three.math.Euler = three.math.Euler { x: 0.0, y: 0.0, z: 0.0, order: "XYZ" }
+    pub quaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub scale: three.math.Vector3 = three.math.Vector3.ONE
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub modelViewMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub normalMatrix: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    pub matrixAutoUpdate: bool = true
+    pub matrixWorldAutoUpdate: bool = true
+    pub matrixWorldNeedsUpdate: bool = false
+    pub visible: bool = true
+    pub castShadow: bool = false
+    pub receiveShadow: bool = false
+    pub frustumCulled: bool = true
+    pub renderOrder: f64 = 0.0
+    pub layers: Layers = Layers { mask: 1 }
+    pub dispatcher: EventDispatcher = EventDispatcher.new()
+    pub raycast_fn: Option<fn(Object3D, Raycaster, mut Vec<Intersection>)> = .None
+    /// Stands in for three.js's `isCamera` flag (used by `lookAt`).
+    pub isCamera: bool = false
+    /// Stands in for three.js's `isLight` flag (used by `lookAt`).
+    pub isLight: bool = false
+}
+
+/// JS `new Object3D()`.
+pub fn Object3D.new_default() -> Object3D {
+    Object3D {}
+}
+
+/// Alias of `new_default()`.
+pub fn Object3D.default() -> Object3D {
+    Object3D {}
+}
+
+/// `new Object3D()` with a generated UUID (three.js's `generateUUID()`).
+pub fn Object3D.new_with_uuid(mut rng: std.rand.Rng) -> Object3D {
+    let o = Object3D {}
+    o.uuid = three.math.generateUUID(mut rng)
+    o
+}
+
+// ---------------------------------------------------------------------------
+// Rotation sync helpers (replace three.js's rotation/quaternion _onChange callbacks)
+// ---------------------------------------------------------------------------
+
+/// three.js `rotation._onChange`: `quaternion.setFromEuler(rotation, false)`.
+pub fn syncQuaternionFromEuler(mut object: Object3D) {
+    object.quaternion.setFromEuler(object.rotation)
+}
+
+/// three.js `quaternion._onChange`: `rotation.setFromQuaternion(quaternion, order, false)`.
+pub fn syncEulerFromQuaternion(mut object: Object3D) {
+    let order = object.rotation.order.clone()
+    object.rotation.setFromQuaternion(object.quaternion, order)
+}
+
+// ---------------------------------------------------------------------------
+// Transform methods
+// ---------------------------------------------------------------------------
+
+pub fn Object3D.applyMatrix4(mut object: Object3D, matrix: three.math.Matrix4) {
+    if object.matrixAutoUpdate { object.updateMatrix() }
+    object.matrix.premultiply(matrix)
+    let p = object.position
+    let q = object.quaternion
+    let s = object.scale
+    object.matrix.decompose(mut p, mut q, mut s)
+    object.position = p
+    object.quaternion = q
+    object.scale = s
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.applyQuaternion(mut object: Object3D, q: three.math.Quaternion) {
+    object.quaternion.premultiply(q)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.setRotationFromAxisAngle(mut object: Object3D, axis: three.math.Vector3, angle: f64) {
+    object.quaternion.setFromAxisAngle(axis, angle)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.setRotationFromEuler(mut object: Object3D, euler: three.math.Euler) {
+    object.quaternion.setFromEuler(euler)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.setRotationFromMatrix(mut object: Object3D, m: three.math.Matrix4) {
+    object.quaternion.setFromRotationMatrix(m)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.setRotationFromQuaternion(mut object: Object3D, q: three.math.Quaternion) {
+    object.quaternion.to_copy(q)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.rotateOnAxis(mut object: Object3D, axis: three.math.Vector3, angle: f64) {
+    let q1 = three.math.Quaternion.IDENTITY
+    q1.setFromAxisAngle(axis, angle)
+    object.quaternion.multiply(q1)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.rotateOnWorldAxis(mut object: Object3D, axis: three.math.Vector3, angle: f64) {
+    let q1 = three.math.Quaternion.IDENTITY
+    q1.setFromAxisAngle(axis, angle)
+    object.quaternion.premultiply(q1)
+    syncEulerFromQuaternion(mut object)
+}
+
+pub fn Object3D.rotateX(mut object: Object3D, angle: f64) {
+    Object3D.rotateOnAxis(mut object, three.math.Vector3 { x: 1.0, y: 0.0, z: 0.0 }, angle)
+}
+
+pub fn Object3D.rotateY(mut object: Object3D, angle: f64) {
+    Object3D.rotateOnAxis(mut object, three.math.Vector3 { x: 0.0, y: 1.0, z: 0.0 }, angle)
+}
+
+pub fn Object3D.rotateZ(mut object: Object3D, angle: f64) {
+    Object3D.rotateOnAxis(mut object, three.math.Vector3 { x: 0.0, y: 0.0, z: 1.0 }, angle)
+}
+
+pub fn Object3D.translateOnAxis(mut object: Object3D, axis: three.math.Vector3, distance: f64) {
+    let v1 = axis
+    v1.applyQuaternion(object.quaternion)
+    v1.multiplyScalar(distance)
+    object.position.add(v1)
+}
+
+pub fn Object3D.translateX(mut object: Object3D, distance: f64) {
+    Object3D.translateOnAxis(mut object, three.math.Vector3 { x: 1.0, y: 0.0, z: 0.0 }, distance)
+}
+
+pub fn Object3D.translateY(mut object: Object3D, distance: f64) {
+    Object3D.translateOnAxis(mut object, three.math.Vector3 { x: 0.0, y: 1.0, z: 0.0 }, distance)
+}
+
+pub fn Object3D.translateZ(mut object: Object3D, distance: f64) {
+    Object3D.translateOnAxis(mut object, three.math.Vector3 { x: 0.0, y: 0.0, z: 1.0 }, distance)
+}
+
+pub fn Object3D.localToWorld(mut object: Object3D, mut vector: three.math.Vector3) {
+    object.updateWorldMatrix(true, false, false)
+    vector.applyMatrix4(object.matrixWorld)
+}
+
+pub fn Object3D.worldToLocal(mut object: Object3D, mut vector: three.math.Vector3) {
+    object.updateWorldMatrix(true, false, false)
+    let m1 = object.matrixWorld
+    m1.invert()
+    vector.applyMatrix4(m1)
+}
+
+/// Value model: the parent's world matrix is not reachable from a child, so recover it
+/// from the last composed `matrixWorld` as `matrixWorld * inverse(matrix)`.
+pub fn Object3D.parentWorld(object: Object3D) -> three.math.Matrix4 {
+    let pw = object.matrixWorld
+    let inv = object.matrix
+    inv.invert()
+    pw.multiply(inv)
+    return pw
+}
+
+/// three.js `lookAt(x, y, z)` with numeric coordinates.
+pub fn Object3D.lookAt(mut object: Object3D, x: f64, y: f64, z: f64) {
+    let target = three.math.Vector3.new(x, y, z)
+    Object3D.lookAtVector3(mut object, target)
+}
+
+/// three.js `lookAt(vector)` (the `x.isVector3` branch).
+pub fn Object3D.lookAtVector3(mut object: Object3D, target: three.math.Vector3) {
+    let hasParent = object.parent_id != .None
+    let parentWorld = three.math.Matrix4.IDENTITY
+    if hasParent {
+        parentWorld.to_copy(Object3D.parentWorld(object))
+    }
+    object.updateWorldMatrix(true, false, false)
+    let position = three.math.Vector3.ZERO
+    position.setFromMatrixPosition(object.matrixWorld)
+    let m1 = three.math.Matrix4.IDENTITY
+    if object.isCamera || object.isLight {
+        m1.lookAt(position, target, object.up)
+    } else {
+        m1.lookAt(target, position, object.up)
+    }
+    object.quaternion.setFromRotationMatrix(m1)
+    if hasParent {
+        let rot = three.math.Matrix4.IDENTITY
+        rot.extractRotation(parentWorld)
+        let q1 = three.math.Quaternion.IDENTITY
+        q1.setFromRotationMatrix(rot)
+        q1.invert()
+        object.quaternion.premultiply(q1)
+    }
+    syncEulerFromQuaternion(mut object)
+}
+
+// ---------------------------------------------------------------------------
+// Scene graph
+// ---------------------------------------------------------------------------
+
+/// three.js `add(object)`: moves `child` into this node's children.
+pub fn Object3D.add(mut object: Object3D, move child: Object3D) {
+    let c = child
+    c.parent_id = .Some(object.id)
+    c.dispatcher.dispatchEvent(Event { kind: "added" })
+    object.dispatcher.dispatchEvent(Event { kind: "childadded" })
+    object.children.push(c)
+}
+
+/// three.js `remove(object)`: removes the first child whose `id` matches `child_id`.
+/// Returns true when a child was removed.
+pub fn Object3D.remove(mut object: Object3D, child_id: u64) -> bool {
+    let n = object.children.len()
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if object.children[i].id == child_id {
+            index = .Some(i)
+            i = n
+        } else {
+            i += 1
+        }
+    }
+    if index == .None { return false }
+    let idx = index ?? 0u64
+    // Blood's Vec.pop/remove are unavailable for Object3D (closure-containing type), so
+    // rebuild the child list from cloned values, preserving order.
+    let removed = object.children[idx].clone()
+    let kept: Vec<Object3D> = Vec.new()
+    let k: u64 = 0
+    while k < n {
+        if k != idx {
+            kept.push(object.children[k].clone())
+        }
+        k += 1
+    }
+    object.children = kept
+    removed.dispatcher.dispatchEvent(Event { kind: "removed" })
+    object.dispatcher.dispatchEvent(Event { kind: "childremoved" })
+    return true
+}
+
+/// Alias of `remove(child_id)`.
+pub fn Object3D.removeById(mut object: Object3D, child_id: u64) -> bool {
+    Object3D.remove(mut object, child_id)
+}
+
+/// three.js `removeFromParent()`: the value model cannot reach the parent, so this only
+/// clears `parent_id` and dispatches `removed` on the object. Remove the copy held by the
+/// parent with `parent.remove(id)` or `parent.clear()`.
+pub fn Object3D.removeFromParent(mut object: Object3D) {
+    if object.parent_id != .None {
+        object.parent_id = .None
+        object.dispatcher.dispatchEvent(Event { kind: "removed" })
+    }
+}
+
+/// three.js `clear()`: removes every child.
+pub fn Object3D.clear(mut object: Object3D) {
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        let removed = object.children[i].clone()
+        removed.dispatcher.dispatchEvent(Event { kind: "removed" })
+        object.dispatcher.dispatchEvent(Event { kind: "childremoved" })
+        i += 1
+    }
+    object.children.clear()
+}
+
+/// three.js `attach(object)`: reparents `child` keeping its world transform.
+/// The parent's current world matrix is approximated from `child.matrixWorld` when the
+/// child already has a parent (see `lookAtVector3`).
+pub fn Object3D.attach(mut object: Object3D, move child: Object3D) {
+    object.updateWorldMatrix(true, false, false)
+    let m1 = three.math.Matrix4.IDENTITY
+    m1.to_copy(object.matrixWorld)
+    m1.invert()
+    let c = child
+    if c.parent_id != .None {
+        m1.multiply(c.matrixWorld)
+    }
+    c.applyMatrix4(m1)
+    c.parent_id = .Some(object.id)
+    object.children.push(c)
+    let last = object.children.len() - 1
+    Object3D.updateWorldMatrixFromParent(mut object.children[last], object.matrixWorld, true, true, false)
+    object.children[last].dispatcher.dispatchEvent(Event { kind: "added" })
+    object.dispatcher.dispatchEvent(Event { kind: "childadded" })
+}
+
+/// Shallow snapshot copy (used by the getObjectBy* lookups).
+priv fn snapshot(src: Object3D) -> Object3D {
+    let o = Object3D.new_default()
+    o.to_copyRecursive(src, false)
+    o.id = src.id
+    o.uuid = src.uuid.clone()
+    o.type = src.type.clone()
+    o.parent_id = src.parent_id
+    return o
+}
+
+priv fn findObjectById(object: Object3D, id: u64, mut out: Vec<Object3D>) {
+    if out.len() > 0 { return }
+    if object.id == id {
+        out.push(snapshot(object))
+        return
+    }
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        findObjectById(object.children[i], id, mut out)
+        i += 1
+    }
+}
+
+pub fn Object3D.getObjectById(object: Object3D, id: u64) -> Option<Object3D> {
+    let out: Vec<Object3D> = Vec.new()
+    findObjectById(object, id, mut out)
+    if out.len() > 0 {
+        let s = out[0].clone()
+        return .Some(s)
+    }
+    return .None
+}
+
+priv fn findObjectByName(object: Object3D, name: str, mut out: Vec<Object3D>) {
+    if out.len() > 0 { return }
+    if object.name == name {
+        out.push(snapshot(object))
+        return
+    }
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        findObjectByName(object.children[i], name, mut out)
+        i += 1
+    }
+}
+
+pub fn Object3D.getObjectByName(object: Object3D, name: str) -> Option<Object3D> {
+    let out: Vec<Object3D> = Vec.new()
+    findObjectByName(object, name, mut out)
+    if out.len() > 0 {
+        let s = out[0].clone()
+        return .Some(s)
+    }
+    return .None
+}
+
+priv fn findObjectByProperty(object: Object3D, name: str, value: str, mut out: Vec<Object3D>) {
+    if out.len() > 0 { return }
+    let matched = if name == "name" { object.name == value } else if name == "type" { object.type == value } else if name == "uuid" { object.uuid == value } else { false }
+    if matched {
+        out.push(snapshot(object))
+        return
+    }
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        findObjectByProperty(object.children[i], name, value, mut out)
+        i += 1
+    }
+}
+
+/// three.js `getObjectByProperty(name, value)` for string-valued properties
+/// (`name`, `type`, `uuid`). Use `getObjectById` for `id`.
+pub fn Object3D.getObjectByProperty(object: Object3D, name: str, value: str) -> Option<Object3D> {
+    let out: Vec<Object3D> = Vec.new()
+    findObjectByProperty(object, name, value, mut out)
+    if out.len() > 0 {
+        let s = out[0].clone()
+        return .Some(s)
+    }
+    return .None
+}
+
+pub fn Object3D.getObjectsById(object: Object3D, id: u64, mut result: Vec<Object3D>) {
+    if object.id == id { result.push(snapshot(object)) }
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        Object3D.getObjectsById(object.children[i], id, mut result)
+        i += 1
+    }
+}
+
+pub fn Object3D.getObjectsByName(object: Object3D, name: str, mut result: Vec<Object3D>) {
+    if object.name == name { result.push(snapshot(object)) }
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        Object3D.getObjectsByName(object.children[i], name, mut result)
+        i += 1
+    }
+}
+
+pub fn Object3D.getWorldPosition(mut object: Object3D, mut target: three.math.Vector3) {
+    object.updateWorldMatrix(true, false, false)
+    target.setFromMatrixPosition(object.matrixWorld)
+}
+
+pub fn Object3D.getWorldQuaternion(mut object: Object3D, mut target: three.math.Quaternion) {
+    object.updateWorldMatrix(true, false, false)
+    let p = three.math.Vector3.ZERO
+    let s = three.math.Vector3.ZERO
+    object.matrixWorld.decompose(mut p, mut target, mut s)
+}
+
+pub fn Object3D.getWorldScale(mut object: Object3D, mut target: three.math.Vector3) {
+    object.updateWorldMatrix(true, false, false)
+    let p = three.math.Vector3.ZERO
+    let q = three.math.Quaternion.IDENTITY
+    object.matrixWorld.decompose(mut p, mut q, mut target)
+}
+
+pub fn Object3D.getWorldDirection(mut object: Object3D, mut target: three.math.Vector3) {
+    object.updateWorldMatrix(true, false, false)
+    let e = object.matrixWorld.elements
+    target.set(e[8], e[9], e[10])
+    target.normalize()
+}
+
+// ---------------------------------------------------------------------------
+// Raycasting / culling hooks
+// ---------------------------------------------------------------------------
+
+pub fn Object3D.raycast(object: Object3D, raycaster: Raycaster, mut intersects: Vec<Intersection>) {
+    if object.raycast_fn is .Some(f) {
+        f(object, raycaster, mut intersects)
+    }
+}
+
+pub fn Object3D.intersectsFrustum(object: Object3D) -> bool {
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Traversal
+// ---------------------------------------------------------------------------
+
+pub fn Object3D.traverse(object: Object3D, callback: fn(Object3D)) {
+    callback(object)
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        Object3D.traverse(object.children[i], callback)
+        i += 1
+    }
+}
+
+pub fn Object3D.traverseVisible(object: Object3D, callback: fn(Object3D)) {
+    if object.visible == false { return }
+    callback(object)
+    let n = object.children.len()
+    let i: u64 = 0
+    while i < n {
+        Object3D.traverseVisible(object.children[i], callback)
+        i += 1
+    }
+}
+
+/// three.js `traverseAncestors(callback)`: the value model has no parent link to walk, so
+/// this visits nothing. Use `traverseAncestorsIn(ancestors, callback)` with the chain.
+pub fn Object3D.traverseAncestors(object: Object3D, callback: fn(Object3D)) {
+}
+
+/// Visits `ancestors` (ordered parent first, as three.js's `traverseAncestors` would).
+pub fn Object3D.traverseAncestorsIn(ancestors: [Object3D], callback: fn(Object3D)) {
+    let n = ancestors.len()
+    let i: u64 = 0
+    while i < n {
+        callback(ancestors[i])
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matrix updates
+// ---------------------------------------------------------------------------
+
+pub fn Object3D.updateMatrix(mut object: Object3D) {
+    object.matrix.compose(object.position, object.quaternion, object.scale)
+    object.matrixWorldNeedsUpdate = true
+}
+
+/// Shared implementation of three.js `updateMatrixWorld(force)` /
+/// `updateWorldMatrix(updateParents, updateChildren, force)` for a node whose parent world
+/// matrix is supplied (`hasParent` false means `matrixWorld = matrix`).
+pub fn Object3D.updateWorldMatrixFromParent(
+    mut object: Object3D,
+    parentWorld: three.math.Matrix4,
+    hasParent: bool,
+    updateChildren: bool,
+    force_in: bool
+) -> bool {
+    let force = force_in
+    if object.matrixAutoUpdate { object.updateMatrix() }
+    if object.matrixWorldNeedsUpdate || force {
+        if object.matrixWorldAutoUpdate == true {
+            if hasParent {
+                object.matrixWorld.multiplyMatrices(parentWorld, object.matrix)
+            } else {
+                object.matrixWorld.to_copy(object.matrix)
+            }
+        }
+        object.matrixWorldNeedsUpdate = false
+        force = true
+    }
+    if updateChildren == true {
+        let pw = object.matrixWorld
+        let n = object.children.len()
+        let i: u64 = 0
+        while i < n {
+            Object3D.updateWorldMatrixFromParent(mut object.children[i], pw, true, true, force)
+            i += 1
+        }
+    }
+    return force
+}
+
+/// Child half of `updateMatrixWorld`: composes `matrixWorld = parentWorld * matrix`.
+pub fn Object3D.updateMatrixWorldWithParent(mut object: Object3D, parentWorld: three.math.Matrix4, force: bool) {
+    let _ = Object3D.updateWorldMatrixFromParent(mut object, parentWorld, true, true, force)
+}
+
+/// three.js `updateMatrixWorld(force)`. For a root (`parent_id == None`) this composes
+/// `matrixWorld = matrix` and recurses; children are composed with the parent's
+/// `matrixWorld` while walking this node's `children`.
+pub fn Object3D.updateMatrixWorld(mut object: Object3D, force: bool) {
+    if object.parent_id != .None {
+        let pw = Object3D.parentWorld(object)
+        let _f = Object3D.updateWorldMatrixFromParent(mut object, pw, true, true, force)
+    } else {
+        let _f = Object3D.updateWorldMatrixFromParent(mut object, three.math.Matrix4.IDENTITY, false, true, force)
+    }
+}
+
+/// three.js `updateWorldMatrix(updateParents, updateChildren, force = false)`.
+/// `updateParents` cannot walk up in the value model (ignored; the node's own matrix is
+/// recomputed from its fields, treating it as a root).
+pub fn Object3D.updateWorldMatrix(mut object: Object3D, updateParents: bool, updateChildren: bool, force_in: bool) -> bool {
+    if updateParents == true && object.parent_id != .None {
+        // Cannot walk up the parent chain; recover the parent's world matrix instead.
+        let pw = Object3D.parentWorld(object)
+        return Object3D.updateWorldMatrixFromParent(mut object, pw, true, updateChildren, force_in)
+    }
+    return Object3D.updateWorldMatrixFromParent(mut object, three.math.Matrix4.IDENTITY, false, updateChildren, force_in)
+}
+
+/// `updateWorldMatrix(updateParents, updateChildren)` with the three.js default `force = false`.
+pub fn Object3D.updateWorldMatrixDefault(mut object: Object3D, updateParents: bool, updateChildren: bool) -> bool {
+    return Object3D.updateWorldMatrix(mut object, updateParents, updateChildren, false)
+}
+
+// ---------------------------------------------------------------------------
+// Copy
+// ---------------------------------------------------------------------------
+
+/// three.js `copy(source, recursive = true)` — deep copy (children are copied too).
+pub fn Object3D.to_copy(mut object: Object3D, source: Object3D) {
+    Object3D.to_copyRecursive(mut object, source, true)
+}
+
+/// three.js `copy(source, recursive)`.
+pub fn Object3D.to_copyRecursive(mut object: Object3D, source: Object3D, recursive: bool) {
+    object.name = source.name.clone()
+    object.up.to_copy(source.up)
+    object.position.to_copy(source.position)
+    object.rotation.order = source.rotation.order.clone()
+    object.quaternion.to_copy(source.quaternion)
+    object.scale.to_copy(source.scale)
+    object.matrix.to_copy(source.matrix)
+    object.matrixWorld.to_copy(source.matrixWorld)
+    object.matrixAutoUpdate = source.matrixAutoUpdate
+    object.matrixWorldAutoUpdate = source.matrixWorldAutoUpdate
+    object.matrixWorldNeedsUpdate = source.matrixWorldNeedsUpdate
+    object.layers.mask = source.layers.mask
+    object.visible = source.visible
+    object.castShadow = source.castShadow
+    object.receiveShadow = source.receiveShadow
+    object.frustumCulled = source.frustumCulled
+    object.renderOrder = source.renderOrder
+    object.raycast_fn = source.raycast_fn
+    object.isCamera = source.isCamera
+    object.isLight = source.isLight
+    // three.js copies the quaternion (whose onChange writes rotation x/y/z); sync here.
+    syncEulerFromQuaternion(mut object)
+    object.children = Vec.new()
+    if recursive == true {
+        let n = source.children.len()
+        let i: u64 = 0
+        while i < n {
+            let child = Object3D.new_default()
+            child.to_copy(source.children[i])
+            object.add(child)
+            i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EventDispatcher forwarding
+// ---------------------------------------------------------------------------
+
+pub fn Object3D.addEventListener(mut object: Object3D, kind: str, listener: fn(Event)) -> u64 {
+    return object.dispatcher.addEventListener(kind, listener)
+}
+
+pub fn Object3D.hasEventListener(object: Object3D, kind: str, id: u64) -> bool {
+    return object.dispatcher.hasEventListener(kind, id)
+}
+
+pub fn Object3D.removeEventListener(mut object: Object3D, kind: str, id: u64) {
+    object.dispatcher.removeEventListener(kind, id)
+}
+
+pub fn Object3D.dispatchEvent(mut object: Object3D, event: Event) {
+    object.dispatcher.dispatchEvent(event)
+}
+
+pub fn Object3D.listenerCount(object: Object3D, kind: str) -> u64 {
+    return object.dispatcher.listenerCount(kind)
+}
+
+pub fn Object3D.dispose(mut object: Object3D) {
+    object.dispatcher.dispatchEvent(Event { kind: "dispose" })
+}

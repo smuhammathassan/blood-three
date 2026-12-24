@@ -1,0 +1,250 @@
+/// Port of three/src/animation/AnimationObjectGroup.js (three.js r189dev).
+/// A group of objects animated as one: cached/active object regions, per-path
+/// PropertyBindings and a subscription list (`subscribe_` / `unsubscribe_`).
+///
+/// Port notes / deviations (value semantics):
+/// - The group OWNS its objects (`objects: Vec<three.core.Object3D>`). JS varargs
+///   `add(...objects)` / `remove(...objects)` / `uncache(...objects)` become
+///   `add(move object)`, `remove(uuid: str) -> Option<Object3D>` and
+///   `uncache(uuid: str) -> Option<Object3D>`: `remove` swaps the object into the cached
+///   region (the group keeps it, as in three.js) and returns a copy; `uncache` deletes it
+///   from the group and returns a copy. Objects are keyed by `uuid` (or
+///   `"name:" + name` when the uuid is empty — see `rootKeyOf`).
+/// - `_indicesByUUID` / `_bindingsIndicesByPath` are `std.Map<str, u64>`. Per-path
+///   binding arrays hold `Option<PropertyBinding>` (three.js leaves holes for cached
+///   objects); they are indexed by object index.
+/// - `subscribe_(path, parsedPath)` returns the path index (three.js returns the
+///   bindings array); `getBinding(pathIndex, objectIndex)` returns a copy;
+///   `setBinding(pathIndex, objectIndex, binding)` writes one back.
+/// - `uuid` defaults to `""` (use `generateUUID(mut g, mut rng)`); `stats` is a method
+///   returning `AnimationObjectGroupStats` instead of getters.
+/// - `isAnimationObjectGroup` flag is not stored (the Blood type is the type).
+namespace three.animation
+
+pub struct AnimationObjectGroup {
+    pub uuid: str = ""
+    pub objects: Vec<three.core.Object3D> = Vec.new()
+    /// Objects `[0 .. nCachedObjects)` are cached (removed but retained for reuse).
+    pub nCachedObjects: u64 = 0
+    pub indicesByUUID: std.Map<str, u64> = std.Map.new()
+    pub paths: Vec<str> = Vec.new()
+    pub parsedPaths: Vec<ParsedTrackName> = Vec.new()
+    /// `bindings[pathIndex][objectIndex]` (None for cached / unsubscribed slots).
+    pub bindings: Vec<Vec<Option<PropertyBinding>>> = Vec.new()
+    pub bindingsIndicesByPath: std.Map<str, u64> = std.Map.new()
+}
+
+pub struct AnimationObjectGroupStats {
+    pub objectsTotal: u64 = 0
+    pub objectsInUse: u64 = 0
+    pub bindingsPerObject: u64 = 0
+}
+
+pub fn AnimationObjectGroup.new() -> AnimationObjectGroup {
+    AnimationObjectGroup {}
+}
+
+pub fn AnimationObjectGroup.default() -> AnimationObjectGroup {
+    AnimationObjectGroup {}
+}
+
+pub fn AnimationObjectGroup.generateUUID(mut g: AnimationObjectGroup, mut rng: std.rand.Rng) {
+    g.uuid = three.math.generateUUID(mut rng)
+}
+
+/// `stats` getters: total objects, objects in use, bindings (paths) per object.
+pub fn AnimationObjectGroup.stats(g: AnimationObjectGroup) -> AnimationObjectGroupStats {
+    AnimationObjectGroupStats {
+        objectsTotal: g.objects.len(),
+        objectsInUse: g.objects.len() - g.nCachedObjects,
+        bindingsPerObject: g.bindings.len(),
+    }
+}
+
+fn swapObjects(mut v: Vec<three.core.Object3D>, i: u64, j: u64) {
+    if i == j { return }
+    // Object3D holds function pointers, so std.mem.replace is unavailable; clone-swap.
+    let a = v[i].clone()
+    let b = v[j].clone()
+    v[i] = b
+    v[j] = a
+}
+
+fn swapBindingSlots(mut v: Vec<Option<PropertyBinding>>, i: u64, j: u64) {
+    if i == j { return }
+    let a = std.mem.replace(mut v[i], move .None)
+    let b = std.mem.replace(mut v[j], move a)
+    v[i] = move b
+}
+
+/// `add(...objects)` for one object (moved into the group).
+pub fn AnimationObjectGroup.add(mut g: AnimationObjectGroup, move object: three.core.Object3D) {
+    let uuid = rootKeyOf(object)
+    let nBindings = g.bindings.len()
+    let nCachedObjects = g.nCachedObjects
+    let existing = g.indicesByUUID.lookup(uuid)
+    if existing is .None {
+        let index = g.objects.len()
+        g.indicesByUUID.insert(uuid, index)
+        g.objects.push(move object)
+        for j in 0..nBindings {
+            let pb = PropertyBinding.new(g.objects[index], g.paths[j], .Some(g.parsedPaths[j]))
+            g.bindings[j].push(.Some(pb))
+        }
+    } else {
+        let index = existing ?? 0u64
+        if index < nCachedObjects {
+            let firstActiveIndex = nCachedObjects - 1u64
+            nCachedObjects = firstActiveIndex
+            let lastCachedUuid = rootKeyOf(g.objects[firstActiveIndex])
+            g.indicesByUUID.insert(lastCachedUuid, index)
+            // swap objects[index] <-> objects[firstActiveIndex]; the new object takes
+            // firstActiveIndex (three.js: objects[index] = lastCachedObject; objects[firstActiveIndex] = object)
+            swapObjects(mut g.objects, index, firstActiveIndex)
+            g.objects[firstActiveIndex] = move object
+            g.indicesByUUID.insert(uuid, firstActiveIndex)
+            for j in 0..nBindings {
+                swapBindingSlots(mut g.bindings[j], index, firstActiveIndex)
+                if g.bindings[j][index].is_none() {
+                    let pb = PropertyBinding.new(g.objects[firstActiveIndex], g.paths[j], .Some(g.parsedPaths[j]))
+                    g.bindings[j][index] = .Some(pb)
+                }
+            }
+        }
+        // else: already active (three.js only logs an error for a uuid clash)
+    }
+    g.nCachedObjects = nCachedObjects
+}
+
+/// `remove(...objects)` for one object: swaps it into the cached region and returns a
+/// copy (the group keeps its cached copy). `None` if the object is unknown.
+pub fn AnimationObjectGroup.remove(mut g: AnimationObjectGroup, uuid: str) -> Option<three.core.Object3D> {
+    let existing = g.indicesByUUID.lookup(uuid)
+    if existing is .None { return .None }
+    let index = existing ?? 0u64
+    let nCached = g.nCachedObjects
+    if index >= nCached {
+        let lastCachedIndex = nCached
+        nCached += 1u64
+        let firstActiveUuid = rootKeyOf(g.objects[lastCachedIndex])
+        g.indicesByUUID.insert(firstActiveUuid, index)
+        swapObjects(mut g.objects, index, lastCachedIndex)
+        g.indicesByUUID.insert(uuid.clone(), lastCachedIndex)
+        for j in 0..g.bindings.len() {
+            swapBindingSlots(mut g.bindings[j], index, lastCachedIndex)
+        }
+    }
+    g.nCachedObjects = nCached
+    .Some(g.objects[nCached - 1u64].clone())
+}
+
+/// `uncache(...objects)` for one object: deletes it from the group and returns a copy.
+pub fn AnimationObjectGroup.uncache(mut g: AnimationObjectGroup, uuid: str) -> Option<three.core.Object3D> {
+    let existing = g.indicesByUUID.lookup(uuid)
+    if existing is .None { return .None }
+    let index = existing ?? 0u64
+    let removed = g.objects[index].clone()
+    let nCached = g.nCachedObjects
+    let nObjects = g.objects.len()
+    let nBindings = g.bindings.len()
+    if index < nCached {
+        let firstActiveIndex = nCached - 1u64
+        nCached = firstActiveIndex
+        let lastIndex = nObjects - 1u64
+        nObjects = lastIndex
+        // objects[index] = objects[firstActiveIndex]; objects[firstActiveIndex] = objects[lastIndex]; pop
+        swapObjects(mut g.objects, index, firstActiveIndex)
+        if index != firstActiveIndex {
+            let uuidMoved = rootKeyOf(g.objects[index])
+            g.indicesByUUID.insert(uuidMoved, index)
+        }
+        swapObjects(mut g.objects, firstActiveIndex, lastIndex)
+        if firstActiveIndex != lastIndex {
+            let uuidMoved = rootKeyOf(g.objects[firstActiveIndex])
+            g.indicesByUUID.insert(uuidMoved, firstActiveIndex)
+        }
+        g.objects = g.objects.slice(0u64, lastIndex)
+        for j in 0..nBindings {
+            swapBindingSlots(mut g.bindings[j], index, firstActiveIndex)
+            swapBindingSlots(mut g.bindings[j], firstActiveIndex, lastIndex)
+            g.bindings[j] = g.bindings[j].slice(0u64, lastIndex)
+        }
+    } else {
+        let lastIndex = nObjects - 1u64
+        nObjects = lastIndex
+        swapObjects(mut g.objects, index, lastIndex)
+        if index != lastIndex {
+            let uuidMoved = rootKeyOf(g.objects[index])
+            g.indicesByUUID.insert(uuidMoved, index)
+        }
+        g.objects = g.objects.slice(0u64, lastIndex)
+        for j in 0..nBindings {
+            swapBindingSlots(mut g.bindings[j], index, lastIndex)
+            g.bindings[j] = g.bindings[j].slice(0u64, lastIndex)
+        }
+    }
+    g.indicesByUUID.remove(uuid)
+    g.nCachedObjects = nCached
+    .Some(removed)
+}
+
+/// `subscribe_(path, parsedPath)`: registers a path and returns its path index. New
+/// bindings are created for the currently active objects.
+pub fn AnimationObjectGroup.subscribe(mut g: AnimationObjectGroup, path: str, parsedPath: ParsedTrackName) -> u64 {
+    let existing = g.bindingsIndicesByPath.lookup(path)
+    if existing is .Some(i) { return i }
+    let index = g.bindings.len()
+    g.bindingsIndicesByPath.insert(path.clone(), index)
+    g.paths.push(path.clone())
+    g.parsedPaths.push(parsedPath.clone())
+    let nObjects = g.objects.len()
+    let nCached = g.nCachedObjects
+    let arr: Vec<Option<PropertyBinding>> = Vec.new()
+    for i in 0..nObjects {
+        if i < nCached {
+            arr.push(.None)
+        } else {
+            let pb = PropertyBinding.new(g.objects[i], path, .Some(parsedPath))
+            arr.push(.Some(pb))
+        }
+    }
+    g.bindings.push(move arr)
+    index
+}
+
+/// `unsubscribe_(path)`: removes the path registration (swap-remove, as three.js).
+pub fn AnimationObjectGroup.unsubscribe(mut g: AnimationObjectGroup, path: str) {
+    let existing = g.bindingsIndicesByPath.lookup(path)
+    if existing is .None { return }
+    let index = existing ?? 0u64
+    let last = g.bindings.len() - 1u64
+    let lastPath = g.paths[last].clone()
+    g.bindingsIndicesByPath.insert(lastPath, index)
+    let a = std.mem.replace(mut g.bindings[index], move Vec.new())
+    g.bindings[index] = move g.bindings[last]
+    g.bindings = g.bindings.slice(0u64, last)
+    g.parsedPaths[index] = g.parsedPaths[last].clone()
+    g.parsedPaths = g.parsedPaths.slice(0u64, last)
+    g.paths[index] = g.paths[last].clone()
+    g.paths = g.paths.slice(0u64, last)
+    g.bindingsIndicesByPath.remove(path)
+}
+
+/// Snapshot of the binding for `(pathIndex, objectIndex)`.
+pub fn AnimationObjectGroup.getBinding(g: AnimationObjectGroup, pathIndex: u64, objectIndex: u64) -> Option<PropertyBinding> {
+    if pathIndex >= g.bindings.len() { return .None }
+    if objectIndex >= g.bindings[pathIndex].len() { return .None }
+    g.bindings[pathIndex][objectIndex].clone()
+}
+
+/// Replaces the binding for `(pathIndex, objectIndex)`.
+pub fn AnimationObjectGroup.setBinding(
+    mut g: AnimationObjectGroup,
+    pathIndex: u64,
+    objectIndex: u64,
+    binding: PropertyBinding
+) {
+    if pathIndex >= g.bindings.len() { return }
+    if objectIndex >= g.bindings[pathIndex].len() { return }
+    g.bindings[pathIndex][objectIndex] = .Some(binding)
+}

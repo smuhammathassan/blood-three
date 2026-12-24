@@ -1,0 +1,354 @@
+/// Port of three/src/objects/InstancedMesh.js (three.js r189dev).
+/// A `Mesh` rendered once per instance, with per-instance matrices (`instanceMatrix`)
+/// and optional per-instance colors (`instanceColor`).
+///
+/// Port notes / deviations:
+/// - Blood has no inheritance: `InstancedMesh` embeds `pub mesh: three.objects.Mesh`
+///   (holding `object`, `geometry`, `material`, morph targets). Callers use
+///   `instanced.mesh.object` / `instanced.mesh.geometry` / `instanced.mesh.material`.
+/// - `instanceMatrix` is an owned `three.core.InstancedBufferAttribute` with an
+///   `AttributeArray.F64` array of `count * 16` values (JS `Float32Array`).
+///   `instanceColor` is `Option<InstancedBufferAttribute>` (3 components per instance).
+/// - `morphTexture` / `previousMorphTexture` (JS `DataTexture` of floats) are replaced by
+///   `morphData: Option<Vec<f64>>` + `morphWidth: u64` (row = baseInfluenceSum + influences).
+///   `setMorphAt(index, influences)` takes the influences array directly (three.js takes
+///   an object with `morphTargetInfluences`); `getMorphAt(index, influences)` fills the
+///   output `Vec<f64>` (three.js writes `object.morphTargetInfluences`).
+/// - `raycast`: three.js stamps `intersect.instanceId` and `intersect.object`. Blood's
+///   `three.core.Intersection` has no `instanceId` field, so `raycast` pushes plain
+///   `Intersection` records (object_id = the InstancedMesh object's id) and
+///   `raycastInstanced(raycaster, intersects: Vec<InstancedIntersection>)` returns
+///   `InstancedIntersection { intersection, instanceId }` records.
+/// - `getMatrixAt(index, matrix)` / `getColorAt(index, color)` mutate the out-param
+///   (`mut matrix` / `mut color` at call sites).
+/// - `to_copy` / `to_copyRecursive` deep-copy `instanceMatrix` / `instanceColor`.
+/// - `dispose()` dispatches the Object3D `dispose` event (Mesh has no own dispose in
+///   three.js); BufferAttribute has no `dispose()` in Blood, so the attribute side is a
+///   no-op, and `morphData` is cleared.
+/// - `isInstancedMesh` flag and `toJSON` are omitted.
+namespace three.objects
+
+/// A raycast hit on an InstancedMesh that also carries the instance id
+/// (three.js sets `intersect.instanceId`).
+@derive(Copy)
+pub struct InstancedIntersection {
+    pub intersection: three.core.Intersection = three.core.Intersection {}
+    pub instanceId: u64 = 0
+}
+
+pub struct InstancedMesh {
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub instanceMatrix: three.core.InstancedBufferAttribute = three.core.InstancedBufferAttribute.new_default(.F64(Vec.new<f64>()), 16u64, false)
+    pub instanceColor: Option<three.core.InstancedBufferAttribute> = .None
+    pub morphData: Option<Vec<f64>> = .None
+    pub morphWidth: u64 = 0
+    pub count: u64 = 0
+    pub boundingBox: Option<three.math.Box3> = .None
+    pub boundingSphere: Option<three.math.Sphere> = .None
+}
+
+/// `new InstancedMesh(geometry, material, count)`.
+pub fn InstancedMesh.new(move geometry: three.core.BufferGeometry, move material: three.materials.Material, count: u64) -> InstancedMesh {
+    let m = three.objects.Mesh.new(geometry, material)
+    m.object.type = "InstancedMesh"
+    let n = count * 16u64
+    let values = Vec.new<f64>()
+    let k: u64 = 0u64
+    while k < n {
+        values.push(0.0)
+        k += 1u64
+    }
+    let im = InstancedMesh {
+        mesh: m,
+        instanceMatrix: three.core.InstancedBufferAttribute.new_default(.F64(values), 16u64, false),
+        instanceColor: .None,
+        morphData: .None,
+        morphWidth: 0u64,
+        count,
+        boundingBox: .None,
+        boundingSphere: .None
+    }
+    let i: u64 = 0u64
+    while i < count {
+        InstancedMesh.setMatrixAt(mut im, i, three.math.Matrix4.IDENTITY)
+        i += 1u64
+    }
+    im
+}
+
+// ---------------------------------------------------------------------------
+// Matrix / color / morph accessors
+// ---------------------------------------------------------------------------
+
+fn im_write_matrix(mut attr: three.core.InstancedBufferAttribute, offset: u64, m: three.math.Matrix4) {
+    let k: u64 = 0u64
+    while k < 16u64 {
+        attr.attribute.array.set_f64(offset + k, m.elements[k])
+        k += 1u64
+    }
+}
+
+fn im_read_matrix(attr: three.core.InstancedBufferAttribute, offset: u64, mut m: three.math.Matrix4) {
+    let k: u64 = 0u64
+    while k < 16u64 {
+        m.elements[k] = attr.attribute.array.get_f64(offset + k)
+        k += 1u64
+    }
+}
+
+/// three.js `setMatrixAt(index, matrix)`.
+pub fn InstancedMesh.setMatrixAt(mut im: InstancedMesh, index: u64, matrix: three.math.Matrix4) {
+    im_write_matrix(mut im.instanceMatrix, index * 16u64, matrix)
+}
+
+/// three.js `getMatrixAt(index, matrix)`.
+pub fn InstancedMesh.getMatrixAt(im: InstancedMesh, index: u64, mut matrix: three.math.Matrix4) {
+    im_read_matrix(im.instanceMatrix, index * 16u64, mut matrix)
+}
+
+/// three.js `setColorAt(index, color)` — allocates `instanceColor` filled with 1 on first use.
+pub fn InstancedMesh.setColorAt(mut im: InstancedMesh, index: u64, color: three.math.Color) {
+    if im.instanceColor is .None {
+        let n = im.instanceMatrix.attribute.count * 3u64
+        let values = Vec.new<f64>()
+        let k: u64 = 0u64
+        while k < n {
+            values.push(1.0)
+            k += 1u64
+        }
+        im.instanceColor = .Some(three.core.InstancedBufferAttribute.new_default(.F64(values), 3u64, false))
+    }
+    let attr = match im.instanceColor {
+        .Some(existing) => {
+            let copy = three.core.InstancedBufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64, false)
+            copy.to_copy(existing)
+            copy
+        }
+        .None => three.core.InstancedBufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64, false)
+    }
+    let offset = index * 3u64
+    attr.attribute.array.set_f64(offset, color.r)
+    attr.attribute.array.set_f64(offset + 1u64, color.g)
+    attr.attribute.array.set_f64(offset + 2u64, color.b)
+    im.instanceColor = .Some(attr)
+}
+
+/// three.js `getColorAt(index, color)` — white when no instance colors exist.
+pub fn InstancedMesh.getColorAt(im: InstancedMesh, index: u64, mut color: three.math.Color) {
+    match im.instanceColor {
+        .Some(attr) => {
+            let offset = index * 3u64
+            color.r = attr.attribute.array.get_f64(offset)
+            color.g = attr.attribute.array.get_f64(offset + 1u64)
+            color.b = attr.attribute.array.get_f64(offset + 2u64)
+        }
+        .None => color.setRGBWorking(1.0, 1.0, 1.0)
+    }
+}
+
+/// three.js `setMorphAt(index, object)` — `influences` is `object.morphTargetInfluences`.
+pub fn InstancedMesh.setMorphAt(mut im: InstancedMesh, index: u64, influences: [f64]) {
+    let len = influences.len() + 1u64
+    if im.morphData is .None {
+        let values = Vec.new<f64>()
+        let n = len * im.count
+        let k: u64 = 0u64
+        while k < n {
+            values.push(0.0)
+            k += 1u64
+        }
+        im.morphData = .Some(values)
+        im.morphWidth = len
+    }
+    let sum = 0.0
+    let i: u64 = 0u64
+    while i < influences.len() {
+        sum += influences[i]
+        i += 1u64
+    }
+    let baseInfluence = if im.mesh.geometry.morphTargetsRelative { 1.0 } else { 1.0 - sum }
+    let dataIndex = len * index
+    if im.morphData is .Some(_) {
+        let data = match im.morphData {
+            .Some(d) => d.clone()
+            .None => Vec.new<f64>()
+        }
+        data[dataIndex] = baseInfluence
+        let j: u64 = 0u64
+        while j < influences.len() {
+            data[dataIndex + 1u64 + j] = influences[j]
+            j += 1u64
+        }
+        im.morphData = .Some(data)
+    }
+}
+
+/// three.js `getMorphAt(index, object)` — writes the influences (len = width - 1) into `influences`.
+pub fn InstancedMesh.getMorphAt(im: InstancedMesh, index: u64, mut influences: Vec<f64>) {
+    influences.clear()
+    let data = match im.morphData {
+        .Some(d) => d
+        .None => return
+    }
+    let len = im.morphWidth
+    if len <= 1u64 { return }
+    let dataIndex = index * len + 1u64
+    let i: u64 = 0u64
+    while i < len - 1u64 {
+        influences.push(data[dataIndex + i])
+        i += 1u64
+    }
+}
+
+/// three.js `updateMorphTargets()` — no-op (instances have no per-instance morph targets).
+pub fn InstancedMesh.updateMorphTargets(im: InstancedMesh) {
+}
+
+// ---------------------------------------------------------------------------
+// Bounding volumes
+// ---------------------------------------------------------------------------
+
+/// three.js `computeBoundingBox()`.
+pub fn InstancedMesh.computeBoundingBox(mut im: InstancedMesh) {
+    let bb = match im.boundingBox {
+        .Some(b) => b
+        .None => three.math.Box3.empty()
+    }
+    if im.mesh.geometry.boundingBox is .None {
+        im.mesh.geometry.computeBoundingBox()
+    }
+    let gbb = im.mesh.geometry.boundingBox ?? three.math.Box3.empty()
+    bb.makeEmpty()
+    let i: u64 = 0u64
+    while i < im.count {
+        let local = three.math.Matrix4.IDENTITY
+        InstancedMesh.getMatrixAt(im, i, mut local)
+        let box = gbb.clone()
+        box.applyMatrix4(local)
+        bb.union(box)
+        i += 1u64
+    }
+    im.boundingBox = .Some(bb)
+}
+
+/// three.js `computeBoundingSphere()`.
+pub fn InstancedMesh.computeBoundingSphere(mut im: InstancedMesh) {
+    let bs = match im.boundingSphere {
+        .Some(s) => s
+        .None => three.math.Sphere.empty()
+    }
+    if im.mesh.geometry.boundingSphere is .None {
+        im.mesh.geometry.computeBoundingSphere()
+    }
+    let gbs = im.mesh.geometry.boundingSphere ?? three.math.Sphere.empty()
+    bs.makeEmpty()
+    let i: u64 = 0u64
+    while i < im.count {
+        let local = three.math.Matrix4.IDENTITY
+        InstancedMesh.getMatrixAt(im, i, mut local)
+        let sphere = gbs.clone()
+        sphere.applyMatrix4(local)
+        bs.union(sphere)
+        i += 1u64
+    }
+    im.boundingSphere = .Some(bs)
+}
+
+// ---------------------------------------------------------------------------
+// Raycast
+// ---------------------------------------------------------------------------
+
+fn im_raycast_impl(mut im: InstancedMesh, raycaster: three.core.Raycaster, mut out: Vec<InstancedIntersection>) {
+    let matrixWorld = im.mesh.object.matrixWorld
+    if im.boundingSphere is .None { InstancedMesh.computeBoundingSphere(mut im) }
+    let bs = im.boundingSphere ?? three.math.Sphere.empty()
+    let sphere = bs.clone()
+    sphere.applyMatrix4(matrixWorld)
+    if raycaster.ray.intersectsSphere(sphere) == false { return }
+
+    let g = three.core.BufferGeometry.new()
+    g.to_copy(im.mesh.geometry)
+    let mat = three.materials.Material.default()
+    mat.to_copy(im.mesh.material)
+    let m = three.objects.Mesh.new(g, mat)
+
+    let raycastTimes = im.count
+    let instanceId: u64 = 0u64
+    while instanceId < raycastTimes {
+        let local = three.math.Matrix4.IDENTITY
+        InstancedMesh.getMatrixAt(im, instanceId, mut local)
+        let world = three.math.Matrix4.IDENTITY
+        world.multiplyMatrices(matrixWorld, local)
+        m.object.matrixWorld.to_copy(world)
+        let tmp = Vec.new<three.core.Intersection>()
+        three.objects.Mesh.raycast(m, raycaster, mut tmp)
+        let j: u64 = 0u64
+        while j < tmp.len() {
+            let hit = tmp[j]
+            hit.object_id = im.mesh.object.id
+            out.push(InstancedIntersection { intersection: hit, instanceId })
+            j += 1u64
+        }
+        instanceId += 1u64
+    }
+}
+
+/// three.js `raycast(raycaster, intersects)` — pushes plain `Intersection` records.
+pub fn InstancedMesh.raycast(mut im: InstancedMesh, raycaster: three.core.Raycaster, mut intersects: Vec<three.core.Intersection>) {
+    let hits = Vec.new<InstancedIntersection>()
+    im_raycast_impl(mut im, raycaster, mut hits)
+    let i: u64 = 0u64
+    while i < hits.len() {
+        intersects.push(hits[i].intersection)
+        i += 1u64
+    }
+}
+
+/// three.js `raycast` keeping `instanceId` (see `InstancedIntersection`).
+pub fn InstancedMesh.raycastInstanced(mut im: InstancedMesh, raycaster: three.core.Raycaster, mut intersects: Vec<InstancedIntersection>) {
+    im_raycast_impl(mut im, raycaster, mut intersects)
+}
+
+// ---------------------------------------------------------------------------
+// Copy / dispose
+// ---------------------------------------------------------------------------
+
+/// three.js `copy(source, recursive = true)` (called `to_copy` in Blood).
+pub fn InstancedMesh.to_copy(mut im: InstancedMesh, source: InstancedMesh) {
+    InstancedMesh.to_copyRecursive(mut im, source, true)
+}
+
+/// three.js `copy(source, recursive)`.
+pub fn InstancedMesh.to_copyRecursive(mut im: InstancedMesh, source: InstancedMesh, recursive: bool) {
+    im.mesh.to_copyRecursive(source.mesh, recursive)
+    im.instanceMatrix.to_copy(source.instanceMatrix)
+    im.instanceColor = match source.instanceColor {
+        .Some(c) => {
+            let copy = three.core.InstancedBufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64, false)
+            copy.to_copy(c)
+            .Some(copy)
+        }
+        .None => .None
+    }
+    im.morphData = match source.morphData {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    im.morphWidth = source.morphWidth
+    im.count = source.count
+    im.boundingBox = match source.boundingBox {
+        .Some(b) => .Some(b.clone())
+        .None => .None
+    }
+    im.boundingSphere = match source.boundingSphere {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+/// three.js `dispose()`.
+pub fn InstancedMesh.dispose(mut im: InstancedMesh) {
+    three.core.Object3D.dispose(mut im.mesh.object)
+    im.morphData = .None
+    im.morphWidth = 0u64
+}

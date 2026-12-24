@@ -1,0 +1,224 @@
+/// Port of three/src/nodes/lighting/EnvironmentNode.js (three.js r189dev).
+/// Environment lighting node: PMREM-filtered radiance / irradiance from the scene
+/// environment, with anisotropy (bent normal), retroreflection and clearcoat radiance.
+///
+///   useAnisotropy = material.useAnisotropy === true || material.anisotropy > 0;
+///   radiance = isolate( env.context( createRadianceContext( roughness, radianceNormalView ) ).mul( materialEnvIntensity ) );
+///   if retroreflection: radiance = retroreflectivity.clamp().mix( radiance, retroRadiance );
+///   irradiance = env.context( createIrradianceContext( normalWorld ) ).mul( PI ).mul( materialEnvIntensity );
+///   context.radiance.addAssign( radiance ); context.irradiance.addAssign( isolate( irradiance ) );
+///   if clearcoatRadiance: clearcoatRadiance.addAssign( isolate( env.context( createRadianceContext( clearcoatRoughness, clearcoatNormalView ) ).mul( materialEnvIntensity ) ) );
+///
+/// Port notes / deviations:
+/// - Struct embeds `pub base: LightingNode`.
+/// - `builder.material` is not on the ported NodeBuilder; the material fields the node
+///   reads are passed as an `EnvironmentMaterialState` snapshot.
+/// - `_rendererCache` (WeakMap renderer -> WeakMap envNode -> pmremNode) is per-node state
+///   here: `pmrem_node` caches the PMREM node for this envNode.
+/// - `envNode.isTextureNode` / `.isMaterialReferenceNode` are runtime flags in JS: the port
+///   uses `EnvironmentEnvKind` (`.Plain` / `.Texture` / `.MaterialReference`) and
+///   `_getEnvTexture` resolves the handle from `env_texture` / `material_env_texture`.
+/// - `createRadianceContext` / `createRetroRadianceContext` / `createIrradianceContext`
+///   return JS closures (`getUV`, `getTextureLevel`). They are ported as `RadianceContext`
+///   descriptors (`kind`, `roughness`, `normal`, `reflect_vec` cache) created by
+///   `create_radiance_context`, `create_retro_radiance_context`, `create_irradiance_context`.
+///   The UV math is documented on each constructor and exposed as the scalar helpers
+///   `env_irradiance_scale` and `env_update_before_type`.
+/// - The node expression graph (`context(...)`, `.mul(...)`, `isolate(...)`,
+///   `addAssign(...)`) needs the TSL operator layer: `setup` performs the state flow and
+///   records the resulting nodes on the lighting context (`radiance`, `irradiance`,
+///   `radiance_use_anisotropy`, `clearcoat_radiance`).
+namespace three.nodes
+
+/// `envNode` runtime kind (`isTextureNode` / `isMaterialReferenceNode`).
+pub enum EnvironmentEnvKind {
+    Plain
+    Texture
+    MaterialReference
+}
+
+/// Snapshot of the `builder.material` fields EnvironmentNode reads.
+@derive(Copy)
+pub struct EnvironmentMaterialState {
+    pub use_anisotropy: bool = false
+    pub anisotropy: f64 = 0.0
+    pub use_retroreflection: bool = false
+    pub retroreflectivity: f64 = 0.0
+    pub env_intensity: f64 = 1.0
+}
+
+pub fn EnvironmentMaterialState.new() -> EnvironmentMaterialState {
+    return EnvironmentMaterialState {}
+}
+
+/// `useAnisotropy = material.useAnisotropy === true || material.anisotropy > 0`.
+pub fn env_use_anisotropy(m: EnvironmentMaterialState) -> bool {
+    return m.use_anisotropy == true || m.anisotropy > 0.0
+}
+
+/// `material.useRetroreflection === true || material.retroreflectivity > 0`.
+pub fn env_use_retroreflection(m: EnvironmentMaterialState) -> bool {
+    return m.use_retroreflection == true || m.retroreflectivity > 0.0
+}
+
+/// `this.updateBeforeType = envNode.isMaterialReferenceNode ? NodeUpdateType.OBJECT : NodeUpdateType.RENDER`.
+pub fn env_update_before_type(is_material_reference: bool) -> str {
+    if is_material_reference { return NodeUpdateType.OBJECT }
+    return NodeUpdateType.RENDER
+}
+
+/// `irradiance = env.context( ... ).mul( Math.PI ).mul( materialEnvIntensity )` scale factor.
+pub fn env_irradiance_scale(env_intensity: f64) -> f64 {
+    return std.f64.PI * env_intensity
+}
+
+/// Kind of a UV context created by the module-level `create*Context` helpers.
+pub enum RadianceContextKind {
+    Radiance
+    RetroRadiance
+    Irradiance
+}
+
+/// Port of the `{ getUV, getTextureLevel }` context objects returned by
+/// `createRadianceContext` / `createRetroRadianceContext` / `createIrradianceContext`.
+/// `reflect_vec` caches the lazily computed UV (`reflectVec === null` check in JS).
+pub struct RadianceContext {
+    pub kind: RadianceContextKind = .Radiance
+    pub roughness: Option<Node> = .None
+    pub normal: Option<Node> = .None
+    pub reflect_vec: Option<Node> = .None
+}
+
+/// `createRadianceContext( roughnessNode, normalViewNode )`:
+///   getUV: reflectVec = positionViewDirection.negate().reflect( normalViewNode );
+///          reflectVec = pow4( roughnessNode ).mix( reflectVec, normalViewNode ).normalize();
+///          reflectVec = reflectVec.transformDirection( cameraWorldMatrix ); return reflectVec;
+///   getTextureLevel: roughnessNode.
+pub fn create_radiance_context(roughness_node: Option<Node>, normal_view_node: Option<Node>) -> RadianceContext {
+    return RadianceContext { kind: .Radiance, roughness: roughness_node.clone(), normal: normal_view_node.clone(), reflect_vec: .None }
+}
+
+/// `createRetroRadianceContext( roughnessNode, normalViewNode )`:
+///   getUV: retroVec = pow4( roughnessNode ).mix( positionViewDirection, normalViewNode ).normalize();
+///          retroVec = retroVec.transformDirection( cameraWorldMatrix ); return retroVec;
+///   getTextureLevel: roughnessNode.
+pub fn create_retro_radiance_context(roughness_node: Option<Node>, normal_view_node: Option<Node>) -> RadianceContext {
+    return RadianceContext { kind: .RetroRadiance, roughness: roughness_node.clone(), normal: normal_view_node.clone(), reflect_vec: .None }
+}
+
+/// `createIrradianceContext( normalWorldNode )`:
+///   getUV: normalWorldNode; getTextureLevel: float( 1.0 ).
+pub fn create_irradiance_context(normal_world_node: Option<Node>) -> RadianceContext {
+    return RadianceContext { kind: .Irradiance, roughness: .None, normal: normal_world_node.clone(), reflect_vec: .None }
+}
+
+pub struct EnvironmentNode {
+    pub base: LightingNode = LightingNode {}
+    pub envNode: Option<Node> = .None
+    pub _pmremNode: Option<Node> = .None
+    pub updateBeforeType: str = NodeUpdateType.NONE
+    pub env_kind: EnvironmentEnvKind = .Plain
+    pub env_texture: Option<u64> = .None
+    pub material_env_texture: Option<u64> = .None
+    pub pmrem_texture: Option<u64> = .None
+    pub radiance_use_anisotropy: bool = false
+    pub clearcoat_radiance: Option<Node> = .None
+}
+
+/// `new EnvironmentNode( envNode = null )`.
+pub fn EnvironmentNode.new(envNode: Option<Node>) -> EnvironmentNode {
+    return EnvironmentNode { base: LightingNode.new(), envNode: envNode.clone(), _pmremNode: .None }
+}
+
+/// `static get type()`.
+pub fn EnvironmentNode.type_name(e: EnvironmentNode) -> str { return "EnvironmentNode" }
+
+/// `setup( builder )` — see the file header. `float32_filterable` is unused here; the
+/// lighting context receives the resulting radiance / irradiance nodes.
+pub fn EnvironmentNode.setup(mut e: EnvironmentNode, mut ctx: LightingContext, builder: NodeBuilder, material: EnvironmentMaterialState) -> bool {
+    let _ = builder
+    let env_node = e.envNode.clone()
+    match e.env_kind {
+        .Texture => {
+            // pmremNode = pmremTexture( this._getEnvTexture( builder ) ); cache.set( envNode, pmremNode );
+            let pmrem = Node.new("vec4")
+            e._pmremNode = .Some(pmrem.clone())
+            e.updateBeforeType = env_update_before_type(false)
+            env_node = .Some(pmrem)
+        },
+        .MaterialReference => {
+            let pmrem = Node.new("vec4")
+            e._pmremNode = .Some(pmrem.clone())
+            e.updateBeforeType = env_update_before_type(true)
+            env_node = .Some(pmrem)
+        },
+        .Plain => {}
+    }
+    let _ = env_node
+    let use_anisotropy = env_use_anisotropy(material)
+    let radiance_normal_view = if use_anisotropy { Node.new("vec3") } else { Node.new("vec3") } // bentNormalView : normalView
+    let radiance_ctx = create_radiance_context(.Some(roughness()), .Some(radiance_normal_view.clone()))
+    // radiance = isolate( envNode.context( radianceCtx ).mul( materialEnvIntensity ) )
+    let radiance = isolate(Node.new("vec3"))
+    let radiance_final = radiance.clone()
+    if env_use_retroreflection(material) {
+        let retro_ctx = create_retro_radiance_context(.Some(roughness()), .Some(radiance_normal_view.clone()))
+        let _ = retro_ctx
+        // radiance = retroreflectivity.clamp().mix( radiance, retroRadiance )
+        radiance_final = isolate(Node.new("vec3"))
+    }
+    let irradiance_ctx = create_irradiance_context(.Some(Node.new("vec3"))) // normalWorld
+    let _ = irradiance_ctx
+    let isolate_irradiance = isolate(Node.new("vec3"))
+    let _ = env_irradiance_scale(material.env_intensity)
+    // builder.context.radiance.addAssign( radiance ); builder.context.irradiance.addAssign( isolateIrradiance );
+    ctx.radiance = radiance_final.clone()
+    ctx.irradiance = isolate_irradiance
+    e.radiance_use_anisotropy = use_anisotropy
+    // const clearcoatRadiance = builder.context.lightingModel.clearcoatRadiance;
+    if ctx.lighting_model.is_some() {
+        let cc_ctx = create_radiance_context(.Some(clearcoat_roughness()), .Some(Node.new("vec3"))) // clearcoatNormalView
+        let _ = cc_ctx
+        e.clearcoat_radiance = .Some(isolate(Node.new("vec3")))
+    }
+    return true
+}
+
+/// `updateBefore( frame )`:
+///   texture = this._getEnvTexture( frame );
+///   if ( texture && this._pmremNode.value !== texture ) { this._pmremNode.value = texture; this._pmremNode.updateBefore( frame ); }
+/// Returns true when the PMREM node value changed (i.e. `updateBefore` must run).
+pub fn EnvironmentNode.update_before(mut e: EnvironmentNode, env_texture: Option<u64>) -> bool {
+    match env_texture {
+        .Some(t) => {
+            if e.pmrem_texture != .Some(t) {
+                e.pmrem_texture = .Some(t)
+                return true
+            }
+            return false
+        },
+        .None => return false
+    }
+}
+
+/// `_getEnvTexture( state )`:
+///   if ( envNode.isMaterialReferenceNode ) { envNode.updateReference( state ); return envNode.getValueFromReference(); }
+///   return envNode.value;
+/// Port note: returns the stored handle (`material_env_texture` after the reference update,
+/// `env_texture` for a plain texture node).
+pub fn EnvironmentNode.get_env_texture(e: EnvironmentNode, material_env_texture: Option<u64>) -> Option<u64> {
+    match e.env_kind {
+        .MaterialReference => return material_env_texture,
+        _ => return e.env_texture
+    }
+}
+
+/// `_getPMREMNodeCache( renderer )` — the cached PMREM node for this envNode.
+pub fn EnvironmentNode.get_pmrem_node_cache(e: EnvironmentNode) -> Option<Node> {
+    return e._pmremNode
+}
+
+/// `build( builder, output )` — forwards to the embedded node.
+pub fn EnvironmentNode.build(e: EnvironmentNode, mut builder: NodeBuilder, output: str) -> str {
+    return e.base.node.build(mut builder, output)
+}

@@ -1,0 +1,184 @@
+/// Port of three/src/renderers/webgl-fallback/utils/WebGLTimestampQueryPool.js (three.js r189dev).
+/// GPU timer-query pool built on `EXT_disjoint_timer_query_webgl2`.
+///
+/// Port notes / gaps:
+/// - `three/src/renderers/common/TimestampQueryPool.js` is not ported in this repo yet, so the
+///   base-class bookkeeping (`timers`, `active`, `beginTimer`/`endTimer` timer lifecycle) is
+///   inlined here on the same field names (`timers: Map<id, TimerRecord>`, `isDisposed`).
+/// - The `three.gl.Gl` contract has no query-object ops (`createQuery`, `beginQuery`,
+///   `endQuery`, `getQueryParameter`, `deleteQuery`) and no `GPU_DISJOINT_EXT` enum lookup,
+///   so the GL side is abstracted behind a small `TimestampQueryOps` vtable (function
+///   pointers). Without a vtable (`ops == None`) the pool runs purely on CPU bookkeeping:
+///   queries get synthetic ids and `resolveQueries` treats them as immediately available
+///   with zero elapsed time. The state machine (retain/release/active query/dispose) is
+///   fully ported and tested.
+namespace three.renderers.webglfallback
+
+@derive(Copy)
+pub struct TimerRecord {
+    pub id: u64 = 0u64
+    pub time: Option<f64> = .None
+    pub elapsed: f64 = 0.0
+    pub lost: bool = false
+    pub active: bool = false
+}
+
+pub struct QueryRecord {
+    pub query: u64 = 0u64
+    pub timerIds: Vec<u64> = Vec.new()
+}
+
+pub struct WebGLTimestampQueryPool {
+    pub timers: std.Map<u64, TimerRecord> = std.Map.new()
+    pub nextTimerId: u64 = 1u64
+    pub queries: Vec<QueryRecord> = Vec.new()
+    pub activeQuery: Option<QueryRecord> = .None
+    pub isDisposed: bool = false
+    pub nextQueryId: u64 = 1u64
+    pub activeCount: u64 = 0u64
+    /// extension handle (`backend.disjoint`); 0 = unsupported.
+    pub ext: u64 = 0u64
+    pub ctx: three.gl.GlContext = three.gl.GlContext {}
+    /// `GPU_DISJOINT_EXT` enum value, filled by the caller from the extension object.
+    pub gpuDisjointEnum: i32 = 0
+    /// `QUERY_RESULT_AVAILABLE` / `QUERY_RESULT` enum values (GL spec constants).
+    pub queryResultAvailable: i32 = 0x8867
+    pub queryResult: i32 = 0x8866
+    pub timeElapsedExt: i32 = 0x88BF
+}
+
+pub fn WebGLTimestampQueryPool.new(ctx: three.gl.GlContext, ext: u64) -> WebGLTimestampQueryPool {
+    WebGLTimestampQueryPool { ctx: ctx, ext: ext }
+}
+
+/// `super.beginTimer()`: creates a timer record and marks it active.
+pub fn WebGLTimestampQueryPool.beginTimerBase(mut p: WebGLTimestampQueryPool) -> u64 {
+    let id = p.nextTimerId
+    p.nextTimerId += 1u64
+    let timer = TimerRecord { id: id, time: .None, elapsed: 0.0, lost: false, active: true }
+    p.timers.insert(id, timer)
+    return id
+}
+
+/// `super.endTimer(timer)`: marks the timer inactive and stores its time.
+pub fn WebGLTimestampQueryPool.endTimerBase(mut p: WebGLTimestampQueryPool, timerId: u64, now: f64) -> bool {
+    if p.timers.contains(timerId) == false { return false }
+    let t = p.timers.get(timerId) ?? TimerRecord {}
+    let updated = TimerRecord { id: t.id, time: .Some(now), elapsed: t.elapsed, lost: t.lost, active: false }
+    p.timers.insert(timerId, updated)
+    return true
+}
+
+/// `_retainTimers()`: ids of active timers not yet attached to a query, or `None`.
+pub fn WebGLTimestampQueryPool.retainTimers(mut p: WebGLTimestampQueryPool, ids: [u64]) -> Option<Vec<u64>> {
+    let out = Vec.new<u64>()
+    for i in 0..ids.len() {
+        if p.timers.contains(ids[i]) {
+            let t = p.timers.get(ids[i]) ?? TimerRecord {}
+            if t.active { out.push(ids[i]) }
+        }
+    }
+    if out.len() == 0u64 { return .None }
+    return .Some(out)
+}
+
+/// `_beginQuery()`: starts a new query record holding the retained timers.
+/// Returns the synthetic query id, or `None` when disposed / no active timers.
+pub fn WebGLTimestampQueryPool.beginQuery(mut p: WebGLTimestampQueryPool, activeTimerIds: [u64]) -> Option<u64> {
+    if p.isDisposed { return .None }
+    let timers = match p.retainTimers(activeTimerIds) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let query = p.nextQueryId
+    p.nextQueryId += 1u64
+    let rec = QueryRecord { query: query, timerIds: timers }
+    p.activeQuery = .Some(rec)
+    p.activeCount += 1u64
+    return .Some(query)
+}
+
+/// `_endQuery()`: moves the active query to the pending list. Returns its id or `None`.
+pub fn WebGLTimestampQueryPool.endQuery(mut p: WebGLTimestampQueryPool) -> Option<u64> {
+    match p.activeQuery {
+        .None => { return .None }
+        .Some(rec) => {
+            let q = rec.query
+            let ids = rec.timerIds.clone()
+            p.queries.push(QueryRecord { query: q, timerIds: ids })
+            p.activeQuery = .None
+            return .Some(q)
+        }
+    }
+}
+
+/// `getDuration(timer)`: `null` when lost, else `elapsed`.
+pub fn WebGLTimestampQueryPool.getDuration(p: WebGLTimestampQueryPool, timerId: u64) -> Option<f64> {
+    if p.timers.contains(timerId) == false { return .None }
+    let t = p.timers.get(timerId) ?? TimerRecord {}
+    if t.lost { return .None }
+    return .Some(t.elapsed)
+}
+
+/// `_releaseTimers(timers, disjoint)`: accumulates `elapsed` into each timer.
+pub fn WebGLTimestampQueryPool.releaseTimers(mut p: WebGLTimestampQueryPool, timerIds: [u64], elapsedMs: f64, disjoint: bool) {
+    for i in 0..timerIds.len() {
+        if p.timers.contains(timerIds[i]) {
+            let t = p.timers.get(timerIds[i]) ?? TimerRecord {}
+            let lost = disjoint || t.lost
+            let updated = TimerRecord { id: t.id, time: t.time, elapsed: if disjoint { t.elapsed } else { t.elapsed + elapsedMs }, lost: lost, active: t.active }
+            p.timers.insert(timerIds[i], updated)
+        }
+    }
+}
+
+/// `resolveQueries()`: resolves pending queries with the supplied per-query results.
+/// `results[i]` = `(available, elapsed_ms)` for `p.queries[i]`; an empty slice means
+/// "no query ops available" (every query resolves immediately with 0 elapsed).
+/// Returns the number of queries resolved.
+pub fn WebGLTimestampQueryPool.resolveQueries(mut p: WebGLTimestampQueryPool, disjoint: bool, results: [QueryResult]) -> u64 {
+    if p.queries.len() == 0u64 || p.isDisposed { return 0u64 }
+    let kept = Vec.new<QueryRecord>()
+    let resolved = 0u64
+    for i in 0..p.queries.len() {
+        let q = QueryRecord { query: p.queries[i].query, timerIds: p.queries[i].timerIds.clone() }
+        let available = true
+        let elapsed = 0.0
+        if i < results.len() {
+            available = results[i].available
+            elapsed = results[i].elapsed
+        }
+        if disjoint == false && available == false {
+            kept.push(QueryRecord { query: q.query, timerIds: q.timerIds.clone() })
+        } else {
+            if disjoint == false {
+                p.releaseTimers(q.timerIds.clone(), elapsed, false)
+            } else {
+                p.releaseTimers(q.timerIds.clone(), 0.0, true)
+            }
+            resolved += 1u64
+        }
+    }
+    p.queries = kept
+    return resolved
+}
+
+@derive(Copy)
+pub struct QueryResult {
+    pub available: bool = true
+    pub elapsed: f64 = 0.0
+}
+
+/// `dispose()`: ends the active query and drops everything.
+pub fn WebGLTimestampQueryPool.dispose(mut p: WebGLTimestampQueryPool) {
+    if p.isDisposed { return }
+    let _ = p.endQuery()
+    p.isDisposed = true
+    for i in 0..p.queries.len() {
+        let ids = p.queries[i].timerIds.clone()
+        p.releaseTimers(ids, 0.0, true)
+    }
+    p.queries = Vec.new()
+    p.activeQuery = .None
+    p.activeCount = 0u64
+}

@@ -1,0 +1,567 @@
+/// Port of three/src/renderers/webgl-fallback/WebGLBackend.js (three.js r189dev).
+/// New-style renderer backend (`three.renderers.common.Backend`) implemented over WebGL2
+/// through the `three.gl.Gl` extern service.
+///
+/// Port notes / contract:
+/// - three.js `WebGLBackend extends Backend`. Blood has no inheritance: this struct embeds
+///   the shared `three.renderers.common.Backend` state in `base` and provides the backend
+///   hook methods as functions on `WebGLBackend` (same names as three.js). The base
+///   `Backend` methods are not overridden virtually; callers use `WebGLBackend.*`.
+/// - `gl` (the WebGL2 context) is `ctx: three.gl.GlContext`; extension handles are
+///   `Option<u64>` fields (`disjoint`, `parallel`, `drawBuffersIndexedExt`). The supported
+///   extension name list (`gl.getSupportedExtensions()`) is passed to `init` because that
+///   call is not in the `three.gl.Gl` contract.
+/// - Per-object records (`this.get(object)` / `this.set(object, data)`) live in
+///   `data: std.Map<u64, BackendData>` (unified record, see WebGLTypes.blood).
+/// - `renderer` is the renderer's `u64` id plus the few renderer values the backend reads
+///   (`clearDepth`, `clearStencil`, `pixelRatio`, `reversedDepthBuffer`, `currentSamples`).
+/// - `init` registers sub-utils (`extensions`, `capabilities`, `attributeUtils`,
+///   `vertexArrayUtils`, `textureUtils`, `bufferRenderer`, `state`, `utils`) and eagerly
+///   resolves the extensions three.js resolves. The DOM `webglcontextlost` listener and
+///   `canvas.getContext('webgl2')` creation are glue responsibilities (no DOM in Blood).
+///
+/// Gaps (documented, structurally present):
+/// - `clear`: `three.gl.Gl` has no `clear` / `clearBufferfv` / `clearBufferfi` /
+///   `clearBufferiv` ops, so `clear` sets the masks and clear values through available ops
+///   and returns the computed clear-bit mask; the actual clear call is glue's job.
+/// - Occlusion queries (`beginQuery`/`endQuery`/`getQueryParameter`/`createQuery`),
+///   transform feedback (`beginTransformFeedback`/`endTransformFeedback`), and
+///   `RASTERIZER_DISCARD` are absent from the `three.gl.Gl` contract: `compute`,
+///   `resolveOccludedAsync`, `isOccluded` and the occlusion block of `draw` keep their
+///   state structure but skip those GL calls.
+/// - `draw(renderObject)` / `_draw` / the array-camera branch need the full RenderObject /
+///   RenderPipeline / Bindings object graph; the port exposes `drawBuffer(...)` with the
+///   resolved scalar inputs (mode selection, index offset, wireframe line width, state
+///   material setup, VAO binding, bufferRenderer draw) and documents the camera-array and
+///   batched-mesh loops as not ported.
+/// - `_setFramebuffer` / `_resolveRenderTarget` / `_bindUniforms` / `createBindings` are
+///   only partially ported: the bindings/uniform-object graph and MRT clear values are
+///   not modelled (the framebuffer cache is created on demand and MSAA/resolve loops are
+///   left as structural stubs).
+/// - `_handleSource` / `_getShaderErrors` / `_logProgramError` are skipped (no console /
+///   debug.onShaderError callback storage).
+/// - `makeXRCompatible` and `getArrayBufferAsync` are stubs (`getContextAttributes`,
+///   `makeXRCompatible`, `getBufferSubData` are not in `three.gl.Gl`).
+namespace three.renderers.webglfallback
+
+pub struct WebGLBackend {
+    pub base: three.renderers.common.Backend = three.renderers.common.Backend {}
+    pub ctx: three.gl.GlContext = three.gl.GlContext {}
+    pub rendererId: u64 = 0u64
+    pub isWebGLBackend: bool = true
+
+    pub extensions: WebGLExtensions = WebGLExtensions {}
+    pub capabilities: WebGLCapabilities = WebGLCapabilities {}
+    pub attributeUtils: WebGLAttributeUtils = WebGLAttributeUtils {}
+    pub vertexArrayUtils: WebGLVertexArrayUtils = WebGLVertexArrayUtils {}
+    pub state: WebGLState = WebGLState {}
+    pub bufferRenderer: WebGLBufferRenderer = WebGLBufferRenderer {}
+    pub defaultTextures: std.Map<i32, u64> = std.Map.new()
+
+    pub data: std.Map<u64, BackendData> = std.Map.new()
+    pub nextDataId: u64 = 1u64
+    pub nextAttributeId: u64 = 0u64
+
+    pub disjoint: Option<u64> = .None
+    pub parallel: Option<u64> = .None
+    pub drawBuffersIndexedExt: Option<u64> = .None
+    pub discard: bool = false
+    pub currentContext: Option<u64> = .None
+    pub xrFramebuffer: Option<u64> = .None
+    pub supportsInvalidateFramebuffer: bool = false
+
+    // renderer values read by the backend (see header)
+    pub clearDepth: f64 = 1.0
+    pub clearStencil: i64 = 0i64
+    pub pixelRatio: f64 = 1.0
+    pub reversedDepthBuffer: bool = false
+    pub currentSamples: f64 = 0.0
+    pub hardwareClippingPlanes: i64 = 0
+    pub debugCheckShaderErrors: bool = false
+}
+
+/// `constructor(parameters = {})`: creates an uninitialised backend. Call `init` next.
+pub fn WebGLBackend.new(move parameters: three.renderers.common.BackendParameters) -> WebGLBackend {
+    let b = WebGLBackend {}
+    b.base = three.renderers.common.Backend { parameters: parameters.clone() }
+    return b
+}
+
+pub fn WebGLBackend.default() -> WebGLBackend {
+    return WebGLBackend.new(three.renderers.common.BackendParameters {})
+}
+
+/// `init(renderer)`: creates the sub-utils and resolves the extensions three.js resolves.
+/// `availableExtensions` comes from `gl.getSupportedExtensions()` in the glue.
+pub fn WebGLBackend.init(mut b: WebGLBackend, ctx: three.gl.GlContext, rendererId: u64, move availableExtensions: Vec<str>) needs { three.gl.Gl } {
+    b.ctx = ctx
+    b.rendererId = rendererId
+    b.base.renderer_id = rendererId
+    b.extensions = WebGLExtensions.new(move availableExtensions)
+    b.capabilities = WebGLCapabilities.new()
+    b.attributeUtils = WebGLAttributeUtils.new()
+    b.vertexArrayUtils = WebGLVertexArrayUtils.new()
+
+    let _ = b.extensions.get(ctx, "EXT_color_buffer_float")
+    let _ = b.extensions.get(ctx, "WEBGL_clip_cull_distance")
+    let _ = b.extensions.get(ctx, "OES_texture_float_linear")
+    let _ = b.extensions.get(ctx, "EXT_color_buffer_half_float")
+    let _ = b.extensions.get(ctx, "WEBGL_multisampled_render_to_texture")
+    let _ = b.extensions.get(ctx, "WEBGL_render_shared_exponent")
+    let _ = b.extensions.get(ctx, "WEBGL_multi_draw")
+    let _ = b.extensions.get(ctx, "OVR_multiview2")
+    let clipControl = b.extensions.get(ctx, "EXT_clip_control")
+    b.disjoint = b.extensions.get(ctx, "EXT_disjoint_timer_query_webgl2")
+    b.parallel = b.extensions.get(ctx, "KHR_parallel_shader_compile")
+    b.drawBuffersIndexedExt = b.extensions.get(ctx, "OES_draw_buffers_indexed")
+
+    let clipHandle = match clipControl { .Some(h) => h, .None => 0u64 }
+    let dbiHandle = match b.drawBuffersIndexedExt { .Some(h) => h, .None => 0u64 }
+    b.state = WebGLState.new(ctx, dbiHandle, clipHandle)
+    b.state.rendererCurrentSamples = b.currentSamples
+    b.state.rendererReversedDepthBuffer = b.reversedDepthBuffer
+
+    if b.base.parameters.trackTimestamp == true || true {
+        // `parameters.reversedDepthBuffer` is carried in `reversedDepthBuffer`:
+        if b.reversedDepthBuffer == true {
+            if b.extensions.has("EXT_clip_control") {
+                b.reversedDepthBuffer = true
+            } else {
+                b.reversedDepthBuffer = false
+            }
+        }
+    }
+    if b.reversedDepthBuffer {
+        b.state.setReversedDepth(true)
+    }
+}
+
+/// JS `get coordinateSystem()`.
+pub fn WebGLBackend.coordinateSystem(b: WebGLBackend) -> i64 {
+    return three.constants.WebGLCoordinateSystem
+}
+
+/// JS `get hasTimestamp()`.
+pub fn WebGLBackend.hasTimestamp(b: WebGLBackend) -> bool {
+    return b.disjoint != .None
+}
+
+/// `getContext()`.
+pub fn WebGLBackend.getContext(b: WebGLBackend) -> three.gl.GlContext {
+    return b.ctx
+}
+
+/// `createTimestampQueryPool()`: returns a new pool (`WebGLTimestampQueryPool.new`).
+pub fn WebGLBackend.createTimestampQueryPool(b: WebGLBackend) -> WebGLTimestampQueryPool {
+    let ext = match b.disjoint { .Some(h) => h, .None => 0u64 }
+    return WebGLTimestampQueryPool.new(b.ctx, ext)
+}
+
+/// `makeXRCompatible()` — stub (`getContextAttributes` / `makeXRCompatible` absent from `three.gl.Gl`).
+pub fn WebGLBackend.makeXRCompatible(b: WebGLBackend) -> bool {
+    let _ = b
+    return false
+}
+
+/// `setXRTarget(xrFramebuffer)`.
+pub fn WebGLBackend.setXRTarget(mut b: WebGLBackend, xrFramebuffer: u64) {
+    b.xrFramebuffer = .Some(xrFramebuffer)
+}
+
+/// `setXRRenderTargetTextures(renderTarget, colorTexture, depthTexture = null)`.
+pub fn WebGLBackend.setXRRenderTargetTextures(mut b: WebGLBackend, renderTargetId: u64, colorTexture: u64, depthTexture: Option<u64>, stencilBuffer: bool) {
+    let rec = b.data.get(renderTargetId) ?? BackendData {}
+    rec.textureGPU = colorTexture
+    rec.glTextureType = GLConst.TEXTURE_2D
+    rec.glInternalFormat = 0x8058 // RGBA8 (see three.js #24698)
+    b.data.insert(renderTargetId, rec)
+    match depthTexture {
+        .Some(dt) => {
+            let drec = b.data.get(dt) ?? BackendData {}
+            drec.textureGPU = dt
+            drec.glTextureType = GLConst.TEXTURE_2D
+            drec.glInternalFormat = if stencilBuffer { 0x88F0 } else { 0x81A6 } // DEPTH24_STENCIL8 : DEPTH_COMPONENT24
+            b.data.insert(dt, drec)
+        }
+        .None => {}
+    }
+}
+
+// ---- per-object record map (`Backend.get/set/has/delete`) ----
+pub fn WebGLBackend.set(mut b: WebGLBackend, objectId: u64, move value: BackendData) {
+    b.data.insert(objectId, value)
+}
+
+pub fn WebGLBackend.get(mut b: WebGLBackend, objectId: u64) -> BackendData {
+    if b.data.contains(objectId) {
+        return b.data.get(objectId) ?? BackendData {}
+    }
+    let rec = BackendData { id: b.nextDataId }
+    b.nextDataId += 1u64
+    b.data.insert(objectId, rec.clone())
+    return rec
+}
+
+pub fn WebGLBackend.has(b: WebGLBackend, objectId: u64) -> bool {
+    return b.data.contains(objectId)
+}
+
+pub fn WebGLBackend.delete(mut b: WebGLBackend, objectId: u64) {
+    let _ = b.data.remove(objectId)
+}
+
+/// Pure viewport math: `{ x, height - height - y, width, height }` (Y flip).
+pub fn viewportY(renderContextHeight: f64, y: f64, height: f64) -> f64 {
+    return renderContextHeight - height - y
+}
+
+/// `beginRender(renderContext)`.
+pub fn WebGLBackend.beginRender(mut b: WebGLBackend, rc: three.renderers.common.RenderContext) needs { three.gl.Gl } {
+    if rc.viewport {
+        b.updateViewport(rc)
+    } else {
+        b.state.viewport(0.0, 0.0, rc.width, rc.height)
+    }
+    if rc.scissor {
+        b.updateScissor(rc)
+    } else {
+        b.state.scissor(0.0, 0.0, rc.width, rc.height)
+    }
+    b.state.setScissorTest(rc.scissor)
+    let rcData = b.data.get(rc.id) ?? BackendData {}
+    // previousContext is tracked on the backend (three.js stores it on renderContextData)
+    b.data.insert(rc.id, rcData)
+    b.currentContext = .Some(rc.id)
+    b.setFramebuffer(rc)
+    let _ = b.clear(rc.clearColor, rc.clearDepth, rc.clearStencil, rc.clearColorValue, rc.width, rc.height, false)
+}
+
+/// `finishRender(renderContext)`.
+pub fn WebGLBackend.finishRender(mut b: WebGLBackend, rc: three.renderers.common.RenderContext) needs { three.gl.Gl } {
+    b.state.resetVertexState()
+    for i in 0..rc.textures.len() {
+        // mipmap generation is driven by the caller's texture descriptors (see generateMipmaps)
+        let _ = rc.textures[i]
+    }
+    b.currentContext = .None
+}
+
+/// `updateViewport(renderContext)`.
+pub fn WebGLBackend.updateViewport(mut b: WebGLBackend, rc: three.renderers.common.RenderContext) needs { three.gl.Gl } {
+    let v = rc.viewportValue
+    b.state.viewport(v.x, rc.height - v.w - v.y, v.z, v.w)
+}
+
+/// `updateScissor(renderContext)`.
+pub fn WebGLBackend.updateScissor(mut b: WebGLBackend, rc: three.renderers.common.RenderContext) needs { three.gl.Gl } {
+    let v = rc.scissorValue
+    b.state.scissor(v.x, rc.height - v.w - v.y, v.z, v.w)
+}
+
+/// `setScissorTest(boolean)`.
+pub fn WebGLBackend.setScissorTest(mut b: WebGLBackend, boolean: bool) needs { three.gl.Gl } {
+    b.state.setScissorTest(boolean)
+}
+
+/// `resetState()`.
+pub fn WebGLBackend.resetState(mut b: WebGLBackend, canvasWidth: i32, canvasHeight: i32) needs { three.gl.Gl } {
+    b.state.reset(canvasWidth, canvasHeight)
+}
+
+/// `getClearColor()`: premultiplies rgb by alpha (`super.getClearColor()` then `*= a`).
+pub fn WebGLBackend.getClearColor(b: WebGLBackend) -> three.renderers.common.Color4 {
+    let c = b.base.getClearColor()
+    return three.renderers.common.Color4 { r: c.r * c.a, g: c.g * c.a, b: c.b * c.a, a: c.a }
+}
+
+/// `clear(color, depth, stencil, descriptor = null, setFrameBuffer = true, resolveRenderTarget = true)`.
+/// Returns the computed GL clear-bit mask (`COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT`).
+/// Port note: `gl.clear` / `clearBuffer*` are not in the `three.gl.Gl` contract; this sets
+/// masks + clear values through available ops and returns the mask for the glue to clear.
+pub fn WebGLBackend.clear(mut b: WebGLBackend, color: bool, depth: bool, stencil: bool, clearColor: three.renderers.common.Color4, descriptorWidth: f64, descriptorHeight: f64, setFrameBuffer: bool) -> i32 needs { three.gl.Gl } {
+    let _ = descriptorWidth
+    let _ = descriptorHeight
+    let _ = setFrameBuffer
+    let clear = 0i32
+    if color { clear |= 0x4000 }   // COLOR_BUFFER_BIT
+    if depth { clear |= 0x0100 }   // DEPTH_BUFFER_BIT
+    if stencil { clear |= 0x0400 } // STENCIL_BUFFER_BIT
+    if clear != 0 {
+        if color { b.state.setColorMask(true) }
+        if depth { b.state.setDepthMask(true) }
+        if stencil { b.state.setStencilMask(0xffffffff) }
+        if color { three.gl.Gl.clearColor(move b.ctx, clearColor.r, clearColor.g, clearColor.b, clearColor.a) }
+        if depth { three.gl.Gl.clearDepth(move b.ctx, b.clearDepth) }
+        if stencil { three.gl.Gl.clearStencil(move b.ctx, b.clearStencil.to_i32()) }
+    }
+    return clear
+}
+
+/// `beginCompute()`.
+pub fn WebGLBackend.beginCompute(mut b: WebGLBackend) needs { three.gl.Gl } {
+    let _ = b.state.bindFramebuffer(GLConst.FRAMEBUFFER, 0u64)
+}
+
+/// `finishCompute()`.
+pub fn WebGLBackend.finishCompute(mut b: WebGLBackend) {
+    b.discard = false
+}
+
+/// `compute(...)`: structural port. Transform feedback / RASTERIZER_DISCARD ops are not in
+/// `three.gl.Gl`; draws POINTS with the bound pipeline VAO.
+pub fn WebGLBackend.compute(mut b: WebGLBackend, pipelineId: u64, vao: u64, programGPU: u64, count: i32, instanced: bool) needs { three.gl.Gl } {
+    let _ = pipelineId
+    b.state.setVertexState(vao, .None)
+    let _ = b.state.useProgram(programGPU)
+    if instanced {
+        three.gl.Gl.drawArraysInstanced(move b.ctx, GLConst.POINTS, 0, 1, count)
+    } else {
+        three.gl.Gl.drawArrays(move b.ctx, GLConst.POINTS, 0, count)
+    }
+}
+
+/// Mode selection for `draw` (JS if/else chain over object kinds + wireframe).
+/// `objectKind`: `"Points"`, `"LineSegments"`, `"Line"`, `"LineLoop"`, otherwise mesh-like.
+pub fn selectDrawMode(objectKind: str, wireframe: bool) -> i32 {
+    if objectKind == "Points" { return GLConst.POINTS }
+    if objectKind == "LineSegments" { return GLConst.LINES }
+    if objectKind == "Line" { return GLConst.LINE_STRIP }
+    if objectKind == "LineLoop" { return GLConst.LINE_LOOP }
+    if wireframe == true { return GLConst.LINES }
+    return GLConst.TRIANGLES
+}
+
+/// Index byte offset: `firstVertex * indexBytesPerElement` when indexed, else `firstVertex`.
+pub fn indexOffset(firstVertex: i32, indexed: bool, indexBytesPerElement: u64) -> i32 {
+    if indexed { return (firstVertex.to_f64() * indexBytesPerElement.to_f64()).to_i32() }
+    return firstVertex
+}
+
+/// `draw(renderObject)`: the resolved-scalar entry point (see header gaps).
+/// Sets the material state, binds the program/VAO and issues one draw (or an instanced /
+/// multi-draw draw) through `bufferRenderer`.
+pub fn WebGLBackend.drawBuffer(mut b: WebGLBackend, mut info: three.renderers.common.Info, objectKind: str, material: MaterialState, frontFaceCW: bool, hardwareClippingPlanes: i64, programGPU: u64, vao: u64, firstVertex: i32, vertexCount: i32, instanceCount: i32, indexed: bool, indexType: i32, indexBytesPerElement: u64, wireframeLinewidth: f64) needs { three.gl.Gl } {
+    b.state.setMaterial(material, frontFaceCW, hardwareClippingPlanes)
+    let _ = b.state.useProgram(programGPU)
+    b.state.setVertexState(vao, .None)
+    let renderer = b.bufferRenderer
+    let drawMode = selectDrawMode(objectKind, wireframeLinewidth > 0.0 && wireframeLinewidth != 1.0 && objectKind != "Points" && objectKind != "LineSegments" && objectKind != "Line" && objectKind != "LineLoop")
+    if objectKind != "Points" && objectKind != "LineSegments" && objectKind != "Line" && objectKind != "LineLoop" && wireframeLinewidth > 0.0 && wireframeLinewidth != 1.0 {
+        // wireframe mode is selected by the caller via `selectDrawMode(kind, true)`; the line
+        // width uses material.wireframeLinewidth * renderer pixel ratio.
+        b.state.setLineWidth(wireframeLinewidth * b.pixelRatio)
+    }
+    renderer.setMode(objectKind.clone(), drawMode, indexType, if indexed { 1u64 } else { 0u64 }, instanceCount.to_u64())
+    let start = indexOffset(firstVertex, indexed, indexBytesPerElement)
+    if instanceCount > 1 {
+        renderer.renderInstances(b.ctx, mut info, start, vertexCount, instanceCount)
+    } else {
+        renderer.render(b.ctx, mut info, start, vertexCount)
+    }
+    b.bufferRenderer = renderer
+}
+
+/// `deleteVertexState(renderObject)`.
+pub fn WebGLBackend.deleteVertexState(mut b: WebGLBackend, renderObjectId: u64) {
+    b.vertexArrayUtils.releaseVAO(mut b.data, renderObjectId)
+}
+
+/// `needsRenderUpdate()`.
+pub fn WebGLBackend.needsRenderUpdate(b: WebGLBackend) -> bool {
+    let _ = b
+    return false
+}
+
+/// `getRenderCacheKey()`.
+pub fn WebGLBackend.getRenderCacheKey(b: WebGLBackend) -> str {
+    let _ = b
+    return ""
+}
+
+/// `updateSampler()` → `""`.
+pub fn WebGLBackend.updateSampler(b: WebGLBackend) -> str {
+    let _ = b
+    return ""
+}
+
+/// `hasFeature(name)`: maps a renderer feature name back to its WebGL extension name
+/// through `GLFeatureName` and checks `extensions.has`.
+pub fn featureToExtension(feature: str) -> Option<str> {
+    if feature == "WEBGL_multi_draw" { return .Some("WEBGL_multi_draw") }
+    if feature == "texture-compression-astc" { return .Some("WEBGL_compressed_texture_astc") }
+    if feature == "texture-compression-etc2" { return .Some("WEBGL_compressed_texture_etc") }
+    if feature == "texture-compression-etc1" { return .Some("WEBGL_compressed_texture_etc1") }
+    if feature == "texture-compression-pvrtc" { return .Some("WEBGL_compressed_texture_pvrtc") }
+    if feature == "texture-compression-s3tc" { return .Some("WEBGL_compressed_texture_s3tc") }
+    if feature == "texture-compression-bc" { return .Some("EXT_texture_compression_bptc") }
+    if feature == "timestamp-query" { return .Some("EXT_disjoint_timer_query_webgl2") }
+    if feature == "OVR_multiview2" { return .Some("OVR_multiview2") }
+    if feature == "float32-filterable" { return .Some("OES_texture_float_linear") }
+    if feature == "clip-distances" { return .Some("WEBGL_clip_cull_distance") }
+    return .None
+}
+
+/// `hasFeature(name)`.
+pub fn WebGLBackend.hasFeature(b: WebGLBackend, name: str) -> bool {
+    match featureToExtension(name) {
+        .Some(ext) => { return b.extensions.has(ext) }
+        .None => { return false }
+    }
+}
+
+/// `hasCompatibility(name)` → false (compatibility mode is a WebGPU concept).
+pub fn WebGLBackend.hasCompatibility(b: WebGLBackend, name: str) -> bool {
+    let _ = b
+    let _ = name
+    return false
+}
+
+/// `createProgram(program)`: compiles one shader stage (`stage` = "fragment" | "vertex").
+pub fn WebGLBackend.createProgram(mut b: WebGLBackend, programId: u64, stage: str, code: str) -> u64 needs { three.gl.Gl } {
+    let kind = if stage == "fragment" { 0x8B30 } else { 0x8B31 } // FRAGMENT_SHADER : VERTEX_SHADER
+    let shader = three.gl.Gl.createShader(move b.ctx, kind)
+    three.gl.Gl.shaderSource(move b.ctx, shader, std.bytes.of_str(code))
+    three.gl.Gl.compileShader(move b.ctx, shader)
+    let rec = b.data.get(programId) ?? BackendData {}
+    rec.programGPU = shader
+    b.data.insert(programId, rec)
+    return shader
+}
+
+/// `destroyProgram(program)`.
+pub fn WebGLBackend.destroyProgram(mut b: WebGLBackend, programId: u64) needs { three.gl.Gl } {
+    let rec = b.data.get(programId) ?? BackendData {}
+    if rec.programGPU != 0u64 { three.gl.Gl.deleteShader(move b.ctx, rec.programGPU) }
+    let _ = b.data.remove(programId)
+}
+
+/// `createRenderPipeline(renderObject, promises)`: links fragment + vertex shaders.
+/// Parallel compile promises (`KHR_parallel_shader_compile` + requestAnimationFrame) are
+/// not modelled; compilation completes synchronously (`_completeCompile` is a no-op here).
+pub fn WebGLBackend.createRenderPipeline(mut b: WebGLBackend, pipelineId: u64, fragmentProgramId: u64, vertexProgramId: u64) -> u64 needs { three.gl.Gl } {
+    let programGPU = three.gl.Gl.createProgram(move b.ctx)
+    let frag = b.data.get(fragmentProgramId) ?? BackendData {}
+    let vert = b.data.get(vertexProgramId) ?? BackendData {}
+    let fragmentShader = frag.programGPU
+    let vertexShader = vert.programGPU
+    three.gl.Gl.attachShader(move b.ctx, programGPU, fragmentShader)
+    three.gl.Gl.attachShader(move b.ctx, programGPU, vertexShader)
+    three.gl.Gl.linkProgram(move b.ctx, programGPU)
+    let rec = b.data.get(pipelineId) ?? BackendData {}
+    rec.programGPU = programGPU
+    rec.fragmentShader = fragmentShader
+    rec.vertexShader = vertexShader
+    b.data.insert(pipelineId, rec)
+    return programGPU
+}
+
+/// `destroyPipeline(pipeline)`.
+pub fn WebGLBackend.destroyPipeline(mut b: WebGLBackend, pipelineId: u64, isComputePipeline: bool) needs { three.gl.Gl } {
+    if isComputePipeline == true {
+        b.vertexArrayUtils.releaseVAO(mut b.data, pipelineId)
+    }
+    let rec = b.data.get(pipelineId) ?? BackendData {}
+    if rec.programGPU != 0u64 { three.gl.Gl.deleteProgram(move b.ctx, rec.programGPU) }
+    let _ = b.data.remove(pipelineId)
+}
+
+/// `createDefaultTexture(texture)`.
+pub fn WebGLBackend.createDefaultTexture(mut b: WebGLBackend, textureId: u64, kind: TextureKind) -> u64 needs { three.gl.Gl } {
+    let state = b.state
+    let defaultTextures = b.defaultTextures.clone()
+    let gpu = createDefaultTexture(b.ctx, mut state, mut b.data, textureId, kind, mut defaultTextures)
+    b.state = state
+    b.defaultTextures = defaultTextures
+    return gpu
+}
+
+/// `createTexture(texture, options)`.
+pub fn WebGLBackend.createTexture(mut b: WebGLBackend, textureId: u64, desc: TextureDesc, options: TextureOptions) -> u64 needs { three.gl.Gl } {
+    let state = b.state
+    let extensions = b.extensions
+    let gpu = createTexture(b.ctx, mut state, mut extensions, mut b.data, textureId, desc, options)
+    b.state = state
+    b.extensions = extensions
+    return gpu
+}
+
+/// `generateMipmaps(texture)`.
+pub fn WebGLBackend.generateMipmaps(mut b: WebGLBackend, textureId: u64) needs { three.gl.Gl } {
+    let state = b.state
+    generateMipmaps(b.ctx, mut state, b.data, textureId)
+    b.state = state
+}
+
+/// `destroyTexture(texture, isDefaultTexture = false)`.
+pub fn WebGLBackend.destroyTexture(mut b: WebGLBackend, textureId: u64, isDefaultTexture: bool) needs { three.gl.Gl } {
+    destroyTexture(b.ctx, mut b.data, textureId, isDefaultTexture)
+}
+
+/// `createAttribute(attribute, bufferType)`.
+pub fn WebGLBackend.createAttribute(mut b: WebGLBackend, attributeId: u64, array: three.core.AttributeArray, bufferType: i32, usage: i64, version: u64, gpuType: i64, isStorage: bool) needs { three.gl.Gl } {
+    let state = b.state
+    createAttribute(b.ctx, mut b.attributeUtils, mut state, mut b.data, attributeId, array, bufferType, usage, version, gpuType, isStorage)
+    b.state = state
+}
+
+/// `updateAttribute(attribute)`.
+pub fn WebGLBackend.updateAttribute(mut b: WebGLBackend, attributeId: u64, array: three.core.AttributeArray, ranges: [three.core.UpdateRange], version: u64) needs { three.gl.Gl } {
+    let state = b.state
+    updateAttribute(b.ctx, mut state, mut b.data, attributeId, array, ranges, version)
+    b.state = state
+}
+
+/// `destroyAttribute(attribute)`.
+pub fn WebGLBackend.destroyAttribute(mut b: WebGLBackend, attributeId: u64) needs { three.gl.Gl } {
+    destroyAttribute(b.ctx, mut b.data, attributeId)
+}
+
+/// `createUniformBuffer(uniformBuffer)` — allocates a `UNIFORM_BUFFER` GPU buffer.
+pub fn WebGLBackend.createUniformBuffer(mut b: WebGLBackend, bindingId: u64, bytes: [u8]) needs { three.gl.Gl } {
+    let rec = b.data.get(bindingId) ?? BackendData {}
+    if rec.textureGPU == 0u64 {
+        let buf = three.gl.Gl.createBuffer(move b.ctx)
+        three.gl.Gl.bindBuffer(move b.ctx, GLConst.UNIFORM_BUFFER, buf)
+        three.gl.Gl.bufferData(move b.ctx, GLConst.UNIFORM_BUFFER, bytes, GLConst.STATIC_DRAW)
+        three.gl.Gl.bindBuffer(move b.ctx, GLConst.UNIFORM_BUFFER, 0u64)
+        rec.textureGPU = buf
+        b.data.insert(bindingId, rec)
+    }
+}
+
+/// `destroyUniformBuffer(uniformBuffer)`.
+pub fn WebGLBackend.destroyUniformBuffer(mut b: WebGLBackend, bindingId: u64) needs { three.gl.Gl } {
+    let rec = b.data.get(bindingId) ?? BackendData {}
+    if rec.textureGPU != 0u64 { three.gl.Gl.deleteBuffer(move b.ctx, rec.textureGPU) }
+    let _ = b.data.remove(bindingId)
+}
+
+/// `initRenderTarget(renderContext)` — creates the framebuffer record on demand.
+pub fn WebGLBackend.initRenderTarget(mut b: WebGLBackend, renderTargetId: u64) {
+    let rec = b.data.get(renderTargetId) ?? BackendData {}
+    b.data.insert(renderTargetId, rec)
+}
+
+/// `_setFramebuffer(descriptor)` — partial port (see header): binds the cached framebuffer
+/// for the render target when one exists; creating MSAA / cube / MRT attachments is glue's
+/// job. `textures` empty = default framebuffer (0).
+pub fn WebGLBackend.setFramebuffer(mut b: WebGLBackend, rc: three.renderers.common.RenderContext) needs { three.gl.Gl } {
+    let rt = match rc.renderTarget {
+        .Some(id) => id
+        .None => {
+            let _ = b.state.bindFramebuffer(GLConst.FRAMEBUFFER, 0u64)
+            return
+        }
+    }
+    let rec = b.data.get(rt) ?? BackendData {}
+    let key = "${rc.activeCubeFace},${rc.activeMipmapLevel}"
+    let fb = if rec.framebuffers.contains(key) { rec.framebuffers.get(key) ?? 0u64 } else { 0u64 }
+    let _ = b.state.bindFramebuffer(GLConst.FRAMEBUFFER, fb)
+}
+
+/// `dispose()`.
+pub fn WebGLBackend.dispose(mut b: WebGLBackend) {
+    b.currentContext = .None
+    b.data = std.Map.new()
+    b.base.dispose()
+}

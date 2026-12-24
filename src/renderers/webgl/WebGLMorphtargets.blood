@@ -1,0 +1,244 @@
+/// Port of three/src/renderers/webgl/WebGLMorphtargets.js (three.js r189dev).
+/// Packs a geometry's morph target attributes (position / normal / color) into a
+/// `DataArrayTexture`-shaped buffer and computes the morph base influence uniform.
+///
+/// Port notes:
+/// - No GL: the texture is represented by its CPU-side data (`MorphTextureData`: count,
+///   width, height and the Float32Array buffer as `Vec<f64>`) plus an opaque texture id.
+///   `program.getUniforms().setValue(...)` becomes fields of the returned `MorphUpdate`
+///   (`textureId`, `width`, `height`, `morphBaseInfluence`, `influences`).
+/// - The `morphTextures` WeakMap keyed by geometry is `entries: std.Map<u64,
+///   MorphTextureData>` keyed by `geometry.id` (geometries with id 0 share an entry;
+///   give geometries distinct ids).
+/// - `object.morphTargetInfluences` is passed as `Vec<f64>`; the InstancedMesh branch
+///   (`object.isInstancedMesh && object.morphTexture !== null`) is selected by the
+///   `instanced` flag, in which case no base influence / influence list is produced.
+/// - `geometry.addEventListener('dispose', ...)` cannot be stored as a closure: use
+///   `WebGLMorphtargets.disposeGeometry(geometryId)` to drop an entry.
+/// - The JS inner loop bound `morphTarget.count` is `vertexCount`, taken from the first
+///   available morph attribute (position, else normal, else color); JS would throw for a
+///   color-only geometry.
+/// - `Vector4.fromBufferAttribute` is not ported in `three.math`; the attribute is read
+///   directly through `BufferAttribute.getX/getY/getZ/getW` (same values, missing
+///   components read as 0 except `w` which reads 1, matching Vector4's defaults).
+namespace three.webgl
+
+/// CPU-side image of the `DataArrayTexture` built for one geometry.
+pub struct MorphTextureData {
+    pub count: u64 = 0
+    pub width: u64 = 1
+    pub height: u64 = 1
+    /// `Float32Array( width * height * 4 * count )`.
+    pub data: Vec<f64> = Vec.new()
+}
+
+/// Result of `WebGLMorphtargets.update`.
+pub struct MorphUpdate {
+    /// True when the texture entry was (re)built this call.
+    pub rebuilt: bool = false
+    pub count: u64 = 0
+    pub width: u64 = 1
+    pub height: u64 = 1
+    /// Texture buffer, filled only when `rebuilt` is true.
+    pub data: Vec<f64> = Vec.new()
+    pub textureId: u64 = 0
+    /// InstancedMesh with its own `morphTexture`: only `morphTargetsTexture` is bound.
+    pub instanced: bool = false
+    /// `morphTargetBaseInfluence` (non-instanced only).
+    pub morphBaseInfluence: f64 = 1.0
+    /// `morphTargetInfluences` (non-instanced only).
+    pub influences: Vec<f64> = Vec.new()
+}
+
+/// Morph attribute of `geometry.morphAttributes[name]` (None when absent/empty).
+pub fn morphAttribute(g: three.core.BufferGeometry, name: str) -> Option<Vec<three.core.BufferAttribute>> {
+    if !g.morphAttributes.contains(name) {
+        return .None
+    }
+    let list = g.morphAttributes.get(name) ?? Vec.new()
+    if list.len() == 0 {
+        return .None
+    }
+    return .Some(list)
+}
+
+/// Number of morph targets: `morphAttribute = position || normal || color; length`.
+pub fn morphTargetsCount(g: three.core.BufferGeometry) -> u64 {
+    match morphAttribute(g, "position") {
+        .Some(list) => return list.len(),
+        .None => {}
+    }
+    match morphAttribute(g, "normal") {
+        .Some(list) => return list.len(),
+        .None => {}
+    }
+    match morphAttribute(g, "color") {
+        .Some(list) => return list.len(),
+        .None => {}
+    }
+    return 0
+}
+
+/// `morphBaseInfluence = geometry.morphTargetsRelative ? 1 : 1 - sum(influences)`.
+pub fn morphBaseInfluence(morphTargetsRelative: bool, influences: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for i in 0..influences.len() {
+        sum += influences[i]
+    }
+    return if morphTargetsRelative { 1.0 } else { 1.0 - sum }
+}
+
+/// Build the morph texture data for `geometry` (the body of `update`'s entry creation).
+/// `maxTextureSize` is `capabilities.maxTextureSize`.
+pub fn buildMorphTextureData(g: three.core.BufferGeometry, maxTextureSize: u64) -> MorphTextureData {
+    let morphTargetsCount = morphTargetsCount(g)
+    let hasMorphPosition = morphAttribute(g, "position") is .Some(_)
+    let hasMorphNormals = morphAttribute(g, "normal") is .Some(_)
+    let hasMorphColors = morphAttribute(g, "color") is .Some(_)
+
+    let morphTargets: Vec<three.core.BufferAttribute> = morphAttribute(g, "position") ?? Vec.new()
+    let morphNormals: Vec<three.core.BufferAttribute> = morphAttribute(g, "normal") ?? Vec.new()
+    let morphColors: Vec<three.core.BufferAttribute> = morphAttribute(g, "color") ?? Vec.new()
+
+    // JS assigns sequentially, so the last present attribute wins:
+    // position -> 1, normal -> 2, color -> 3.
+    let vertexDataCount: u64 = 0
+    if hasMorphPosition { vertexDataCount = 1 }
+    if hasMorphNormals { vertexDataCount = 2 }
+    if hasMorphColors { vertexDataCount = 3 }
+
+    let positionCount: u64 = if g.attributes.contains("position") {
+        let pa = g.attributes.get("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3)
+        pa.count
+    } else {
+        0
+    }
+    let mutWidth = positionCount * vertexDataCount
+    let mutHeight: u64 = 1
+    if mutWidth > maxTextureSize {
+        mutHeight = std.f64.ceil(mutWidth.to_f64() / maxTextureSize.to_f64()).to_u64()
+        mutWidth = maxTextureSize
+    }
+    let width = mutWidth
+    let height = mutHeight
+
+    let total = width * height * 4 * morphTargetsCount
+    let buffer = Vec.new<f64>()
+    let i: u64 = 0
+    while i < total {
+        buffer.push(0.0)
+        i += 1
+    }
+
+    // JS loops `for ( j = 0; j < morphTarget.count; j ++ )` using the position target
+    // (a color/normal-only geometry would throw in JS). Here the first available
+    // attribute supplies the vertex count.
+    let vertexCount: u64 = if hasMorphPosition && morphTargets.len() > 0 {
+        morphTargets[0].count
+    } else if hasMorphNormals && morphNormals.len() > 0 {
+        morphNormals[0].count
+    } else if hasMorphColors && morphColors.len() > 0 {
+        morphColors[0].count
+    } else {
+        0
+    }
+    let vertexDataStride = vertexDataCount * 4
+    for t in 0..morphTargetsCount {
+        let morphTarget = if t < morphTargets.len() { morphTargets[t].clone() } else { three.core.BufferAttribute.new_default(.F64(Vec.new()), 3) }
+        let morphNormal = if t < morphNormals.len() { morphNormals[t].clone() } else { three.core.BufferAttribute.new_default(.F64(Vec.new()), 3) }
+        let morphColor = if t < morphColors.len() { morphColors[t].clone() } else { three.core.BufferAttribute.new_default(.F64(Vec.new()), 3) }
+        let offset = width * height * 4 * t
+        for j in 0..vertexCount {
+            let stride = j * vertexDataStride
+            if hasMorphPosition {
+                buffer[offset + stride + 0] = morphTarget.getX(j)
+                buffer[offset + stride + 1] = morphTarget.getY(j)
+                buffer[offset + stride + 2] = morphTarget.getZ(j)
+                buffer[offset + stride + 3] = 0.0
+            }
+            if hasMorphNormals {
+                buffer[offset + stride + 4] = morphNormal.getX(j)
+                buffer[offset + stride + 5] = morphNormal.getY(j)
+                buffer[offset + stride + 6] = morphNormal.getZ(j)
+                buffer[offset + stride + 7] = 0.0
+            }
+            if hasMorphColors {
+                buffer[offset + stride + 8] = morphColor.getX(j)
+                buffer[offset + stride + 9] = morphColor.getY(j)
+                buffer[offset + stride + 10] = morphColor.getZ(j)
+                buffer[offset + stride + 11] = if morphColor.itemSize == 4 { morphColor.getW(j) } else { 1.0 }
+            }
+        }
+    }
+
+    return MorphTextureData { count: morphTargetsCount, width, height, data: buffer }
+}
+
+pub struct WebGLMorphtargets {
+    pub entries: std.Map<u64, MorphTextureData> = std.Map.new()
+    pub next_texture_id: u64 = 1
+}
+
+pub fn WebGLMorphtargets.new() -> WebGLMorphtargets {
+    WebGLMorphtargets {}
+}
+
+/// `morphTextures.get(geometry)`.
+pub fn WebGLMorphtargets.getEntry(m: WebGLMorphtargets, geometryId: u64) -> Option<MorphTextureData> {
+    if !m.entries.contains(geometryId) {
+        return .None
+    }
+    return .Some(m.entries.get(geometryId) ?? MorphTextureData {})
+}
+
+/// `disposeTexture()`: drop the cached entry for a geometry (its `dispose` listener).
+pub fn WebGLMorphtargets.disposeGeometry(mut m: WebGLMorphtargets, geometryId: u64) {
+    if m.entries.contains(geometryId) {
+        let removed = m.entries.remove(geometryId)
+    }
+}
+
+/// `update(object, geometry, program)`: build/reuse the morph texture entry and compute
+/// the morph uniforms for this draw.
+pub fn WebGLMorphtargets.update(
+    mut m: WebGLMorphtargets,
+    geometry: three.core.BufferGeometry,
+    influences: Vec<f64>,
+    instanced: bool,
+    maxTextureSize: u64,
+) -> MorphUpdate {
+    let count = morphTargetsCount(geometry)
+    let rebuilt = false
+    let entry = MorphTextureData {}
+    let exists = false
+    if m.entries.contains(geometry.id) {
+        let cached = m.entries.get(geometry.id) ?? MorphTextureData {}
+        if cached.count == count {
+            entry = cached
+            exists = true
+        }
+    }
+    if !exists {
+        entry = buildMorphTextureData(geometry, maxTextureSize)
+        m.entries.insert(geometry.id, entry.clone())
+        rebuilt = true
+    }
+
+    let out = MorphUpdate {
+        rebuilt,
+        count: entry.count,
+        width: entry.width,
+        height: entry.height,
+        data: entry.data,
+        textureId: m.next_texture_id,
+        instanced,
+        morphBaseInfluence: 1.0,
+        influences: Vec.new(),
+    }
+    if instanced {
+        return out
+    }
+    out.morphBaseInfluence = morphBaseInfluence(geometry.morphTargetsRelative, influences)
+    out.influences = influences.clone()
+    return out
+}

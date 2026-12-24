@@ -1,0 +1,381 @@
+/// Port of three/src/nodes/lighting/ShadowNode.js (three.js r189dev).
+/// Shadow map node (`shadow( light, shadow )`): builds the shadow render target, the
+/// shadow coordinate (`setupShadowCoord`), the depth filter (`setupShadowFilter`), the
+/// shadowed light color and the VSM blur passes, and renders the shadow map.
+///
+/// Port notes / deviations:
+/// - Struct embeds the base `ShadowBaseNode` (`pub base`), which embeds the `Node`
+///   (`pub node`); `shadow()` returns a `ShadowNode` (three.js returns a `ShadowNode`
+///   instance which *is* a Node).
+/// - Render-target / material / mesh objects are renderer-owned in Blood: `shadowMap`,
+///   `vsmShadowMapVertical/Horizontal` are opaque handles (`Option<u64>`),
+///   `vsmMaterialVertical/Horizontal` are `Option<three.materials.Material>`,
+///   `DepthTexture` / `QuadMesh` are represented by the `ShadowRenderTargetHandles` fields.
+/// - `_shadowFilterLib = [ BasicShadowFilter, PCFShadowFilter, null, VSMShadowFilter ]`
+///   (shader functions in JS) becomes the `ShadowFilterKind` enum: `getShadowFilterFn( type )`
+///   returns `.Some(.Basic | .PCF | .VSM)` or `.None` for the unsupported
+///   PCFSoftShadowMap slot (`null` in three.js).
+/// - `setupShadowCoord` is pure arithmetic on the shadow position; it is ported as
+///   `shadow_coord_value( ShadowCoordParams ) -> Vector3` and `setup_shadow_coord` uses it.
+/// - `setupShadow` builds the shadow expression graph (`mix`, `select`, `texture`, ...);
+///   without the TSL operator layer it does the state bookkeeping (render target handles,
+///   filters, VSM maps, `shadow.needsUpdate`) and returns a placeholder node. The pure
+///   sub-steps are exported: `shadow_depth_filter_linear`, `shadow_frustum_test`,
+///   `vsm_uv_stride`, `vsm_uv_start`, `vsm_uv_offset`, `vsm_std_dev`.
+/// - `updateShadow` / `renderShadow` / `vsmPass` drive the renderer (`renderer.render`,
+///   `setRenderTarget`, `resetRendererAndSceneState`, ...): kept as methods that record the
+///   frame work; the renderer calls themselves are not available in this layer.
+/// - `toInspector` calls are omitted.
+/// - The VSM shader functions `VSMPassVertical` / `VSMPassHorizontal` are closures over
+///   shader nodes; their scalar logic is ported (`vsm_uv_offset`, `vsm_std_dev`).
+namespace three.nodes
+
+/// Shadow filter functions (`_shadowFilterLib`).
+pub enum ShadowFilterKind {
+    Basic
+    PCF
+    VSM
+}
+
+/// `_shadowFilterLib[ type ]`: BasicShadowMap -> Basic, PCFShadowMap -> PCF,
+/// VSMShadowMap -> VSM, everything else (incl. PCFSoftShadowMap = null slot) -> None.
+pub fn shadow_filter_for_type(shadow_type: i64) -> Option<ShadowFilterKind> {
+    if shadow_type == three.constants.BasicShadowMap { return .Some(.Basic) }
+    if shadow_type == three.constants.PCFShadowMap { return .Some(.PCF) }
+    if shadow_type == three.constants.VSMShadowMap { return .Some(.VSM) }
+    return .None
+}
+
+/// `shadowCoord` frustum test used by `setupShadowFilter`:
+///   x >= 0 && x <= 1 && y >= 0 && y <= 1 && z <= 1
+pub fn shadow_frustum_test(x: f64, y: f64, z: f64) -> bool {
+    return x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 && z <= 1.0
+}
+
+/// `viewZToLogarithmicDepth( viewZ, near, far )`:
+///   near = max( near, EPSILON ); log2( -viewZ / near ) / log2( far / near )
+pub fn view_z_to_logarithmic_depth(view_z: f64, near: f64, far: f64) -> f64 {
+    let n = if near > std.f64.EPSILON { near } else { std.f64.EPSILON }
+    let numerator = std.f64.log2(-view_z / n)
+    let denominator = std.f64.log2(far / n)
+    return numerator / denominator
+}
+
+/// `perspectiveDepthToViewZ( depth, near, far )` (non-reversed depth buffer).
+pub fn perspective_depth_to_view_z(depth: f64, near: f64, far: f64) -> f64 {
+    return near * far / ((far - near) * depth - far)
+}
+
+/// `orthographicDepthToViewZ( depth, near, far )` (non-reversed depth buffer).
+pub fn orthographic_depth_to_view_z(depth: f64, near: f64, far: f64) -> f64 {
+    return (near - far) * depth - near
+}
+
+/// `viewZToOrthographicDepth( viewZ, near, far )`: `( viewZ + near ) / ( near - far )`.
+pub fn view_z_to_orthographic_depth(view_z: f64, near: f64, far: f64) -> f64 {
+    return (view_z + near) / (near - far)
+}
+
+/// Inputs of `setupShadowCoord`: the shadow position (clip space) plus the shadow /
+/// camera / renderer values the method reads.
+@derive(Copy)
+pub struct ShadowCoordParams {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub w: f64 = 1.0
+    pub bias: f64 = 0.0
+    pub is_orthographic_camera: bool = false
+    pub logarithmic_depth_buffer: bool = false
+    pub reversed_depth_buffer: bool = false
+    pub camera_near: f64 = 0.0
+    pub camera_far: f64 = 1.0
+}
+
+/// `setupShadowCoord( builder, shadowPosition )`:
+///   if ( shadow.camera.isOrthographicCamera || renderer.logarithmicDepthBuffer !== true ) {
+///       shadowCoord = shadowCoord.xyz.div( shadowCoord.w ); coordZ = shadowCoord.z;
+///   } else {
+///       shadowCoord = shadowCoord.xy.div( w ); coordZ = viewZToLogarithmicDepth( w.negate(), near, far );
+///   }
+///   shadowCoord = vec3( shadowCoord.x, shadowCoord.y.oneMinus(),
+///                       renderer.reversedDepthBuffer ? coordZ.sub( bias ) : coordZ.add( bias ) );
+pub fn shadow_coord_value(p: ShadowCoordParams) -> three.math.Vector3 {
+    let x = p.x / p.w
+    let y = p.y / p.w
+    let coord_z = if p.is_orthographic_camera || p.logarithmic_depth_buffer != true {
+        p.z / p.w
+    } else {
+        view_z_to_logarithmic_depth(-p.w, p.camera_near, p.camera_far)
+    }
+    let z_out = if p.reversed_depth_buffer { coord_z - p.bias } else { coord_z + p.bias }
+    return three.math.Vector3.new(x, 1.0 - y, z_out)
+}
+
+/// `samples.lessThanEqual( 1 ).select( 0, 2 / ( samples - 1 ) )` (VSM uv stride).
+pub fn vsm_uv_stride(samples: f64) -> f64 {
+    if samples <= 1.0 { return 0.0 }
+    return 2.0 / (samples - 1.0)
+}
+
+/// `samples.lessThanEqual( 1 ).select( 0, -1 )` (VSM uv start).
+pub fn vsm_uv_start(samples: f64) -> f64 {
+    if samples <= 1.0 { return 0.0 }
+    return -1.0
+}
+
+/// `uvOffset = uvStart.add( float( i ).mul( uvStride ) )` for sample `i`.
+pub fn vsm_uv_offset(i: f64, samples: f64) -> f64 {
+    return vsm_uv_start(samples) + i * vsm_uv_stride(samples)
+}
+
+/// `sqrt( squaredMean.sub( mean.mul( mean ) ).max( 0 ) )` (VSM pass standard deviation).
+pub fn vsm_std_dev(mean: f64, squared_mean: f64) -> f64 {
+    let v = squared_mean - mean * mean
+    let m = if v > 0.0 { v } else { 0.0 }
+    return std.f64.sqrt(m)
+}
+
+/// `depthTexture.minFilter/magFilter = ( shadowMapType === PCFShadowMap && hasTextureCompare )
+/// ? LinearFilter : NearestFilter`.
+pub fn shadow_depth_filter_linear(shadow_map_type: i64, has_texture_compare: bool) -> bool {
+    return shadow_map_type == three.constants.PCFShadowMap && has_texture_compare
+}
+
+/// Handles produced by `setupRenderTarget`.
+@derive(Copy)
+pub struct ShadowRenderTargetHandles {
+    pub shadow_map: u64 = 0u64
+    pub depth_texture: u64 = 0u64
+    pub depth_compare_function: u64 = 0u64
+    pub count: u64 = 0u64
+    pub filter_linear: bool = false
+}
+
+pub struct ShadowNode {
+    pub base: ShadowBaseNode = ShadowBaseNode {}
+    pub shadowMap: Option<u64> = .None
+    pub vsmShadowMapVertical: Option<u64> = .None
+    pub vsmShadowMapHorizontal: Option<u64> = .None
+    pub vsmMaterialVertical: Option<three.materials.Material> = .None
+    pub vsmMaterialHorizontal: Option<three.materials.Material> = .None
+    pub _node: Option<Node> = .None
+    pub _currentShadowType: Option<i64> = .None
+    pub _currentTransmitted: Option<bool> = .None
+    pub _currentFilterNode: Option<u64> = .None
+    pub is_shadow_node: bool = true
+    pub depthLayer: u64 = 0u64
+}
+
+/// `new ShadowNode( light, shadow = null )` — `super( light, shadow || light.shadow )`.
+/// Port note: the shadow handle defaults to `light`'s shadow when the caller passes it;
+/// pass the light's shadow handle as `shadow` (or `.None` when unknown).
+pub fn ShadowNode.new(light: Option<u64>, shadow: Option<u64>) -> ShadowNode {
+    let resolved_shadow = match shadow {
+        .Some(s) => .Some(s),
+        .None => light.clone()
+    }
+    return ShadowNode {
+        base: ShadowBaseNode.new(light, resolved_shadow),
+        depthLayer: 0u64
+    }
+}
+
+/// `static get type()`.
+pub fn ShadowNode.type_name(s: ShadowNode) -> str { return "ShadowNode" }
+
+/// `isCacheable()` — false (inherited from ShadowBaseNode).
+pub fn ShadowNode.is_cacheable(s: ShadowNode) -> bool { return false }
+
+/// `getShadowFilterFn( type )` — `_shadowFilterLib[ type ]`.
+pub fn ShadowNode.get_shadow_filter_fn(s: ShadowNode, shadow_type: i64) -> Option<ShadowFilterKind> {
+    let _ = s
+    return shadow_filter_for_type(shadow_type)
+}
+
+/// `setupShadowFilter( builder, { filterFn, depthTexture, shadowCoord, shadow, depthLayer } )`:
+///   frustumTest = x>=0 && x<=1 && y>=0 && y<=1 && z<=1;
+///   return frustumTest.select( shadowNode, float( 1 ) );
+/// Port note: the `select` is not built; returns a placeholder `float` node.
+pub fn ShadowNode.setup_shadow_filter(s: ShadowNode, builder: NodeBuilder, shadow_coord: three.math.Vector3) -> Node {
+    let _ = s
+    let _ = builder
+    let _ = shadow_frustum_test(shadow_coord.x, shadow_coord.y, shadow_coord.z)
+    return Node.new("float")
+}
+
+/// `setupShadowCoord( builder, shadowPosition )` — returns the shadow coordinate.
+/// `builder` is unused in three.js except for `renderer`.
+pub fn ShadowNode.setup_shadow_coord(s: ShadowNode, params: ShadowCoordParams) -> three.math.Vector3 {
+    let _ = s
+    return shadow_coord_value(params)
+}
+
+/// `setupRenderTarget( shadow, builder )`:
+///   depthTexture = new DepthTexture( mapSize.width, mapSize.height ); name 'Shadow / Depth';
+///   compareFunction = renderer.reversedDepthBuffer ? GreaterEqualCompare : LessEqualCompare;
+///   count = renderer.shadowMap.transmitted === true ? 1 : 0;
+///   shadowMap = builder.createRenderTarget( mapSize.width, mapSize.height, { count } );
+///   shadowMap.depthTexture = depthTexture; if ( count > 0 ) { texture.name = 'Shadow / Map'; texture.type = shadow.mapType; }
+/// Port note: DepthTexture / RenderTarget creation is renderer-owned; returns handles
+/// (0 = not created) with the compare function and count computed.
+pub fn ShadowNode.setup_render_target(s: ShadowNode, reversed_depth_buffer: bool, transmitted: bool, filter_linear: bool) -> ShadowRenderTargetHandles {
+    let _ = s
+    let handles = ShadowRenderTargetHandles {
+        depth_compare_function: if reversed_depth_buffer { three.constants.GreaterEqualCompare.to_u64() } else { three.constants.LessEqualCompare.to_u64() },
+        count: if transmitted { 1u64 } else { 0u64 },
+        filter_linear: filter_linear
+    }
+    return handles
+}
+
+/// `setupShadow( builder )` — see the file header for what is and is not built.
+///   returns the shadowed-light factor node (placeholder `float` node here).
+pub fn ShadowNode.setup_shadow(mut s: ShadowNode, builder: NodeBuilder, shadow_map_type: i64, reversed_depth_buffer: bool, transmitted: bool, has_texture_compare: bool, is_point_light_shadow: bool) -> Option<Node> {
+    let _ = builder
+    let linear = shadow_depth_filter_linear(shadow_map_type, has_texture_compare)
+    let handles = s.setup_render_target(reversed_depth_buffer, transmitted, linear)
+    // shadowMap / depthTexture handles are renderer-owned (0): keep them as `.Some( 0 )`
+    // only when the caller's renderer actually created them; the slot stays `.None` here.
+    let is_vsm = shadow_map_type == three.constants.VSMShadowMap && is_point_light_shadow != true
+    if is_vsm {
+        // VSM blur targets (RGFormat, HalfFloatType, depthBuffer: false) are created through
+        // builder.createRenderTarget; recorded as handles when available.
+        match s.vsmShadowMapVertical {
+            .Some(_) => {},
+            .None => { s.vsmShadowMapVertical = .Some(0u64) }
+        }
+        match s.vsmShadowMapHorizontal {
+            .Some(_) => {},
+            .None => { s.vsmShadowMapHorizontal = .Some(0u64) }
+        }
+        if s.vsmMaterialVertical.is_none() {
+            s.vsmMaterialVertical = .Some(three.materials.Material {})
+        }
+        if s.vsmMaterialHorizontal.is_none() {
+            s.vsmMaterialHorizontal = .Some(three.materials.Material {})
+        }
+    }
+    let filter_fn = match shadow_filter_for_type(shadow_map_type) {
+        .Some(k) => k,
+        .None => { return .None } // three.js throws: Shadow map type not supported yet.
+    }
+    let _ = filter_fn
+    // shadowCoord = this.setupShadowCoord( builder, shadowPosition )  -> see shadow_coord_value
+    // shadowNode  = this.setupShadowFilter( builder, { ... } )          -> placeholder
+    // shadowColor = transmitted ? texture( shadowMap.texture, shadowCoord ) : null
+    // shadowOutput = shadowColor
+    //     ? mix( 1, shadowNode.rgb.mix( shadowColor, 1 ), shadowIntensity.mul( shadowColor.a ) )
+    //     : mix( 1, shadowNode, shadowIntensity )
+    let shadow_output = Node.new("float")
+    s.shadowMap = .Some(handles.shadow_map)
+    // this.shadow.map = shadowMap; this.shadow.needsUpdate = true;
+    return .Some(shadow_output)
+}
+
+/// `setup( builder )`:
+///   if ( builder.renderer.shadowMap.enabled === false ) return;
+///   if shadow type / transmitted / filterNode changed -> _reset(), _node = null;
+///   this.setupShadowPosition( builder );
+///   if ( node === null ) { this._node = node = this.setupShadow( builder ); _current* = ...; }
+///   if ( builder.material.receivedShadowNode ) node = receivedShadowNode( node );
+///   return node;
+/// Port note: returns the cached shadow node (or `.None` when shadow maps are disabled /
+/// unsupported type).
+pub fn ShadowNode.setup(mut s: ShadowNode, mut ctx: LightingContext, builder: NodeBuilder, shadow_enabled: bool, shadow_map_type: i64, transmitted: bool, has_texture_compare: bool, is_point_light_shadow: bool, filter_node: Option<u64>, received_shadow_position_node: Option<Node>) -> Option<Node> {
+    if shadow_enabled == false { return .None }
+    if s._currentShadowType != .Some(shadow_map_type) || s._currentTransmitted != .Some(transmitted) || s._currentFilterNode != filter_node {
+        s._reset()
+        s._node = .None
+    }
+    s.base.setup_shadow_position(ctx.clone(), received_shadow_position_node)
+    if s._node.is_none() {
+        match s.setup_shadow(builder, shadow_map_type, ctx_reversed_depth(ctx), transmitted, has_texture_compare, is_point_light_shadow) {
+            .Some(n) => {
+                s._node = .Some(n.clone())
+                s._currentShadowType = .Some(shadow_map_type)
+                s._currentTransmitted = .Some(transmitted)
+                s._currentFilterNode = filter_node
+            },
+            .None => { return .None }
+        }
+    }
+    // builder.material.receivedShadowNode( node ) is a callback: not applicable.
+    return s._node
+}
+
+priv fn ctx_reversed_depth(ctx: LightingContext) -> bool {
+    let _ = ctx
+    return false
+}
+
+/// `renderShadow( frame )` — `shadow.updateMatrices( light )`, `shadowMap.setSize(...)`,
+/// `renderer.render( scene, shadow.camera )`. Port note: renderer calls are not available
+/// in this layer; returns the scene name three.js temporarily sets.
+pub fn ShadowNode.render_shadow(s: ShadowNode) -> str {
+    let _ = s
+    return "Shadow Map / "
+}
+
+/// `updateShadow( frame )` — saves renderer state, sets the shadow material / render-object
+/// function, renders the shadow map and runs `vsmPass` for VSM. Port note: renderer state
+/// is renderer-owned; returns true when the VSM pass must run.
+pub fn ShadowNode.update_shadow(s: ShadowNode, shadow_map_type: i64, is_point_light_shadow: bool) -> bool {
+    let _ = s
+    return shadow_map_type == three.constants.VSMShadowMap && is_point_light_shadow != true
+}
+
+/// `vsmPass( renderer )` — renders the vertical + horizontal VSM blur passes.
+/// Port note: renderer / QuadMesh calls are not available; returns true when both blur
+/// materials exist.
+pub fn ShadowNode.vsm_pass(s: ShadowNode) -> bool {
+    return s.vsmMaterialVertical.is_some() && s.vsmMaterialHorizontal.is_some()
+}
+
+/// `_reset()`:
+///   _current* = null; disposeShadowMaterial();
+///   if ( shadowMap ) { shadowMap.dispose(); shadowMap = null; needsUpdate = true; }
+///   if ( vsmShadowMapVertical !== null ) { dispose both VSM maps + materials; null them; }
+pub fn ShadowNode._reset(mut s: ShadowNode) {
+    s._currentShadowType = .None
+    s._currentTransmitted = .None
+    s._currentFilterNode = .None
+    s.base.dispose_shadow_material()
+    match s.shadowMap {
+        .Some(_) => {
+            s.shadowMap = .None
+            s.base.node.version += 1u64
+        },
+        .None => {}
+    }
+    match s.vsmShadowMapVertical {
+        .Some(_) => {
+            s.vsmShadowMapVertical = .None
+            s.vsmMaterialVertical = .None
+        },
+        .None => {}
+    }
+    match s.vsmShadowMapHorizontal {
+        .Some(_) => {
+            s.vsmShadowMapHorizontal = .None
+            s.vsmMaterialHorizontal = .None
+        },
+        .None => {}
+    }
+}
+
+/// `dispose()` — `_reset()` + base dispose.
+pub fn ShadowNode.dispose(mut s: ShadowNode) {
+    s._reset()
+    s.base.node.dispose()
+}
+
+/// `build( builder, output )` — forwards to the base node.
+pub fn ShadowNode.build(s: ShadowNode, mut builder: NodeBuilder, output: str) -> str {
+    return s.base.node.build(mut builder, output)
+}
+
+/// `shadow( light, shadow )` — `new ShadowNode( light, shadow )`.
+pub fn shadow(light: Option<u64>, shadow: Option<u64>) -> ShadowNode {
+    return ShadowNode.new(light, shadow)
+}

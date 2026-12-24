@@ -1,0 +1,460 @@
+/// Port of three/src/nodes/display/PassNode.js (three.js r189dev).
+/// Render-pass nodes: `PassNode` (renders `scene` with `camera` into a render target),
+/// `PassTextureNode` (samples the pass output), `PassMultipleTextureNode` (named pass
+/// texture, current or previous frame), plus `pass`, `passTexture`, `depthPass`.
+///
+/// Port notes / deviations (read before building on this):
+/// - `scene` and `camera` are stored as opaque handles (`sceneId`, `cameraId`); the
+///   renderer owns the actual objects.
+/// - `RenderTarget` in this port stores texture ids (`u64`), so `_textures` and
+///   `_previousTextures` map a name to a texture handle. Cloned textures get fresh ids
+///   from `next_texture_id` (there is no Texture object to `.clone()` here).
+///   `getTexture( "depth" )` returns `0` when no depth texture exists (three.js throws).
+/// - Blood has no inheritance: `PassTextureNode` / `PassMultipleTextureNode` embed the
+///   base `node` and the texture handle instead of extending `TextureNode`; they keep a
+///   `passNodeId` instead of a `passNode` reference (a value `PassNode` field would be
+///   infinitely sized because `PassNode` caches its texture nodes).
+/// - `updateBefore( frame )`, `compileAsync( renderer, options )` and `_getContextNode`
+///   are renderer-owned and not ported; `setCameraPlanes`, `setSize`, `setScissor`,
+///   `setViewport`, `_setupRenderTarget` and the texture/texture-node accessors carry the
+///   full state logic.
+/// - `_textureNodes`, `_linearDepthNodes`, `_viewZNodes`, `_previousTextureNodes` caches
+///   are `Vec` lookup lists (no object-identity maps).
+/// - `contextNode` flow-context build (`builder.addStack()` ...) is not modeled.
+namespace three.nodes
+
+pub const PassNode.COLOR: str = "color"
+pub const PassNode.DEPTH: str = "depth"
+
+/// One named texture handle of a pass (`_textures` / `_previousTextures` entry).
+pub struct PassTextureEntry {
+    pub name: str = ""
+    pub texture: u64 = 0
+}
+
+/// Cache entry holding a named texture node (by name).
+pub struct PassNodeEntry {
+    pub name: str = ""
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+}
+
+pub struct PassNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub scope: str = "color"
+    pub sceneId: u64 = 0
+    pub cameraId: u64 = 0
+    pub options: three.core.RenderTargetOptions = three.core.RenderTargetOptions.new()
+    pub _width: f64 = 1.0
+    pub _height: f64 = 1.0
+    pub renderTarget: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub overrideMaterial: Option<u64> = .None
+    pub transparent: bool = true
+    pub opaque: bool = true
+    pub lighting: Option<u64> = .None
+    pub autoClear: bool = true
+    pub autoClearColor: bool = true
+    pub autoClearDepth: bool = true
+    pub autoClearStencil: bool = true
+    pub contextNode: Option<three.nodes.Node> = .None
+    pub _textures: Vec<PassTextureEntry> = Vec.new()
+    pub _previousTextures: Vec<PassTextureEntry> = Vec.new()
+    pub _textureNodes: Vec<PassNodeEntry> = Vec.new()
+    pub _previousTextureNodes: Vec<PassNodeEntry> = Vec.new()
+    pub _linearDepthNodes: Vec<PassNodeEntry> = Vec.new()
+    pub _viewZNodes: Vec<PassNodeEntry> = Vec.new()
+    pub _cameraNear: three.nodes.Node = three.nodes.Node.new("float")
+    pub _cameraFar: three.nodes.Node = three.nodes.Node.new("float")
+    pub _mrt: Option<three.nodes.Node> = .None
+    pub _layersMask: Option<u32> = .None
+    pub _resolutionScale: f64 = 1.0
+    pub _viewport: Option<three.math.Vector4> = .None
+    pub _scissor: Option<three.math.Vector4> = .None
+    pub depth_texture_format: i64 = 0
+    pub depth_texture_type: i64 = 0
+    pub isPassNode: bool = true
+    pub updateBeforeType: str = "frame"
+    pub global: bool = true
+    pub next_texture_id: u64 = 1
+}
+
+pub fn PassNode.new(scope: str, sceneId: u64, cameraId: u64, options: three.core.RenderTargetOptions) -> PassNode {
+    let opts = options.clone()
+    if opts.type.is_none() {
+        opts.type = .Some(three.constants.HalfFloatType)
+    }
+    let renderTarget = three.core.RenderTarget.new(1.0, 1.0, opts.clone())
+    let p = PassNode {
+        scope: scope.clone(),
+        sceneId,
+        cameraId,
+        options: opts,
+        _width: 1.0,
+        _height: 1.0,
+        renderTarget,
+        overrideMaterial: .None,
+        transparent: true,
+        opaque: true,
+        lighting: .None,
+        autoClear: true,
+        autoClearColor: true,
+        autoClearDepth: true,
+        autoClearStencil: true,
+        contextNode: .None,
+        _textures: Vec.new(),
+        _previousTextures: Vec.new(),
+        _textureNodes: Vec.new(),
+        _previousTextureNodes: Vec.new(),
+        _linearDepthNodes: Vec.new(),
+        _viewZNodes: Vec.new(),
+        _cameraNear: uniform(.F64(0.0), "float"),
+        _cameraFar: uniform(.F64(0.0), "float"),
+        _mrt: .None,
+        _layersMask: .None,
+        _resolutionScale: 1.0,
+        _viewport: .None,
+        _scissor: .None,
+        isPassNode: true,
+        updateBeforeType: NodeUpdateType.FRAME,
+        global: true,
+        next_texture_id: 1
+    }
+    // renderTarget.texture.name = 'output' (textures are handles here; name kept in _textures)
+    let outputHandle = p.next_texture_id
+    p.next_texture_id += 1u64
+    p.renderTarget.set_texture(outputHandle)
+    p._textures.push(PassTextureEntry { name: "output", texture: outputHandle })
+    // Depth texture: scope === DEPTH || options.depthBuffer !== false
+    if p.scope == PassNode.DEPTH || p.options.depthBuffer != false {
+        let depthHandle = p.next_texture_id
+        p.next_texture_id += 1u64
+        let dt = three.textures.DepthTexture.default()
+        if p.renderTarget.stencilBuffer == true {
+            dt.texture.format = three.constants.DepthStencilFormat
+            dt.texture.type = three.constants.UnsignedInt248Type
+        }
+        dt.texture.isRenderTargetTexture = true
+        dt.texture.name = "Pass / Depth"
+        p.depth_texture_format = dt.texture.format
+        p.depth_texture_type = dt.texture.type
+        p.renderTarget.set_depth_texture(.Some(depthHandle))
+        p._textures.push(PassTextureEntry { name: "depth", texture: depthHandle })
+    }
+    return p
+}
+
+/// `isCacheable()` — false.
+pub fn PassNode.isCacheable(p: PassNode) -> bool { return false }
+
+/// `setResolutionScale( resolutionScale )`.
+pub fn PassNode.setResolutionScale(mut p: PassNode, resolutionScale: f64) {
+    p._resolutionScale = resolutionScale
+}
+
+/// `getResolutionScale()`.
+pub fn PassNode.getResolutionScale(p: PassNode) -> f64 { return p._resolutionScale }
+
+/// `setResolution( resolution )` — deprecated alias of `setResolutionScale`.
+pub fn PassNode.setResolution(mut p: PassNode, resolution: f64) {
+    p._resolutionScale = resolution
+}
+
+/// `getResolution()` — deprecated alias of `getResolutionScale`.
+pub fn PassNode.getResolution(p: PassNode) -> f64 { return p._resolutionScale }
+
+/// `setLayers( layers )` — stores the layers mask.
+pub fn PassNode.setLayers(mut p: PassNode, layersMask: Option<u32>) {
+    p._layersMask = layersMask
+}
+
+/// `getLayers()` — the stored layers mask.
+pub fn PassNode.getLayers(p: PassNode) -> Option<u32> { return p._layersMask }
+
+/// `setMRT( mrt )`.
+pub fn PassNode.setMRT(mut p: PassNode, mrt: Option<three.nodes.Node>) {
+    p._mrt = mrt
+}
+
+/// `getMRT()`.
+pub fn PassNode.getMRT(p: PassNode) -> Option<three.nodes.Node> { return p._mrt }
+
+fn pass_texture_index(entries: Vec<PassTextureEntry>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn pass_node_index(entries: Vec<PassNodeEntry>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+/// `getTexture( name )` — texture handle for `name`; `0` if `name == "depth"` and no depth
+/// texture exists (three.js throws).
+pub fn PassNode.getTexture(mut p: PassNode, name: str) -> u64 {
+    match pass_texture_index(p._textures.clone(), name.clone()) {
+        .Some(i) => return p._textures[i].texture,
+        .None => {}
+    }
+    if name == "depth" { return 0u64 }
+    let texture = p.next_texture_id
+    p.next_texture_id += 1u64
+    p._textures.push(PassTextureEntry { name: name.clone(), texture })
+    p.renderTarget.textures.push(texture)
+    return texture
+}
+
+/// `getPreviousTexture( name )`.
+pub fn PassNode.getPreviousTexture(mut p: PassNode, name: str) -> u64 {
+    match pass_texture_index(p._previousTextures.clone(), name.clone()) {
+        .Some(i) => return p._previousTextures[i].texture,
+        .None => {}
+    }
+    let texture = p.next_texture_id
+    p.next_texture_id += 1u64
+    p._previousTextures.push(PassTextureEntry { name: name.clone(), texture })
+    return texture
+}
+
+/// `toggleTexture( name )` — swaps the current and previous texture handles.
+pub fn PassNode.toggleTexture(mut p: PassNode, name: str) {
+    let prevIndex = match pass_texture_index(p._previousTextures.clone(), name.clone()) {
+        .Some(i) => i,
+        .None => return
+    }
+    let curIndex = match pass_texture_index(p._textures.clone(), name.clone()) {
+        .Some(i) => i,
+        .None => return
+    }
+    let prevTexture = p._previousTextures[prevIndex].texture
+    let texture = p._textures[curIndex].texture
+    if p.renderTarget.depth_texture_id == .Some(texture) {
+        p.renderTarget.set_depth_texture(.Some(prevTexture))
+    } else {
+        let i: u64 = 0
+        while i < p.renderTarget.textures.len() {
+            if p.renderTarget.textures[i] == texture {
+                p.renderTarget.textures[i] = prevTexture
+            }
+            i += 1u64
+        }
+    }
+    p._textures[curIndex].texture = prevTexture
+    p._previousTextures[prevIndex].texture = texture
+}
+
+/// `getTextureNode( name = "output" )` — returns the cached pass texture node.
+pub fn PassNode.getTextureNode(mut p: PassNode, name: str) -> PassTextureNode {
+    match pass_node_index(p._textureNodes.clone(), name.clone()) {
+        .Some(i) => return PassTextureNode.new(p.node.id, p._textures[pass_texture_index(p._textures.clone(), name.clone()) ?? 0u64].texture),
+        .None => {}
+    }
+    let texture = p.getTexture(name.clone())
+    let n = PassMultipleTextureNode.new(p.node.id, name.clone(), false, texture)
+    p._textureNodes.push(PassNodeEntry { name: name.clone(), node: n.node.clone() })
+    return PassTextureNode.new(p.node.id, texture)
+}
+
+/// `getPreviousTextureNode( name = "output" )`.
+pub fn PassNode.getPreviousTextureNode(mut p: PassNode, name: str) -> PassTextureNode {
+    match pass_node_index(p._previousTextureNodes.clone(), name.clone()) {
+        .Some(i) => return PassTextureNode.new(p.node.id, p._previousTextures[pass_texture_index(p._previousTextures.clone(), name.clone()) ?? 0u64].texture),
+        .None => {}
+    }
+    let texture = p.getPreviousTexture(name.clone())
+    let n = PassMultipleTextureNode.new(p.node.id, name.clone(), true, texture)
+    p._previousTextureNodes.push(PassNodeEntry { name: name.clone(), node: n.node.clone() })
+    return PassTextureNode.new(p.node.id, texture)
+}
+
+/// `getViewZNode( name = "depth" )` — `depthToViewZ( getTextureNode( name ), near, far )`.
+pub fn PassNode.getViewZNode(mut p: PassNode, name: str) -> three.nodes.Node {
+    match pass_node_index(p._viewZNodes.clone(), name.clone()) {
+        .Some(i) => return p._viewZNodes[i].node.clone(),
+        .None => {}
+    }
+    let textureNode = p.getTextureNode(name.clone()).node
+    let viewZNode = depthToViewZ(textureNode, p._cameraNear.clone(), p._cameraFar.clone(), false, false, false)
+    p._viewZNodes.push(PassNodeEntry { name: name.clone(), node: viewZNode.clone() })
+    return viewZNode
+}
+
+/// `getLinearDepthNode( name = "depth" )` — `viewZToOrthographicDepth( getViewZNode( name ), near, far )`.
+pub fn PassNode.getLinearDepthNode(mut p: PassNode, name: str) -> three.nodes.Node {
+    match pass_node_index(p._linearDepthNodes.clone(), name.clone()) {
+        .Some(i) => return p._linearDepthNodes[i].node.clone(),
+        .None => {}
+    }
+    let viewZNode = p.getViewZNode(name.clone())
+    let linearDepthNode = viewZToOrthographicDepth(viewZNode, p._cameraNear.clone(), p._cameraFar.clone())
+    p._linearDepthNodes.push(PassNodeEntry { name: name.clone(), node: linearDepthNode.clone() })
+    return linearDepthNode
+}
+
+/// `setup( builder )` — `contextNode` flow-context build is not modeled; sets up the
+/// render target and returns the output texture node (COLOR) or linear depth node (DEPTH).
+pub fn PassNode.setup(mut p: PassNode, builder: three.nodes.NodeBuilder) -> three.nodes.Node {
+    p._setupRenderTarget(builder)
+    if p.scope == PassNode.COLOR {
+        return p.getTextureNode("output".clone()).node
+    }
+    return p.getLinearDepthNode("depth".clone())
+}
+
+/// `_setupRenderTarget( renderer )` — samples/type defaults come from `options` (the
+/// renderer fallbacks `renderer.samples` / `renderer.getOutputBufferType()` are not
+/// available on the builder; `reversedDepthBuffer` is an explicit argument).
+pub fn PassNode._setupRenderTarget(mut p: PassNode, builder: three.nodes.NodeBuilder) {
+    p._setupRenderTarget_with_options(builder, p.options.samples, p.options.type ?? three.constants.HalfFloatType, false)
+}
+
+/// `_setupRenderTarget` with explicit renderer values.
+pub fn PassNode._setupRenderTarget_with_options(mut p: PassNode, builder: three.nodes.NodeBuilder, rendererSamples: u64, outputBufferType: i64, reversedDepthBuffer: bool) {
+    p.renderTarget.samples = if p.options.samples != 0u64 { p.options.samples } else { rendererSamples }
+    let t = match p.options.type { .Some(v) => v, .None => outputBufferType }
+    p.renderTarget.texture_options.type = t
+    if reversedDepthBuffer == true && p.renderTarget.depth_texture_id.is_some() {
+        p.depth_texture_type = three.constants.FloatType
+    }
+}
+
+/// `setSize( width, height )`.
+pub fn PassNode.setSize(mut p: PassNode, width: f64, height: f64) {
+    p._width = width
+    p._height = height
+    let effectiveWidth = std.f64.floor(p._width * p._resolutionScale)
+    let effectiveHeight = std.f64.floor(p._height * p._resolutionScale)
+    p.renderTarget.setSize2(effectiveWidth, effectiveHeight)
+    match p._scissor {
+        .Some(s) => {
+            let sc = s.clone()
+            sc.multiplyScalar(p._resolutionScale)
+            sc.floor()
+            p.renderTarget.scissor = sc
+            p.renderTarget.scissorTest = true
+        },
+        .None => { p.renderTarget.scissorTest = false }
+    }
+    match p._viewport {
+        .Some(v) => {
+            let vp = v.clone()
+            vp.multiplyScalar(p._resolutionScale)
+            vp.floor()
+            p.renderTarget.viewport = vp
+        },
+        .None => {}
+    }
+}
+
+/// `setScissor( x, y, width, height )` — `scissor == None` clears it (three.js `x === null`).
+pub fn PassNode.setScissor(mut p: PassNode, scissor: Option<three.math.Vector4>) {
+    p._scissor = scissor.clone()
+}
+
+/// `setScissor( x, y, width, height )` from components.
+pub fn PassNode.setScissor4(mut p: PassNode, x: f64, y: f64, width: f64, height: f64) {
+    p._scissor = .Some(three.math.Vector4 { x, y, z: width, w: height })
+}
+
+/// `setViewport( viewport )` — `viewport == None` clears it (three.js `x === null`).
+pub fn PassNode.setViewport(mut p: PassNode, viewport: Option<three.math.Vector4>) {
+    p._viewport = viewport.clone()
+}
+
+/// `setViewport( x, y, width, height )` from components.
+pub fn PassNode.setViewport4(mut p: PassNode, x: f64, y: f64, width: f64, height: f64) {
+    p._viewport = .Some(three.math.Vector4 { x, y, z: width, w: height })
+}
+
+/// Sets the `_cameraNear` / `_cameraFar` uniforms (three.js does this in `updateBefore`).
+pub fn PassNode.setCameraPlanes(mut p: PassNode, near: f64, far: f64) {
+    p._cameraNear.value = .F64(near)
+    p._cameraFar.value = .F64(far)
+}
+
+/// `dispose()`.
+pub fn PassNode.dispose(mut p: PassNode) {
+    p.renderTarget.dispose()
+}
+
+// ---------------------------------------------------------------------------
+// PassTextureNode
+// ---------------------------------------------------------------------------
+
+pub struct PassTextureNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub passNodeId: u64 = 0
+    pub textureValue: u64 = 0
+    pub isPassTextureNode: bool = true
+    pub updateMatrix: bool = false
+}
+
+/// `new PassTextureNode( passNode, texture )`.
+pub fn PassTextureNode.new(passNodeId: u64, textureValue: u64) -> PassTextureNode {
+    return PassTextureNode { passNodeId, textureValue, updateMatrix: false }
+}
+
+/// `isCacheable()` — true.
+pub fn PassTextureNode.isCacheable(n: PassTextureNode) -> bool { return true }
+
+/// `clone()` — keeps the pass reference.
+pub fn PassTextureNode.clone_pt(n: PassTextureNode) -> PassTextureNode {
+    return n.clone()
+}
+
+// ---------------------------------------------------------------------------
+// PassMultipleTextureNode
+// ---------------------------------------------------------------------------
+
+pub struct PassMultipleTextureNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub passNodeId: u64 = 0
+    pub textureName: str = "output"
+    pub previousTexture: bool = false
+    pub textureValue: u64 = 0
+    pub isPassMultipleTextureNode: bool = true
+}
+
+/// `new PassMultipleTextureNode( passNode, textureName, previousTexture = false )`.
+pub fn PassMultipleTextureNode.new(passNodeId: u64, textureName: str, previousTexture: bool, textureValue: u64) -> PassMultipleTextureNode {
+    return PassMultipleTextureNode { passNodeId, textureName: textureName.clone(), previousTexture, textureValue }
+}
+
+/// `updateTexture()` — resolves the texture handle from the pass.
+pub fn PassMultipleTextureNode.updateTexture(mut n: PassMultipleTextureNode, mut pass: PassNode) {
+    if n.previousTexture {
+        n.textureValue = pass.getPreviousTexture(n.textureName.clone())
+    } else {
+        n.textureValue = pass.getTexture(n.textureName.clone())
+    }
+}
+
+/// `clone()`.
+pub fn PassMultipleTextureNode.clone_pmt(n: PassMultipleTextureNode) -> PassMultipleTextureNode {
+    return n.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Factories
+// ---------------------------------------------------------------------------
+
+/// `pass( scene, camera, options )` — color pass.
+pub fn pass(sceneId: u64, cameraId: u64, options: three.core.RenderTargetOptions) -> PassNode {
+    return PassNode.new(PassNode.COLOR, sceneId, cameraId, options)
+}
+
+/// `passTexture( pass, texture )`.
+pub fn passTexture(passNodeId: u64, textureValue: u64) -> PassTextureNode {
+    return PassTextureNode.new(passNodeId, textureValue)
+}
+
+/// `depthPass( scene, camera, options )` — depth pass.
+pub fn depthPass(sceneId: u64, cameraId: u64, options: three.core.RenderTargetOptions) -> PassNode {
+    return PassNode.new(PassNode.DEPTH, sceneId, cameraId, options)
+}

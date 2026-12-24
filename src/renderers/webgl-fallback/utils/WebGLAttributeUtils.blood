@@ -1,0 +1,326 @@
+/// Port of three/src/renderers/webgl-fallback/utils/WebGLAttributeUtils.js (three.js r189dev).
+/// GPU buffer creation / update / destroy for vertex attributes and the PBO helper
+/// (`getPBO`) used for storage-buffer readback.
+///
+/// Port notes:
+/// - three.js closes over `backend` (`gl`, `state`, `get`/`set`/`delete`,
+///   `getBufferAttribute`). Here the backend record map (`std.Map<u64, BackendData>`)
+///   and the `WebGLState` are explicit `mut` parameters; `attributeId` is the
+///   `BufferAttribute` id (interleaved attributes resolve to their backing buffer before
+///   the call, mirroring `backend.getBufferAttribute`).
+/// - Attribute arrays cross `three.gl.Gl` as raw `[u8]` LE bytes: `attributeBytes` /
+///   `attributeBytesPerElement` / `attributeGLType` are pure and tested.
+/// - `DualAttributeData` (storage buffers) is modelled by `AttributeData.hasDual` /
+///   `dualBuffer` / `activeBufferIndex`; `createAttribute` allocates the second buffer
+///   when `isStorage` is true.
+/// - `_id` module counter → `WebGLAttributeUtils.nextId`.
+/// - `getPBO`: three.js creates a `DataTexture` and a `WeakRef`/`FinalizationRegistry`.
+///   Blood has no weak refs; `pboLayout` computes the pure width/height/format/type and
+///   `getPBO` records the layout + version on the attribute data (no texture upload here).
+/// - `getArrayBufferAsync` needs `gl.getBufferSubData`, which is not in the `three.gl.Gl`
+///   contract: returns `.None` (stub) and `ReadbackBuffer` handling is documented as a gap.
+namespace three.renderers.webglfallback
+
+@derive(Copy)
+pub struct PboLayout {
+    pub width: u64 = 1u64
+    pub height: u64 = 1u64
+    pub format: i64 = three.constants.RedFormat
+    pub type_: i64 = three.constants.FloatType
+}
+
+/// three.js `getPBO` texture layout computation (pure).
+pub fn pboLayout(count: u64, itemSize: u64, isInteger: bool, typeName: str) -> PboLayout {
+    let numElements = count * itemSize
+    let format = if isInteger { three.constants.RedIntegerFormat } else { three.constants.RedFormat }
+    if itemSize == 2u64 {
+        format = if isInteger { three.constants.RGIntegerFormat } else { three.constants.RGFormat }
+    } else if itemSize == 3u64 {
+        format = if isInteger { three.constants.RGBIntegerFormat } else { three.constants.RGBFormat }
+    } else if itemSize == 4u64 {
+        format = if isInteger { three.constants.RGBAIntegerFormat } else { three.constants.RGBAFormat }
+    }
+    let type_ = three.constants.FloatType
+    if typeName == "Uint8Array" || typeName == "Uint8ClampedArray" { type_ = three.constants.UnsignedByteType }
+    if typeName == "Uint16Array" { type_ = three.constants.UnsignedShortType }
+    if typeName == "Uint32Array" { type_ = three.constants.UnsignedIntType }
+    if typeName == "Int8Array" { type_ = three.constants.ByteType }
+    if typeName == "Int16Array" { type_ = three.constants.ShortType }
+    if typeName == "Int32Array" { type_ = three.constants.IntType }
+    let size = if itemSize > 0u64 { numElements.to_f64() / itemSize.to_f64() } else { 0.0 }
+    let root = std.f64.sqrt(size)
+    let width = std.f64.pow(2.0, std.f64.ceil(std.f64.log2(root))).to_u64()
+    let height = if width > 0u64 { std.f64.ceil(size / width.to_f64()).to_u64() } else { 0u64 }
+    if width * height * itemSize < numElements { height += 1u64 }
+    return PboLayout { width: width, height: height, format: format, type_: type_ }
+}
+
+/// GL type for an `AttributeArray` variant (`array instanceof Float32Array` chain).
+pub fn attributeArrayGLType(a: three.core.AttributeArray) -> i32 {
+    match a {
+        .F64(_) => GLConst.FLOAT
+        .U16(_) => GLConst.UNSIGNED_SHORT
+        .U32(_) => GLConst.UNSIGNED_INT
+        .I8(_) => GLConst.BYTE
+        .I16(_) => GLConst.SHORT
+        .I32(_) => GLConst.INT
+        .U8(_) => GLConst.UNSIGNED_BYTE
+    }
+}
+
+/// JS `array.BYTES_PER_ELEMENT` for an `AttributeArray`.
+pub fn attributeBytesPerElement(a: three.core.AttributeArray) -> u64 {
+    match a {
+        .F64(_) => 4u64
+        .U32(_) => 4u64
+        .U16(_) => 2u64
+        .U8(_) => 1u64
+        .I8(_) => 1u64
+        .I16(_) => 2u64
+        .I32(_) => 4u64
+    }
+}
+
+/// JS `array.byteLength` for an `AttributeArray`.
+pub fn attributeByteLength(a: three.core.AttributeArray) -> u64 {
+    three.core.AttributeArray.len(a) * attributeBytesPerElement(a)
+}
+
+/// JS `type === gl.INT || type === gl.UNSIGNED_INT || attribute.gpuType === IntType`.
+pub fn isIntegerAttribute(glType: i32, gpuType: i64) -> bool {
+    return glType == GLConst.INT || glType == GLConst.UNSIGNED_INT || gpuType == three.constants.IntType
+}
+
+/// JS `attributeData.isStorageBufferAttribute || isStorageInstancedBufferAttribute`.
+pub fn isStorageAttribute(kind: str) -> bool {
+    return kind == "StorageBufferAttribute" || kind == "StorageInstancedBufferAttribute"
+}
+
+/// `ascStartSort` merge pass of `updateAttribute`: returns merged `[start, end)` ranges
+/// in ascending order (does not mutate the input).
+pub fn mergeUpdateRanges(ranges: [three.core.UpdateRange]) -> Vec<three.core.UpdateRange> {
+    let out = Vec.new<three.core.UpdateRange>()
+    let i = 0u64
+    let l = ranges.len()
+    while i < l {
+        let start = ranges[i].start
+        let end = start + ranges[i].count
+        while i + 1u64 < l && ranges[i + 1u64].start <= end {
+            i += 1u64
+            let range = ranges[i]
+            let candidate = range.start + range.count
+            if candidate > end { end = candidate }
+        }
+        out.push(three.core.UpdateRange { start: start, count: end - start })
+        i += 1u64
+    }
+    return out
+}
+
+/// Byte range helper: serializes `array[start .. start+count]` (elements) to LE bytes.
+/// The caller is responsible for `start`/`count` being within bounds.
+pub fn subArrayBytes(a: three.core.AttributeArray, start: u64, count: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let end = start + count
+    match a {
+        .F64(v) => {
+            for i in start..end {
+                pushU32LE(mut out, std.f32.to_bits(std.f64.to_f32(v[i])))
+            }
+        }
+        .U32(v) => {
+            for i in start..end { pushU32LE(mut out, v[i]) }
+        }
+        .U16(v) => {
+            for i in start..end {
+                out.push((v[i] & 255u16).to_u8())
+                out.push((v[i] >> 8u16).to_u8())
+            }
+        }
+        .U8(v) => {
+            for i in start..end { out.push(v[i]) }
+        }
+        .I8(v) => {
+            for i in start..end { out.push(v[i].to_u8()) }
+        }
+        .I16(v) => {
+            for i in start..end {
+                let bits = v[i].to_u16()
+                out.push((bits & 255u16).to_u8())
+                out.push((bits >> 8u16).to_u8())
+            }
+        }
+        .I32(v) => {
+            for i in start..end { pushU32LE(mut out, v[i].to_u32()) }
+        }
+    }
+    return out
+}
+
+/// Whole-array serialization.
+pub fn attributeBytes(a: three.core.AttributeArray) -> Vec<u8> {
+    return subArrayBytes(a, 0u64, three.core.AttributeArray.len(a))
+}
+
+priv fn pushU32LE(mut out: Vec<u8>, bits: u32) {
+    out.push((bits & 255u32).to_u8())
+    out.push(((bits >> 8u32) & 255u32).to_u8())
+    out.push(((bits >> 16u32) & 255u32).to_u8())
+    out.push(((bits >> 24u32) & 255u32).to_u8())
+}
+
+/// Per-attribute PBO bookkeeping (JS `this.pbos` WeakMap entry).
+@derive(Copy)
+pub struct PboRecord {
+    pub width: u64 = 1u64
+    pub height: u64 = 1u64
+    pub format: i64 = three.constants.RedFormat
+    pub type_: i64 = three.constants.FloatType
+    pub version: u64 = 0u64
+}
+
+pub struct WebGLAttributeUtils {
+    pub pbos: std.Map<u64, PboRecord> = std.Map.new()
+    pub nextId: u64 = 0u64
+}
+
+pub fn WebGLAttributeUtils.new() -> WebGLAttributeUtils {
+    WebGLAttributeUtils {}
+}
+
+/// `getPBO(attribute)`: records the layout (pure part) and bumps the version.
+/// Returns the `PboRecord` (three.js returns the `DataTexture`).
+pub fn WebGLAttributeUtils.getPBO(mut u: WebGLAttributeUtils, attributeId: u64, count: u64, itemSize: u64, isInteger: bool, typeName: str, version: u64) -> PboRecord {
+    if u.pbos.contains(attributeId) {
+        let pbo = u.pbos.get(attributeId) ?? PboRecord {}
+        if pbo.version != version {
+            let updated = PboRecord { width: pbo.width, height: pbo.height, format: pbo.format, type_: pbo.type_, version: version }
+            u.pbos.insert(attributeId, updated)
+            return updated
+        }
+        return pbo
+    }
+    let layout = pboLayout(count, itemSize, isInteger, typeName)
+    let pbo = PboRecord { width: layout.width, height: layout.height, format: layout.format, type_: layout.type_, version: version }
+    u.pbos.insert(attributeId, pbo)
+    return pbo
+}
+
+/// `_createBuffer(gl, bufferType, array, usage)`.
+pub fn createGLBuffer(ctx: three.gl.GlContext, mut state: WebGLState, bufferType: i32, bytes: [u8], usage: i32) -> u64 needs { three.gl.Gl } {
+    let bufferGPU = three.gl.Gl.createBuffer(move ctx)
+    if bufferType == GLConst.ELEMENT_ARRAY_BUFFER && state.currentVAO != .None {
+        state.resetVertexState()
+    }
+    three.gl.Gl.bindBuffer(move ctx, bufferType, bufferGPU)
+    three.gl.Gl.bufferData(move ctx, bufferType, bytes, usage)
+    three.gl.Gl.bindBuffer(move ctx, bufferType, 0u64)
+    return bufferGPU
+}
+
+/// `createAttribute(attribute, bufferType)` — resolves `attributeId`, creates the GPU
+/// buffer(s) and stores the `AttributeData` record in `data`.
+pub fn createAttribute(ctx: three.gl.GlContext, mut u: WebGLAttributeUtils, mut state: WebGLState, mut data: std.Map<u64, BackendData>, attributeId: u64, array: three.core.AttributeArray, bufferType: i32, usageIn: i64, version: u64, gpuType: i64, isStorage: bool) needs { three.gl.Gl } {
+    if data.contains(attributeId) {
+        let existing = data.get(attributeId) ?? BackendData {}
+        match existing.attribute {
+            .Some(_) => { return }
+            .None => {}
+        }
+    }
+    let usage = if usageIn != 0i64 { usageIn.to_i32() } else { GLConst.STATIC_DRAW }
+    let bytes = attributeBytes(array)
+    let bufferGPU = createGLBuffer(ctx, mut state, bufferType, bytes, usage)
+    let type_ = attributeArrayGLType(array)
+    let attr = AttributeData {
+        bufferGPU: bufferGPU
+        bufferType: bufferType
+        type_: type_
+        byteLength: attributeByteLength(array)
+        bytesPerElement: attributeBytesPerElement(array)
+        version: version
+        isInteger: isIntegerAttribute(type_, gpuType)
+        id: u.nextId
+        hasDual: false
+        dualBuffer: 0u64
+        activeBufferIndex: 0u64
+    }
+    u.nextId += 1u64
+    if isStorage {
+        let dual = createGLBuffer(ctx, mut state, bufferType, bytes, usage)
+        attr.hasDual = true
+        attr.dualBuffer = dual
+    }
+    let record = data.get(attributeId) ?? BackendData {}
+    record.id = attributeId
+    record.attribute = .Some(attr)
+    data.insert(attributeId, record)
+}
+
+/// `updateAttribute(attribute)` — uploads the whole array or the merged update ranges.
+pub fn updateAttribute(ctx: three.gl.GlContext, mut state: WebGLState, mut data: std.Map<u64, BackendData>, attributeId: u64, array: three.core.AttributeArray, ranges: [three.core.UpdateRange], version: u64) needs { three.gl.Gl } {
+    let record = data.get(attributeId) ?? BackendData {}
+    let attr = match record.attribute {
+        .Some(a) => a
+        .None => { return }
+    }
+    let bytesPerElement = attributeBytesPerElement(array)
+    let target = if attr.bufferType == GLConst.ELEMENT_ARRAY_BUFFER { GLConst.COPY_WRITE_BUFFER } else { attr.bufferType }
+    let gpu = attr.bufferGPUOf()
+    three.gl.Gl.bindBuffer(move ctx, target, gpu)
+    if ranges.len() == 0u64 {
+        three.gl.Gl.bufferSubData(move ctx, target, 0i64, attributeBytes(array))
+    } else {
+        // stable sort by start (insertion sort keeps equal starts in order)
+        let sorted = Vec.new<three.core.UpdateRange>()
+        for i in 0..ranges.len() { sorted.push(ranges[i]) }
+        let n = sorted.len()
+        for i in 1..n {
+            let key = sorted[i]
+            let j = i
+            while j > 0u64 && sorted[j - 1u64].start > key.start {
+                sorted[j] = sorted[j - 1u64]
+                j -= 1u64
+            }
+            sorted[j] = key
+        }
+        let merged = mergeUpdateRanges(sorted)
+        for k in 0..merged.len() {
+            let r = merged[k]
+            let chunk = subArrayBytes(array, r.start, r.count)
+            three.gl.Gl.bufferSubDataRange(move ctx, target, (r.start * bytesPerElement).to_i64(), chunk, 0i64, chunk.len().to_i64())
+        }
+    }
+    three.gl.Gl.bindBuffer(move ctx, target, 0u64)
+    attr.version = version
+    record.attribute = .Some(attr)
+    data.insert(attributeId, record)
+}
+
+/// `destroyAttribute(attribute)`.
+pub fn destroyAttribute(ctx: three.gl.GlContext, mut data: std.Map<u64, BackendData>, attributeId: u64) needs { three.gl.Gl } {
+    let record = data.get(attributeId) ?? BackendData {}
+    match record.attribute {
+        .Some(attr) => {
+            if attr.hasDual {
+                three.gl.Gl.deleteBuffer(move ctx, attr.bufferGPU)
+                three.gl.Gl.deleteBuffer(move ctx, attr.dualBuffer)
+            } else {
+                three.gl.Gl.deleteBuffer(move ctx, attr.bufferGPU)
+            }
+        }
+        .None => {}
+    }
+    let _ = data.remove(attributeId)
+}
+
+/// `getArrayBufferAsync(...)`: stub — `gl.getBufferSubData` is not in `three.gl.Gl`.
+pub fn getArrayBufferAsync(attributeId: u64) -> Option<Vec<u8>> {
+    let _ = attributeId
+    return .None
+}
+
+/// `dispose()`: drops the PBO records.
+pub fn WebGLAttributeUtils.dispose(mut u: WebGLAttributeUtils) {
+    u.pbos = std.Map.new()
+}

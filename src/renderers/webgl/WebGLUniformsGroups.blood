@@ -1,0 +1,322 @@
+/// Port of three/src/renderers/webgl/WebGLUniformsGroups.js (three.js r189dev).
+/// Creates/updates the uniform buffers of `three.core.UniformsGroup`s and binds
+/// their uniform blocks to a program.
+///
+/// Port notes / deviations:
+/// - three.js stores per-group GPU state in `buffers[id]` / `updateList[id]` and
+///   mutates `uniformsGroup.__size/__offset/__data/__cache`; Blood keeps that state in
+///   `UniformsGroupGpu` records inside `WebGLUniformsGroups.groups` (keyed by
+///   `uniformsGroup.id`), so the `three.core.UniformsGroup` value is never mutated.
+/// - `info.render.frame` is the `frame` field of `WebGLUniformsGroups` (the caller
+///   advances it once per frame).
+/// - `state.uniformBlockBinding` / `state.updateUBOMapping` are reduced to
+///   `Gl.getUniformBlockIndex` + `Gl.uniformBlockBinding` with the group id as the
+///   binding point.
+/// - `gl.bufferSubData` cannot take a `[f32]` slice through the current `three.gl.Gl`
+///   contract (`bufferSubData` takes `[u8]`), so `updateBufferData` refreshes the CPU
+///   `data` image and change cache but does not issue the GPU upload; the buffer is
+///   still allocated with `bufferDataSize`. Documented gap.
+/// - `UniformsGroup.dispose` listener: three.js listens for `"dispose"` events on the
+///   group; Blood `UniformsGroup` events do not carry the group, so `onDispose` is
+///   exposed for the caller to invoke (it deletes the cached buffer).
+namespace three.webgl
+
+priv const GL_UNIFORM_BUFFER: i32 = 0x8A11
+
+/// CPU-side layout + cached values for one uniforms group.
+pub struct UniformsGroupGpu {
+    pub buffer: u64 = 0
+    pub size: u64 = 0
+    pub offsets: Vec<u64> = Vec.new()
+    pub data_sizes: Vec<u64> = Vec.new()
+    pub data: Vec<f32> = Vec.new()
+    pub cache: Vec<f64> = Vec.new()
+    pub cache_set: Vec<bool> = Vec.new()
+    pub cache_vec: Vec<Vec<f64>> = Vec.new()
+    pub frame: u64 = 0
+    pub has_frame: bool = false
+    pub prepared: bool = false
+}
+
+pub struct WebGLUniformsGroups {
+    pub groups: std.Map<u64, UniformsGroupGpu> = std.Map.new()
+    pub frame: u64 = 0
+}
+
+pub fn WebGLUniformsGroups.new() -> WebGLUniformsGroups {
+    return WebGLUniformsGroups {}
+}
+
+/// `getUniformSize( value, isArrayElement )` → `(boundary, storage)` in bytes.
+pub fn getUniformSize(value: three.core.UniformValue, isArrayElement: bool) -> (u64, u64) {
+    let boundary: u64 = 0
+    let storage: u64 = 0
+    match value {
+        .F64(_) => { boundary = 4; storage = 4 }
+        .I64(_) => { boundary = 4; storage = 4 }
+        .Bool(_) => { boundary = 4; storage = 4 }
+        .Str(_) => { boundary = 0; storage = 0 }
+        .F64Vec(v) => {
+            let n = v.len()
+            if n == 2 { boundary = 8; storage = 8 }
+            else if n == 3 { boundary = 16; storage = 12 }
+            else if n == 4 { boundary = 16; storage = 16 }
+            else if n == 9 { boundary = 16; storage = 48 }
+            else if n == 16 { boundary = 16; storage = 64 }
+            else { boundary = 16; storage = 4 * n }
+        }
+        .I64Vec(v) => {
+            let n = v.len()
+            if n == 2 { boundary = 8; storage = 8 }
+            else if n == 3 { boundary = 16; storage = 12 }
+            else if n == 4 { boundary = 16; storage = 16 }
+            else { boundary = 16; storage = 4 * n }
+        }
+    }
+    if isArrayElement {
+        boundary = 16
+        storage = ((storage + 15u64) / 16u64) * 16u64
+    }
+    return (boundary, storage)
+}
+
+priv fn align16(x: u64) -> u64 {
+    let r = x % 16u64
+    if r > 0u64 { return x + (16u64 - r) }
+    return x
+}
+
+/// `prepareUniformsGroup( uniformsGroup )`: computes offsets, storage sizes, total
+/// buffer size and the zero-initialised CPU data image.
+pub fn prepareUniformsGroup(mut gpu: UniformsGroupGpu, group: three.core.UniformsGroup) {
+    let offset: i64 = 0
+    let chunkSize: i64 = 16
+    gpu.offsets = Vec.new()
+    gpu.data_sizes = Vec.new()
+    gpu.cache = Vec.new()
+    gpu.cache_set = Vec.new()
+    gpu.cache_vec = Vec.new()
+    for i in 0..group.uniforms.len() {
+        let u = group.uniforms[i]
+        let (boundary_u, storage_u) = getUniformSize(u.value, false)
+        let boundary: i64 = if boundary_u > 0u64 { boundary_u.to_i64() } else { 1i64 }
+        let storage: i64 = storage_u.to_i64()
+        let chunkOffset = offset % chunkSize
+        let chunkPadding = chunkOffset % boundary
+        let chunkStart = chunkOffset + chunkPadding
+        offset += chunkPadding
+        if chunkStart != 0i64 && (chunkSize - chunkStart) < storage {
+            offset += (chunkSize - chunkStart)
+        }
+        gpu.offsets.push(if offset > 0i64 { offset.to_u64() } else { 0u64 })
+        gpu.data_sizes.push(storage_u)
+        offset += storage
+    }
+    let chunkOffset = offset % chunkSize
+    if chunkOffset > 0i64 { offset += (chunkSize - chunkOffset) }
+    gpu.size = offset.to_u64()
+    gpu.data = Vec.new()
+    for i in 0..(gpu.size / 4u64) { gpu.data.push(0.0f32) }
+    gpu.prepared = true
+}
+
+/// `writeUniformValue( value, data, offset )` into the CPU `f32` image.
+pub fn writeUniformValue(value: three.core.UniformValue, mut data: Vec<f32>, offset: u64) {
+    match value {
+        .F64(x) => { if offset < data.len() { data[offset] = x.to_f32() } }
+        .I64(x) => { if offset < data.len() { data[offset] = x.to_f32() } }
+        .Bool(b) => { if offset < data.len() { data[offset] = if b { 1.0f32 } else { 0.0f32 } } }
+        .Str(_) => {}
+        .F64Vec(v) => write_vec(v, mut data, offset)
+        .I64Vec(v) => {
+            let nums = Vec.new<f64>()
+            for k in 0..v.len() { nums.push(v[k].to_f64()) }
+            write_vec(nums, mut data, offset)
+        }
+    }
+}
+
+priv fn write_vec(v: Vec<f64>, mut data: Vec<f32>, offset: u64) {
+    if v.len() == 9 {
+        // Matrix3: three.js pads each column to 4 floats (std140-style layout).
+        let cols = [0u64, 1u64, 2u64]
+        for c in 0..3u64 {
+            let base = offset + c * 4u64
+            for r in 0..3u64 {
+                if base + r < data.len() { data[base + r] = v[c * 3u64 + r].to_f32() }
+            }
+            if base + 3u64 < data.len() { data[base + 3u64] = 0.0f32 }
+        }
+        return
+    }
+    for k in 0..v.len() {
+        if offset + k < data.len() { data[offset + k] = v[k].to_f32() }
+    }
+}
+
+/// `hasValueChanged( value, cache, key )` for one scalar/vector uniform.
+pub fn hasValueChanged(gpu: UniformsGroupGpu, value: three.core.UniformValue, index: u64) -> bool {
+    let i = index
+    if i >= gpu.cache_set.len() { return true }
+    if !gpu.cache_set[i] { return true }
+    match value {
+        .F64(x) => return gpu.cache[i] != x
+        .I64(x) => return gpu.cache[i] != x.to_f64()
+        .Bool(b) => return gpu.cache[i] != (if b { 1.0 } else { 0.0 })
+        .Str(_) => return false
+        .F64Vec(v) => {
+            let cached = gpu.cache_vec[i]
+            if cached.len() != v.len() { return true }
+            for k in 0..v.len() {
+                if cached[k] != v[k] { return true }
+            }
+            return false
+        }
+        .I64Vec(v) => {
+            let cached = gpu.cache_vec[i]
+            if cached.len() != v.len() { return true }
+            for k in 0..v.len() {
+                if cached[k] != v[k].to_f64() { return true }
+            }
+            return false
+        }
+    }
+}
+
+priv fn storeCache(mut gpu: UniformsGroupGpu, value: three.core.UniformValue, index: u64) {
+    while gpu.cache.len() <= index { gpu.cache.push(0.0) }
+    while gpu.cache_set.len() <= index { gpu.cache_set.push(false) }
+    while gpu.cache_vec.len() <= index { gpu.cache_vec.push(Vec.new<f64>()) }
+    match value {
+        .F64(x) => { gpu.cache[index] = x; gpu.cache_set[index] = true }
+        .I64(x) => { gpu.cache[index] = x.to_f64(); gpu.cache_set[index] = true }
+        .Bool(b) => { gpu.cache[index] = if b { 1.0 } else { 0.0 }; gpu.cache_set[index] = true }
+        .Str(_) => {}
+        .F64Vec(v) => {
+            let c = Vec.new<f64>()
+            for k in 0..v.len() { c.push(v[k]) }
+            gpu.cache_vec[index] = c
+            gpu.cache_mark(index)
+        }
+        .I64Vec(v) => {
+            let c = Vec.new<f64>()
+            for k in 0..v.len() { c.push(v[k].to_f64()) }
+            gpu.cache_vec[index] = c
+            gpu.cache_mark(index)
+        }
+    }
+}
+
+pub fn UniformsGroupGpu.cache_mark(mut gpu: UniformsGroupGpu, index: u64) {
+    while gpu.cache_set.len() <= index { gpu.cache_set.push(false) }
+    gpu.cache_set[index] = true
+}
+
+/// `updateBufferData( uniformsGroup )`: refresh the CPU image for changed uniforms.
+pub fn updateBufferData(mut gpu: UniformsGroupGpu, group: three.core.UniformsGroup) {
+    if !gpu.prepared { prepareUniformsGroup(mut gpu, group) }
+    for i in 0..group.uniforms.len() {
+        let u = group.uniforms[i]
+        if hasValueChanged(gpu, u.value, i) {
+            let offset = gpu.offsets[i] / 4u64
+            writeUniformValue(u.value, mut gpu.data, offset)
+            storeCache(mut gpu, u.value, i)
+        }
+    }
+}
+
+/// `createBuffer( uniformsGroup )`.
+pub fn WebGLUniformsGroups.createBuffer(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext, group: three.core.UniformsGroup) -> u64 needs { three.gl.Gl } {
+    let gpu = match s.groups.lookup(group.id) {
+        .Some(g) => g
+        .None => UniformsGroupGpu {}
+    }
+    let buffer = three.gl.Gl.createBuffer(move ctx)
+    let size = if gpu.prepared { gpu.size } else { 0u64 }
+    three.gl.Gl.bindBuffer(move ctx, GL_UNIFORM_BUFFER, buffer)
+    three.gl.Gl.bufferDataSize(move ctx, GL_UNIFORM_BUFFER, size.to_i64(), group.usage.to_i32())
+    three.gl.Gl.bindBuffer(move ctx, GL_UNIFORM_BUFFER, 0u64)
+    return buffer
+}
+
+/// `bind( uniformsGroup, program )`.
+pub fn WebGLUniformsGroups.bind(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext, group: three.core.UniformsGroup, program: u64) needs { three.gl.Gl } {
+    let buffer = s.ensureBuffer(move ctx, group)
+    let _ = buffer
+    let index = three.gl.Gl.getUniformBlockIndex(move ctx, program, group.name)
+    three.gl.Gl.uniformBlockBinding(move ctx, program, index, group.id.to_i32())
+}
+
+/// `update( uniformsGroup, program )`.
+pub fn WebGLUniformsGroups.update(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext, group: three.core.UniformsGroup, program: u64) needs { three.gl.Gl } {
+    let _ = s.ensureBuffer(move ctx, group)
+    let index = three.gl.Gl.getUniformBlockIndex(move ctx, program, group.name)
+    three.gl.Gl.uniformBlockBinding(move ctx, program, index, group.id.to_i32())
+    // updateList[group.id] !== frame: upload once per frame (CPU image only, see note).
+    let gpu = match s.groups.lookup(group.id) {
+        .Some(g) => g
+        .None => UniformsGroupGpu {}
+    }
+    if !gpu.has_frame || gpu.frame != s.frame {
+        updateBufferData(mut gpu, group)
+        gpu.frame = s.frame
+        gpu.has_frame = true
+        s.groups.insert(group.id, gpu)
+    }
+}
+
+priv fn ensureBuffer(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext, group: three.core.UniformsGroup) -> u64 needs { three.gl.Gl } {
+    let gpu = match s.groups.lookup(group.id) {
+        .Some(g) => g
+        .None => {
+            let fresh = UniformsGroupGpu {}
+            prepareUniformsGroup(mut fresh, group)
+            fresh
+        }
+    }
+    if !gpu.prepared { prepareUniformsGroup(mut gpu, group) }
+    if gpu.buffer == 0u64 {
+        let buffer = three.gl.Gl.createBuffer(move ctx)
+        three.gl.Gl.bindBuffer(move ctx, GL_UNIFORM_BUFFER, buffer)
+        three.gl.Gl.bufferDataSize(move ctx, GL_UNIFORM_BUFFER, gpu.size.to_i64(), group.usage.to_i32())
+        three.gl.Gl.bindBuffer(move ctx, GL_UNIFORM_BUFFER, 0u64)
+        gpu.buffer = buffer
+        s.groups.insert(group.id, gpu)
+        return buffer
+    }
+    s.groups.insert(group.id, gpu)
+    return match s.groups.lookup(group.id) { .Some(g) => g.buffer, .None => 0u64 }
+}
+
+/// `upload( gl, groups, program )`: convenience that updates every group in order.
+pub fn WebGLUniformsGroups.upload(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext, groups: Vec<three.core.UniformsGroup>, program: u64) needs { three.gl.Gl } {
+    for i in 0..groups.len() {
+        s.update(move ctx, groups[i], program)
+    }
+}
+
+/// `onUniformsGroupsDispose( event )`: delete the group's buffer.
+pub fn WebGLUniformsGroups.onDispose(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext, group_id: u64) needs { three.gl.Gl } {
+    match s.groups.lookup(group_id) {
+        .Some(gpu) => {
+            if gpu.buffer != 0u64 { three.gl.Gl.deleteBuffer(move ctx, gpu.buffer) }
+        }
+        .None => {}
+    }
+    let _ = s.groups.remove(group_id)
+}
+
+/// `dispose()`: delete every buffer.
+pub fn WebGLUniformsGroups.dispose(mut s: WebGLUniformsGroups, move ctx: three.gl.GlContext) needs { three.gl.Gl } {
+    let keys = s.groups.keys_view()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        match s.groups.lookup(id) {
+            .Some(gpu) => {
+                if gpu.buffer != 0u64 { three.gl.Gl.deleteBuffer(move ctx, gpu.buffer) }
+            }
+            .None => {}
+        }
+    }
+    s.groups = std.Map.new()
+}

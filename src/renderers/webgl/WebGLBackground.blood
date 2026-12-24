@@ -1,0 +1,400 @@
+/// Port of three/src/renderers/webgl/WebGLBackground.js (three.js r189dev).
+/// Clears the frame for the scene background (clear color / alpha / XR blend modes) and
+/// prepares the background box / plane draw (texture, blurriness, intensity, rotation,
+/// tone mapping and version tracking).
+///
+/// Port notes:
+/// - No GL / renderer / scene objects: the renderer's `state.buffers.color` and
+///   `state.buffers.depth` are modelled by the small `GlBuffers` stub, which records
+///   the last `setClear` arguments and mask/test flags. `render` returns a
+///   `BackgroundRenderResult` saying whether `renderer.clear(...)` should be called.
+/// - `scene.background` is `Option<Color>` in the Blood `Scene` port (no texture
+///   backgrounds yet), so the background is described by `BackgroundInput`
+///   (`.None` / `.Color(Color)` / `.Texture(BackgroundTextureInfo)`), letting the
+///   texture / cube-map branches be ported and tested. `getBackground`'s call into
+///   `WebGLEnvironments.get` is passed in as `resolvedTextureId` (0 = null).
+/// - `getBlurred` (BackgroundBlurGenerator) is reduced to the decision helpers
+///   `blurredReady` / `blurredNeedsRebuild`; the generated blurred texture id is
+///   supplied by the caller as `resolvedTextureId`.
+/// - `planeMesh` / `boxMesh` are not constructed (they need GL geometry/material
+///   uploads): `addToRenderList` returns a `BackgroundDraw` with the uniform values the
+///   JS would write (`textureId`, `intensity`, `blurriness`, `rotation`, `uvTransform`,
+///   `toneMapped`, `needsUpdate`, `layerEnableAll`) and `created` when the mesh would be
+///   created for the first time. `objects.update(mesh)` / `renderList.unshift(...)` are
+///   the caller's job.
+/// - `ColorManagement.getTransfer(background.colorSpace) === SRGBTransfer` is the
+///   `BackgroundTextureInfo.srgbTransfer` flag (the texture colorSpace string is
+///   "srgb" for sRGB transfer spaces).
+/// - `setClearColor` / `setClearAlpha` only update the stored clear values (JS also
+///   pushes them to GL); call `applyClear(buffers, colorSpace)` to do that.
+namespace three.webgl
+
+/// Minimal stand-in for `renderer.state.buffers` (color clear + depth/color masks).
+pub struct GlBuffers {
+    pub clearR: f64 = 0.0
+    pub clearG: f64 = 0.0
+    pub clearB: f64 = 0.0
+    pub clearA: f64 = 0.0
+    pub premultipliedAlpha: bool = false
+    pub depthTest: bool = false
+    pub depthMask: bool = false
+    pub colorMask: bool = false
+    pub clearColorCalls: u64 = 0
+}
+
+/// `state.buffers.color.setClear(r, g, b, alpha, premultipliedAlpha)`.
+pub fn GlBuffers.setClear(mut b: GlBuffers, r: f64, g: f64, b_: f64, a: f64, premultipliedAlpha: bool) {
+    b.clearR = r
+    b.clearG = g
+    b.clearB = b_
+    b.clearA = a
+    b.premultipliedAlpha = premultipliedAlpha
+    b.clearColorCalls += 1
+}
+
+/// `state.buffers.depth.setTest(true)` / `setMask(true)` / `color.setMask(true)`.
+pub fn GlBuffers.enableWrites(mut b: GlBuffers) {
+    b.depthTest = true
+    b.depthMask = true
+    b.colorMask = true
+}
+
+/// Texture background description (three.js `scene.background` being a Texture).
+@derive(Copy)
+pub struct BackgroundTextureInfo {
+    pub id: u64 = 0
+    pub mapping: i64 = three.constants.UVMapping
+    pub isCubeTexture: bool = false
+    pub isPMREMTexture: bool = false
+    pub isRenderTargetTexture: bool = false
+    pub version: u64 = 0
+    pub pmremVersion: u64 = 0
+    /// True when `ColorManagement.getTransfer(texture.colorSpace) === SRGBTransfer`
+    /// (the texture colorSpace is an sRGB transfer space, e.g. "srgb").
+    pub srgbTransfer: bool = false
+    pub matrixAutoUpdate: bool = true
+    pub matrix: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    /// `texture.image.height` (equirect readiness) and face count (`depth`).
+    pub height: f64 = 1.0
+    pub depth: f64 = 1.0
+}
+
+/// `scene.background`: null, a Color, or a Texture.
+@derive(Copy)
+pub enum BackgroundInput {
+    None
+    Color(three.math.Color)
+    Texture(BackgroundTextureInfo)
+}
+
+/// Resolved background after `getBackground`.
+@derive(Copy, Eq, Show)
+pub enum ResolvedBackground {
+    None
+    Color(three.math.Color)
+    Texture(u64)
+}
+
+/// `scene.backgroundBlurriness`, `backgroundIntensity`, `backgroundRotation`.
+@derive(Copy)
+pub struct BackgroundSceneParams {
+    pub isScene: bool = true
+    pub background: BackgroundInput = BackgroundInput.None
+    pub backgroundBlurriness: f64 = 0.0
+    pub backgroundIntensity: f64 = 1.0
+    /// `scene.backgroundRotation` as its three Euler angles (XYZ order; Euler is not
+    /// Copy because of its `order: str`, so the angles are stored flat).
+    pub backgroundRotationX: f64 = 0.0
+    pub backgroundRotationY: f64 = 0.0
+    pub backgroundRotationZ: f64 = 0.0
+}
+
+/// `renderer.xr.getEnvironmentBlendMode()`.
+@derive(Copy, Eq, Show)
+pub enum XrBlendMode {
+    Opaque
+    Additive
+    AlphaBlend
+}
+
+/// Inputs of `render(scene)`.
+@derive(Copy)
+pub struct BackgroundRenderParams {
+    pub scene: BackgroundSceneParams = BackgroundSceneParams {}
+    /// `renderer.xr.getEnvironmentBlendMode()`.
+    pub environmentBlendMode: XrBlendMode = XrBlendMode.Opaque
+    pub autoClear: bool = true
+    pub autoClearColor: bool = true
+    pub autoClearDepth: bool = true
+    pub autoClearStencil: bool = true
+    /// `getUnlitUniformColorSpace(renderer)`.
+    pub colorSpace: three.math.ColorSpace = .LinearSrgb
+    /// Texture id returned by `environments.get(background)` (0 = null / not resolved).
+    pub resolvedTextureId: u64 = 0
+}
+
+/// Outcome of `render(scene)`: whether to call
+/// `renderer.clear(autoClearColor, autoClearDepth, autoClearStencil)`.
+@derive(Copy)
+pub struct BackgroundRenderResult {
+    pub clear: bool = false
+    pub clearColor: bool = true
+    pub clearDepth: bool = true
+    pub clearStencil: bool = true
+    pub forceClear: bool = false
+    pub resolved: ResolvedBackground = ResolvedBackground.None
+}
+
+/// Which background mesh `addToRenderList` prepares.
+@derive(Copy, Eq, Show)
+pub enum BackgroundDrawKind {
+    None
+    Box
+    Plane
+}
+
+/// Uniform values and flags `addToRenderList` writes on the background mesh.
+@derive(Copy)
+pub struct BackgroundDraw {
+    pub kind: BackgroundDrawKind = .None
+    /// The mesh/material would be created on this call (`boxMesh === undefined`).
+    pub created: bool = false
+    pub textureId: u64 = 0
+    pub backgroundIntensity: f64 = 1.0
+    pub backgroundBlurriness: f64 = 0.0
+    /// `backgroundRotation` uniform (Matrix3).
+    pub rotation: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    /// `uvTransform` uniform for the plane background (Matrix3).
+    pub uvTransform: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    pub toneMapped: bool = true
+    pub needsUpdate: bool = false
+    pub layerEnableAll: bool = false
+    /// Position in the render list (`renderList.unshift(...)` → 0).
+    pub renderListIndex: u64 = 0
+}
+
+pub struct WebGLBackground {
+    pub clearColor: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub clearAlpha: f64 = 1.0
+    pub premultipliedAlpha: bool = false
+    pub hasPlaneMesh: bool = false
+    pub hasBoxMesh: bool = false
+    pub currentBackgroundId: u64 = 0
+    pub currentBackgroundVersion: u64 = 0
+    pub currentTonemapping: i64 = three.constants.NoToneMapping
+    pub planeNeedsUpdate: bool = false
+    pub boxNeedsUpdate: bool = false
+    /// blurredMaps cache: source texture id -> blurred texture id.
+    pub blurredMaps: std.Map<u64, u64> = std.Map.new()
+}
+
+/// `new WebGLBackground(renderer, environments, state, objects, alpha, premultipliedAlpha)`.
+/// `alpha === true` starts with clearAlpha 0, otherwise 1.
+pub fn WebGLBackground.new(alpha: bool, premultipliedAlpha: bool) -> WebGLBackground {
+    WebGLBackground {
+        clearColor: three.math.Color.new(0.0, 0.0, 0.0),
+        clearAlpha: if alpha { 0.0 } else { 1.0 },
+        premultipliedAlpha,
+    }
+}
+
+/// `getClearColor()`.
+pub fn WebGLBackground.getClearColor(bg: WebGLBackground) -> three.math.Color {
+    return bg.clearColor
+}
+
+/// `setClearColor(color, alpha = 1)` (stores values; see `applyClear`).
+pub fn WebGLBackground.setClearColor(mut bg: WebGLBackground, color: three.math.Color, alpha: f64) {
+    bg.clearColor.copyFrom(color)
+    bg.clearAlpha = alpha
+}
+
+/// `setClearColor(color)` with the JS default alpha = 1.
+pub fn WebGLBackground.setClearColorDefault(mut bg: WebGLBackground, color: three.math.Color) {
+    bg.setClearColor(color, 1.0)
+}
+
+/// `getClearAlpha()`.
+pub fn WebGLBackground.getClearAlpha(bg: WebGLBackground) -> f64 {
+    return bg.clearAlpha
+}
+
+/// `setClearAlpha(alpha)` (stores the value; see `applyClear`).
+pub fn WebGLBackground.setClearAlpha(mut bg: WebGLBackground, alpha: f64) {
+    bg.clearAlpha = alpha
+}
+
+/// `setClear(color, alpha)`: push the clear color to `state.buffers.color`.
+pub fn WebGLBackground.setClear(bg: WebGLBackground, color: three.math.Color, alpha: f64, mut buffers: GlBuffers, colorSpace: three.math.ColorSpace) {
+    let rgb = three.math.Color.new(0.0, 0.0, 0.0)
+    color.getRGB(mut rgb, colorSpace)
+    buffers.setClear(rgb.r, rgb.g, rgb.b, alpha, bg.premultipliedAlpha)
+}
+
+/// Push the stored clear color / alpha to `state.buffers.color`.
+pub fn WebGLBackground.applyClear(bg: WebGLBackground, mut buffers: GlBuffers, colorSpace: three.math.ColorSpace) {
+    bg.setClear(bg.clearColor, bg.clearAlpha, mut buffers, colorSpace)
+}
+
+/// `getBlurred` readiness check: cube maps need 6 faces, others `image.height > 0`.
+pub fn blurredReady(isCubeTexture: bool, height: f64, faceCount: u64) -> bool {
+    return if isCubeTexture { faceCount == 6 } else { height > 0.0 }
+}
+
+/// `getBlurred` rebuild condition:
+/// `entry.texture !== texture || entry.version !== texture.pmremVersion || entry.blurriness !== blurriness`.
+pub fn blurredNeedsRebuild(hasEntry: bool, entryVersion: u64, textureVersion: u64, entryBlurriness: f64, blurriness: f64) -> bool {
+    if !hasEntry { return true }
+    return entryVersion != textureVersion || entryBlurriness != blurriness
+}
+
+/// `getBackground(scene)`: resolve the scene background to null / color / texture id.
+/// `resolvedTextureId` is what `environments.get(background)` (or `getBlurred`) yields
+/// for texture backgrounds (0 = null).
+pub fn WebGLBackground.getBackground(bg: WebGLBackground, scene: BackgroundSceneParams, resolvedTextureId: u64) -> ResolvedBackground {
+    if !scene.isScene {
+        return .None
+    }
+    match scene.background {
+        .None => return .None,
+        .Color(c) => return .Color(c),
+        .Texture(t) => {
+            if resolvedTextureId == 0 {
+                return .None
+            }
+            return .Texture(resolvedTextureId)
+        }
+    }
+}
+
+/// `render(scene)`.
+pub fn WebGLBackground.render(
+    bg: WebGLBackground,
+    params: BackgroundRenderParams,
+    mut buffers: GlBuffers,
+) -> BackgroundRenderResult {
+    let forceClear = false
+    let resolved = bg.getBackground(params.scene, params.resolvedTextureId)
+    match resolved {
+        .None => {
+            bg.setClear(bg.clearColor, bg.clearAlpha, mut buffers, params.colorSpace)
+        }
+        .Color(c) => {
+            bg.setClear(c, 1.0, mut buffers, params.colorSpace)
+            forceClear = true
+        }
+        .Texture(_) => {}
+    }
+
+    // XR environment blend mode overrides the clear color.
+    if params.environmentBlendMode == .Additive {
+        buffers.setClear(0.0, 0.0, 0.0, 1.0, bg.premultipliedAlpha)
+    } else if params.environmentBlendMode == .AlphaBlend {
+        buffers.setClear(0.0, 0.0, 0.0, 0.0, bg.premultipliedAlpha)
+    }
+
+    let result = BackgroundRenderResult {
+        clear: false,
+        clearColor: params.autoClearColor,
+        clearDepth: params.autoClearDepth,
+        clearStencil: params.autoClearStencil,
+        forceClear,
+        resolved,
+    }
+    if params.autoClear || forceClear {
+        buffers.enableWrites()
+        result.clear = true
+    }
+    return result
+}
+
+/// `addToRenderList(renderList, scene)`: prepare the background cube/plane draw.
+/// `toneMapping` is `renderer.toneMapping`.
+pub fn WebGLBackground.addToRenderList(
+    mut bg: WebGLBackground,
+    scene: BackgroundSceneParams,
+    toneMapping: i64,
+    resolvedTextureId: u64,
+) -> BackgroundDraw {
+    let draw = BackgroundDraw {}
+    if !scene.isScene {
+        return draw
+    }
+    match scene.background {
+        .Texture(t) => {
+            if resolvedTextureId == 0 {
+                return draw
+            }
+            if t.isCubeTexture {
+                draw.kind = .Box
+                draw.created = !bg.hasBoxMesh
+                bg.hasBoxMesh = true
+                draw.textureId = resolvedTextureId
+                draw.backgroundBlurriness = scene.backgroundBlurriness
+                draw.backgroundIntensity = scene.backgroundIntensity
+                // rotation = setFromMatrix4( makeRotationFromEuler( backgroundRotation ) ).transpose()
+                let m1 = three.math.Matrix4.IDENTITY
+                let euler = three.math.Euler {
+                    x: scene.backgroundRotationX,
+                    y: scene.backgroundRotationY,
+                    z: scene.backgroundRotationZ,
+                    order: "XYZ",
+                }
+                m1.makeRotationFromEuler(euler)
+                let rot = three.math.Matrix3 {}
+                rot.setFromMatrix4(m1)
+                rot.transpose()
+                if !t.isRenderTargetTexture {
+                    let flip = three.math.Matrix3 {}
+                    flip.set(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+                    rot.premultiply(flip)
+                }
+                draw.rotation = rot
+                // toneMapped = ColorManagement.getTransfer( colorSpace ) !== SRGBTransfer
+                draw.toneMapped = !t.srgbTransfer
+                if bg.currentBackgroundId != t.id ||
+                    bg.currentBackgroundVersion != t.version ||
+                    bg.currentTonemapping != toneMapping {
+                    draw.needsUpdate = true
+                    bg.currentBackgroundId = t.id
+                    bg.currentBackgroundVersion = t.version
+                    bg.currentTonemapping = toneMapping
+                }
+                draw.layerEnableAll = true
+                draw.renderListIndex = 0
+                return draw
+            }
+            draw.kind = .Plane
+            draw.created = !bg.hasPlaneMesh
+            bg.hasPlaneMesh = true
+            draw.textureId = resolvedTextureId
+            draw.backgroundIntensity = scene.backgroundIntensity
+            draw.toneMapped = !t.srgbTransfer
+            let m = t.matrix.clone()
+            if t.matrixAutoUpdate {
+                // Texture.updateMatrix needs the full Texture; the caller passes the
+                // already-updated matrix when matrixAutoUpdate is true.
+            }
+            draw.uvTransform = m
+            if bg.currentBackgroundId != t.id ||
+                bg.currentBackgroundVersion != t.version ||
+                bg.currentTonemapping != toneMapping {
+                draw.needsUpdate = true
+                bg.currentBackgroundId = t.id
+                bg.currentBackgroundVersion = t.version
+                bg.currentTonemapping = toneMapping
+            }
+            draw.layerEnableAll = true
+            draw.renderListIndex = 0
+            return draw
+        }
+        _ => return draw
+    }
+}
+
+/// `dispose()`: drop the cached meshes and blurred maps.
+pub fn WebGLBackground.dispose(mut bg: WebGLBackground) {
+    bg.hasPlaneMesh = false
+    bg.hasBoxMesh = false
+    bg.blurredMaps = std.Map.new()
+}

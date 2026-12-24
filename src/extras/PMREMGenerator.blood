@@ -1,0 +1,227 @@
+/// Port of three/src/extras/PMREMGenerator.js (three.js r189dev).
+/// Prefiltered mipmapped radiance environment map generator (GGX + spherical Gaussian blur).
+///
+/// Port notes (no WebGLRenderer yet):
+/// - The renderer, CubeCamera capture, shader materials and GLSL programs are GPU objects
+///   that do not exist in Blood yet. `PMREMGenerator` keeps the full public surface and the
+///   pure math of the three.js source, and represents GPU state with placeholders:
+///   `renderer: Option<str>` (renderer id), `CubeMaterial` descriptors, and the uniform
+///   values of the last pass (`ggxRoughness`, `ggxLodBias`, `integrationRoughness`,
+///   `integrationSourceLod`, `blurSigma`).
+/// - `fromScene(size, sigma, depthBuffer)` performs the size/source-target bookkeeping and
+///   returns a newly allocated `three.core.RenderTarget` of the right cube size; the scene
+///   capture (`CubeCamera.update`), the blur pass and `_applyPMREM` GPU renders are not
+///   executed (no renderer). `fromEquirectangular(width, height)` / `fromCubemap(width)`
+///   derive the cube size exactly as `_fromTexture` does and return the allocated target.
+/// - `_applyPMREM` runs its lod loop purely to compute the per-lod uniforms through
+///   `lodParams`; `_blur` records `blurSigma = min(sigma, PI) / sqrt(2)`.
+/// - `_allocateTarget`'s texture fields (`name = "PMREM"`, `isPMREMTexture`, mipmaps) belong
+///   to `three.textures.Texture`, which `RenderTarget` does not own yet; they are omitted.
+/// - GLSL sources for PMREMGGXConvolution / PMREMGGXIntegration / PMREMSphericalGaussianBlur
+///   are not embedded here.
+namespace three.extras
+
+pub const PMREM_MIN_SIZE: f64 = 256.0
+pub const PMREM_LOD_MIN: f64 = 3.0
+pub const PMREM_BLUR_SAMPLES: u64 = 20u64
+pub const PMREM_GGX_SAMPLES: f64 = 256.0
+pub const PMREM_INTEGRATION_SIZE: f64 = 16.0
+pub const PMREM_INTEGRATION_LEVELS: u64 = 3u64
+
+/// Per-lod uniform values computed by `_applyPMREM`.
+pub struct LodParams {
+    pub roughness: f64 = 0.0
+    pub lodBias: f64 = 0.0
+    /// True when the lod uses the GGX integration material (`lod > maxLod - INTEGRATION_LEVELS`).
+    pub useIntegration: bool = false
+}
+
+pub fn LodParams.new(roughness: f64, lodBias: f64, useIntegration: bool) -> LodParams {
+    LodParams { roughness: roughness, lodBias: lodBias, useIntegration: useIntegration }
+}
+
+pub struct PMREMGenerator {
+    pub renderer: Option<str> = .None
+    pub cubeSize: f64 = 0.0
+    pub sourceTarget: Option<three.core.RenderTarget> = .None
+    pub cubeMapGenerator: CubeMapGenerator = CubeMapGenerator.default()
+    pub blurMaterial: Option<CubeMaterial> = .None
+    pub ggxMaterial: Option<CubeMaterial> = .None
+    pub integrationMaterial: Option<CubeMaterial> = .None
+    pub ggxRoughness: f64 = 0.0
+    pub ggxLodBias: f64 = 0.0
+    pub integrationRoughness: f64 = 0.0
+    pub integrationSourceLod: f64 = 0.0
+    pub blurSigma: f64 = 0.0
+}
+
+/// three.js `new PMREMGenerator(renderer)`.
+pub fn PMREMGenerator.new(renderer: str) -> PMREMGenerator {
+    PMREMGenerator {
+        renderer: .Some(renderer.clone()),
+        cubeSize: 0.0,
+        sourceTarget: .None,
+        cubeMapGenerator: CubeMapGenerator.new(renderer.clone(), "PMREM")
+    }
+}
+
+/// three.js `PMREMGenerator.lodToRoughness(lod, maxLod)`.
+pub fn PMREMGenerator.lodToRoughness(lod: f64, maxLod: f64) -> f64 {
+    if maxLod > 0.0 {
+        return 1.0 - std.f64.sqrt(1.0 - lod / maxLod)
+    }
+    return 0.0
+}
+
+/// three.js `_setSize(cubeSize)`: `max(MIN_SIZE, floorPowerOfTwo(cubeSize))`.
+pub fn PMREMGenerator.setSize(mut g: PMREMGenerator, cubeSize: f64) {
+    g.cubeSize = std.f64.max(PMREM_MIN_SIZE, three.math.floorPowerOfTwo(cubeSize))
+}
+
+/// Number of mip levels `_allocateTarget` creates: lods 0..=floor(log2(size) - LOD_MIN).
+pub fn PMREMGenerator.mipLevelCount(g: PMREMGenerator) -> u64 {
+    if g.cubeSize <= 0.0 { return 0u64 }
+    let maxLod = std.f64.floor(std.f64.log2(g.cubeSize) - PMREM_LOD_MIN)
+    if maxLod < 0.0 { return 0u64 }
+    return maxLod.to_u64() + 1u64
+}
+
+/// `Math.log2( size / INTEGRATION_SIZE )` used for `integrationUniforms.sourceLod`.
+pub fn PMREMGenerator.integrationSourceLod(g: PMREMGenerator) -> f64 {
+    return std.f64.log2(g.cubeSize / PMREM_INTEGRATION_SIZE)
+}
+
+/// GGX lod bias from `_applyPMREM`:
+/// `roughness > 0 ? log2(size) + 0.5 * log2(6 / (GGX_SAMPLES * roughness^4)) + 0.5 : 0`.
+pub fn PMREMGenerator.ggxLodBias(g: PMREMGenerator, roughness: f64) -> f64 {
+    if roughness > 0.0 {
+        return std.f64.log2(g.cubeSize) + 0.5 * std.f64.log2(6.0 / (PMREM_GGX_SAMPLES * std.f64.pow(roughness, 4.0))) + 0.5
+    }
+    return 0.0
+}
+
+/// `_blur` sigma: `min(sigma, PI) / Math.SQRT2`.
+pub fn PMREMGenerator.blurSigmaFor(sigma: f64) -> f64 {
+    return std.f64.min(sigma, std.f64.PI) / 1.4142135623730951
+}
+
+/// The uniform values `_applyPMREM` computes for mip level `lod` of a `maxLod`-level target.
+pub fn PMREMGenerator.lodParams(g: PMREMGenerator, lod: u64, maxLod: u64) -> LodParams {
+    let roughness = PMREMGenerator.lodToRoughness(lod.to_f64(), maxLod.to_f64())
+    if maxLod >= PMREM_INTEGRATION_LEVELS && lod > maxLod - PMREM_INTEGRATION_LEVELS {
+        return LodParams.new(roughness, 0.0, true)
+    }
+    return LodParams.new(roughness, PMREMGenerator.ggxLodBias(g, roughness), false)
+}
+
+/// three.js `_allocateTarget()`: creates the PMREM cube render target of `cubeSize`.
+pub fn PMREMGenerator.allocateTarget(g: PMREMGenerator) -> three.core.RenderTarget {
+    return createCubeRenderTarget(g.cubeSize, false, false)
+}
+
+/// three.js `_getSourceTarget(depthBuffer = false)`: returns (creating or recreating when
+/// size or depthBuffer no longer match) the shared source cube render target.
+pub fn PMREMGenerator.getSourceTarget(mut g: PMREMGenerator, depthBuffer: bool) -> three.core.RenderTarget {
+    let size = g.cubeSize
+    let needs = g.sourceTarget.is_none()
+    match g.sourceTarget {
+        .Some(st) => {
+            if st.width != size || (depthBuffer && !st.depthBuffer) { needs = true }
+        }
+        .None => ()
+    }
+    if needs {
+        g.sourceTarget = .Some(createCubeRenderTarget(size, true, depthBuffer))
+    }
+    match g.sourceTarget.clone() {
+        .Some(st) => return st
+        .None => return createCubeRenderTarget(size, true, depthBuffer)
+    }
+}
+
+/// three.js `fromScene(scene, sigma = 0, near = 0.1, far = 100, options = { size: 256, position: origin })`.
+/// `size` is `options.size`; `sigma` is the blur amount. Returns the allocated PMREM target
+/// (scene capture and convolution are placeholder no-ops: no renderer).
+pub fn PMREMGenerator.fromScene(mut g: PMREMGenerator, sigma: f64, size: f64, depthBuffer: bool) -> three.core.RenderTarget {
+    PMREMGenerator.setSize(mut g, size)
+    let pmremTarget = PMREMGenerator.allocateTarget(g)
+    let sourceTarget = PMREMGenerator.getSourceTarget(mut g, true)
+    if sigma > 0.0 {
+        g.blurSigma = PMREMGenerator.blurSigmaFor(sigma)
+        // placeholder for sourceTarget.texture.mipmapsAutoUpdate toggling + _blur
+    }
+    PMREMGenerator.applyPMREM(mut g)
+    return pmremTarget
+}
+
+/// three.js `fromEquirectangular(equirectangular, renderTarget = null)`: `_setSize(image.width / 4)`.
+pub fn PMREMGenerator.fromEquirectangular(mut g: PMREMGenerator, width: f64, height: f64) -> three.core.RenderTarget {
+    PMREMGenerator.setSize(mut g, width / 4.0)
+    PMREMGenerator.getSourceTarget(mut g, false)
+    let pmremTarget = PMREMGenerator.allocateTarget(g)
+    PMREMGenerator.applyPMREM(mut g)
+    return pmremTarget
+}
+
+/// three.js `fromCubemap(cubemap, renderTarget = null)`: `_setSize(image[0].width)`.
+/// Pass `width = 0` for an empty cube image (three.js uses MIN_SIZE then).
+pub fn PMREMGenerator.fromCubemap(mut g: PMREMGenerator, width: f64) -> three.core.RenderTarget {
+    PMREMGenerator.setSize(mut g, width)
+    PMREMGenerator.getSourceTarget(mut g, false)
+    let pmremTarget = PMREMGenerator.allocateTarget(g)
+    PMREMGenerator.applyPMREM(mut g)
+    return pmremTarget
+}
+
+/// three.js `compileCubemapShader()`.
+pub fn PMREMGenerator.compileCubemapShader(mut g: PMREMGenerator) {
+    CubeMapGenerator.compileCubemapShader(mut g.cubeMapGenerator)
+}
+
+/// three.js `compileEquirectangularShader()`.
+pub fn PMREMGenerator.compileEquirectangularShader(mut g: PMREMGenerator) {
+    CubeMapGenerator.compileEquirectangularShader(mut g.cubeMapGenerator)
+}
+
+/// three.js `_applyPMREM(pmremTarget)`: creates the GGX / integration materials if needed
+/// and walks every mip level computing its uniforms. The GPU renders are placeholder
+/// no-ops; the last lod's uniform values stay on the generator.
+pub fn PMREMGenerator.applyPMREM(mut g: PMREMGenerator) {
+    if g.ggxMaterial.is_none() {
+        g.ggxMaterial = .Some(createCubeMaterial("PMREMGGXConvolution", "pmrem_ggx"))
+        g.integrationMaterial = .Some(createCubeMaterial("PMREMGGXIntegration", "pmrem_ggx_integration"))
+    }
+    g.integrationSourceLod = PMREMGenerator.integrationSourceLod(g)
+    let count = PMREMGenerator.mipLevelCount(g)
+    if count == 0u64 { return }
+    let maxLod = count - 1u64
+    let lod: u64 = 0u64
+    while lod <= maxLod {
+        let p = PMREMGenerator.lodParams(g, lod, maxLod)
+        if p.useIntegration {
+            g.integrationRoughness = p.roughness
+        } else {
+            g.ggxRoughness = p.roughness
+            g.ggxLodBias = p.lodBias
+        }
+        lod += 1u64
+    }
+}
+
+/// three.js `_blur(pmremTarget, sigma)`: creates the blur material and records its sigma
+/// uniform (`min(sigma, PI) / sqrt(2)`). The two GPU blur passes are placeholder no-ops.
+pub fn PMREMGenerator.blur(mut g: PMREMGenerator, sigma: f64) {
+    if g.blurMaterial.is_none() {
+        g.blurMaterial = .Some(createCubeMaterial("PMREMSphericalGaussianBlur", "pmrem_blur"))
+    }
+    g.blurSigma = PMREMGenerator.blurSigmaFor(sigma)
+}
+
+/// three.js `dispose()`.
+pub fn PMREMGenerator.dispose(mut g: PMREMGenerator) {
+    g.sourceTarget = .None
+    g.blurMaterial = .None
+    g.ggxMaterial = .None
+    g.integrationMaterial = .None
+    CubeMapGenerator.dispose(mut g.cubeMapGenerator)
+}

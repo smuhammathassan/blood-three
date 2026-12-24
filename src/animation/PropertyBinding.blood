@@ -1,0 +1,1165 @@
+/// Port of three/src/animation/PropertyBinding.js (three.js r189dev).
+/// Track-name parsing (`nodeName[.objectName[objectIndex]].propertyName[propertyIndex]`)
+/// and binding of a track to a property of a `three.core.Object3D` subtree.
+///
+/// Port notes / deviations (value semantics):
+/// - three.js `PropertyBinding` stores a reference to the resolved `targetObject` and
+///   swaps `getValue` / `setValue` function pointers. Blood has no references and no
+///   method pointers on values, so a binding stores the *path* to the target node
+///   (`nodePath`: child-name chain from the root; empty = root itself) and a resolved
+///   `targetKind` / `which` / `component` description. `getValueBuffer` / `setValueBuffer`
+///   take the root `Object3D` (mut for `setValueBuffer`) and walk `nodePath` on every
+///   call. `bind(mut b, root)` resolves the path and property and returns true/false;
+///   `unbind(mut b)` clears it. Errors are recorded in `b.error` instead of console
+///   output; `bind` returns false where three.js warns / errors.
+/// - `findNode(root, nodeName)` returns a *snapshot copy* of the node (three.js returns
+///   the node itself). `findNodePath` returns the child-name chain used internally.
+///   `nodeName` matches the root's name/uuid, a dotted child-name path, a child name or
+///   a child uuid searched recursively (first match, depth first). `root.skeleton`
+///   bone lookup (`bones` object name) is not supported because `three.core.Object3D`
+///   has no `skeleton` field.
+/// - `TargetValue` is the small value enum used by the typed accessors
+///   `getValue` / `setValue` / `getTargetValue` / `setTargetValue`
+///   (`F64`, `Vec3`, `Quat`, `Color`, `Bool`, `Str`, plus `F64s(Vec<f64>)` for arrays
+///   and matrices). `getValueBuffer` / `setValueBuffer` are the flat-`[f64]` form used
+///   by PropertyMixer.
+/// - Supported node properties on `three.core.Object3D`:
+///   `position`, `scale`, `up` (Vec3, 3); `quaternion` (4); `rotation` (Euler x/y/z, 3;
+///   writes also sync the quaternion); `matrix`, `matrixWorld` (16); `visible`,
+///   `castShadow`, `receiveShadow`, `frustumCulled`, `matrixAutoUpdate`,
+///   `matrixWorldAutoUpdate`, `matrixWorldNeedsUpdate`, `isCamera`, `isLight` (bool);
+///   `renderOrder` (f64); `name`, `uuid`, `type` (str). `propertyIndex` on these
+///   selects a single component (`rotation[x]`, `position[1]`, `matrix[3]`, ...).
+///   Writing a node property sets `matrixWorldNeedsUpdate = true` (three.js
+///   Versioning.MatrixWorldNeedsUpdate for Object3D targets).
+/// - Detached targets: `three.core.Object3D` has no `material` or
+///   `morphTargetInfluences` field, so `material.<prop>` tracks and
+///   `morphTargetInfluences[i]` tracks bind to storage *inside the binding*:
+///   `targetValue: TargetValue` (material opacity/color/emissive/... scalars, bools and
+///   colors) or `detachedArray: Vec<f64>` (morph target influences). They do not write
+///   through to an external Material — read the animated value from
+///   `binding.targetValue` / `binding.detachedArray` (or `getTargetValue`). Supported
+///   material properties: `opacity`, `roughness`, `metalness`, `emissiveIntensity`,
+///   `envMapIntensity`, `reflectivity`, `ior`, `transmission`, `thickness`,
+///   `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenRoughness`, `specularIntensity`,
+///   `iridescence`, `anisotropy`, `anisotropyRotation`, `displacementScale`,
+///   `alphaTest`, `bumpScale`, `lightMapIntensity`, `aoMapIntensity` (f64);
+///   `transparent`, `wireframe`, `visible`, `toneMapped`, `depthTest`, `depthWrite`,
+///   `flatShading` (bool); `color`, `emissive`, `sheenColor`, `specularColor` (color);
+///   `name` (str). `material.materials`, `material.map`, `materials`, `bones` and `map`
+///   object names are unsupported (bind fails with an `error` message).
+/// - `Composite` (the AnimationObjectGroup binding) is not a separate class: a binding
+///   targets one root `Object3D`; `three.animation.AnimationObjectGroup` keeps one
+///   binding per object in the group (see AnimationObjectGroup.blood).
+/// - Not ported: `PropertyBinding.create` (use `new` / `newWithParsedPath`),
+///   `_unsafeKeys` handling is kept (`__proto__`, `constructor`, `prototype`).
+namespace three.animation
+
+/// Small typed value used by the typed get/set accessors.
+pub enum TargetValue {
+    F64(f64)
+    Vec3(three.math.Vector3)
+    Quat(three.math.Quaternion)
+    Color(three.math.Color)
+    Bool(bool)
+    Str(str)
+    /// Flat numeric array (matrices, morph target influences, ...).
+    F64s(Vec<f64>)
+}
+
+pub fn TargetValue.to_f64(v: TargetValue) -> f64 {
+    match v {
+        .F64(x) => { return x }
+        .Bool(b) => { if b { return 1.0 } else { return 0.0 } }
+        _ => { return 0.0 }
+    }
+}
+
+pub fn TargetValue.to_bool(v: TargetValue) -> bool {
+    match v {
+        .Bool(b) => { return b }
+        .F64(x) => { return x >= 0.5 }
+        _ => { return false }
+    }
+}
+
+pub fn TargetValue.to_vec3(v: TargetValue) -> three.math.Vector3 {
+    match v {
+        .Vec3(x) => { return x }
+        .F64s(a) => {
+            let r = three.math.Vector3.ZERO
+            if a.len() > 0u64 { r.x = a[0u64] }
+            if a.len() > 1u64 { r.y = a[1u64] }
+            if a.len() > 2u64 { r.z = a[2u64] }
+            return r
+        }
+        _ => { return three.math.Vector3.ZERO }
+    }
+}
+
+pub fn TargetValue.to_quat(v: TargetValue) -> three.math.Quaternion {
+    match v {
+        .Quat(q) => { return q }
+        .F64s(a) => {
+            let r = three.math.Quaternion.IDENTITY
+            if a.len() > 0u64 { r.x = a[0u64] }
+            if a.len() > 1u64 { r.y = a[1u64] }
+            if a.len() > 2u64 { r.z = a[2u64] }
+            if a.len() > 3u64 { r.w = a[3u64] }
+            return r
+        }
+        _ => { return three.math.Quaternion.IDENTITY }
+    }
+}
+
+pub fn TargetValue.to_color(v: TargetValue) -> three.math.Color {
+    match v {
+        .Color(c) => { return c }
+        .F64s(a) => {
+            let r = three.math.Color { r: 0.0, g: 0.0, b: 0.0 }
+            if a.len() > 0u64 { r.r = a[0u64] }
+            if a.len() > 1u64 { r.g = a[1u64] }
+            if a.len() > 2u64 { r.b = a[2u64] }
+            return r
+        }
+        _ => { return three.math.Color { r: 0.0, g: 0.0, b: 0.0 } }
+    }
+}
+
+pub fn TargetValue.to_str(v: TargetValue) -> str {
+    match v {
+        .Str(s) => { return s.clone() }
+        _ => { return "" }
+    }
+}
+
+pub fn TargetValue.to_f64s(v: TargetValue) -> Vec<f64> {
+    match v {
+        .F64s(a) => { return a }
+        .F64(x) => { let r: Vec<f64> = [x]; return r }
+        .Vec3(a) => { let r: Vec<f64> = [a.x, a.y, a.z]; return r }
+        .Quat(q) => { let r: Vec<f64> = [q.x, q.y, q.z, q.w]; return r }
+        .Color(c) => { let r: Vec<f64> = [c.r, c.g, c.b]; return r }
+        .Bool(b) => { let r: Vec<f64> = [if b { 1.0 } else { 0.0 }]; return r }
+        .Str(_) => { return Vec.new() }
+    }
+}
+
+/// three.js `parsedPath` result of `parseTrackName`.
+pub struct ParsedTrackName {
+    pub nodeName: str = ""
+    pub objectName: str = ""
+    /// three.js `undefined` is `""` here.
+    pub objectIndex: str = ""
+    pub propertyName: str = ""
+    /// three.js `undefined` is `""` here.
+    pub propertyIndex: str = ""
+}
+
+pub fn ParsedTrackName.default() -> ParsedTrackName {
+    ParsedTrackName {}
+}
+
+/// Resolved kind of the bound property (see file header for the mapping).
+@derive(Copy, Eq)
+pub enum NodeProperty {
+    None
+    Vec3
+    Quat
+    Euler
+    Matrix
+    Bool
+    F64
+    Str
+    DetachedF64
+    DetachedBool
+    DetachedColor
+    DetachedStr
+    DetachedArray
+    DetachedArrayIndex
+}
+
+@derive(Copy, Eq)
+pub enum BindingVersioning { None, NeedsUpdate, MatrixWorldNeedsUpdate }
+
+pub struct PropertyBinding {
+    pub path: str = ""
+    pub parsedPath: ParsedTrackName = ParsedTrackName {}
+    /// Key of the root this binding was created for (`uuid`, or `"name:" + name` when
+    /// the uuid is empty) — three.js `rootNode.uuid` used by the mixer's binding map.
+    pub rootKey: str = ""
+    /// Child-name chain from the root to the target node (empty = root itself).
+    pub nodePath: Vec<str> = Vec.new()
+    pub bound: bool = false
+    pub targetKind: NodeProperty = .None
+    /// Which field of the target kind (e.g. 0 = position / visible / matrix / name ...).
+    pub which: u64 = 0
+    /// Resolved numeric array index for `ArrayElement` bindings.
+    pub propertyIndex: Option<u64> = .None
+    /// Resolved component index for `rotation[x]` / `position[0]` style bindings.
+    pub component: Option<u64> = .None
+    pub versioning: BindingVersioning = .None
+    /// Storage for detached targets (`material.*`, see file header).
+    pub targetValue: TargetValue = .F64(0.0)
+    /// Storage for detached array targets (`morphTargetInfluences[i]`).
+    pub detachedArray: Vec<f64> = Vec.new()
+    pub valueSize: u64 = 0
+    /// Last bind error ("" when none). Replaces three.js `warn` / `error` output.
+    pub error: str = ""
+}
+
+pub fn PropertyBinding.default() -> PropertyBinding {
+    PropertyBinding {}
+}
+
+/// `new PropertyBinding(rootNode, path, parsedPath)`. `parsedPath` is optional
+/// (`None` -> `parseTrackName(path)`); if parsing fails the binding is left unbound
+/// with `error` set.
+pub fn PropertyBinding.new(
+    root: three.core.Object3D,
+    path: str,
+    parsedPath: Option<ParsedTrackName>
+) -> PropertyBinding {
+    let b = PropertyBinding {}
+    b.path = path.clone()
+    b.rootKey = rootKeyOf(root)
+    match parsedPath {
+        .Some(p) => { b.parsedPath = p.clone() }
+        .None => {
+            match PropertyBinding.parseTrackName(path) {
+                .Some(p) => { b.parsedPath = p.clone() }
+                .None => {
+                    b.error = "PropertyBinding: Cannot parse trackName: ${path}"
+                    return b
+                }
+            }
+        }
+    }
+    b
+}
+
+/// `PropertyBinding.sanitizeNodeName(name)`: whitespace -> '_', reserved chars removed.
+pub fn PropertyBinding.sanitizeNodeName(name: str) -> str {
+    let out: str = ""
+    let n = name.len()
+    for i in 0..n {
+        let c = name.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8 {
+            out.push_byte(95u8)
+        } else if !is_reserved_char(c) {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+fn is_reserved_char(b: u8) -> bool {
+    b == 91u8 || b == 93u8 || b == 46u8 || b == 58u8 || b == 47u8
+}
+
+fn is_supported_object_name(name: str) -> bool {
+    return name == "material" || name == "materials" || name == "bones" || name == "map"
+}
+
+fn is_unsafe_key(name: str) -> bool {
+    return name == "__proto__" || name == "constructor" || name == "prototype"
+}
+
+/// Key used by the mixer to identify a root object: `uuid` when set, otherwise
+/// `"name:" + name` (so objects without generated UUIDs still key distinctly).
+pub fn rootKeyOf(root: three.core.Object3D) -> str {
+    if root.uuid.len() > 0u64 { return root.uuid.clone() }
+    let s: str = "name:"
+    s.push(root.name)
+    s
+}
+
+/// `PropertyBinding.parseTrackName(trackName)`: returns `None` where three.js throws.
+pub fn PropertyBinding.parseTrackName(trackName: str) -> Option<ParsedTrackName> {
+    let n = trackName.len()
+    if n == 0u64 { return .None }
+    // directory prefix: zero or more `wordChar+ [/ :]`
+    let i = 0u64
+    while i < n {
+        let j = i
+        while j < n && !is_reserved_char(trackName.byte(j)) { j += 1u64 }
+        if j > i && j < n && (trackName.byte(j) == 47u8 || trackName.byte(j) == 58u8) {
+            i = j + 1u64
+        } else {
+            break
+        }
+    }
+    if i >= n { return .None }
+    let rest = trackName[i..n].clone()
+    let rn = rest.len()
+    // property part: the last '.' starting `word+ ('[' ... ']')?` that runs to the end
+    let propDot: Option<u64> = .None
+    let propEnd = 0u64
+    let p = rn - 1u64
+    while true {
+        if rest.byte(p) == 46u8 {
+            let q = p + 1u64
+            while q < rn && !is_reserved_char(rest.byte(q)) { q += 1u64 }
+            if q > p + 1u64 {
+                if q == rn {
+                    propDot = .Some(p)
+                    propEnd = q
+                    break
+                }
+                if rest.byte(q) == 91u8 && q + 1u64 < rn && rest.byte(rn - 1u64) == 93u8 {
+                    propDot = .Some(p)
+                    propEnd = q
+                    break
+                }
+            }
+        }
+        if p == 0u64 { break }
+        p -= 1u64
+    }
+    if propDot is .None { return .None }
+    let dot = propDot ?? 0u64
+    let res = ParsedTrackName {}
+    res.propertyName = rest[dot + 1u64..propEnd].clone()
+    if propEnd < rn {
+        res.propertyIndex = rest[propEnd + 1u64..rn - 1u64].clone()
+    }
+    let prefix = rest[0u64..dot].clone()
+    let pn = prefix.len()
+    let bracket: Option<u64> = .None
+    for k in 0..pn {
+        if prefix.byte(k) == 91u8 { bracket = .Some(k); break }
+    }
+    if bracket is .Some(b) {
+        if prefix.byte(pn - 1u64) != 93u8 { return .None }
+        let d: Option<u64> = .None
+        let k = b
+        while k > 0u64 {
+            k -= 1u64
+            if prefix.byte(k) == 46u8 { d = .Some(k); break }
+        }
+        if d is .None { return .None }
+        let dd = d ?? 0u64
+        if dd + 1u64 == b { return .None }
+        res.objectName = prefix[dd + 1u64..b].clone()
+        res.objectIndex = prefix[b + 1u64..pn - 1u64].clone()
+        res.nodeName = prefix[0u64..dd].clone()
+    } else {
+        res.nodeName = prefix.clone()
+    }
+    // nodeName may contain dots but no other reserved char
+    for k in 0..res.nodeName.len() {
+        let c = res.nodeName.byte(k)
+        if c == 91u8 || c == 93u8 || c == 58u8 || c == 47u8 { return .None }
+    }
+    // lastDot promotion: `nodeName.material` -> nodeName + objectName
+    let nn = res.nodeName.clone()
+    let lastDot: Option<u64> = .None
+    let k = nn.len()
+    while k > 0u64 {
+        k -= 1u64
+        if nn.byte(k) == 46u8 { lastDot = .Some(k); break }
+    }
+    if lastDot is .Some(ld) {
+        let objName = nn[ld + 1u64..nn.len()]
+        if is_supported_object_name(objName) {
+            res.nodeName = nn[0u64..ld].clone()
+            res.objectName = objName.clone()
+        }
+    }
+    if res.propertyName.len() == 0u64 { return .None }
+    .Some(res)
+}
+
+fn walkSegments(node: three.core.Object3D, segs: [str], depth: u64, mut out: Vec<str>) -> bool {
+    if depth >= segs.len() { return true }
+    for i in 0..node.children.len() {
+        if node.children[i].name == segs[depth] {
+            let sub: Vec<str> = Vec.new()
+            if walkSegments(node.children[i], segs, depth + 1u64, mut sub) {
+                out.push(segs[depth].clone())
+                for k in 0..sub.len() { out.push(sub[k].clone()) }
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn searchPathByName(node: three.core.Object3D, name: str, mut out: Vec<str>) -> bool {
+    for i in 0..node.children.len() {
+        if node.children[i].name == name || node.children[i].uuid == name {
+            out.push(node.children[i].name.clone())
+            return true
+        }
+        let sub: Vec<str> = Vec.new()
+        if searchPathByName(node.children[i], name, mut sub) {
+            out.push(node.children[i].name.clone())
+            for k in 0..sub.len() { out.push(sub[k].clone()) }
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `nodeName` to a child-name chain from `root` (empty chain = root).
+pub fn PropertyBinding.findNodePath(root: three.core.Object3D, nodeName: str) -> Option<Vec<str>> {
+    if nodeName == "" || nodeName == "." || nodeName == root.name || nodeName == root.uuid {
+        return .Some(Vec.new())
+    }
+    // dotted child-name path
+    let segs = nodeName.split(".")
+    let dotted: Vec<str> = Vec.new()
+    if walkSegments(root, segs, 0u64, mut dotted) && dotted.len() == segs.len() {
+        return .Some(move dotted)
+    }
+    // recursive name / uuid search (three.js searchNodeSubtree)
+    let res: Vec<str> = Vec.new()
+    if searchPathByName(root, nodeName, mut res) {
+        return .Some(move res)
+    }
+    .None
+}
+
+/// Snapshot copy of a node (three.js `findNode` returns the live node).
+pub fn snapshotNode(src: three.core.Object3D) -> three.core.Object3D {
+    let o = three.core.Object3D.default()
+    o.to_copyRecursive(src, false)
+    o.id = src.id
+    o.uuid = src.uuid.clone()
+    o.type = src.type.clone()
+    o
+}
+
+fn nodeAtPathWalk(node: three.core.Object3D, path: [str], depth: u64, mut out: Vec<three.core.Object3D>) {
+    if out.len() > 0u64 { return }
+    if depth >= path.len() {
+        out.push(snapshotNode(node))
+        return
+    }
+    let n = node.children.len()
+    let i = 0u64
+    while i < n {
+        if node.children[i].name == path[depth] {
+            nodeAtPathWalk(node.children[i], path, depth + 1u64, mut out)
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn nodeByPath(root: three.core.Object3D, path: [str]) -> Option<three.core.Object3D> {
+    let out: Vec<three.core.Object3D> = Vec.new()
+    nodeAtPathWalk(root, path, 0u64, mut out)
+    if out.len() > 0u64 {
+        let s = out[0u64].clone()
+        return .Some(s)
+    }
+    .None
+}
+
+/// Snapshot of the node at `path` (empty path -> root).
+pub fn PropertyBinding.nodeAtPath(root: three.core.Object3D, path: [str]) -> Option<three.core.Object3D> {
+    nodeByPath(root, path)
+}
+
+/// `PropertyBinding.findNode(root, nodeName)` -> snapshot copy of the node
+/// (root itself when nodeName is "", ".", the root's name or its uuid).
+pub fn PropertyBinding.findNode(root: three.core.Object3D, nodeName: str) -> Option<three.core.Object3D> {
+    let path = PropertyBinding.findNodePath(root, nodeName)
+    if path is .Some(p) {
+        return nodeByPath(root, p)
+    }
+    .None
+}
+
+fn parse_index_text(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let v = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+fn parse_component_text(s: str, maxComponents: u64) -> Option<u64> {
+    if s == "x" { return .Some(0u64) }
+    if s == "y" { return .Some(1u64) }
+    if s == "z" { return .Some(2u64) }
+    if s == "w" && maxComponents >= 4u64 { return .Some(3u64) }
+    match parse_index_text(s) {
+        .Some(i) => {
+            if i < maxComponents { return .Some(i) }
+            return .None
+        }
+        .None => { return .None }
+    }
+}
+
+fn is_material_f64_prop(name: str) -> bool {
+    return name == "opacity" || name == "roughness" || name == "metalness"
+        || name == "emissiveIntensity" || name == "envMapIntensity" || name == "reflectivity"
+        || name == "ior" || name == "transmission" || name == "thickness"
+        || name == "clearcoat" || name == "clearcoatRoughness" || name == "sheen"
+        || name == "sheenRoughness" || name == "specularIntensity" || name == "iridescence"
+        || name == "anisotropy" || name == "anisotropyRotation" || name == "displacementScale"
+        || name == "alphaTest" || name == "bumpScale" || name == "lightMapIntensity"
+        || name == "aoMapIntensity"
+}
+
+fn is_material_bool_prop(name: str) -> bool {
+    return name == "transparent" || name == "wireframe" || name == "visible"
+        || name == "toneMapped" || name == "depthTest" || name == "depthWrite"
+        || name == "flatShading"
+}
+
+fn is_material_color_prop(name: str) -> bool {
+    return name == "color" || name == "emissive" || name == "sheenColor" || name == "specularColor"
+}
+
+/// `bind()`: resolves the node path and property against `root`. Returns true when the
+/// binding is usable; on failure `b.error` holds the reason and `b.bound` is false.
+pub fn PropertyBinding.bind(mut b: PropertyBinding, root: three.core.Object3D) -> bool {
+    b.error = ""
+    b.bound = false
+    b.targetKind = .None
+    b.which = 0u64
+    b.propertyIndex = .None
+    b.component = .None
+    b.versioning = .None
+    b.valueSize = 0u64
+    b.nodePath = Vec.new()
+    if b.parsedPath.propertyName.len() == 0u64 && b.parsedPath.nodeName.len() == 0u64 {
+        if b.error.len() == 0u64 { b.error = "PropertyBinding: Cannot parse trackName: ${b.path}" }
+        return false
+    }
+    let pp = b.parsedPath
+    // unsafe keys (prototype pollution guard)
+    if is_unsafe_key(pp.objectName) || is_unsafe_key(pp.objectIndex)
+        || is_unsafe_key(pp.propertyName) || is_unsafe_key(pp.propertyIndex) {
+        b.error = "PropertyBinding: Can not bind to unsafe property for track: ${b.path}."
+        return false
+    }
+    let path = PropertyBinding.findNodePath(root, pp.nodeName)
+    if path is .None {
+        b.error = "PropertyBinding: No target node found for track: ${b.path}."
+        return false
+    }
+    b.nodePath = path ?? Vec.new()
+    let objectName = pp.objectName
+    if objectName.len() > 0u64 {
+        if objectName == "material" {
+            let prop = pp.propertyName
+            if is_material_f64_prop(prop) {
+                b.targetKind = .DetachedF64
+                b.targetValue = .F64(if prop == "opacity" { 1.0 } else { 0.0 })
+                b.valueSize = 1u64
+                b.versioning = .None
+                b.bound = true
+                return true
+            }
+            if is_material_bool_prop(prop) {
+                b.targetKind = .DetachedBool
+                b.targetValue = .Bool(prop == "visible" || prop == "toneMapped" || prop == "depthTest" || prop == "depthWrite")
+                b.valueSize = 1u64
+                b.bound = true
+                return true
+            }
+            if is_material_color_prop(prop) {
+                b.targetKind = .DetachedColor
+                if prop == "color" {
+                    b.targetValue = .Color(three.math.Color { r: 1.0, g: 1.0, b: 1.0 })
+                } else {
+                    b.targetValue = .Color(three.math.Color { r: 0.0, g: 0.0, b: 0.0 })
+                }
+                b.valueSize = 3u64
+                b.bound = true
+                return true
+            }
+            if prop == "name" {
+                b.targetKind = .DetachedStr
+                b.targetValue = .Str("")
+                b.valueSize = 1u64
+                b.bound = true
+                return true
+            }
+            b.error = "PropertyBinding: material.${prop} is not supported (three.core.Object3D has no material field; detached material properties are listed in PropertyBinding.blood)."
+            return false
+        }
+        if objectName == "morphTargetInfluences" {
+            b.error = "PropertyBinding: unknown objectName ${objectName}"
+            return false
+        }
+        b.error = "PropertyBinding: Can not bind to ${objectName} as three.core.Object3D has no such field."
+        return false
+    }
+    // node properties
+    let prop = pp.propertyName
+    let kind = NodeProperty.None
+    let which = 0u64
+    if prop == "position" { kind = .Vec3; which = 0u64 }
+    else if prop == "scale" { kind = .Vec3; which = 1u64 }
+    else if prop == "up" { kind = .Vec3; which = 2u64 }
+    else if prop == "quaternion" { kind = .Quat }
+    else if prop == "rotation" { kind = .Euler }
+    else if prop == "matrix" { kind = .Matrix; which = 0u64 }
+    else if prop == "matrixWorld" { kind = .Matrix; which = 1u64 }
+    else if prop == "visible" { kind = .Bool; which = 0u64 }
+    else if prop == "castShadow" { kind = .Bool; which = 1u64 }
+    else if prop == "receiveShadow" { kind = .Bool; which = 2u64 }
+    else if prop == "frustumCulled" { kind = .Bool; which = 3u64 }
+    else if prop == "matrixAutoUpdate" { kind = .Bool; which = 4u64 }
+    else if prop == "matrixWorldAutoUpdate" { kind = .Bool; which = 5u64 }
+    else if prop == "matrixWorldNeedsUpdate" { kind = .Bool; which = 6u64 }
+    else if prop == "isCamera" { kind = .Bool; which = 7u64 }
+    else if prop == "isLight" { kind = .Bool; which = 8u64 }
+    else if prop == "renderOrder" { kind = .F64 }
+    else if prop == "name" { kind = .Str; which = 0u64 }
+    else if prop == "uuid" { kind = .Str; which = 1u64 }
+    else if prop == "type" { kind = .Str; which = 2u64 }
+    else if prop == "morphTargetInfluences" {
+        // Detached: three.core.Object3D has no morphTargetInfluences field.
+        if pp.propertyIndex.len() == 0u64 {
+            b.error = "PropertyBinding: morphTargetInfluences requires an index on three.core.Object3D (no morphTargetInfluences field)."
+            return false
+        }
+        let idx = parse_index_text(pp.propertyIndex)
+        if idx is .None {
+            b.error = "PropertyBinding: morphTargetInfluences name index '${pp.propertyIndex}' needs a morphTargetDictionary, which three.core.Object3D does not have."
+            return false
+        }
+        let i = idx ?? 0u64
+        b.targetKind = .DetachedArrayIndex
+        b.propertyIndex = .Some(i)
+        let arr: Vec<f64> = Vec.new()
+        for _ in 0..i + 1u64 { arr.push(0.0) }
+        b.detachedArray = move arr
+        b.valueSize = 1u64
+        b.versioning = .None
+        b.bound = true
+        return true
+    }
+    if kind == .None {
+        b.error = "PropertyBinding: Trying to update property for track: ${pp.nodeName}.${prop} but it wasn't found."
+        return false
+    }
+    b.targetKind = kind
+    b.which = which
+    // propertyIndex -> single component
+    if pp.propertyIndex.len() > 0u64 {
+        let maxC = 0u64
+        if kind == .Vec3 || kind == .Euler { maxC = 3u64 }
+        else if kind == .Quat { maxC = 4u64 }
+        else if kind == .Matrix { maxC = 16u64 }
+        if maxC == 0u64 {
+            b.error = "PropertyBinding: Trying to update property index for track: ${b.path} but it wasn't found."
+            return false
+        }
+        let comp = parse_component_text(pp.propertyIndex, maxC)
+        if comp is .None {
+            b.error = "PropertyBinding: Trying to update property index for track: ${b.path} but it wasn't found."
+            return false
+        }
+        b.component = comp
+        b.valueSize = 1u64
+    } else {
+        if kind == .Vec3 || kind == .Euler { b.valueSize = 3u64 }
+        else if kind == .Quat { b.valueSize = 4u64 }
+        else if kind == .Matrix { b.valueSize = 16u64 }
+        else { b.valueSize = 1u64 }
+    }
+    b.versioning = .MatrixWorldNeedsUpdate
+    b.bound = true
+    true
+}
+
+/// `unbind()`.
+pub fn PropertyBinding.unbind(mut b: PropertyBinding) {
+    b.bound = false
+    b.nodePath = Vec.new()
+    b.targetKind = .None
+    b.versioning = .None
+    b.valueSize = 0u64
+}
+
+pub fn PropertyBinding.isBound(b: PropertyBinding) -> bool {
+    b.bound
+}
+
+// ---------------------------------------------------------------------------
+// Node field accessors
+// ---------------------------------------------------------------------------
+
+fn getWhichVec3(node: three.core.Object3D, which: u64) -> three.math.Vector3 {
+    if which == 1u64 { return node.scale }
+    if which == 2u64 { return node.up }
+    node.position
+}
+
+fn setWhichVec3(mut node: three.core.Object3D, which: u64, v: three.math.Vector3) {
+    if which == 1u64 { node.scale = v }
+    else if which == 2u64 { node.up = v }
+    else { node.position = v }
+}
+
+fn getWhichMatrix(node: three.core.Object3D, which: u64) -> three.math.Matrix4 {
+    if which == 1u64 { return node.matrixWorld }
+    node.matrix
+}
+
+fn setWhichMatrix(mut node: three.core.Object3D, which: u64, m: three.math.Matrix4) {
+    if which == 1u64 { node.matrixWorld = m } else { node.matrix = m }
+}
+
+fn getWhichBool(node: three.core.Object3D, which: u64) -> bool {
+    if which == 1u64 { return node.castShadow }
+    if which == 2u64 { return node.receiveShadow }
+    if which == 3u64 { return node.frustumCulled }
+    if which == 4u64 { return node.matrixAutoUpdate }
+    if which == 5u64 { return node.matrixWorldAutoUpdate }
+    if which == 6u64 { return node.matrixWorldNeedsUpdate }
+    if which == 7u64 { return node.isCamera }
+    if which == 8u64 { return node.isLight }
+    node.visible
+}
+
+fn setWhichBool(mut node: three.core.Object3D, which: u64, v: bool) {
+    if which == 1u64 { node.castShadow = v }
+    else if which == 2u64 { node.receiveShadow = v }
+    else if which == 3u64 { node.frustumCulled = v }
+    else if which == 4u64 { node.matrixAutoUpdate = v }
+    else if which == 5u64 { node.matrixWorldAutoUpdate = v }
+    else if which == 6u64 { node.matrixWorldNeedsUpdate = v }
+    else if which == 7u64 { node.isCamera = v }
+    else if which == 8u64 { node.isLight = v }
+    else { node.visible = v }
+}
+
+fn getWhichStr(node: three.core.Object3D, which: u64) -> str {
+    if which == 1u64 { return node.uuid.clone() }
+    if which == 2u64 { return node.type.clone() }
+    node.name.clone()
+}
+
+fn setWhichStr(mut node: three.core.Object3D, which: u64, v: str) {
+    if which == 1u64 { node.uuid = v.clone() }
+    else if which == 2u64 { node.type = v.clone() }
+    else { node.name = v.clone() }
+}
+
+fn getVec3Component(v: three.math.Vector3, c: u64) -> f64 {
+    if c == 1u64 { return v.y }
+    if c == 2u64 { return v.z }
+    v.x
+}
+
+fn setVec3Component(mut v: three.math.Vector3, c: u64, x: f64) {
+    if c == 1u64 { v.y = x } else if c == 2u64 { v.z = x } else { v.x = x }
+}
+
+fn getQuatComponent(q: three.math.Quaternion, c: u64) -> f64 {
+    if c == 1u64 { return q.y }
+    if c == 2u64 { return q.z }
+    if c == 3u64 { return q.w }
+    q.x
+}
+
+fn setQuatComponent(mut q: three.math.Quaternion, c: u64, x: f64) {
+    if c == 1u64 { q.y = x } else if c == 2u64 { q.z = x } else if c == 3u64 { q.w = x } else { q.x = x }
+}
+
+fn getEulerComponent(e: three.math.Euler, c: u64) -> f64 {
+    if c == 1u64 { return e.y }
+    if c == 2u64 { return e.z }
+    e.x
+}
+
+fn setEulerComponent(mut e: three.math.Euler, c: u64, x: f64) {
+    if c == 1u64 { e.y = x } else if c == 2u64 { e.z = x } else { e.x = x }
+}
+
+fn getOnNode(node: three.core.Object3D, b: PropertyBinding, mut out: [f64], offset: u64) {
+    let comp = b.component
+    match b.targetKind {
+        .Vec3 => {
+            let v = getWhichVec3(node, b.which)
+            if comp is .Some(c) {
+                out[offset] = getVec3Component(v, c)
+            } else {
+                out[offset] = v.x
+                out[offset + 1u64] = v.y
+                out[offset + 2u64] = v.z
+            }
+        }
+        .Quat => {
+            let q = node.quaternion
+            if comp is .Some(c) {
+                out[offset] = getQuatComponent(q, c)
+            } else {
+                out[offset] = q.x
+                out[offset + 1u64] = q.y
+                out[offset + 2u64] = q.z
+                out[offset + 3u64] = q.w
+            }
+        }
+        .Euler => {
+            let e = node.rotation
+            if comp is .Some(c) {
+                out[offset] = getEulerComponent(e, c)
+            } else {
+                out[offset] = e.x
+                out[offset + 1u64] = e.y
+                out[offset + 2u64] = e.z
+            }
+        }
+        .Matrix => {
+            let m = getWhichMatrix(node, b.which)
+            if comp is .Some(c) {
+                out[offset] = m.elements[c]
+            } else {
+                for i in 0..16u64 { out[offset + i] = m.elements[i] }
+            }
+        }
+        .Bool => {
+            out[offset] = if getWhichBool(node, b.which) { 1.0 } else { 0.0 }
+        }
+        .F64 => {
+            out[offset] = node.renderOrder
+        }
+        .Str => {
+            // strings are read with getValue / getTargetValue, not the numeric buffer
+            out[offset] = 0.0
+        }
+        _ => {}
+    }
+}
+
+fn setOnNode(mut node: three.core.Object3D, mut b: PropertyBinding, buf: [f64], offset: u64) {
+    let comp = b.component
+    match b.targetKind {
+        .Vec3 => {
+            let v = getWhichVec3(node, b.which)
+            if comp is .Some(c) {
+                setVec3Component(mut v, c, buf[offset])
+            } else {
+                v.x = buf[offset]
+                v.y = buf[offset + 1u64]
+                v.z = buf[offset + 2u64]
+            }
+            setWhichVec3(mut node, b.which, v)
+        }
+        .Quat => {
+            let q = node.quaternion
+            if comp is .Some(c) {
+                setQuatComponent(mut q, c, buf[offset])
+            } else {
+                q.x = buf[offset]
+                q.y = buf[offset + 1u64]
+                q.z = buf[offset + 2u64]
+                q.w = buf[offset + 3u64]
+            }
+            node.quaternion = q
+        }
+        .Euler => {
+            let e = node.rotation
+            if comp is .Some(c) {
+                setEulerComponent(mut e, c, buf[offset])
+            } else {
+                e.x = buf[offset]
+                e.y = buf[offset + 1u64]
+                e.z = buf[offset + 2u64]
+            }
+            node.rotation = e
+            three.core.syncQuaternionFromEuler(mut node)
+        }
+        .Matrix => {
+            let m = getWhichMatrix(node, b.which)
+            if comp is .Some(c) {
+                m.elements[c] = buf[offset]
+            } else {
+                for i in 0..16u64 { m.elements[i] = buf[offset + i] }
+            }
+            setWhichMatrix(mut node, b.which, m)
+        }
+        .Bool => {
+            setWhichBool(mut node, b.which, buf[offset] >= 0.5)
+        }
+        .F64 => {
+            node.renderOrder = buf[offset]
+        }
+        .Str => {
+            // strings are written with setStringValue
+        }
+        .DetachedStr => {
+            // strings are written with setStringValue
+        }
+        .DetachedF64 => {
+            b.targetValue = .F64(buf[offset])
+        }
+        .DetachedBool => {
+            b.targetValue = .Bool(buf[offset] >= 0.5)
+        }
+        .DetachedColor => {
+            b.targetValue = .Color(three.math.Color { r: buf[offset], g: buf[offset + 1u64], b: buf[offset + 2u64] })
+        }
+        .DetachedArrayIndex => {
+            let idx = b.propertyIndex ?? 0u64
+            if idx < b.detachedArray.len() {
+                b.detachedArray[idx] = buf[offset]
+            }
+        }
+        .DetachedArray => {
+            for i in 0..b.valueSize {
+                if i < b.detachedArray.len() {
+                    b.detachedArray[i] = buf[offset + i]
+                }
+            }
+        }
+        .None => {}
+    }
+    if b.versioning == .MatrixWorldNeedsUpdate {
+        node.matrixWorldNeedsUpdate = true
+    }
+}
+
+fn getAt(node: three.core.Object3D, path: [str], depth: u64, b: PropertyBinding, mut out: [f64], offset: u64) -> bool {
+    if depth >= path.len() {
+        getOnNode(node, b, mut out, offset)
+        return true
+    }
+    for i in 0..node.children.len() {
+        if node.children[i].name == path[depth] {
+            return getAt(node.children[i], path, depth + 1u64, b, mut out, offset)
+        }
+    }
+    false
+}
+
+fn setAt(mut node: three.core.Object3D, path: [str], depth: u64, mut b: PropertyBinding, buf: [f64], offset: u64) -> bool {
+    if depth >= path.len() {
+        setOnNode(mut node, mut b, buf, offset)
+        return true
+    }
+    for i in 0..node.children.len() {
+        if node.children[i].name == path[depth] {
+            return setAt(mut node.children[i], path, depth + 1u64, mut b, buf, offset)
+        }
+    }
+    false
+}
+
+/// Flat-`[f64]` read (PropertyMixer / three.js `getValue(buffer, offset)`). Reads
+/// `valueSize` numbers from the bound node (or detached storage) into
+/// `out[offset .. offset + valueSize]`.
+pub fn PropertyBinding.getValueBuffer(b: PropertyBinding, root: three.core.Object3D, mut out: [f64], offset: u64) -> bool {
+    if !b.bound { return false }
+    match b.targetKind {
+        .DetachedF64 => {
+            out[offset] = b.targetValue.to_f64()
+            return true
+        }
+        .DetachedBool => {
+            out[offset] = if b.targetValue.to_bool() { 1.0 } else { 0.0 }
+            return true
+        }
+        .DetachedColor => {
+            let c = b.targetValue.to_color()
+            out[offset] = c.r
+            out[offset + 1u64] = c.g
+            out[offset + 2u64] = c.b
+            return true
+        }
+        .DetachedArrayIndex => {
+            let idx = b.propertyIndex ?? 0u64
+            if idx < b.detachedArray.len() { out[offset] = b.detachedArray[idx] }
+            return true
+        }
+        .DetachedArray => {
+            for i in 0..b.valueSize {
+                if i < b.detachedArray.len() { out[offset + i] = b.detachedArray[i] }
+            }
+            return true
+        }
+        .Str => {
+            out[offset] = 0.0
+            return true
+        }
+        _ => {}
+    }
+    getAt(root, b.nodePath, 0u64, b, mut out, offset)
+}
+
+/// Flat-`[f64]` write (PropertyMixer / three.js `setValue(buffer, offset)`). Writes
+/// `valueSize` numbers from `buf[offset ..]` into the bound node (or detached storage)
+/// and flags `matrixWorldNeedsUpdate` for Object3D targets.
+pub fn PropertyBinding.setValueBuffer(mut b: PropertyBinding, mut root: three.core.Object3D, buf: [f64], offset: u64) -> bool {
+    if !b.bound { return false }
+    match b.targetKind {
+        .DetachedF64 => { b.targetValue = .F64(buf[offset]); return true }
+        .DetachedBool => { b.targetValue = .Bool(buf[offset] >= 0.5); return true }
+        .DetachedColor => {
+            b.targetValue = .Color(three.math.Color { r: buf[offset], g: buf[offset + 1u64], b: buf[offset + 2u64] })
+            return true
+        }
+        .DetachedArrayIndex => {
+            let idx = b.propertyIndex ?? 0u64
+            if idx < b.detachedArray.len() { b.detachedArray[idx] = buf[offset] }
+            return true
+        }
+        .DetachedArray => {
+            for i in 0..b.valueSize {
+                if i < b.detachedArray.len() { b.detachedArray[i] = buf[offset + i] }
+            }
+            return true
+        }
+        .Str => { return true }
+        _ => {}
+    }
+    setAt(mut root, b.nodePath, 0u64, mut b, buf, offset)
+}
+
+fn setStringAt(mut node: three.core.Object3D, path: [str], depth: u64, mut b: PropertyBinding, value: str) -> bool {
+    if depth >= path.len() {
+        match b.targetKind {
+            .Str => { setWhichStr(mut node, b.which, value) }
+            .DetachedStr => { b.targetValue = .Str(value.clone()) }
+            _ => {}
+        }
+        if b.versioning == .MatrixWorldNeedsUpdate {
+            node.matrixWorldNeedsUpdate = true
+        }
+        return true
+    }
+    for i in 0..node.children.len() {
+        if node.children[i].name == path[depth] {
+            return setStringAt(mut node.children[i], path, depth + 1u64, mut b, value)
+        }
+    }
+    false
+}
+
+/// Writes a string value to a `name`/`uuid`/`type` or detached string target (used by
+/// string tracks).
+pub fn PropertyBinding.setStringValue(mut b: PropertyBinding, mut root: three.core.Object3D, value: str) -> bool {
+    if !b.bound { return false }
+    if b.targetKind == .DetachedStr {
+        b.targetValue = .Str(value.clone())
+        return true
+    }
+    if b.targetKind == .Str {
+        return setStringAt(mut root, b.nodePath, 0u64, mut b, value)
+    }
+    false
+}
+
+/// Typed read: returns the current value as a `TargetValue` (arrays/matrices as
+/// `F64s`; `rotation` as `Vec3` of x/y/z; a single-component binding as `F64`).
+pub fn PropertyBinding.getValue(b: PropertyBinding, root: three.core.Object3D) -> TargetValue {
+    let size = b.valueSize
+    match b.targetKind {
+        .Vec3 => {
+            if b.component is .Some(c) {
+                let v = getWhichVec3(PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root), b.which)
+                return .F64(getVec3Component(v, c))
+            }
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            return .Vec3(getWhichVec3(node, b.which))
+        }
+        .Quat => {
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            if b.component is .Some(c) { return .F64(getQuatComponent(node.quaternion, c)) }
+            return .Quat(node.quaternion)
+        }
+        .Euler => {
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            let e = node.rotation
+            if b.component is .Some(c) { return .F64(getEulerComponent(e, c)) }
+            return .Vec3(three.math.Vector3 { x: e.x, y: e.y, z: e.z })
+        }
+        .Matrix => {
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            let m = getWhichMatrix(node, b.which)
+            if b.component is .Some(c) { return .F64(m.elements[c]) }
+            let arr: Vec<f64> = Vec.new()
+            for i in 0..16u64 { arr.push(m.elements[i]) }
+            return .F64s(move arr)
+        }
+        .Bool => {
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            return .Bool(getWhichBool(node, b.which))
+        }
+        .F64 => {
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            return .F64(node.renderOrder)
+        }
+        .Str => {
+            let node = PropertyBinding.nodeAtPath(root, b.nodePath) ?? snapshotNode(root)
+            return .Str(getWhichStr(node, b.which))
+        }
+        .DetachedF64 => {
+            if b.component is .Some(_) { return .F64(b.targetValue.to_f64()) }
+            return .F64(b.targetValue.to_f64())
+        }
+        .DetachedBool => { return .Bool(b.targetValue.to_bool()) }
+        .DetachedColor => {
+            if b.component is .Some(c) {
+                let col = b.targetValue.to_color()
+                if c == 1u64 { return .F64(col.g) }
+                if c == 2u64 { return .F64(col.b) }
+                return .F64(col.r)
+            }
+            return .Color(b.targetValue.to_color())
+        }
+        .DetachedStr => { return .Str(b.targetValue.to_str()) }
+        .DetachedArrayIndex => {
+            let idx = b.propertyIndex ?? 0u64
+            if idx < b.detachedArray.len() { return .F64(b.detachedArray[idx]) }
+            return .F64(0.0)
+        }
+        .DetachedArray => {
+            let arr: Vec<f64> = Vec.new()
+            for i in 0..size {
+                if i < b.detachedArray.len() { arr.push(b.detachedArray[i]) }
+            }
+            return .F64s(move arr)
+        }
+        .None => { return .F64(0.0) }
+    }
+}
+
+/// Typed write: accepts any `TargetValue` matching the binding's kind and writes it
+/// through `setValueBuffer` / `setStringValue` (strings).
+pub fn PropertyBinding.setValue(mut b: PropertyBinding, mut root: three.core.Object3D, value: TargetValue) -> bool {
+    match value {
+        .Str(s) => { return PropertyBinding.setStringValue(mut b, mut root, s) }
+        .F64(x) => {
+            let buf: Vec<f64> = [x]
+            return PropertyBinding.setValueBuffer(mut b, mut root, buf, 0u64)
+        }
+        .Bool(x) => {
+            let buf: Vec<f64> = [if x { 1.0 } else { 0.0 }]
+            return PropertyBinding.setValueBuffer(mut b, mut root, buf, 0u64)
+        }
+        .Vec3(v) => {
+            let buf: Vec<f64> = [v.x, v.y, v.z]
+            return PropertyBinding.setValueBuffer(mut b, mut root, buf, 0u64)
+        }
+        .Quat(q) => {
+            let buf: Vec<f64> = [q.x, q.y, q.z, q.w]
+            return PropertyBinding.setValueBuffer(mut b, mut root, buf, 0u64)
+        }
+        .Color(c) => {
+            let buf: Vec<f64> = [c.r, c.g, c.b]
+            return PropertyBinding.setValueBuffer(mut b, mut root, buf, 0u64)
+        }
+        .F64s(a) => {
+            return PropertyBinding.setValueBuffer(mut b, mut root, a, 0u64)
+        }
+    }
+}
+
+/// The detached target value stored in the binding (`material.*` targets).
+pub fn PropertyBinding.getTargetValue(b: PropertyBinding) -> TargetValue {
+    b.targetValue.clone()
+}

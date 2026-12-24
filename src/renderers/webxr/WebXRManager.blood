@@ -1,0 +1,490 @@
+/// Port of three/src/renderers/webxr/WebXRManager.js (three.js r189dev).
+/// WebXR session/state manager: session lifecycle state, controller registry, XR camera
+/// rig (`cameraL` / `cameraR` / `cameraXR`), depth sensing, foveation and the animation
+/// loop hook.
+///
+/// Port notes (no WebXR device / DOM / WebGL layer in Blood):
+/// - `WebXRManager extends EventDispatcher`: Blood has no inheritance, so the struct owns
+///   `dispatcher: three.core.EventDispatcher` and forwards `addEventListener` /
+///   `removeEventListener` / `dispatchEvent` (`Event { kind }`).
+/// - WebXR objects (`XRSession`, `XRReferenceSpace`, `XRWebGLLayer`, `XRWebGLBinding`,
+///   `XRFrame`, `XRProjectionLayer`, `XRInputSource`) are opaque `u64` handles
+///   (`Option<u64>`, `.None` = JS `null`). `setSession` only records the handle and
+///   flips `isPresenting`; the async `gl.makeXRCompatible()` / `session.requestReferenceSpace`
+///   / `new XRWebGLLayer` / `XRWebGLBinding.createProjectionLayer` / `WebGLRenderTarget`
+///   creation and the renderer callbacks (`setRenderTarget`, `setPixelRatio`, `setSize`,
+///   `setRenderTargetFramebuffer`, `setRenderTargetTextures`) are renderer/glue
+///   responsibilities and are NOT performed here. `onSessionEnd` resets the same state
+///   fields (reference spaces, layers, binding, depth sensing, controllers disconnect,
+///   camera settings restore) and dispatches `"sessionend"`.
+/// - `getController` / `getControllerGrip` / `getHand` return the controller's `Group`
+///   (`three.objects.Group`) and create a `WebXRController` on demand.
+/// - `controllerInputSources` stores opaque input-source ids (`Option<u64>`).
+/// - `onAnimationFrame` is split: `applyViewPose` applies one `XRView` (matrix,
+///   projectionMatrix, viewport) to a `PerspectiveCamera`; `onAnimationFrameUpdate`
+///   runs the per-frame controller updates and invokes the `setAnimationLoop` callback
+///   (`fn(f64, u64)` — time, frame handle). `pose = frame.getViewerPose(...)`, the
+///   `glBaseLayer.getViewport(view)` / `glBinding.getViewSubImage(...)` calls, depth
+///   sensing (`getDepthInformation`) and camera-access (`getCameraImage`) need the WebXR
+///   API and stay glue responsibilities; `frame.detectedPlanes` dispatches
+///   `"planesdetected"`.
+/// - `updateCamera(camera)` / `updateUserCamera` math is ported: depthNear/Far override
+///   from depth sensing, `cameraXR.layers.mask = camera.layers.mask | 0b110` (layer masks
+///   are plain fields on `Object3D.layers`), camera world matrix composition and the
+///   `fov = RAD2DEG * 2 * atan(1 / projectionMatrix.elements[5])` back-projection.
+/// - `warn(...)` console messages are dropped.
+namespace three.renderers.webxr
+
+@derive(Copy)
+pub struct CameraSettings {
+    pub fov: f64 = 50.0
+    pub zoom: f64 = 1.0
+    pub valid: bool = false
+}
+
+pub struct WebXRManager {
+    pub dispatcher: three.core.EventDispatcher = three.core.EventDispatcher.new()
+    pub cameraAutoUpdate: bool = true
+    pub enabled: bool = false
+    pub isPresenting: bool = false
+
+    pub session: Option<u64> = .None
+    pub framebufferScaleFactor: f64 = 1.0
+    pub referenceSpace: Option<u64> = .None
+    pub referenceSpaceType: str = "local-floor"
+    pub foveation: f64 = 1.0
+    pub customReferenceSpace: Option<u64> = .None
+    pub pose: Option<u64> = .None
+    pub glBinding: Option<u64> = .None
+    pub glProjLayer: Option<u64> = .None
+    pub glBaseLayer: Option<u64> = .None
+    pub xrFrame: Option<u64> = .None
+    pub supportsGlBinding: bool = false
+
+    pub depthSensing: WebXRDepthSensing = WebXRDepthSensing.new()
+    pub cameraAccessTextures: std.Map<u64, u64> = std.Map.new()
+    pub initialRenderTarget: Option<u64> = .None
+    pub newRenderTarget: Option<u64> = .None
+
+    pub controllers: Vec<WebXRController> = Vec.new()
+    pub controllerInputSources: Vec<Option<u64>> = Vec.new()
+    pub currentSize: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub currentPixelRatio: Option<f64> = .None
+    pub currentCameraSettings: CameraSettings = CameraSettings {}
+
+    pub cameraL: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera.default()
+    pub cameraR: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera.default()
+    pub cameraXR: three.cameras.ArrayCamera = three.cameras.ArrayCamera.default()
+    pub currentDepthNear: Option<f64> = .None
+    pub currentDepthFar: Option<f64> = .None
+    pub cameraLViewport: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    pub cameraRViewport: three.math.Vector4 = three.math.Vector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+    pub onAnimationFrameCallback: Option<fn(f64, u64)> = .None
+    pub animationContext: Option<u64> = .None
+}
+
+pub fn WebXRManager.new() -> WebXRManager {
+    let m = WebXRManager {}
+    m.cameraXR = three.cameras.ArrayCamera.new(Vec.new())
+    return m
+}
+
+
+/// Copies a `Group` viewed through another value into an owned `Group` (Blood views
+/// cannot escape the lender; this reconstructs the `Object3D` fields callers read).
+pub fn copyGroupView(g: three.objects.Group) -> three.objects.Group {
+    let src = g.object
+    let o = three.core.Object3D {
+        id: src.id
+        name: src.name.clone()
+        type: src.type.clone()
+        parent_id: src.parent_id
+        up: src.up
+        position: src.position
+        rotation: src.rotation
+        quaternion: src.quaternion
+        scale: src.scale
+        matrix: src.matrix
+        matrixWorld: src.matrixWorld
+        modelViewMatrix: src.modelViewMatrix
+        normalMatrix: src.normalMatrix
+        matrixAutoUpdate: src.matrixAutoUpdate
+        matrixWorldAutoUpdate: src.matrixWorldAutoUpdate
+        matrixWorldNeedsUpdate: src.matrixWorldNeedsUpdate
+        visible: src.visible
+        castShadow: src.castShadow
+        receiveShadow: src.receiveShadow
+        frustumCulled: src.frustumCulled
+        renderOrder: src.renderOrder
+        layers: src.layers
+        isCamera: src.isCamera
+        isLight: src.isLight
+    }
+    return three.objects.Group { object: o }
+}
+
+// ---- EventDispatcher forwarding ----
+pub fn WebXRManager.addEventListener(mut m: WebXRManager, kind: str, listener: fn(three.core.Event)) -> u64 {
+    return m.dispatcher.addEventListener(kind, listener)
+}
+
+pub fn WebXRManager.removeEventListener(mut m: WebXRManager, kind: str, id: u64) {
+    m.dispatcher.removeEventListener(kind, id)
+}
+
+pub fn WebXRManager.dispatchEvent(mut m: WebXRManager, kind: str) {
+    m.dispatcher.dispatchEvent(three.core.Event { kind: kind.clone() })
+}
+
+pub fn WebXRManager.ensureController(mut m: WebXRManager, index: u64) {
+    while m.controllers.len() <= index {
+        m.controllers.push(WebXRController.new())
+    }
+}
+
+/// `getController(index)`: target-ray space `Group`.
+pub fn WebXRManager.getController(mut m: WebXRManager, index: u64) -> three.objects.Group {
+    m.ensureController(index)
+    let g = copyGroupView(m.controllers[index].getTargetRaySpace())
+    return g
+}
+
+/// `getControllerGrip(index)`: grip space `Group`.
+pub fn WebXRManager.getControllerGrip(mut m: WebXRManager, index: u64) -> three.objects.Group {
+    m.ensureController(index)
+    let g = copyGroupView(m.controllers[index].getGripSpace())
+    return g
+}
+
+/// `getHand(index)`: hand space `Group`.
+pub fn WebXRManager.getHand(mut m: WebXRManager, index: u64) -> three.objects.Group {
+    m.ensureController(index)
+    let g = copyGroupView(m.controllers[index].getHandSpace())
+    return g
+}
+
+/// `setFramebufferScaleFactor(value)`.
+pub fn WebXRManager.setFramebufferScaleFactor(mut m: WebXRManager, value: f64) {
+    m.framebufferScaleFactor = value
+}
+
+/// `setReferenceSpaceType(value)`.
+pub fn WebXRManager.setReferenceSpaceType(mut m: WebXRManager, move value: str) {
+    m.referenceSpaceType = value
+}
+
+/// `getReferenceSpace()`: `customReferenceSpace || referenceSpace`.
+pub fn WebXRManager.getReferenceSpace(m: WebXRManager) -> Option<u64> {
+    match m.customReferenceSpace {
+        .Some(s) => { return .Some(s) }
+        .None => { return m.referenceSpace }
+    }
+}
+
+/// `setReferenceSpace(space)`.
+pub fn WebXRManager.setReferenceSpace(mut m: WebXRManager, space: Option<u64>) {
+    m.customReferenceSpace = space
+}
+
+/// `getBaseLayer()`: `glProjLayer !== null ? glProjLayer : glBaseLayer`.
+pub fn WebXRManager.getBaseLayer(m: WebXRManager) -> Option<u64> {
+    match m.glProjLayer {
+        .Some(l) => { return .Some(l) }
+        .None => { return m.glBaseLayer }
+    }
+}
+
+/// `getBinding()`.
+pub fn WebXRManager.getBinding(m: WebXRManager) -> Option<u64> {
+    return m.glBinding
+}
+
+/// `getFrame()`.
+pub fn WebXRManager.getFrame(m: WebXRManager) -> Option<u64> {
+    return m.xrFrame
+}
+
+/// `getSession()`.
+pub fn WebXRManager.getSession(m: WebXRManager) -> Option<u64> {
+    return m.session
+}
+
+/// `setSession(value)`: records the session handle and flips the presenting state.
+/// Returns true when a session was set (the async setup is glue's responsibility; see header).
+pub fn WebXRManager.setSession(mut m: WebXRManager, value: Option<u64>) -> bool {
+    m.session = value
+    match value {
+        .None => { return false }
+        .Some(s) => {
+            let _ = s
+            m.isPresenting = true
+            m.dispatchEvent("sessionstart")
+            return true
+        }
+    }
+}
+
+/// `onSessionEnd()`: resets every per-session field, disconnects controllers, clears
+/// camera-access textures and depth sensing, restores camera settings, dispatches
+/// `"sessionend"`.
+pub fn WebXRManager.onSessionEnd(mut m: WebXRManager) {
+    for i in 0..m.controllers.len() {
+        let hasSource = if i < m.controllerInputSources.len() {
+            match m.controllerInputSources[i] { .Some(_) => true, .None => false }
+        } else { false }
+        if hasSource {
+            m.controllers[i].disconnect(InputSourceState { handedness: "", hasHand: false, hasGripSpace: false })
+            m.controllerInputSources[i] = .None
+        }
+    }
+    m.currentDepthNear = .None
+    m.currentDepthFar = .None
+    m.depthSensing.reset()
+    m.cameraAccessTextures = std.Map.new()
+    m.glBaseLayer = .None
+    m.glProjLayer = .None
+    m.glBinding = .None
+    m.session = .None
+    m.newRenderTarget = .None
+    m.isPresenting = false
+    m.currentCameraSettings = CameraSettings {}
+    m.dispatchEvent("sessionend")
+}
+
+/// `getEnvironmentBlendMode()`: opaque handle only (blend mode is a WebXR session string).
+pub fn WebXRManager.getEnvironmentBlendMode(m: WebXRManager) -> str {
+    match m.session {
+        .Some(_) => { return "" }
+        .None => { return "" }
+    }
+}
+
+/// `getDepthTexture()`.
+pub fn WebXRManager.getDepthTexture(m: WebXRManager) -> Option<three.textures.ExternalTexture> {
+    return m.depthSensing.getDepthTexture()
+}
+
+/// `onInputSourcesChange(removed, added)`: updates `controllerInputSources` and
+/// connects/disconnects controllers (with joint names for added hand sources).
+pub fn WebXRManager.onInputSourcesChange(mut m: WebXRManager, removed: [u64], added: [u64], addedJointNames: [Vec<str>]) {
+    for i in 0..removed.len() {
+        let index = findInputSource(m.controllerInputSources, removed[i])
+        if index >= 0 {
+            let idx = index.to_u64()
+            m.controllerInputSources[idx] = .None
+            m.controllers[idx].disconnect(InputSourceState { handedness: "", hasHand: false, hasGripSpace: false })
+        }
+    }
+    for i in 0..added.len() {
+        let sourceId = added[i]
+        let controllerIndex = findInputSource(m.controllerInputSources, sourceId)
+        if controllerIndex == -1 {
+            for k in 0..m.controllers.len() {
+                if k >= m.controllerInputSources.len() {
+                    m.controllerInputSources.push(.Some(sourceId))
+                    controllerIndex = k.to_i64()
+                    break
+                } else {
+                    let empty = if k < m.controllerInputSources.len() {
+                        match m.controllerInputSources[k] { .None => true, .Some(_) => false }
+                    } else { false }
+                    if empty {
+                        m.controllerInputSources[k] = .Some(sourceId)
+                        controllerIndex = k.to_i64()
+                        break
+                    }
+                }
+            }
+            if controllerIndex == -1 { break }
+        }
+        if controllerIndex >= 0 && controllerIndex.to_u64() < m.controllers.len() {
+            let idx = controllerIndex.to_u64()
+            let names = if i < addedJointNames.len() { addedJointNames[i].clone() } else { Vec.new<str>() }
+            m.controllers[idx].connect(InputSourceState { handedness: "", hasHand: names.len() > 0u64, hasGripSpace: true }, names)
+        }
+    }
+}
+
+priv fn findInputSource(sources: Vec<Option<u64>>, id: u64) -> i64 {
+    for i in 0..sources.len() {
+        match sources[i] {
+            .Some(s) => {
+                if s == id { return i.to_i64() }
+            }
+            .None => {}
+        }
+    }
+    return -1i64
+}
+
+/// `updateCamera(camera, parent)`: world matrix from local matrix (or parent × local) and
+/// inverse. `parentWorld = None` = `parent === null`.
+pub fn updateXRCamera(mut camera: three.cameras.PerspectiveCamera, parentWorld: Option<three.math.Matrix4>) {
+    match parentWorld {
+        .None => { camera.object.matrixWorld = camera.object.matrix }
+        .Some(pw) => { camera.object.matrixWorld.multiplyMatrices(pw, camera.object.matrix) }
+    }
+    camera.matrixWorldInverse = camera.object.matrixWorld
+    camera.matrixWorldInverse.invert()
+}
+
+/// `updateUserCamera(camera, cameraXR, parent)` math: composes the user camera matrix from
+/// `cameraXR.matrixWorld` (inverse-parent × world), decomposes, and derives the fov from
+/// the projection matrix. Returns the new `fov` (unchanged when the camera is not
+/// perspective — the caller knows `isPerspectiveCamera`).
+pub fn updateUserCameraMath(mut camera: three.cameras.PerspectiveCamera, cameraXRWorld: three.math.Matrix4, parentWorld: Option<three.math.Matrix4>, projectionMatrix: three.math.Matrix4, projectionMatrixInverse: three.math.Matrix4, isPerspectiveCamera: bool) -> f64 {
+    match parentWorld {
+        .None => { camera.object.matrix = cameraXRWorld }
+        .Some(pw) => {
+            camera.object.matrix = pw
+            camera.object.matrix.invert()
+            camera.object.matrix.multiply(cameraXRWorld)
+        }
+    }
+    let p = camera.object.position
+    let q = camera.object.quaternion
+    let s = camera.object.scale
+    camera.object.matrix.decompose(mut p, mut q, mut s)
+    camera.object.position = p
+    camera.object.quaternion = q
+    camera.object.scale = s
+    camera.object.matrixWorldNeedsUpdate = true
+    camera.projectionMatrix = projectionMatrix
+    camera.projectionMatrixInverse = projectionMatrixInverse
+    if isPerspectiveCamera {
+        let rad2deg = 180.0 / std.f64.PI
+        camera.fov = rad2deg * 2.0 * std.f64.atan(1.0 / camera.projectionMatrix.elements[5])
+        camera.zoom = 1.0
+    }
+    return camera.fov
+}
+
+/// `updateCamera(camera)` state part: near/far override from depth sensing, cameraXR /
+/// cameraL / cameraR near+far, layer masks and the render-state depth update detection.
+/// Returns `(depthNear, depthFar)` written to the session render state when they changed
+/// (`changed = true` means `session.updateRenderState({depthNear, depthFar})` is needed).
+@derive(Copy)
+pub struct CameraStateUpdate {
+    pub changed: bool = false
+    pub depthNear: f64 = 0.0
+    pub depthFar: f64 = 0.0
+}
+
+pub fn WebXRManager.updateCameraState(mut m: WebXRManager, cameraNear: f64, cameraFar: f64, cameraLayersMask: i64) -> CameraStateUpdate {
+    let depthNear = cameraNear
+    let depthFar = cameraFar
+    if hasDepthTexture(m.depthSensing) {
+        if m.depthSensing.depthNear > 0.0 { depthNear = m.depthSensing.depthNear }
+        if m.depthSensing.depthFar > 0.0 { depthFar = m.depthSensing.depthFar }
+    }
+    m.cameraXR.camera.near = depthNear
+    m.cameraXR.camera.far = depthFar
+    m.cameraR.near = depthNear
+    m.cameraR.far = depthFar
+    m.cameraL.near = depthNear
+    m.cameraL.far = depthFar
+    let changed = false
+    let curNear = match m.currentDepthNear { .Some(v) => v, .None => -1.0 }
+    let curFar = match m.currentDepthFar { .Some(v) => v, .None => -1.0 }
+    if curNear != depthNear || curFar != depthFar {
+        changed = true
+        m.currentDepthNear = .Some(depthNear)
+        m.currentDepthFar = .Some(depthFar)
+    }
+    let mask = cameraLayersMask.to_u32() | 6u32
+    m.cameraXR.camera.object.layers.mask = mask
+    m.cameraL.object.layers.mask = mask & 0xfffffffb
+    m.cameraR.object.layers.mask = mask & 0xfffffffd
+    return CameraStateUpdate { changed: changed, depthNear: depthNear, depthFar: depthFar }
+}
+
+/// `getCamera()`.
+pub fn WebXRManager.getCamera(m: WebXRManager) -> three.cameras.ArrayCamera {
+    return m.cameraXR.clone()
+}
+
+/// `getFoveation()`: `None` when no layer exists (JS `undefined`).
+pub fn WebXRManager.getFoveation(m: WebXRManager) -> Option<f64> {
+    let hasProj = match m.glProjLayer { .Some(_) => true, .None => false }
+    let hasBase = match m.glBaseLayer { .Some(_) => true, .None => false }
+    if hasProj == false && hasBase == false { return .None }
+    return .Some(m.foveation)
+}
+
+/// `setFoveation(value)`.
+pub fn WebXRManager.setFoveation(mut m: WebXRManager, value: f64) {
+    m.foveation = value
+}
+
+/// `hasDepthSensing()`.
+pub fn WebXRManager.hasDepthSensing(m: WebXRManager) -> bool {
+    return hasDepthTexture(m.depthSensing)
+}
+
+/// `getDepthSensingMesh()`: uses `cameraXR.cameras[0].viewport` (`z`, `w`) when present.
+pub fn WebXRManager.getDepthSensingMesh(mut m: WebXRManager) -> Option<three.objects.Mesh> {
+    let vz = 0.0
+    let vw = 0.0
+    if m.cameraXR.cameras.len() > 0u64 {
+        let c0 = m.cameraLViewport
+        vz = c0.z
+        vw = c0.w
+    }
+    return m.depthSensing.getMesh(vz, vw)
+}
+
+/// `getCameraTexture(xrCamera)`.
+pub fn WebXRManager.getCameraTexture(m: WebXRManager, xrCamera: u64) -> Option<u64> {
+    if m.cameraAccessTextures.contains(xrCamera) { return .Some(m.cameraAccessTextures.get(xrCamera) ?? 0u64) }
+    return .None
+}
+
+/// `setAnimationLoop(callback)`.
+pub fn WebXRManager.setAnimationLoop(mut m: WebXRManager, callback: Option<fn(f64, u64)>) {
+    m.onAnimationFrameCallback = callback
+}
+
+/// Applies one `XRView` to a camera: matrix from array, decompose, projectionMatrix from
+/// array, projectionMatrixInverse = inverse, viewport (x, y, width, height).
+pub fn applyViewPose(mut camera: three.cameras.PerspectiveCamera, mut viewport: three.math.Vector4, viewMatrix: [f64], projectionMatrix: [f64], viewportX: f64, viewportY: f64, viewportWidth: f64, viewportHeight: f64) {
+    camera.object.matrix.fromArray(viewMatrix, 0u64)
+    let p = camera.object.position
+    let q = camera.object.quaternion
+    let s = camera.object.scale
+    camera.object.matrix.decompose(mut p, mut q, mut s)
+    camera.object.position = p
+    camera.object.quaternion = q
+    camera.object.scale = s
+    camera.projectionMatrix.fromArray(projectionMatrix, 0u64)
+    camera.projectionMatrixInverse = camera.projectionMatrix
+    camera.projectionMatrixInverse.invert()
+    viewport.set(viewportX, viewportY, viewportWidth, viewportHeight)
+}
+
+/// Per-frame controller update + animation callback + `"planesdetected"` dispatch
+/// (the WebXR pose/view resolution itself is glue's responsibility; see header).
+pub fn WebXRManager.onAnimationFrameUpdate(mut m: WebXRManager, time: f64, frameHandle: u64, sourceStates: [InputSourceState], frames: [InputFrame], hasDetectedPlanes: bool) {
+    m.xrFrame = .Some(frameHandle)
+    for i in 0..m.controllers.len() {
+        let hasSource = if i < m.controllerInputSources.len() {
+            match m.controllerInputSources[i] { .Some(_) => true, .None => false }
+        } else { false }
+        if hasSource && i < frames.len() {
+            let _ = m.controllers[i].update(sourceStates[i], frames[i])
+        }
+    }
+    match m.onAnimationFrameCallback {
+        .Some(cb) => cb(time, frameHandle)
+        .None => {}
+    }
+    if hasDetectedPlanes {
+        m.dispatchEvent("planesdetected")
+    }
+    m.xrFrame = .None
+}
+
+/// `dispose()`.
+pub fn WebXRManager.dispose(mut m: WebXRManager) {
+    m.onAnimationFrameCallback = .None
+}

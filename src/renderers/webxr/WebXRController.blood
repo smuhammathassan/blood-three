@@ -1,0 +1,358 @@
+/// Port of three/src/renderers/webxr/WebXRController.js (three.js r189dev).
+/// Per-input-source controller state: target-ray space, grip space and hand space
+/// (`Group`s with `matrixAutoUpdate = false`, hidden until tracked), plus hand joints
+/// and the pinch state machine.
+///
+/// Port notes (no WebXR device in Blood):
+/// - three.js reads poses from an `XRFrame` (`frame.getPose`, `frame.getJointPose`,
+///   `frame.session.visibilityState`) and `XRInputSource` (`targetRaySpace`, `gripSpace`,
+///   `hand`, `handedness`). Those DOM/WebXR objects do not exist here, so `update` takes
+///   plain data: `InputSourceState` (handedness, hasHand, hasGripSpace) and an
+///   `InputFrame` carrying the resolved `XRPoseData` / `JointPoseData` / `visible`.
+/// - `Group` is `three.objects.Group` (embeds `object: Object3D`); the three.js
+///   ad-hoc fields attached to the groups (`joints`, `inputState`, `hasLinearVelocity`,
+///   `linearVelocity`, `hasAngularVelocity`, `angularVelocity`, `eventsEnabled`) live on
+///   the controller: `handJoints`, `handPinching`, `targetRayHasLinearVelocity`, …
+///   (`gripEventsEnabled` replaces `grip.eventsEnabled`).
+/// - Events are dispatched on the `Object3D.dispatcher` of each present space with
+///   `Event { kind }` (no `data`/`target`/`handedness` payload — Blood's `Event` has only
+///   `kind`; see CONVENTIONS.md). The pinch state machine and the pinch thresholds
+///   (`distanceToPinch = 0.02`, `threshold = 0.005`) are ported exactly.
+/// - `connect`/`disconnect`/`update` return the controller (mutating receiver; JS `return this`).
+namespace three.renderers.webxr
+
+/// Resolved `XRPose` (`transform.matrix`, optional velocities).
+@derive(Copy)
+pub struct XRPoseData {
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub hasLinearVelocity: bool = false
+    pub linearVelocity: three.math.Vector3 = three.math.Vector3.ZERO
+    pub hasAngularVelocity: bool = false
+    pub angularVelocity: three.math.Vector3 = three.math.Vector3.ZERO
+}
+
+/// Resolved joint pose (`jointName`, `transform.matrix`, `radius`, `valid` = jointPose !== null).
+pub struct JointPoseData {
+    pub jointName: str = ""
+    pub valid: bool = false
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub radius: f64 = 0.0
+}
+
+/// `XRInputSource` subset.
+pub struct InputSourceState {
+    pub handedness: str = ""
+    pub hasHand: bool = false
+    pub hasGripSpace: bool = false
+}
+
+/// Per-frame resolved input data (`frame.getPose` / `frame.getJointPose` results).
+pub struct InputFrame {
+    pub visible: bool = true
+    pub hasGripPose: bool = false
+    pub gripPose: XRPoseData = XRPoseData {}
+    pub hasTargetRayPose: bool = false
+    pub targetRayPose: XRPoseData = XRPoseData {}
+    pub joints: Vec<JointPoseData> = Vec.new()
+}
+
+pub struct WebXRController {
+    pub targetRay: Option<three.objects.Group> = .None
+    pub grip: Option<three.objects.Group> = .None
+    pub hand: Option<three.objects.Group> = .None
+
+    pub handJoints: std.Map<str, three.objects.Group> = std.Map.new()
+    pub handPinching: bool = false
+
+    pub targetRayHasLinearVelocity: bool = false
+    pub targetRayLinearVelocity: three.math.Vector3 = three.math.Vector3.ZERO
+    pub targetRayHasAngularVelocity: bool = false
+    pub targetRayAngularVelocity: three.math.Vector3 = three.math.Vector3.ZERO
+
+    pub gripHasLinearVelocity: bool = false
+    pub gripLinearVelocity: three.math.Vector3 = three.math.Vector3.ZERO
+    pub gripHasAngularVelocity: bool = false
+    pub gripAngularVelocity: three.math.Vector3 = three.math.Vector3.ZERO
+    pub gripEventsEnabled: bool = false
+}
+
+pub fn WebXRController.new() -> WebXRController {
+    WebXRController {}
+}
+
+/// Helper: `Option<Group> !== None` (Blood has no `!= .None` on non-Eq values).
+pub fn optionSomeGroup(v: Option<three.objects.Group>) -> bool {
+    match v {
+        .Some(_) => { return true }
+        .None => { return false }
+    }
+}
+
+/// `getHandSpace()`: lazily creates the hand `Group` (`matrixAutoUpdate=false, visible=false`).
+pub fn WebXRController.getHandSpace(mut c: WebXRController) -> three.objects.Group {
+    match c.hand.clone() {
+        .Some(h) => { return h.clone() }
+        .None => {}
+    }
+    let g = three.objects.Group.new()
+    g.object.matrixAutoUpdate = false
+    g.object.visible = false
+    c.hand = .Some(g.clone())
+    return g
+}
+
+/// `getTargetRaySpace()`: lazily creates the target-ray `Group` + velocity fields.
+pub fn WebXRController.getTargetRaySpace(mut c: WebXRController) -> three.objects.Group {
+    match c.targetRay.clone() {
+        .Some(t) => { return t.clone() }
+        .None => {}
+    }
+    let g = three.objects.Group.new()
+    g.object.matrixAutoUpdate = false
+    g.object.visible = false
+    c.targetRay = .Some(g.clone())
+    c.targetRayHasLinearVelocity = false
+    c.targetRayLinearVelocity = three.math.Vector3.ZERO
+    c.targetRayHasAngularVelocity = false
+    c.targetRayAngularVelocity = three.math.Vector3.ZERO
+    return g
+}
+
+/// `getGripSpace()`: lazily creates the grip `Group` + velocity fields + `gripEventsEnabled=false`.
+pub fn WebXRController.getGripSpace(mut c: WebXRController) -> three.objects.Group {
+    match c.grip.clone() {
+        .Some(g) => { return g.clone() }
+        .None => {}
+    }
+    let g = three.objects.Group.new()
+    g.object.matrixAutoUpdate = false
+    g.object.visible = false
+    c.grip = .Some(g.clone())
+    c.gripHasLinearVelocity = false
+    c.gripLinearVelocity = three.math.Vector3.ZERO
+    c.gripHasAngularVelocity = false
+    c.gripAngularVelocity = three.math.Vector3.ZERO
+    c.gripEventsEnabled = false
+    return g
+}
+
+/// `dispatchEvent(event)`: dispatches to every present space.
+pub fn WebXRController.dispatchEvent(mut c: WebXRController, kind: str) {
+    match c.targetRay.clone() {
+        .Some(t) => { let o = t.object; o.dispatchEvent(three.core.Event { kind: kind.clone() }) }
+        .None => {}
+    }
+    match c.grip.clone() {
+        .Some(g) => { let o = g.object; o.dispatchEvent(three.core.Event { kind: kind.clone() }) }
+        .None => {}
+    }
+    match c.hand.clone() {
+        .Some(h) => { let o = h.object; o.dispatchEvent(three.core.Event { kind: kind.clone() }) }
+        .None => {}
+    }
+}
+
+/// `connect(inputSource)`: creates any missing hand joints (when the source has a hand)
+/// and dispatches `"connected"`.
+pub fn WebXRController.connect(mut c: WebXRController, source: InputSourceState, jointNames: [str]) {
+    if source.hasHand {
+        match c.hand.clone() {
+            .Some(h) => {
+                let _ = h
+                for i in 0..jointNames.len() {
+                    let _ = c.getHandJoint(jointNames[i])
+                }
+            }
+            .None => {}
+        }
+    }
+    c.dispatchEvent("connected")
+}
+
+/// `disconnect(inputSource)`: dispatches `"disconnected"` and hides every present space.
+pub fn WebXRController.disconnect(mut c: WebXRController, source: InputSourceState) {
+    let _ = source
+    c.dispatchEvent("disconnected")
+    match c.targetRay.clone() {
+        .Some(t) => { let g = t; g.object.visible = false; c.targetRay = .Some(g) }
+        .None => {}
+    }
+    match c.grip.clone() {
+        .Some(g) => { let gr = g; gr.object.visible = false; c.grip = .Some(gr) }
+        .None => {}
+    }
+    match c.hand.clone() {
+        .Some(h) => { let hh = h; hh.object.visible = false; c.hand = .Some(hh) }
+        .None => {}
+    }
+}
+
+/// `_getHandJoint(hand, inputjoint)`: creates the joint `Group` (hidden) and adds it to
+/// the hand group when absent. Port note: returns nothing; read it back from
+/// `handJoints` (`Map.get` yields a view).
+pub fn WebXRController.getHandJoint(mut c: WebXRController, jointName: str) {
+    if c.handJoints.contains(jointName) { return }
+    let joint = three.objects.Group.new()
+    joint.object.matrixAutoUpdate = false
+    joint.object.visible = false
+    c.handJoints.insert(jointName.clone(), joint.clone())
+    match c.hand.clone() {
+        .Some(h) => {
+            let parent = h.object.clone()
+            let parentCopy = parent
+            parentCopy.add(joint.object.clone())
+            let hg = h
+            hg.object = parentCopy
+            c.hand = .Some(hg)
+        }
+        .None => {}
+    }
+}
+
+/// Applies a pose to a group: `matrix.fromArray`, `decompose(position, quaternion, scale)`,
+/// `matrixWorldNeedsUpdate = true`.
+pub fn applyPose(mut group: three.objects.Group, pose: XRPoseData) {
+    let o = group.object
+    o.matrix.fromArray(pose.matrix.elements, 0u64)
+    let p = o.position
+    let q = o.quaternion
+    let s = o.scale
+    o.matrix.decompose(mut p, mut q, mut s)
+    o.position = p
+    o.quaternion = q
+    o.scale = s
+    o.matrixWorldNeedsUpdate = true
+    group.object = o
+}
+
+pub struct PinchStep {
+    pub event: str = ""
+    pub pinching: bool = false
+}
+
+/// Pinch state machine: returns `"pinchend"`, `"pinchstart"` or `""`.
+pub fn pinchStep(wasPinching: bool, distance: f64) -> PinchStep {
+    let distanceToPinch = 0.02
+    let threshold = 0.005
+    if wasPinching && distance > distanceToPinch + threshold {
+        return PinchStep { event: "pinchend", pinching: false }
+    } else if !wasPinching && distance <= distanceToPinch - threshold {
+        return PinchStep { event: "pinchstart", pinching: true }
+    }
+    return PinchStep { event: "", pinching: wasPinching }
+}
+
+/// `update(inputSource, frame, referenceSpace)`: applies the resolved frame data.
+pub fn WebXRController.update(mut c: WebXRController, source: InputSourceState, frame: InputFrame) -> bool {
+    let inputPose = false
+    let gripPose = false
+    let handPose = false
+
+    if frame.visible == true {
+        if source.hasHand && optionSomeGroup(c.hand) {
+            handPose = true
+            let hand = match c.hand.clone() { .Some(h) => h, .None => three.objects.Group.new() }
+            for i in 0..frame.joints.len() {
+                let jp = frame.joints[i]
+                c.getHandJoint(jp.jointName)
+                let jv = c.handJoints.get(jp.jointName) ?? three.objects.Group.new()
+                let jg = three.objects.Group.new()
+                jg.object.matrix = jv.object.matrix
+                if jp.valid {
+                    let p = jg.object.position
+                    let q = jg.object.quaternion
+                    let sc = jg.object.scale
+                    jg.object.matrix.decompose(mut p, mut q, mut sc)
+                    jg.object.position = p
+                    jg.object.quaternion = q
+                    jg.object.scale = sc
+                    jg.object.matrixWorldNeedsUpdate = true
+                }
+                jg.object.visible = jp.valid
+                c.handJoints.insert(jp.jointName.clone(), jg)
+            }
+            // pinch distance between index-finger-tip and thumb-tip
+            let indexTip = c.handJoints.get("index-finger-tip") ?? three.objects.Group.new()
+            let thumbTip = c.handJoints.get("thumb-tip") ?? three.objects.Group.new()
+            let distance = indexTip.object.position.distanceTo(thumbTip.object.position)
+            let step = pinchStep(c.handPinching, distance)
+            if step.pinching != c.handPinching {
+                c.handPinching = step.pinching
+                if step.event != "" { c.dispatchEvent(step.event) }
+            }
+            let _ = hand
+            handPose = true
+        } else if source.hasGripSpace {
+            match c.grip.clone() {
+                .Some(g) => {
+                    if frame.hasGripPose {
+                        gripPose = true
+                        let gg = g
+                        applyPose(mut gg, frame.gripPose)
+                        if frame.gripPose.hasLinearVelocity {
+                            c.gripHasLinearVelocity = true
+                            c.gripLinearVelocity = frame.gripPose.linearVelocity
+                        } else {
+                            c.gripHasLinearVelocity = false
+                        }
+                        if frame.gripPose.hasAngularVelocity {
+                            c.gripHasAngularVelocity = true
+                            c.gripAngularVelocity = frame.gripPose.angularVelocity
+                        } else {
+                            c.gripHasAngularVelocity = false
+                        }
+                        if c.gripEventsEnabled {
+                            // grip.dispatchEvent({type:'gripUpdated', data, target})
+                            let o = gg.object.clone()
+                            o.dispatchEvent(three.core.Event { kind: "gripUpdated" })
+                        }
+                        c.grip = .Some(gg)
+                    }
+                }
+                .None => {}
+            }
+        }
+        match c.targetRay.clone() {
+            .Some(t) => {
+                if frame.hasTargetRayPose {
+                    inputPose = true
+                } else if frame.hasGripPose {
+                    inputPose = true
+                }
+                if inputPose {
+                    let pose = if frame.hasTargetRayPose { frame.targetRayPose } else { frame.gripPose }
+                    let tt = t
+                    applyPose(mut tt, pose)
+                    if pose.hasLinearVelocity {
+                        c.targetRayHasLinearVelocity = true
+                        c.targetRayLinearVelocity = pose.linearVelocity
+                    } else {
+                        c.targetRayHasLinearVelocity = false
+                    }
+                    if pose.hasAngularVelocity {
+                        c.targetRayHasAngularVelocity = true
+                        c.targetRayAngularVelocity = pose.angularVelocity
+                    } else {
+                        c.targetRayHasAngularVelocity = false
+                    }
+                    c.targetRay = .Some(tt)
+                    c.dispatchEvent("move")
+                }
+            }
+            .None => {}
+        }
+    }
+    match c.targetRay.clone() {
+        .Some(t) => { let tt = t; tt.object.visible = inputPose; c.targetRay = .Some(tt) }
+        .None => {}
+    }
+    match c.grip.clone() {
+        .Some(g) => { let gg = g; gg.object.visible = gripPose; c.grip = .Some(gg) }
+        .None => {}
+    }
+    match c.hand.clone() {
+        .Some(h) => { let hh = h; hh.object.visible = handPose; c.hand = .Some(hh) }
+        .None => {}
+    }
+    return true
+}

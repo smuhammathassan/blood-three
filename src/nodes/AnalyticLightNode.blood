@@ -1,0 +1,243 @@
+/// Port of three/src/nodes/lighting/AnalyticLightNode.js (three.js r189dev).
+/// Base class of the analytic light nodes (point, spot, directional, hemisphere, ambient):
+/// owns the light's color uniform, the optional shadow node, and the per-frame `update()`
+/// that copies `light.color * light.intensity` into the color uniform.
+///
+/// Port notes / deviations:
+/// - `light` is an opaque handle (`Option<u64>`, the light id) because `three.lights.Light`
+///   owns renderer-side shadow state (same convention as `accessors/Lights.blood`). The
+///   fields the node reads from the light live in the `AnalyticLightState` snapshot:
+///   `color`, `intensity`, `cast_shadow`, `receive_shadow` and `uuid_hash`
+///   (`getHash()` returns `light.uuid`, a string in JS and an `f64` hash here).
+/// - `_shadowDisposeListener` (a closure registered on the light) is omitted: lights are
+///   values / handles here and cannot call back into the node.
+/// - three.js uses virtual dispatch (`this.setupDirect()`, `this.setupShadowNode()`,
+///   `this.setupDirectRectArea()`). Blood has no inheritance, so the base struct stores
+///   the subclass hooks as function pointers (`setup_direct_fn`, `setup_shadow_node_fn`,
+///   `setup_direct_rect_area_fn`); subclasses set them in their constructors.
+/// - `setup()` / `setupShadow()` take the lighting context explicitly (see
+///   LightingContextNode.blood) plus the renderer flags they read in three.js
+///   (`shadow_enabled` = `builder.renderer.shadowMap.enabled`,
+///   `object_receive_shadow` = `builder.object.receiveShadow`).
+/// - Node-expression parts (`colorNode.mul( shadowNode )`, `.addAssign`, ...) need the TSL
+///   operator layer (`Node.add` / `.mul` / `.assign` / ...), which is not on disk: the
+///   methods below perform the state bookkeeping of the three.js method and leave a
+///   `port note:` where the expression graph would be built.
+namespace three.nodes
+
+/// Snapshot of the `three.lights.Light` fields an analytic light node reads.
+pub struct AnalyticLightState {
+    pub color: three.math.Color = three.math.Color.white()
+    pub intensity: f64 = 1.0
+    pub cast_shadow: bool = false
+    pub receive_shadow: bool = false
+    pub uuid_hash: f64 = 0.0
+}
+
+pub fn AnalyticLightState.new() -> AnalyticLightState {
+    return AnalyticLightState {}
+}
+
+/// `{ lightDirection, lightColor }` returned by `setupDirect`.
+pub struct DirectLightData {
+    pub light_direction: Node = Node.new("vec3")
+    pub light_color: Node = Node.new("vec3")
+}
+
+/// `{ lightColor, lightPosition, halfWidth, halfHeight, ltc_1, ltc_2 }` returned by
+/// `setupDirectRectArea`.
+pub struct DirectRectAreaLightData {
+    pub light_color: Node = Node.new("vec3")
+    pub light_position: Node = Node.new("vec3")
+    pub half_width: Node = Node.new("vec3")
+    pub half_height: Node = Node.new("vec3")
+    pub ltc_1: Node = Node.new("vec2")
+    pub ltc_2: Node = Node.new("vec2")
+}
+
+pub struct AnalyticLightNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec3")
+    pub light: Option<u64> = .None
+    pub light_state: AnalyticLightState = AnalyticLightState {}
+    pub color: three.math.Color = three.math.Color.white()
+    pub colorNode: three.nodes.Node = three.nodes.Node.new("vec3")
+    pub baseColorNode: Option<Node> = .None
+    pub shadowNode: Option<Node> = .None
+    pub shadowColorNode: Option<Node> = .None
+    pub is_lighting_node: bool = true
+    pub is_analytic_light_node: bool = true
+    pub update_type: str = NodeUpdateType.FRAME
+    // Subclass hooks (virtual method stand-ins).
+    pub setup_direct_fn: Option<fn(AnalyticLightNode, NodeBuilder) -> Option<DirectLightData>> = .None
+    pub setup_direct_rect_area_fn: Option<fn(AnalyticLightNode, NodeBuilder) -> Option<DirectRectAreaLightData>> = .None
+    pub setup_shadow_node_fn: Option<fn(Option<u64>, Option<u64>) -> ShadowNode> = .None
+}
+
+/// `new AnalyticLightNode( light = null )`.
+pub fn AnalyticLightNode.new(light: Option<u64>, light_state: AnalyticLightState, light_color_node: Option<Node>) -> AnalyticLightNode {
+    let color = three.math.Color {}
+    let color_node = match light_color_node {
+        .Some(cn) => cn.clone(),
+        .None => uniform_set_group(uniform_node(.Color(color.clone()), .None), render_group())
+    }
+    return AnalyticLightNode {
+        node: Node.new("vec3"),
+        light: light.clone(),
+        light_state: light_state.clone(),
+        color: color,
+        colorNode: color_node,
+        update_type: NodeUpdateType.FRAME
+    }
+}
+
+/// `static get type()`.
+pub fn AnalyticLightNode.type_name(a: AnalyticLightNode) -> str { return "AnalyticLightNode" }
+
+/// `isCacheable()` — inherited from LightingNode: false.
+pub fn AnalyticLightNode.is_cacheable(a: AnalyticLightNode) -> bool { return false }
+
+/// `dispose()` — base dispose (no-op on values).
+pub fn AnalyticLightNode.dispose(a: AnalyticLightNode) {
+    a.node.dispose()
+}
+
+/// `disposeShadow()`:
+///   this.shadowNode.dispose(); this.shadowNode = null; this.shadowColorNode = null;
+///   this.colorNode = this.baseColorNode; this.baseColorNode = null; this.needsUpdate = true;
+pub fn AnalyticLightNode.dispose_shadow(mut a: AnalyticLightNode) {
+    match a.shadowNode {
+        .Some(sn) => { sn.dispose() },
+        .None => { return }
+    }
+    a.shadowNode = .None
+    a.shadowColorNode = .None
+    match a.baseColorNode {
+        .Some(b) => { a.colorNode = b },
+        .None => {}
+    }
+    a.baseColorNode = .None
+    a.node.version += 1u64
+}
+
+/// `getHash()` — `this.light.uuid`.
+pub fn AnalyticLightNode.get_hash(a: AnalyticLightNode) -> f64 {
+    return a.light_state.uuid_hash
+}
+
+/// `getLightVector( builder )`:
+///   lightViewPosition( this.light ).sub( builder.context.positionView || positionView )
+/// Port note: the `sub` is not built (TSL operator layer missing); returns the
+/// `lightViewPosition` placeholder for the light handle.
+pub fn AnalyticLightNode.get_light_vector(a: AnalyticLightNode, builder: NodeBuilder) -> Node {
+    let _ = builder
+    return lightViewPosition(a.light ?? 0u64, builder)
+}
+
+/// `setupDirect( builder )` — no-op in the base class; subclasses install a hook.
+pub fn AnalyticLightNode.setup_direct(a: AnalyticLightNode, builder: NodeBuilder) -> Option<DirectLightData> {
+    match a.setup_direct_fn {
+        .Some(f) => return f(a.clone(), builder),
+        .None => return .None
+    }
+}
+
+/// `setupDirectRectArea( builder )` — no-op in the base class.
+pub fn AnalyticLightNode.setup_direct_rect_area(a: AnalyticLightNode, builder: NodeBuilder) -> Option<DirectRectAreaLightData> {
+    match a.setup_direct_rect_area_fn {
+        .Some(f) => return f(a.clone(), builder),
+        .None => return .None
+    }
+}
+
+/// `setupShadowNode()` — `shadow( this.light )`, or the subclass hook (point lights).
+pub fn AnalyticLightNode.setup_shadow_node(a: AnalyticLightNode) -> ShadowNode {
+    match a.setup_shadow_node_fn {
+        .Some(f) => return f(a.light, .None),
+        .None => return shadow(a.light, .None)
+    }
+}
+
+/// `setupShadow( builder )`:
+///   if renderer.shadowMap.enabled === false return;
+///   if shadowColorNode === null: build the shadow node (light.shadow.shadowNode custom node
+///     or this.setupShadowNode()), store it, shadowColorNode = colorNode.mul( shadowNode ),
+///     baseColorNode = colorNode;
+///   if builder.context.shadow && builder.context.shadowLight === this.light:
+///     shadowColorNode = shadowColorNode.mul( contextShadowNode );
+///   this.colorNode = shadowColorNode;
+///
+/// Port note: `colorNode.mul( shadowNode )` / `shadowColorNode.mul( contextShadowNode )` are
+/// not built; the shadow color node is stored as the shadow node itself (or the context
+/// shadow node when the light matches).
+pub fn AnalyticLightNode.setup_shadow(mut a: AnalyticLightNode, ctx: LightingContext, builder: NodeBuilder, shadow_enabled: bool) {
+    let _ = builder
+    if shadow_enabled == false { return }
+    if a.shadowColorNode.is_none() {
+        let shadow_node = a.setup_shadow_node()
+        a.shadowNode = .Some(shadow_node.node.clone())
+        a.baseColorNode = .Some(a.colorNode.clone())
+        a.shadowColorNode = .Some(shadow_node.node.clone())
+    }
+    let shadow_color = a.shadowColorNode ?? Node.new("vec3")
+    match ctx.shadow {
+        .Some(context_shadow_node) => {
+            if ctx.shadow_light == a.light && ctx.shadow_light.is_some() {
+                // three.js: shadowColorNode = shadowColorNode.mul( contextShadowNode )
+                shadow_color = context_shadow_node
+            }
+        },
+        .None => {}
+    }
+    a.shadowColorNode = .Some(shadow_color.clone())
+    a.colorNode = shadow_color
+}
+
+/// `setup( builder )`:
+///   this.colorNode = this.baseColorNode || this.colorNode;
+///   if ( this.light.castShadow ) { if ( builder.object.receiveShadow ) this.setupShadow( builder ); }
+///   else if ( this.shadowNode !== null ) this.disposeShadow();
+///   const directLightData = this.setupDirect( builder );
+///   const directRectAreaLightData = this.setupDirectRectArea( builder );
+///   if ( directLightData ) builder.lightsNode.setupDirectLight( builder, this, directLightData );
+///   if ( directRectAreaLightData ) builder.lightsNode.setupDirectRectAreaLight( builder, this, directRectAreaLightData );
+///
+/// Port note: `builder.lightsNode.setupDirectLight` becomes a bookkeeping counter on the
+/// lighting context (`direct_light_count` / `direct_rect_area_light_count`) because the
+/// LightingModel stage hooks are function-valued in three.js and cannot be stored in Blood.
+pub fn AnalyticLightNode.setup(mut a: AnalyticLightNode, mut ctx: LightingContext, builder: NodeBuilder, object_receive_shadow: bool, shadow_enabled: bool) {
+    match a.baseColorNode {
+        .Some(b) => { a.colorNode = b },
+        .None => {}
+    }
+    if a.light_state.cast_shadow {
+        if object_receive_shadow {
+            a.setup_shadow(ctx.clone(), builder, shadow_enabled)
+        }
+    } else if a.shadowNode.is_some() {
+        a.dispose_shadow()
+    }
+    match a.setup_direct(builder) {
+        .Some(_data) => { ctx.direct_light_count += 1u64 },
+        .None => {}
+    }
+    match a.setup_direct_rect_area(builder) {
+        .Some(_data) => { ctx.direct_rect_area_light_count += 1u64 },
+        .None => {}
+    }
+}
+
+/// `update()` — `this.color.copy( light.color ).multiplyScalar( light.intensity )`.
+pub fn AnalyticLightNode.update(mut a: AnalyticLightNode) {
+    a.color.copyFrom(a.light_state.color)
+    a.color.multiplyScalar(a.light_state.intensity)
+}
+
+/// `build( builder, output )` — forwards to the embedded node.
+pub fn AnalyticLightNode.build(a: AnalyticLightNode, mut builder: NodeBuilder, output: str) -> str {
+    return a.node.build(mut builder, output)
+}
+
+/// `getNodeType( builder )`.
+pub fn AnalyticLightNode.get_node_type(a: AnalyticLightNode, builder: NodeBuilder) -> str {
+    return a.node.get_node_type(builder)
+}

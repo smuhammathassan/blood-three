@@ -1,0 +1,347 @@
+/// Port of three/src/lights/LightShadow.js (three.js r189dev).
+/// Base shadow configuration: camera, bias/radius/blur samples, map size, shadow matrix
+/// and frustum, plus the matrix/frustum update used by all light shadow types.
+///
+/// Port notes:
+/// - Blood has no inheritance and `LightShadow.camera` is polymorphic in three.js
+///   (`OrthographicCamera` or `PerspectiveCamera`). It is stored as `ShadowCamera`, an
+///   enum with `.Orthographic(three.cameras.OrthographicCamera)` and
+///   `.Perspective(three.cameras.PerspectiveCamera)` variants; the `ShadowCamera.*`
+///   helper methods below forward the camera operations used here.
+/// - `updateMatrices(light)` takes a `ShadowLight` value (the light's `matrixWorld`, its
+///   target's `matrixWorld`, and `angle` / `distance` for spot lights) instead of a light
+///   object, because light types are separate structs without a common base type.
+/// - `biasNode`, `filterNode`, `shadowNode` (WebGPU node references) are renderer
+///   dependent and omitted; `getDepthMaterial` / `getDepthMaterialVariant` are renderer
+///   hooks and omitted.
+/// - `map` / `mapPass` are `Option<three.textures.Texture>` (owned). `mapType` is an
+///   `i64` holding `three.constants.UnsignedByteType`.
+/// - `_frustum`, `_frameExtents`, `_viewportCount`, `_viewports` are public fields named
+///   `frustum`, `frameExtents`, `viewportCount`, `viewports`.
+/// - `copy(source)` is `to_copy(source)`; `clone()` / `toJSON()` are not ported.
+namespace three.lights
+
+/// Polymorphic shadow camera. three.js stores either an `OrthographicCamera` or a
+/// `PerspectiveCamera`; Blood enums cannot hold camera structs (ownership rules), so this
+/// struct carries both cameras plus `isOrthographic` selecting the active one. Only the
+/// selected camera is meaningful; the other stays at its default.
+pub struct ShadowCamera {
+    pub orthographic: three.cameras.OrthographicCamera = three.cameras.OrthographicCamera.default()
+    pub perspective: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera.default()
+    pub isOrthographic: bool = false
+}
+
+/// Build a `ShadowCamera` from an `OrthographicCamera` (DirectionalLightShadow).
+pub fn ShadowCamera.fromOrthographic(move o: three.cameras.OrthographicCamera) -> ShadowCamera {
+    ShadowCamera {
+        orthographic: move o,
+        perspective: three.cameras.PerspectiveCamera.default(),
+        isOrthographic: true,
+    }
+}
+
+/// Build a `ShadowCamera` from a `PerspectiveCamera` (PointLightShadow / SpotLightShadow).
+pub fn ShadowCamera.fromPerspective(move p: three.cameras.PerspectiveCamera) -> ShadowCamera {
+    ShadowCamera {
+        orthographic: three.cameras.OrthographicCamera.default(),
+        perspective: move p,
+        isOrthographic: false,
+    }
+}
+
+/// `camera.position.copy(v)` for the active camera.
+pub fn ShadowCamera.setPosition(mut c: ShadowCamera, v: three.math.Vector3) {
+    if c.isOrthographic {
+        c.orthographic.object.position.to_copy(v)
+    } else {
+        c.perspective.object.position.to_copy(v)
+    }
+}
+
+/// `camera.position` of the active camera.
+pub fn ShadowCamera.position(c: ShadowCamera) -> three.math.Vector3 {
+    if c.isOrthographic {
+        c.orthographic.object.position
+    } else {
+        c.perspective.object.position
+    }
+}
+
+/// `camera.lookAt(target)` for the active camera.
+pub fn ShadowCamera.lookAt(mut c: ShadowCamera, target: three.math.Vector3) {
+    if c.isOrthographic {
+        three.core.Object3D.lookAtVector3(mut c.orthographic.object, target)
+    } else {
+        three.core.Object3D.lookAtVector3(mut c.perspective.object, target)
+    }
+}
+
+/// `camera.updateMatrixWorld()` (force = false) for the active camera.
+pub fn ShadowCamera.updateMatrixWorld(mut c: ShadowCamera) {
+    if c.isOrthographic {
+        three.cameras.OrthographicCamera.updateMatrixWorld(mut c.orthographic, false)
+    } else {
+        three.cameras.PerspectiveCamera.updateMatrixWorld(mut c.perspective, false)
+    }
+}
+
+/// `camera.projectionMatrix`.
+pub fn ShadowCamera.projectionMatrix(c: ShadowCamera) -> three.math.Matrix4 {
+    if c.isOrthographic {
+        c.orthographic.projectionMatrix
+    } else {
+        c.perspective.projectionMatrix
+    }
+}
+
+/// `camera.matrixWorldInverse`.
+pub fn ShadowCamera.matrixWorldInverse(c: ShadowCamera) -> three.math.Matrix4 {
+    if c.isOrthographic {
+        c.orthographic.matrixWorldInverse
+    } else {
+        c.perspective.matrixWorldInverse
+    }
+}
+
+/// `camera.coordinateSystem` mapped to the `three.math.CoordinateSystem` enum used by `Frustum`.
+pub fn ShadowCamera.coordinateSystem(c: ShadowCamera) -> three.math.CoordinateSystem {
+    let cs = if c.isOrthographic {
+        c.orthographic.coordinateSystem
+    } else {
+        c.perspective.coordinateSystem
+    }
+    if cs == three.constants.WebGPUCoordinateSystem {
+        three.math.CoordinateSystem.WebGPU
+    } else {
+        three.math.CoordinateSystem.WebGL
+    }
+}
+
+/// `camera.reversedDepth`.
+pub fn ShadowCamera.reversedDepth(c: ShadowCamera) -> bool {
+    if c.isOrthographic {
+        c.orthographic._reversedDepth
+    } else {
+        c.perspective._reversedDepth
+    }
+}
+
+/// Deep copy of the camera (`source.camera.clone()`).
+pub fn ShadowCamera.to_copy(mut c: ShadowCamera, source: ShadowCamera) {
+    c.orthographic.to_copy(source.orthographic)
+    c.perspective.to_copy(source.perspective)
+    c.isOrthographic = source.isOrthographic
+}
+
+/// Light data needed by `LightShadow.updateMatrices`:
+/// `matrixWorld` (light.matrixWorld), `targetMatrixWorld` (light.target.matrixWorld),
+/// and `angle` / `distance` (spot lights only).
+@derive(Copy)
+pub struct ShadowLight {
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub targetMatrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub angle: f64 = 0.0
+    pub distance: f64 = 0.0
+}
+
+pub fn ShadowLight.new(
+    matrixWorld: three.math.Matrix4,
+    targetMatrixWorld: three.math.Matrix4,
+    angle: f64,
+    distance: f64,
+) -> ShadowLight {
+    ShadowLight { matrixWorld, targetMatrixWorld, angle, distance }
+}
+
+/// Shadow of a directional light (`DirectionalLight`): `matrixWorld`, target `matrixWorld`.
+pub fn ShadowLight.directional(
+    matrixWorld: three.math.Matrix4,
+    targetMatrixWorld: three.math.Matrix4,
+) -> ShadowLight {
+    ShadowLight { matrixWorld, targetMatrixWorld, angle: 0.0, distance: 0.0 }
+}
+
+/// Shadow of a spot light (`SpotLight`): world matrices plus `angle` and `distance`.
+pub fn ShadowLight.spot(
+    matrixWorld: three.math.Matrix4,
+    targetMatrixWorld: three.math.Matrix4,
+    angle: f64,
+    distance: f64,
+) -> ShadowLight {
+    ShadowLight { matrixWorld, targetMatrixWorld, angle, distance }
+}
+
+/// Shadow of a point light (`PointLight`): `matrixWorld` only (no target).
+pub fn ShadowLight.point(matrixWorld: three.math.Matrix4) -> ShadowLight {
+    ShadowLight {
+        matrixWorld,
+        targetMatrixWorld: three.math.Matrix4.IDENTITY,
+        angle: 0.0,
+        distance: 0.0,
+    }
+}
+
+pub struct LightShadow {
+    pub camera: ShadowCamera = ShadowCamera {}
+    pub intensity: f64 = 1.0
+    pub bias: f64 = 0.0
+    pub normalBias: f64 = 0.0
+    pub radius: f64 = 1.0
+    pub blurSamples: f64 = 8.0
+    pub mapSize: three.math.Vector2 = three.math.Vector2 { x: 512.0, y: 512.0 }
+    pub mapType: i64 = three.constants.UnsignedByteType
+    pub map: Option<three.textures.Texture> = .None
+    pub mapPass: Option<three.textures.Texture> = .None
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub autoUpdate: bool = true
+    pub needsUpdate: bool = false
+    pub frustum: three.math.Frustum = three.math.Frustum.empty()
+    pub frameExtents: three.math.Vector2 = three.math.Vector2 { x: 1.0, y: 1.0 }
+    pub viewportCount: u64 = 1
+    pub viewports: Vec<three.math.Vector4> = [three.math.Vector4.new(0.0, 0.0, 1.0, 1.0)]
+}
+
+/// `new LightShadow(camera)`.
+pub fn LightShadow.new(move camera: ShadowCamera) -> LightShadow {
+    LightShadow { camera: move camera }
+}
+
+/// Default `LightShadow` (perspective default camera, like JS `new LightShadow(new PerspectiveCamera())`).
+pub fn LightShadow.default() -> LightShadow {
+    LightShadow.new(ShadowCamera {})
+}
+
+/// `getViewportCount()`.
+pub fn LightShadow.getViewportCount(shadow: LightShadow) -> u64 {
+    shadow.viewportCount
+}
+
+/// `getCamera()`.
+pub fn LightShadow.getCamera(shadow: LightShadow) -> ShadowCamera {
+    shadow.camera.clone()
+}
+
+/// `getFrustum()`.
+pub fn LightShadow.getFrustum(shadow: LightShadow) -> three.math.Frustum {
+    shadow.frustum
+}
+
+/// `updateMatrices(light)`.
+pub fn LightShadow.updateMatrices(mut shadow: LightShadow, light: ShadowLight) {
+    let shadowCamera = shadow.camera.clone()
+    let lightPositionWorld = three.math.Vector3.ZERO
+    lightPositionWorld.setFromMatrixPosition(light.matrixWorld)
+    shadowCamera.setPosition(lightPositionWorld)
+    let lookTarget = three.math.Vector3.ZERO
+    lookTarget.setFromMatrixPosition(light.targetMatrixWorld)
+    shadowCamera.lookAt(lookTarget)
+    shadowCamera.updateMatrixWorld()
+    let shadowMatrix = shadow.matrix
+    let frustum = shadow.frustum
+    shadow._updateMatrix(shadowCamera, mut shadowMatrix, mut frustum, .None)
+    shadow.camera = shadowCamera
+    shadow.matrix = shadowMatrix
+    shadow.frustum = frustum
+}
+
+/// `_updateMatrix(shadowCamera, shadowMatrix, frustum, viewport)`.
+pub fn LightShadow._updateMatrix(
+    shadow: LightShadow,
+    shadowCamera: ShadowCamera,
+    mut shadowMatrix: three.math.Matrix4,
+    mut frustum: three.math.Frustum,
+    viewport: Option<three.math.Vector4>,
+) {
+    let projScreenMatrix = three.math.Matrix4.IDENTITY
+    projScreenMatrix.multiplyMatrices(
+        shadowCamera.projectionMatrix(),
+        shadowCamera.matrixWorldInverse(),
+    )
+    frustum.setFromProjectionMatrix(
+        projScreenMatrix,
+        shadowCamera.coordinateSystem(),
+        shadowCamera.reversedDepth(),
+    )
+    let frameExtents = shadow.frameExtents
+    let scaleX = match viewport {
+        .Some(v) => v.z / frameExtents.x
+        .None => 1.0
+    }
+    let scaleY = match viewport {
+        .Some(v) => v.w / frameExtents.y
+        .None => 1.0
+    }
+    let offsetX = match viewport {
+        .Some(v) => v.x / frameExtents.x
+        .None => 0.0
+    }
+    let offsetY = match viewport {
+        .Some(v) => v.y / frameExtents.y
+        .None => 0.0
+    }
+    let isWebGPU = match shadowCamera.coordinateSystem() {
+        .WebGPU => true
+        .WebGL => false
+    }
+    if isWebGPU || shadowCamera.reversedDepth() {
+        shadowMatrix.set(
+            0.5 * scaleX, 0.0, 0.0, 0.5 * scaleX + offsetX,
+            0.0, 0.5 * scaleY, 0.0, 0.5 * scaleY + offsetY,
+            0.0, 0.0, 1.0, 0.0, // Identity Z (preserving the correct [0, 1] range from the projection matrix)
+            0.0, 0.0, 0.0, 1.0
+        )
+    } else {
+        shadowMatrix.set(
+            0.5 * scaleX, 0.0, 0.0, 0.5 * scaleX + offsetX,
+            0.0, 0.5 * scaleY, 0.0, 0.5 * scaleY + offsetY,
+            0.0, 0.0, 0.5, 0.5,
+            0.0, 0.0, 0.0, 1.0
+        )
+    }
+    shadowMatrix.multiply(projScreenMatrix)
+}
+
+/// `getViewport(viewportIndex)`.
+pub fn LightShadow.getViewport(shadow: LightShadow, viewportIndex: u64) -> three.math.Vector4 {
+    shadow.viewports[viewportIndex]
+}
+
+/// `getFrameExtents()`.
+pub fn LightShadow.getFrameExtents(shadow: LightShadow) -> three.math.Vector2 {
+    shadow.frameExtents
+}
+
+/// `dispose()`.
+pub fn LightShadow.dispose(mut shadow: LightShadow) {
+    match shadow.map {
+        .Some(t) => {
+            let tt = t.clone()
+            tt.dispose()
+        }
+        .None => {}
+    }
+    match shadow.mapPass {
+        .Some(t) => {
+            let tt = t.clone()
+            tt.dispose()
+        }
+        .None => {}
+    }
+}
+
+/// `copy(source)`.
+pub fn LightShadow.to_copy(mut shadow: LightShadow, source: LightShadow) {
+    shadow.camera = source.camera.clone()
+    shadow.intensity = source.intensity
+    shadow.bias = source.bias
+    shadow.radius = source.radius
+    shadow.autoUpdate = source.autoUpdate
+    shadow.needsUpdate = source.needsUpdate
+    shadow.normalBias = source.normalBias
+    shadow.blurSamples = source.blurSamples
+    shadow.mapSize.to_copy(source.mapSize)
+    shadow.mapType = source.mapType
+    shadow.frameExtents.to_copy(source.frameExtents)
+    shadow.viewportCount = source.viewportCount
+    shadow.viewports = source.viewports.clone()
+}

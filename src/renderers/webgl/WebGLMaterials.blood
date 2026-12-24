@@ -1,0 +1,963 @@
+/// Port of three/src/renderers/webgl/WebGLMaterials.js (three.js r189dev).
+/// Refreshes fog and material uniforms for the current draw: opacity / color / texture
+/// slots, per-material-type parameters (Phong, Toon, Standard, Physical, …), the
+/// environment-map rotation matrix and UV transform uniforms.
+///
+/// Port notes:
+/// - Blood has no inheritance, so `refreshMaterialUniforms` does not dispatch on
+///   `material.isXxxMaterial` flags. `MaterialParams` is a flat struct holding every
+///   material field the JS reads, selected by `kind: MaterialKind`; the
+///   `MaterialParams.fromXxx(material)` builders copy the fields out of the ported
+///   material structs (`m.material.opacity`, `m.material.side`, …).
+/// - `properties.get(material)` values are explicit `MaterialParams` fields:
+///   `envMap` / `envMapRotation` (the renderer's environment override) and
+///   `lightMatrixWorld` (for MeshDistanceMaterial). The JS falls back to
+///   `material.envMap` when `properties.envMap` is null; the builders copy
+///   `material.envMap` into `envMap` when present.
+/// - Uniform maps are `std.Map<str, three.core.Uniform>` keyed by uniform name (the
+///   same shape as `UniformsLib`). Colors are `.F64Vec([r, g, b])`, vectors `.F64Vec`,
+///   texture slots `.I64(texture.id)` (opaque id), matrices `.F64Vec` of 9 elements
+///   in row-major order.
+/// - `refreshTransformUniform(map, uniform)` computes the UV matrix from a copy of the
+///   texture (`Texture.updateMatrix` is `mut`), so the caller's texture is not modified;
+///   the uniform value is still the exact matrix three.js would use.
+/// - `transmissionRenderTarget` is an `Option<TransmissionTarget>` (`width`, `height`,
+///   `textureId`).
+/// - `getUnlitUniformColorSpace(renderer)` is not modelled: `refreshFogUniforms` takes
+///   the color space directly (callers pass `renderer.outputColorSpace` when no render
+///   target is bound, `workingColorSpace` otherwise — see UniformsUtils.js).
+namespace three.webgl
+
+/// Which material branch `refreshMaterialUniforms` runs.
+@derive(Copy, Eq, Show)
+pub enum MaterialKind {
+    Node
+    Basic
+    Lambert
+    Toon
+    Phong
+    Standard
+    Physical
+    Matcap
+    Depth
+    Distance
+    Normal
+    LineBasic
+    LineDashed
+    Points
+    Sprite
+    Shadow
+    Shader
+}
+
+/// `transmissionRenderTarget` fields read by `refreshUniformsPhysical`.
+@derive(Copy)
+pub struct TransmissionTarget {
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub textureId: u64 = 0
+}
+
+/// Flat material field set read by `refreshMaterialUniforms`.
+pub struct MaterialParams {
+    pub kind: MaterialKind = MaterialKind.Basic
+
+    // three.materials.Material base
+    pub opacity: f64 = 1.0
+    pub side: i64 = three.constants.FrontSide
+    pub alphaTest: f64 = 0.0
+
+    // common
+    pub colorPresent: bool = true
+    pub color: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub emissivePresent: bool = false
+    pub emissive: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub emissiveIntensity: f64 = 1.0
+    pub map: Option<three.textures.Texture> = .None
+    pub alphaMap: Option<three.textures.Texture> = .None
+    pub bumpMap: Option<three.textures.Texture> = .None
+    pub bumpScale: f64 = 1.0
+    pub normalMap: Option<three.textures.Texture> = .None
+    pub normalScale: three.math.Vector2 = three.math.Vector2.new(1.0, 1.0)
+    pub displacementMap: Option<three.textures.Texture> = .None
+    pub displacementScale: f64 = 1.0
+    pub displacementBias: f64 = 0.0
+    pub emissiveMap: Option<three.textures.Texture> = .None
+    pub specularMap: Option<three.textures.Texture> = .None
+    pub lightMap: Option<three.textures.Texture> = .None
+    pub lightMapIntensity: f64 = 1.0
+    pub aoMap: Option<three.textures.Texture> = .None
+    pub aoMapIntensity: f64 = 1.0
+    pub envMap: Option<three.textures.Texture> = .None
+    /// True when `envMap` is a CubeTexture (`envMap.isCubeTexture` in JS; the Blood
+    /// Texture struct has no such flag).
+    pub envMapIsCube: bool = false
+    pub envMapRotation: three.math.Euler = three.math.Euler { x: 0.0, y: 0.0, z: 0.0, order: "XYZ" }
+    pub envMapIntensity: f64 = 1.0
+    pub reflectivity: f64 = 1.0
+    pub ior: f64 = 1.5
+    pub refractionRatio: f64 = 0.98
+
+    // line / points / sprite
+    pub dashSize: f64 = 3.0
+    pub gapSize: f64 = 1.0
+    pub scale: f64 = 1.0
+    pub size: f64 = 1.0
+    pub rotation: f64 = 0.0
+
+    // phong / toon
+    pub specular: three.math.Color = three.math.Color.new(0.005605391624202723, 0.005605391624202723, 0.005605391624202723)
+    pub shininess: f64 = 30.0
+    pub gradientMap: Option<three.textures.Texture> = .None
+
+    // standard / matcap
+    pub metalness: f64 = 0.0
+    pub metalnessMap: Option<three.textures.Texture> = .None
+    pub roughness: f64 = 1.0
+    pub roughnessMap: Option<three.textures.Texture> = .None
+    pub matcap: Option<three.textures.Texture> = .None
+
+    // physical
+    pub diffuseRoughness: f64 = 0.0
+    pub diffuseRoughnessMap: Option<three.textures.Texture> = .None
+    pub sheen: f64 = 0.0
+    pub sheenColor: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub sheenRoughness: f64 = 1.0
+    pub sheenColorMap: Option<three.textures.Texture> = .None
+    pub sheenRoughnessMap: Option<three.textures.Texture> = .None
+    pub clearcoat: f64 = 0.0
+    pub clearcoatRoughness: f64 = 0.0
+    pub clearcoatMap: Option<three.textures.Texture> = .None
+    pub clearcoatRoughnessMap: Option<three.textures.Texture> = .None
+    pub clearcoatNormalMap: Option<three.textures.Texture> = .None
+    pub clearcoatNormalScale: three.math.Vector2 = three.math.Vector2.new(1.0, 1.0)
+    pub dispersion: f64 = 0.0
+    pub retroreflectivity: f64 = 0.0
+    pub iridescence: f64 = 0.0
+    pub iridescenceIOR: f64 = 1.3
+    pub iridescenceThicknessMinimum: f64 = 100.0
+    pub iridescenceThicknessMaximum: f64 = 400.0
+    pub iridescenceMap: Option<three.textures.Texture> = .None
+    pub iridescenceThicknessMap: Option<three.textures.Texture> = .None
+    pub transmission: f64 = 0.0
+    pub transmissionMap: Option<three.textures.Texture> = .None
+    pub thickness: f64 = 0.0
+    pub thicknessMap: Option<three.textures.Texture> = .None
+    pub attenuationDistance: f64 = std.f64.INFINITY
+    pub attenuationColor: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub anisotropy: f64 = 0.0
+    pub anisotropyRotation: f64 = 0.0
+    pub anisotropyMap: Option<three.textures.Texture> = .None
+    pub specularIntensity: f64 = 1.0
+    pub specularColor: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub specularColorMap: Option<three.textures.Texture> = .None
+    pub specularIntensityMap: Option<three.textures.Texture> = .None
+
+    // distance material: `properties.get(material).light.matrixWorld`
+    pub lightMatrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub lightShadowCameraNear: f64 = 0.5
+    pub lightShadowCameraFar: f64 = 500.0
+}
+
+pub fn MaterialParams.new(kind: MaterialKind) -> MaterialParams {
+    MaterialParams { kind }
+}
+
+// ---------------------------------------------------------------------------
+// uniform map helpers
+// ---------------------------------------------------------------------------
+
+/// Store a uniform value, replacing an existing entry or inserting a new one.
+pub fn setUniform(mut uniforms: std.Map<str, three.core.Uniform>, name: str, value: three.core.UniformValue) {
+    if uniforms.contains(name) {
+        let u = uniforms.get(name) ?? three.core.Uniform.new(name.clone(), .F64(0.0))
+        u.value = value.clone()
+        uniforms.insert(name.clone(), u)
+    } else {
+        uniforms.insert(name.clone(), three.core.Uniform.new(name.clone(), value.clone()))
+    }
+}
+
+/// `uniforms[name].value = scalar`.
+pub fn setUniformF64(mut uniforms: std.Map<str, three.core.Uniform>, name: str, value: f64) {
+    setUniform(mut uniforms, name, .F64(value))
+}
+
+/// `uniforms[name].value = texture` (opaque texture id).
+pub fn setUniformTexture(mut uniforms: std.Map<str, three.core.Uniform>, name: str, textureId: u64) {
+    setUniform(mut uniforms, name, .I64(textureId.to_i64()))
+}
+
+/// `uniforms[name].value.copy(color)` (RGB vector).
+pub fn setUniformColor(mut uniforms: std.Map<str, three.core.Uniform>, name: str, c: three.math.Color) {
+    let xs = Vec.new<f64>()
+    xs.push(c.r)
+    xs.push(c.g)
+    xs.push(c.b)
+    setUniform(mut uniforms, name, .F64Vec(xs))
+}
+
+/// `uniforms[name].value.set(x, y)` (2-vector).
+pub fn setUniformVec2(mut uniforms: std.Map<str, three.core.Uniform>, name: str, x: f64, y: f64) {
+    let xs = Vec.new<f64>()
+    xs.push(x)
+    xs.push(y)
+    setUniform(mut uniforms, name, .F64Vec(xs))
+}
+
+/// Read a scalar uniform (0.0 when missing or not `.F64`).
+pub fn uniformF64(uniforms: std.Map<str, three.core.Uniform>, name: str) -> f64 {
+    if !uniforms.contains(name) { return 0.0 }
+    let u = uniforms.get(name) ?? three.core.Uniform.new("", .F64(0.0))
+    match u.value {
+        .F64(x) => return x
+        _ => return 0.0
+    }
+}
+
+/// Read an integer / texture-id uniform (0 when missing or not `.I64`).
+pub fn uniformI64(uniforms: std.Map<str, three.core.Uniform>, name: str) -> i64 {
+    if !uniforms.contains(name) { return 0 }
+    let u = uniforms.get(name) ?? three.core.Uniform.new("", .I64(0))
+    match u.value {
+        .I64(x) => return x
+        _ => return 0
+    }
+}
+
+/// Read a vector uniform (empty when missing or not `.F64Vec`).
+pub fn uniformVec(uniforms: std.Map<str, three.core.Uniform>, name: str) -> Vec<f64> {
+    if !uniforms.contains(name) { return Vec.new() }
+    let u = uniforms.get(name) ?? three.core.Uniform.new("", .F64(0.0))
+    match u.value {
+        .F64Vec(xs) => return xs.clone()
+        _ => return Vec.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// uniform refresh
+// ---------------------------------------------------------------------------
+
+/// `refreshTransformUniform(map, uniform)`: update the UV transform uniform from the
+/// texture's matrix (running `map.updateMatrix()` first when `matrixAutoUpdate`).
+pub fn refreshTransformUniform(map: three.textures.Texture, mut uniform: three.core.Uniform) {
+    let m = map.clone()
+    if m.matrixAutoUpdate {
+        m.updateMatrix()
+    }
+    let xs = Vec.new<f64>()
+    for i in 0..9 {
+        xs.push(m.matrix.elements[i])
+    }
+    uniform.value = .F64Vec(xs)
+}
+
+priv fn refreshTransformNamed(mut uniforms: std.Map<str, three.core.Uniform>, name: str, map: three.textures.Texture) {
+    let u = uniforms.get(name) ?? three.core.Uniform.new(name.clone(), .F64(0.0))
+    refreshTransformUniform(map, mut u)
+    uniforms.insert(name.clone(), u)
+}
+
+/// `refreshFogUniforms(uniforms, fog)`. `colorSpace` is
+/// `getUnlitUniformColorSpace(renderer)`.
+pub fn refreshFogUniforms(mut uniforms: std.Map<str, three.core.Uniform>, fog: three.scenes.SceneFog, colorSpace: three.math.ColorSpace) {
+    match fog {
+        .Fog(f) => {
+            let rgb = three.math.Color.new(0.0, 0.0, 0.0)
+            f.color.getRGB(mut rgb, colorSpace)
+            setUniformColor(mut uniforms, "fogColor", rgb)
+            setUniformF64(mut uniforms, "fogNear", f.near)
+            setUniformF64(mut uniforms, "fogFar", f.far)
+        }
+        .FogExp2(f) => {
+            let rgb = three.math.Color.new(0.0, 0.0, 0.0)
+            f.color.getRGB(mut rgb, colorSpace)
+            setUniformColor(mut uniforms, "fogColor", rgb)
+            setUniformF64(mut uniforms, "fogDensity", f.density)
+        }
+    }
+}
+
+/// `refreshMaterialUniforms(uniforms, material, pixelRatio, height, transmissionRenderTarget)`.
+pub fn refreshMaterialUniforms(
+    mut uniforms: std.Map<str, three.core.Uniform>,
+    material: MaterialParams,
+    pixelRatio: f64,
+    height: f64,
+    transmissionRenderTarget: Option<TransmissionTarget>,
+) {
+    let kind = material.kind
+    if kind == .Node {
+        // material.uniformsNeedUpdate = false (renderer-owned flag, not stored here)
+        return
+    } else if kind == .Basic {
+        refreshUniformsCommon(mut uniforms, material)
+    } else if kind == .Lambert {
+        refreshUniformsCommon(mut uniforms, material)
+        if material.envMap is .Some(_) {
+            setUniformF64(mut uniforms, "envMapIntensity", material.envMapIntensity)
+        }
+    } else if kind == .Toon {
+        refreshUniformsCommon(mut uniforms, material)
+        refreshUniformsToon(mut uniforms, material)
+    } else if kind == .Phong {
+        refreshUniformsCommon(mut uniforms, material)
+        refreshUniformsPhong(mut uniforms, material)
+        if material.envMap is .Some(_) {
+            setUniformF64(mut uniforms, "envMapIntensity", material.envMapIntensity)
+        }
+    } else if kind == .Standard || kind == .Physical {
+        refreshUniformsCommon(mut uniforms, material)
+        refreshUniformsStandard(mut uniforms, material)
+        if kind == .Physical {
+            refreshUniformsPhysical(mut uniforms, material, transmissionRenderTarget)
+        }
+    } else if kind == .Matcap {
+        refreshUniformsCommon(mut uniforms, material)
+        refreshUniformsMatcap(mut uniforms, material)
+    } else if kind == .Depth {
+        refreshUniformsCommon(mut uniforms, material)
+    } else if kind == .Distance {
+        refreshUniformsCommon(mut uniforms, material)
+        refreshUniformsDistance(mut uniforms, material)
+    } else if kind == .Normal {
+        refreshUniformsCommon(mut uniforms, material)
+    } else if kind == .LineBasic {
+        refreshUniformsLine(mut uniforms, material)
+    } else if kind == .LineDashed {
+        refreshUniformsLine(mut uniforms, material)
+        refreshUniformsDash(mut uniforms, material)
+    } else if kind == .Points {
+        refreshUniformsPoints(mut uniforms, material, pixelRatio, height)
+    } else if kind == .Sprite {
+        refreshUniformsSprites(mut uniforms, material)
+    } else if kind == .Shadow {
+        setUniformColor(mut uniforms, "color", material.color)
+        setUniformF64(mut uniforms, "opacity", material.opacity)
+    } else if kind == .Shader {
+        // material.uniformsNeedUpdate = false
+        return
+    }
+}
+
+/// `refreshUniformsCommon(mut uniforms, material)`.
+pub fn refreshUniformsCommon(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    setUniformF64(mut uniforms, "opacity", material.opacity)
+    if material.colorPresent {
+        setUniformColor(mut uniforms, "diffuse", material.color)
+    }
+    if material.emissivePresent {
+        let e = material.emissive.clone()
+        e.multiplyScalar(material.emissiveIntensity)
+        setUniformColor(mut uniforms, "emissive", e)
+    }
+    if material.map is .Some(t) {
+        setUniformTexture(mut uniforms, "map", t.id)
+        refreshTransformNamed(mut uniforms, "mapTransform", t)
+    }
+    if material.alphaMap is .Some(t) {
+        setUniformTexture(mut uniforms, "alphaMap", t.id)
+        refreshTransformNamed(mut uniforms, "alphaMapTransform", t)
+    }
+    if material.bumpMap is .Some(t) {
+        setUniformTexture(mut uniforms, "bumpMap", t.id)
+        refreshTransformNamed(mut uniforms, "bumpMapTransform", t)
+        let bumpScale = if material.side == three.constants.BackSide { material.bumpScale * -1.0 } else { material.bumpScale }
+        setUniformF64(mut uniforms, "bumpScale", bumpScale)
+    }
+    if material.normalMap is .Some(t) {
+        setUniformTexture(mut uniforms, "normalMap", t.id)
+        refreshTransformNamed(mut uniforms, "normalMapTransform", t)
+        let ns = material.normalScale
+        if material.side == three.constants.BackSide {
+            ns.negate()
+        }
+        setUniformVec2(mut uniforms, "normalScale", ns.x, ns.y)
+    }
+    if material.displacementMap is .Some(t) {
+        setUniformTexture(mut uniforms, "displacementMap", t.id)
+        refreshTransformNamed(mut uniforms, "displacementMapTransform", t)
+        setUniformF64(mut uniforms, "displacementScale", material.displacementScale)
+        setUniformF64(mut uniforms, "displacementBias", material.displacementBias)
+    }
+    if material.emissiveMap is .Some(t) {
+        setUniformTexture(mut uniforms, "emissiveMap", t.id)
+        refreshTransformNamed(mut uniforms, "emissiveMapTransform", t)
+    }
+    if material.specularMap is .Some(t) {
+        setUniformTexture(mut uniforms, "specularMap", t.id)
+        refreshTransformNamed(mut uniforms, "specularMapTransform", t)
+    }
+    if material.alphaTest > 0.0 {
+        setUniformF64(mut uniforms, "alphaTest", material.alphaTest)
+    }
+    if material.envMap is .Some(envMap) {
+        setUniformTexture(mut uniforms, "envMap", envMap.id)
+        // envMapRotation.value.setFromMatrix4( _m1.makeRotationFromEuler( rotation ) ).transpose()
+        let m1 = three.math.Matrix4.IDENTITY
+        m1.makeRotationFromEuler(material.envMapRotation)
+        let rot = three.math.Matrix3 {}
+        rot.setFromMatrix4(m1)
+        rot.transpose()
+        if material.envMapIsCube && !envMap.isRenderTargetTexture {
+            let flip = three.math.Matrix3 {}
+            flip.set(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            rot.premultiply(flip)
+        }
+        let xs = Vec.new<f64>()
+        for i in 0..9 {
+            xs.push(rot.elements[i])
+        }
+        setUniform(mut uniforms, "envMapRotation", .F64Vec(xs))
+        setUniformF64(mut uniforms, "reflectivity", material.reflectivity)
+        setUniformF64(mut uniforms, "ior", material.ior)
+        setUniformF64(mut uniforms, "refractionRatio", material.refractionRatio)
+    }
+    if material.lightMap is .Some(t) {
+        setUniformTexture(mut uniforms, "lightMap", t.id)
+        setUniformF64(mut uniforms, "lightMapIntensity", material.lightMapIntensity)
+        refreshTransformNamed(mut uniforms, "lightMapTransform", t)
+    }
+    if material.aoMap is .Some(t) {
+        setUniformTexture(mut uniforms, "aoMap", t.id)
+        setUniformF64(mut uniforms, "aoMapIntensity", material.aoMapIntensity)
+        refreshTransformNamed(mut uniforms, "aoMapTransform", t)
+    }
+}
+
+/// `refreshUniformsLine(mut uniforms, material)`.
+pub fn refreshUniformsLine(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    setUniformColor(mut uniforms, "diffuse", material.color)
+    setUniformF64(mut uniforms, "opacity", material.opacity)
+    if material.map is .Some(t) {
+        setUniformTexture(mut uniforms, "map", t.id)
+        refreshTransformNamed(mut uniforms, "mapTransform", t)
+    }
+}
+
+/// `refreshUniformsDash(mut uniforms, material)`.
+pub fn refreshUniformsDash(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    setUniformF64(mut uniforms, "dashSize", material.dashSize)
+    setUniformF64(mut uniforms, "totalSize", material.dashSize + material.gapSize)
+    setUniformF64(mut uniforms, "scale", material.scale)
+}
+
+/// `refreshUniformsPoints(mut uniforms, material, pixelRatio, height)`.
+pub fn refreshUniformsPoints(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams, pixelRatio: f64, height: f64) {
+    setUniformColor(mut uniforms, "diffuse", material.color)
+    setUniformF64(mut uniforms, "opacity", material.opacity)
+    setUniformF64(mut uniforms, "size", material.size * pixelRatio)
+    setUniformF64(mut uniforms, "scale", height * 0.5)
+    if material.map is .Some(t) {
+        setUniformTexture(mut uniforms, "map", t.id)
+        refreshTransformNamed(mut uniforms, "uvTransform", t)
+    }
+    if material.alphaMap is .Some(t) {
+        setUniformTexture(mut uniforms, "alphaMap", t.id)
+        refreshTransformNamed(mut uniforms, "alphaMapTransform", t)
+    }
+    if material.alphaTest > 0.0 {
+        setUniformF64(mut uniforms, "alphaTest", material.alphaTest)
+    }
+}
+
+/// `refreshUniformsSprites(mut uniforms, material)`.
+pub fn refreshUniformsSprites(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    setUniformColor(mut uniforms, "diffuse", material.color)
+    setUniformF64(mut uniforms, "opacity", material.opacity)
+    setUniformF64(mut uniforms, "rotation", material.rotation)
+    if material.map is .Some(t) {
+        setUniformTexture(mut uniforms, "map", t.id)
+        refreshTransformNamed(mut uniforms, "mapTransform", t)
+    }
+    if material.alphaMap is .Some(t) {
+        setUniformTexture(mut uniforms, "alphaMap", t.id)
+        refreshTransformNamed(mut uniforms, "alphaMapTransform", t)
+    }
+    if material.alphaTest > 0.0 {
+        setUniformF64(mut uniforms, "alphaTest", material.alphaTest)
+    }
+}
+
+/// `refreshUniformsPhong(mut uniforms, material)`.
+pub fn refreshUniformsPhong(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    setUniformColor(mut uniforms, "specular", material.specular)
+    setUniformF64(mut uniforms, "shininess", std.f64.max(material.shininess, 1e-4))
+}
+
+/// `refreshUniformsToon(mut uniforms, material)`.
+pub fn refreshUniformsToon(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    if material.gradientMap is .Some(t) {
+        setUniformTexture(mut uniforms, "gradientMap", t.id)
+    }
+}
+
+/// `refreshUniformsStandard(mut uniforms, material)`.
+pub fn refreshUniformsStandard(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    setUniformF64(mut uniforms, "metalness", material.metalness)
+    if material.metalnessMap is .Some(t) {
+        setUniformTexture(mut uniforms, "metalnessMap", t.id)
+        refreshTransformNamed(mut uniforms, "metalnessMapTransform", t)
+    }
+    setUniformF64(mut uniforms, "roughness", material.roughness)
+    if material.roughnessMap is .Some(t) {
+        setUniformTexture(mut uniforms, "roughnessMap", t.id)
+        refreshTransformNamed(mut uniforms, "roughnessMapTransform", t)
+    }
+    if material.envMap is .Some(_) {
+        setUniformF64(mut uniforms, "envMapIntensity", material.envMapIntensity)
+    }
+}
+
+/// `refreshUniformsPhysical(mut uniforms, material, transmissionRenderTarget)`.
+pub fn refreshUniformsPhysical(
+    mut uniforms: std.Map<str, three.core.Uniform>,
+    material: MaterialParams,
+    transmissionRenderTarget: Option<TransmissionTarget>,
+) {
+    setUniformF64(mut uniforms, "ior", material.ior)
+    if material.diffuseRoughness > 0.0 {
+        setUniformF64(mut uniforms, "diffuseRoughness", material.diffuseRoughness)
+        if material.diffuseRoughnessMap is .Some(t) {
+            setUniformTexture(mut uniforms, "diffuseRoughnessMap", t.id)
+            refreshTransformNamed(mut uniforms, "diffuseRoughnessMapTransform", t)
+        }
+    }
+    if material.sheen > 0.0 {
+        let sc = material.sheenColor.clone()
+        sc.multiplyScalar(material.sheen)
+        setUniformColor(mut uniforms, "sheenColor", sc)
+        setUniformF64(mut uniforms, "sheenRoughness", material.sheenRoughness)
+        if material.sheenColorMap is .Some(t) {
+            setUniformTexture(mut uniforms, "sheenColorMap", t.id)
+            refreshTransformNamed(mut uniforms, "sheenColorMapTransform", t)
+        }
+        if material.sheenRoughnessMap is .Some(t) {
+            setUniformTexture(mut uniforms, "sheenRoughnessMap", t.id)
+            refreshTransformNamed(mut uniforms, "sheenRoughnessMapTransform", t)
+        }
+    }
+    if material.clearcoat > 0.0 {
+        setUniformF64(mut uniforms, "clearcoat", material.clearcoat)
+        setUniformF64(mut uniforms, "clearcoatRoughness", material.clearcoatRoughness)
+        if material.clearcoatMap is .Some(t) {
+            setUniformTexture(mut uniforms, "clearcoatMap", t.id)
+            refreshTransformNamed(mut uniforms, "clearcoatMapTransform", t)
+        }
+        if material.clearcoatRoughnessMap is .Some(t) {
+            setUniformTexture(mut uniforms, "clearcoatRoughnessMap", t.id)
+            refreshTransformNamed(mut uniforms, "clearcoatRoughnessMapTransform", t)
+        }
+        if material.clearcoatNormalMap is .Some(t) {
+            setUniformTexture(mut uniforms, "clearcoatNormalMap", t.id)
+            refreshTransformNamed(mut uniforms, "clearcoatNormalMapTransform", t)
+            let ns = material.clearcoatNormalScale
+            if material.side == three.constants.BackSide {
+                ns.negate()
+            }
+            setUniformVec2(mut uniforms, "clearcoatNormalScale", ns.x, ns.y)
+        }
+    }
+    if material.dispersion > 0.0 {
+        setUniformF64(mut uniforms, "dispersion", material.dispersion)
+    }
+    if material.retroreflectivity > 0.0 {
+        setUniformF64(mut uniforms, "retroreflectivity", material.retroreflectivity)
+    }
+    if material.iridescence > 0.0 {
+        setUniformF64(mut uniforms, "iridescence", material.iridescence)
+        setUniformF64(mut uniforms, "iridescenceIOR", material.iridescenceIOR)
+        setUniformF64(mut uniforms, "iridescenceThicknessMinimum", material.iridescenceThicknessMinimum)
+        setUniformF64(mut uniforms, "iridescenceThicknessMaximum", material.iridescenceThicknessMaximum)
+        if material.iridescenceMap is .Some(t) {
+            setUniformTexture(mut uniforms, "iridescenceMap", t.id)
+            refreshTransformNamed(mut uniforms, "iridescenceMapTransform", t)
+        }
+        if material.iridescenceThicknessMap is .Some(t) {
+            setUniformTexture(mut uniforms, "iridescenceThicknessMap", t.id)
+            refreshTransformNamed(mut uniforms, "iridescenceThicknessMapTransform", t)
+        }
+    }
+    if material.transmission > 0.0 {
+        setUniformF64(mut uniforms, "transmission", material.transmission)
+        let rt = transmissionRenderTarget ?? TransmissionTarget {}
+        setUniformTexture(mut uniforms, "transmissionSamplerMap", rt.textureId)
+        setUniformVec2(mut uniforms, "transmissionSamplerSize", rt.width, rt.height)
+        if material.transmissionMap is .Some(t) {
+            setUniformTexture(mut uniforms, "transmissionMap", t.id)
+            refreshTransformNamed(mut uniforms, "transmissionMapTransform", t)
+        }
+        setUniformF64(mut uniforms, "thickness", material.thickness)
+        if material.thicknessMap is .Some(t) {
+            setUniformTexture(mut uniforms, "thicknessMap", t.id)
+            refreshTransformNamed(mut uniforms, "thicknessMapTransform", t)
+        }
+        setUniformF64(mut uniforms, "attenuationDistance", material.attenuationDistance)
+        setUniformColor(mut uniforms, "attenuationColor", material.attenuationColor)
+    }
+    if material.anisotropy > 0.0 {
+        setUniformVec2(
+            mut uniforms,
+            "anisotropyVector",
+            material.anisotropy * std.f64.cos(material.anisotropyRotation),
+            material.anisotropy * std.f64.sin(material.anisotropyRotation),
+        )
+        if material.anisotropyMap is .Some(t) {
+            setUniformTexture(mut uniforms, "anisotropyMap", t.id)
+            refreshTransformNamed(mut uniforms, "anisotropyMapTransform", t)
+        }
+    }
+    setUniformF64(mut uniforms, "specularIntensity", material.specularIntensity)
+    setUniformColor(mut uniforms, "specularColor", material.specularColor)
+    if material.specularColorMap is .Some(t) {
+        setUniformTexture(mut uniforms, "specularColorMap", t.id)
+        refreshTransformNamed(mut uniforms, "specularColorMapTransform", t)
+    }
+    if material.specularIntensityMap is .Some(t) {
+        setUniformTexture(mut uniforms, "specularIntensityMap", t.id)
+        refreshTransformNamed(mut uniforms, "specularIntensityMapTransform", t)
+    }
+}
+
+/// `refreshUniformsMatcap(mut uniforms, material)`.
+pub fn refreshUniformsMatcap(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    if material.matcap is .Some(t) {
+        setUniformTexture(mut uniforms, "matcap", t.id)
+    }
+}
+
+/// `refreshUniformsDistance(mut uniforms, material)`.
+pub fn refreshUniformsDistance(mut uniforms: std.Map<str, three.core.Uniform>, material: MaterialParams) {
+    let pos = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pos.setFromMatrixPosition(material.lightMatrixWorld)
+    let xs = Vec.new<f64>()
+    xs.push(pos.x)
+    xs.push(pos.y)
+    xs.push(pos.z)
+    setUniform(mut uniforms, "referencePosition", .F64Vec(xs))
+    setUniformF64(mut uniforms, "nearDistance", material.lightShadowCameraNear)
+    setUniformF64(mut uniforms, "farDistance", material.lightShadowCameraFar)
+}
+
+// ---------------------------------------------------------------------------
+// MaterialParams builders (copy fields out of the ported material structs)
+// ---------------------------------------------------------------------------
+
+priv fn mp_common(mut p: MaterialParams, m: three.materials.Material) {
+    p.opacity = m.opacity
+    p.side = m.side
+    p.alphaTest = m.alphaTest
+}
+
+/// From a `MeshBasicMaterial`.
+pub fn MaterialParams.fromBasic(m: three.materials.MeshBasicMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Basic)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.map = m.map.clone()
+    p.lightMap = m.lightMap.clone()
+    p.lightMapIntensity = m.lightMapIntensity
+    p.aoMap = m.aoMap.clone()
+    p.aoMapIntensity = m.aoMapIntensity
+    p.specularMap = m.specularMap.clone()
+    p.alphaMap = m.alphaMap.clone()
+    if m.envMap is .Some(_) {
+        p.envMap = m.envMap.clone()
+        p.envMapRotation = m.envMapRotation.clone()
+    }
+    p.reflectivity = m.reflectivity
+    p.refractionRatio = m.refractionRatio
+    return p
+}
+
+/// From a `MeshLambertMaterial`.
+pub fn MaterialParams.fromLambert(m: three.materials.MeshLambertMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Lambert)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.emissivePresent = true
+    p.emissive = m.emissive
+    p.emissiveIntensity = m.emissiveIntensity
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.bumpMap = m.bumpMap.clone()
+    p.bumpScale = m.bumpScale
+    p.normalMap = m.normalMap.clone()
+    p.normalScale = m.normalScale
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    p.emissiveMap = m.emissiveMap.clone()
+    p.specularMap = m.specularMap.clone()
+    p.lightMap = m.lightMap.clone()
+    p.lightMapIntensity = m.lightMapIntensity
+    p.aoMap = m.aoMap.clone()
+    p.aoMapIntensity = m.aoMapIntensity
+    if m.envMap is .Some(_) {
+        p.envMap = m.envMap.clone()
+        p.envMapRotation = m.envMapRotation.clone()
+    }
+    p.reflectivity = m.reflectivity
+    p.refractionRatio = m.refractionRatio
+    p.envMapIntensity = m.envMapIntensity
+    return p
+}
+
+/// From a `MeshToonMaterial`.
+pub fn MaterialParams.fromToon(m: three.materials.MeshToonMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Toon)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.emissivePresent = true
+    p.emissive = m.emissive
+    p.emissiveIntensity = m.emissiveIntensity
+    p.map = m.map.clone()
+    p.gradientMap = m.gradientMap.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.bumpMap = m.bumpMap.clone()
+    p.bumpScale = m.bumpScale
+    p.normalMap = m.normalMap.clone()
+    p.normalScale = m.normalScale
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    p.emissiveMap = m.emissiveMap.clone()
+    p.lightMap = m.lightMap.clone()
+    p.lightMapIntensity = m.lightMapIntensity
+    p.aoMap = m.aoMap.clone()
+    p.aoMapIntensity = m.aoMapIntensity
+    return p
+}
+
+/// From a `MeshPhongMaterial`.
+pub fn MaterialParams.fromPhong(m: three.materials.MeshPhongMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Phong)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.specular = m.specular
+    p.shininess = m.shininess
+    p.emissivePresent = true
+    p.emissive = m.emissive
+    p.emissiveIntensity = m.emissiveIntensity
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.bumpMap = m.bumpMap.clone()
+    p.bumpScale = m.bumpScale
+    p.normalMap = m.normalMap.clone()
+    p.normalScale = m.normalScale
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    p.emissiveMap = m.emissiveMap.clone()
+    p.specularMap = m.specularMap.clone()
+    p.lightMap = m.lightMap.clone()
+    p.lightMapIntensity = m.lightMapIntensity
+    p.aoMap = m.aoMap.clone()
+    p.aoMapIntensity = m.aoMapIntensity
+    if m.envMap is .Some(_) {
+        p.envMap = m.envMap.clone()
+        p.envMapRotation = m.envMapRotation.clone()
+    }
+    p.reflectivity = m.reflectivity
+    p.refractionRatio = m.refractionRatio
+    p.envMapIntensity = m.envMapIntensity
+    return p
+}
+
+/// From a `MeshStandardMaterial`.
+pub fn MaterialParams.fromStandard(m: three.materials.MeshStandardMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Standard)
+    mp_applyStandard(mut p, m)
+    return p
+}
+
+priv fn mp_applyStandard(mut p: MaterialParams, m: three.materials.MeshStandardMaterial) {
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.emissivePresent = true
+    p.emissive = m.emissive
+    p.emissiveIntensity = m.emissiveIntensity
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.bumpMap = m.bumpMap.clone()
+    p.bumpScale = m.bumpScale
+    p.normalMap = m.normalMap.clone()
+    p.normalScale = m.normalScale
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    p.emissiveMap = m.emissiveMap.clone()
+    p.lightMap = m.lightMap.clone()
+    p.lightMapIntensity = m.lightMapIntensity
+    p.aoMap = m.aoMap.clone()
+    p.aoMapIntensity = m.aoMapIntensity
+    if m.envMap is .Some(_) {
+        p.envMap = m.envMap.clone()
+        p.envMapRotation = m.envMapRotation.clone()
+    }
+    p.envMapIntensity = m.envMapIntensity
+    p.metalness = m.metalness
+    p.metalnessMap = m.metalnessMap.clone()
+    p.roughness = m.roughness
+    p.roughnessMap = m.roughnessMap.clone()
+}
+
+/// From a `MeshPhysicalMaterial` (runs the standard refresh plus the physical one).
+pub fn MaterialParams.fromPhysical(m: three.materials.MeshPhysicalMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Physical)
+    mp_applyStandard(mut p, m.standard)
+    p.ior = m.ior
+    p.diffuseRoughness = m.diffuseRoughness
+    p.diffuseRoughnessMap = m.diffuseRoughnessMap.clone()
+    p.sheen = m.sheen
+    p.sheenColor = m.sheenColor
+    p.sheenRoughness = m.sheenRoughness
+    p.sheenColorMap = m.sheenColorMap.clone()
+    p.sheenRoughnessMap = m.sheenRoughnessMap.clone()
+    p.clearcoat = m.clearcoat
+    p.clearcoatRoughness = m.clearcoatRoughness
+    p.clearcoatMap = m.clearcoatMap.clone()
+    p.clearcoatRoughnessMap = m.clearcoatRoughnessMap.clone()
+    p.clearcoatNormalMap = m.clearcoatNormalMap.clone()
+    p.clearcoatNormalScale = m.clearcoatNormalScale
+    p.dispersion = m.dispersion
+    p.retroreflectivity = m.retroreflectivity
+    p.iridescence = m.iridescence
+    p.iridescenceIOR = m.iridescenceIOR
+    p.iridescenceThicknessMinimum = m.iridescenceThicknessMinimum
+    p.iridescenceThicknessMaximum = m.iridescenceThicknessMaximum
+    p.iridescenceMap = m.iridescenceMap.clone()
+    p.iridescenceThicknessMap = m.iridescenceThicknessMap.clone()
+    p.transmission = m.transmission
+    p.transmissionMap = m.transmissionMap.clone()
+    p.thickness = m.thickness
+    p.thicknessMap = m.thicknessMap.clone()
+    p.attenuationDistance = m.attenuationDistance
+    p.attenuationColor = m.attenuationColor
+    p.anisotropy = m.anisotropy
+    p.anisotropyRotation = m.anisotropyRotation
+    p.anisotropyMap = m.anisotropyMap.clone()
+    p.specularIntensity = m.specularIntensity
+    p.specularColor = m.specularColor
+    p.specularColorMap = m.specularColorMap.clone()
+    p.specularIntensityMap = m.specularIntensityMap.clone()
+    return p
+}
+
+/// From a `MeshMatcapMaterial`.
+pub fn MaterialParams.fromMatcap(m: three.materials.MeshMatcapMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Matcap)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.matcap = m.matcap.clone()
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.bumpMap = m.bumpMap.clone()
+    p.bumpScale = m.bumpScale
+    p.normalMap = m.normalMap.clone()
+    p.normalScale = m.normalScale
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    return p
+}
+
+/// From a `MeshDepthMaterial`.
+pub fn MaterialParams.fromDepth(m: three.materials.MeshDepthMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Depth)
+    mp_common(mut p, m.material)
+    p.colorPresent = false
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    return p
+}
+
+/// From a `MeshDistanceMaterial`.
+pub fn MaterialParams.fromDistance(m: three.materials.MeshDistanceMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Distance)
+    mp_common(mut p, m.material)
+    p.colorPresent = false
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    return p
+}
+
+/// From a `MeshNormalMaterial`.
+pub fn MaterialParams.fromNormal(m: three.materials.MeshNormalMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Normal)
+    mp_common(mut p, m.material)
+    p.colorPresent = false
+    p.bumpMap = m.bumpMap.clone()
+    p.bumpScale = m.bumpScale
+    p.normalMap = m.normalMap.clone()
+    p.normalScale = m.normalScale
+    p.displacementMap = m.displacementMap.clone()
+    p.displacementScale = m.displacementScale
+    p.displacementBias = m.displacementBias
+    return p
+}
+
+/// From a `LineBasicMaterial`.
+pub fn MaterialParams.fromLineBasic(m: three.materials.LineBasicMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.LineBasic)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.map = m.map.clone()
+    return p
+}
+
+/// From a `LineDashedMaterial`.
+pub fn MaterialParams.fromLineDashed(m: three.materials.LineDashedMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.LineDashed)
+    mp_common(mut p, m.lineBasic.material)
+    p.color = m.lineBasic.color
+    p.map = m.lineBasic.map.clone()
+    p.scale = m.scale
+    p.dashSize = m.dashSize
+    p.gapSize = m.gapSize
+    return p
+}
+
+/// From a `PointsMaterial`.
+pub fn MaterialParams.fromPoints(m: three.materials.PointsMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Points)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.size = m.size
+    return p
+}
+
+/// From a `SpriteMaterial`.
+pub fn MaterialParams.fromSprite(m: three.materials.SpriteMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Sprite)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    p.map = m.map.clone()
+    p.alphaMap = m.alphaMap.clone()
+    p.rotation = m.rotation
+    return p
+}
+
+/// From a `ShadowMaterial`.
+pub fn MaterialParams.fromShadow(m: three.materials.ShadowMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Shadow)
+    mp_common(mut p, m.material)
+    p.color = m.color
+    return p
+}
+
+/// From a `ShaderMaterial` / `RawShaderMaterial` (`material.shader`).
+pub fn MaterialParams.fromShader(m: three.materials.ShaderMaterial) -> MaterialParams {
+    let p = MaterialParams.new(.Shader)
+    mp_common(mut p, m.material)
+    return p
+}

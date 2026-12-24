@@ -1,0 +1,1307 @@
+/// Port of three/src/objects/BatchedMesh.js (three.js r189dev).
+/// Multi-draw batching mesh: one geometry buffer holds many sub-geometries, one instance
+/// table references them, and per-instance matrices/colors are stored in flat arrays.
+///
+/// Port notes / deviations:
+/// - Blood has no inheritance: `BatchedMesh` embeds `pub mesh: three.objects.Mesh`
+///   (holding `object`, `geometry`, `material`). `mesh.object.type == "BatchedMesh"`.
+/// - JS `DataTexture` buffers (`_matricesTexture.image.data`, `_colorsTexture.image.data`,
+///   `_indirectTexture.image.data`) are plain owned arrays here:
+///   `_matricesData: Vec<f64>`, `_colorsData: Option<Vec<f64>>`, `_indirectData: Vec<u32>`,
+///   with `_matricesSize`, `_colorsSize`, `_indirectSize` recording the square texture
+///   dimension. `_previousMatricesTexture` and `_indirectTextures` (nested WebGPU renders)
+///   are not modelled; `needsUpdate` flags are dropped.
+/// - Blood has no exceptions. Methods that `throw new Error(...)` in three.js return a
+///   sentinel instead and leave state unchanged:
+///     * `validateInstanceId(id) -> bool`, `validateGeometryId(id) -> bool` (false = invalid);
+///     * `addInstance`, `addGeometry`, `setGeometryAt` return `std.u64.MAX` on failure;
+///     * `setInstanceCount`, `setGeometrySize`, `getGeometryRangeAt`,
+///       `getBoundingBoxAt`, `getBoundingSphereAt` return `false` on failure;
+///     * `getMatrixAt` / `setMatrixAt` / `getColorAt` / `setColorAt` / `setVisibleAt` /
+///       `getVisibleAt` / `setGeometryIdAt` / `getGeometryIdAt` / `deleteInstance` return
+///       early (void) or a default value when the id is invalid.
+/// - `getBoundingBoxAt` / `getBoundingSphereAt` take `mut s` because they lazily cache
+///   the computed bounds in `_geometryInfo[geometryId]`; they return `bool` (found) and
+///   write the out-param `target`.
+/// - `getColorAt(instanceId, color: Color)` is the Color form; `getColorAtVector4` is the
+///   Vector4 form (three.js checks `color.isVector4`).
+/// - `setCustomSort(func)` and the renderer-facing `_updateDrawParameters`,
+///   `onBeforeRender`, `onBeforeShadow`, `_getIndirectTexture`, `_disposeIndirectTextures`
+///   are NOT ported (closures cannot be stored in fields; the draw-parameter pass needs
+///   the camera/renderer layer). `sortObjects`, `perObjectFrustumCulled`,
+///   `_multiDraw*` / `_mergedDraw*` buffers are kept as state.
+/// - `raycast`: three.js stamps `intersect.batchId`. `raycast` pushes plain
+///   `Intersection` records; `raycastBatched` fills `Vec<BatchedIntersection>`
+///   (`{ intersection, batchId }`).
+/// - `copyAttributeData` copies component-wise through `getComponent`/`setComponent`
+///   (three.js uses a fast typed-array `set` when the array kinds match).
+/// - `minHeapPush` / `minHeapPop` mirror `three/src/utils.js`.
+/// - `isBatchedMesh` flag, `toJSON`, and `onBeforeRender` are omitted.
+namespace three.objects
+
+@derive(Copy)
+pub struct BatchInstanceInfo {
+    pub visible: bool = true
+    pub active: bool = true
+    pub geometryIndex: u64 = 0
+}
+
+@derive(Copy)
+pub struct BatchGeometryInfo {
+    pub vertexStart: i64 = -1
+    pub vertexCount: i64 = -1
+    pub reservedVertexCount: i64 = -1
+    pub indexStart: i64 = -1
+    pub indexCount: i64 = -1
+    pub reservedIndexCount: i64 = -1
+    pub start: i64 = -1
+    pub count: i64 = -1
+    pub boundingBox: Option<three.math.Box3> = .None
+    pub boundingSphere: Option<three.math.Sphere> = .None
+    pub active: bool = true
+}
+
+/// `getGeometryRangeAt` out-param (`{ vertexStart, vertexCount, reservedVertexCount,
+/// indexStart, indexCount, reservedIndexCount, start, count }`).
+@derive(Copy)
+pub struct BatchGeometryRange {
+    pub vertexStart: i64 = -1
+    pub vertexCount: i64 = -1
+    pub reservedVertexCount: i64 = -1
+    pub indexStart: i64 = -1
+    pub indexCount: i64 = -1
+    pub reservedIndexCount: i64 = -1
+    pub start: i64 = -1
+    pub count: i64 = -1
+}
+
+/// A raycast hit on a BatchedMesh that also carries the batch id (three.js `batchId`).
+@derive(Copy)
+pub struct BatchedIntersection {
+    pub intersection: three.core.Intersection = three.core.Intersection {}
+    pub batchId: u64 = 0
+}
+
+pub struct BatchedMesh {
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub perObjectFrustumCulled: bool = true
+    pub sortObjects: bool = true
+    pub boundingBox: Option<three.math.Box3> = .None
+    pub boundingSphere: Option<three.math.Sphere> = .None
+    pub _instanceInfo: Vec<BatchInstanceInfo> = Vec.new()
+    pub _geometryInfo: Vec<BatchGeometryInfo> = Vec.new()
+    pub _availableInstanceIds: Vec<u64> = Vec.new()
+    pub _availableGeometryIds: Vec<u64> = Vec.new()
+    pub _nextIndexStart: i64 = 0
+    pub _nextVertexStart: i64 = 0
+    pub _geometryCount: u64 = 0
+    pub _visibilityChanged: bool = true
+    pub _geometryInitialized: bool = false
+    pub _maxInstanceCount: u64 = 0
+    pub _maxVertexCount: u64 = 0
+    pub _maxIndexCount: u64 = 0
+    pub _multiDrawCounts: Vec<i32> = Vec.new()
+    pub _multiDrawStarts: Vec<i32> = Vec.new()
+    pub _multiDrawCount: i64 = 0
+    pub _multiDrawBytesPerElement: i64 = 1
+    pub _mergedDrawCounts: Vec<i32> = Vec.new()
+    pub _mergedDrawStarts: Vec<i32> = Vec.new()
+    pub _mergedDrawInstanceCounts: Vec<i32> = Vec.new()
+    pub _mergedDrawCount: i64 = 0
+    pub _matricesData: Vec<f64> = Vec.new()
+    pub _matricesSize: u64 = 0
+    pub _colorsData: Option<Vec<f64>> = .None
+    pub _colorsSize: u64 = 0
+    pub _indirectData: Vec<u32> = Vec.new()
+    pub _indirectSize: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Small array helpers
+// ---------------------------------------------------------------------------
+
+fn bm_fill_f64(len: u64, value: f64) -> Vec<f64> {
+    let v = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(value)
+        i += 1u64
+    }
+    v
+}
+
+fn bm_fill_u32(len: u64, value: u32) -> Vec<u32> {
+    let v = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(value)
+        i += 1u64
+    }
+    v
+}
+
+fn bm_fill_i32(len: u64, value: i32) -> Vec<i32> {
+    let v = Vec.new<i32>()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(value)
+        i += 1u64
+    }
+    v
+}
+
+fn bm_zero_array(kind: three.core.AttributeArray, len: u64) -> three.core.AttributeArray {
+    match kind {
+        .F64(_) => .F64(bm_fill_f64(len, 0.0))
+        .U32(_) => .U32(bm_fill_u32(len, 0u32))
+        .U16(_) => {
+            let v = Vec.new<u16>()
+            let i: u64 = 0u64
+            while i < len {
+                v.push(0u16)
+                i += 1u64
+            }
+            .U16(v)
+        }
+        .U8(_) => {
+            let v = Vec.new<u8>()
+            let i: u64 = 0u64
+            while i < len {
+                v.push(0u8)
+                i += 1u64
+            }
+            .U8(v)
+        }
+        .I8(_) => {
+            let v = Vec.new<i8>()
+            let i: u64 = 0u64
+            while i < len {
+                v.push(0i8)
+                i += 1u64
+            }
+            .I8(v)
+        }
+        .I16(_) => {
+            let v = Vec.new<i16>()
+            let i: u64 = 0u64
+            while i < len {
+                v.push(0i16)
+                i += 1u64
+            }
+            .I16(v)
+        }
+        .I32(_) => .I32(bm_fill_i32(len, 0i32))
+    }
+}
+
+fn bm_index_zero_array(use_u32: bool, len: u64) -> three.core.AttributeArray {
+    if use_u32 {
+        .U32(bm_fill_u32(len, 0u32))
+    } else {
+        let v = Vec.new<u16>()
+        let i: u64 = 0u64
+        while i < len {
+            v.push(0u16)
+            i += 1u64
+        }
+        .U16(v)
+    }
+}
+
+fn bm_array_copy_within(mut a: three.core.AttributeArray, target: u64, start: u64, end: u64) {
+    let len = if end > start { end - start } else { 0u64 }
+    if target < start {
+        let k: u64 = 0u64
+        while k < len {
+            a.set_f64(target + k, a.get_f64(start + k))
+            k += 1u64
+        }
+    } else {
+        let k: u64 = len
+        while k > 0u64 {
+            a.set_f64(target + k - 1u64, a.get_f64(start + k - 1u64))
+            k -= 1u64
+        }
+    }
+}
+
+fn bm_copy_array_contents(src: three.core.AttributeArray, mut target: three.core.AttributeArray) {
+    let sl = src.len()
+    let tl = target.len()
+    let len = if sl < tl { sl } else { tl }
+    let i: u64 = 0u64
+    while i < len {
+        target.set_f64(i, src.get_f64(i))
+        i += 1u64
+    }
+}
+
+/// three.js `copyAttributeData(src, target, targetOffset = 0)`.
+fn bm_copy_attribute_data(src: three.core.BufferAttribute, mut target: three.core.BufferAttribute, targetOffset: u64) {
+    let itemSize = target.itemSize
+    let vertexCount = src.count
+    let i: u64 = 0u64
+    while i < vertexCount {
+        let c: u64 = 0u64
+        while c < itemSize {
+            target.setComponent(i + targetOffset, c, src.getComponent(i, c))
+            c += 1u64
+        }
+        i += 1u64
+    }
+    target.needsUpdate()
+}
+
+
+fn bm_attr_names(geometry: three.core.BufferGeometry) -> Vec<str> {
+    let out = Vec.new<str>()
+    let view = geometry.attributes.keys_view()
+    let i: u64 = 0u64
+    while i < view.len() {
+        out.push(view[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// three.js `minHeapPush(heap, value)`.
+fn bm_min_heap_push(mut heap: Vec<u64>, value: u64) {
+    let i = heap.len()
+    heap.push(value)
+    while i > 0u64 {
+        let parent = (i - 1u64) >> 1u64
+        if heap[parent] <= value { break }
+        heap[i] = heap[parent]
+        i = parent
+    }
+    heap[i] = value
+}
+
+/// three.js `minHeapPop(heap)`.
+fn bm_min_heap_pop(mut heap: Vec<u64>) -> u64 {
+    let smallest = heap[0u64]
+    let last = heap.pop() ?? 0u64
+    let length = heap.len()
+    if length == 0u64 { return smallest }
+    let mutI: u64 = 0u64
+    let mutChild: u64 = 0u64
+    let keep = true
+    while keep {
+        let child = 2u64 * mutI + 1u64
+        if child >= length { break }
+        mutChild = child
+        if mutChild + 1u64 < length && heap[mutChild + 1u64] < heap[mutChild] { mutChild += 1u64 }
+        if heap[mutChild] >= last { break }
+        heap[mutI] = heap[mutChild]
+        mutI = mutChild
+    }
+    heap[mutI] = last
+    smallest
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+/// `new BatchedMesh(maxInstanceCount, maxVertexCount, maxIndexCount, material)`.
+pub fn BatchedMesh.new(maxInstanceCount: u64, maxVertexCount: u64, maxIndexCount: u64, move material: three.materials.Material) -> BatchedMesh {
+    let m = three.objects.Mesh.new(three.core.BufferGeometry.new(), material)
+    m.object.type = "BatchedMesh"
+    let b = BatchedMesh {
+        mesh: m,
+        perObjectFrustumCulled: true,
+        sortObjects: true,
+        boundingBox: .None,
+        boundingSphere: .None,
+        _instanceInfo: Vec.new<BatchInstanceInfo>(),
+        _geometryInfo: Vec.new<BatchGeometryInfo>(),
+        _availableInstanceIds: Vec.new<u64>(),
+        _availableGeometryIds: Vec.new<u64>(),
+        _nextIndexStart: 0i64,
+        _nextVertexStart: 0i64,
+        _geometryCount: 0u64,
+        _visibilityChanged: true,
+        _geometryInitialized: false,
+        _maxInstanceCount: maxInstanceCount,
+        _maxVertexCount: maxVertexCount,
+        _maxIndexCount: maxIndexCount,
+        _multiDrawCounts: bm_fill_i32(maxInstanceCount, 0i32),
+        _multiDrawStarts: bm_fill_i32(maxInstanceCount, 0i32),
+        _multiDrawCount: 0i64,
+        _multiDrawBytesPerElement: 1i64,
+        _mergedDrawCounts: bm_fill_i32(maxInstanceCount, 0i32),
+        _mergedDrawStarts: bm_fill_i32(maxInstanceCount, 0i32),
+        _mergedDrawInstanceCounts: bm_fill_i32(maxInstanceCount, 0i32),
+        _mergedDrawCount: 0i64,
+        _matricesData: Vec.new<f64>(),
+        _matricesSize: 0u64,
+        _colorsData: .None,
+        _colorsSize: 0u64,
+        _indirectData: Vec.new<u32>(),
+        _indirectSize: 0u64
+    }
+    BatchedMesh._createIndirectTexture(mut b)
+    BatchedMesh._initMatricesTexture(mut b)
+    b
+}
+
+/// `new BatchedMesh(maxInstanceCount, maxVertexCount, material)` with
+/// `maxIndexCount = maxVertexCount * 2`.
+pub fn BatchedMesh.new_default(maxInstanceCount: u64, maxVertexCount: u64, move material: three.materials.Material) -> BatchedMesh {
+    BatchedMesh.new(maxInstanceCount, maxVertexCount, maxVertexCount * 2u64, material)
+}
+
+/// three.js getter `maxInstanceCount`.
+pub fn BatchedMesh.maxInstanceCount(s: BatchedMesh) -> u64 {
+    s._maxInstanceCount
+}
+
+/// three.js getter `instanceCount`.
+pub fn BatchedMesh.instanceCount(s: BatchedMesh) -> u64 {
+    s._instanceInfo.len() - s._availableInstanceIds.len()
+}
+
+/// three.js getter `unusedVertexCount`.
+pub fn BatchedMesh.unusedVertexCount(s: BatchedMesh) -> i64 {
+    s._maxVertexCount.to_i64() - s._nextVertexStart
+}
+
+/// three.js getter `unusedIndexCount`.
+pub fn BatchedMesh.unusedIndexCount(s: BatchedMesh) -> i64 {
+    s._maxIndexCount.to_i64() - s._nextIndexStart
+}
+
+// ---------------------------------------------------------------------------
+// Buffer sizing helpers (three.js texture creation)
+// ---------------------------------------------------------------------------
+
+fn bm_sqrt_size(n: f64) -> u64 {
+    std.f64.ceil(std.f64.sqrt(n)).to_u64()
+}
+
+/// three.js `_createIndirectTexture()`.
+pub fn BatchedMesh._createIndirectTexture(mut s: BatchedMesh) {
+    let size = bm_sqrt_size(s._maxInstanceCount.to_f64())
+    s._indirectSize = size
+    s._indirectData = bm_fill_u32(size * size, 0u32)
+}
+
+/// three.js `_initMatricesTexture()`.
+pub fn BatchedMesh._initMatricesTexture(mut s: BatchedMesh) {
+    let size = bm_sqrt_size(s._maxInstanceCount.to_f64() * 4.0)
+    let aligned = ((size.to_f64() / 4.0).ceil().to_u64()) * 4u64
+    let finalSize = if aligned > 4u64 { aligned } else { 4u64 }
+    s._matricesSize = finalSize
+    s._matricesData = bm_fill_f64(finalSize * finalSize * 4u64, 0.0)
+}
+
+/// three.js `_initColorsTexture()`.
+pub fn BatchedMesh._initColorsTexture(mut s: BatchedMesh) {
+    let size = bm_sqrt_size(s._maxInstanceCount.to_f64())
+    s._colorsSize = size
+    s._colorsData = .Some(bm_fill_f64(size * size * 4u64, 1.0))
+}
+
+// ---------------------------------------------------------------------------
+// Geometry initialization / validation
+// ---------------------------------------------------------------------------
+
+/// three.js `_initializeGeometry(reference)`.
+pub fn BatchedMesh._initializeGeometry(mut s: BatchedMesh, reference: three.core.BufferGeometry) {
+    if s._geometryInitialized == false {
+        let names = bm_attr_names(reference)
+        let i: u64 = 0u64
+        while i < names.len() {
+            let name = names[i].clone()
+            let src = reference.getAttribute(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+            let itemSize = src.itemSize
+            let normalized = src.normalized
+            let dstArray = bm_zero_array(src.array, s._maxVertexCount * itemSize)
+            let dst = three.core.BufferAttribute.new(dstArray, itemSize, normalized)
+            s.mesh.geometry.setAttribute(name, dst)
+            i += 1u64
+        }
+        if reference.getIndex() is .Some(_) {
+            let useU32 = s._maxVertexCount > 65535u64
+            let indexArray = bm_index_zero_array(useU32, s._maxIndexCount)
+            s.mesh.geometry.setIndex(three.core.BufferAttribute.new_default(indexArray, 1u64))
+        }
+        s._geometryInitialized = true
+    }
+}
+
+/// three.js `_validateGeometry(geometry)` — returns false where three.js throws.
+pub fn BatchedMesh._validateGeometry(s: BatchedMesh, geometry: three.core.BufferGeometry) -> bool {
+    let batchGeometry = s.mesh.geometry
+    let geometryHasIndex = geometry.getIndex() is .Some(_)
+    let batchHasIndex = batchGeometry.getIndex() is .Some(_)
+    if geometryHasIndex != batchHasIndex { return false }
+    let names = bm_attr_names(batchGeometry)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name = names[i].clone()
+        if geometry.hasAttribute(name) == false { return false }
+        let src = geometry.getAttribute(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let dst = batchGeometry.getAttribute(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        if src.itemSize != dst.itemSize || src.normalized != dst.normalized { return false }
+        i += 1u64
+    }
+    return true
+}
+
+/// three.js `validateInstanceId(instanceId)` — true when the id is valid and active.
+pub fn BatchedMesh.validateInstanceId(s: BatchedMesh, instanceId: u64) -> bool {
+    if instanceId >= s._instanceInfo.len() { return false }
+    if s._instanceInfo[instanceId].active == false { return false }
+    return true
+}
+
+/// three.js `validateGeometryId(geometryId)` — true when the id is valid and active.
+pub fn BatchedMesh.validateGeometryId(s: BatchedMesh, geometryId: u64) -> bool {
+    if geometryId >= s._geometryInfo.len() { return false }
+    if s._geometryInfo[geometryId].active == false { return false }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Bounding volumes
+// ---------------------------------------------------------------------------
+
+/// three.js `computeBoundingBox()`.
+pub fn BatchedMesh.computeBoundingBox(mut s: BatchedMesh) {
+    let boundingBox = match s.boundingBox {
+        .Some(b) => b
+        .None => three.math.Box3.empty()
+    }
+    boundingBox.makeEmpty()
+    let i: u64 = 0u64
+    while i < s._instanceInfo.len() {
+        let info = s._instanceInfo[i]
+        if info.active {
+            let geometryId = info.geometryIndex
+            let matrix = three.math.Matrix4.IDENTITY
+            BatchedMesh.getMatrixAt(s, i, mut matrix)
+            let box = three.math.Box3.empty()
+            if BatchedMesh.getBoundingBoxAt(mut s, geometryId, mut box) {
+                box.applyMatrix4(matrix)
+                boundingBox.union(box)
+            }
+        }
+        i += 1u64
+    }
+    s.boundingBox = .Some(boundingBox)
+}
+
+/// three.js `computeBoundingSphere()`.
+pub fn BatchedMesh.computeBoundingSphere(mut s: BatchedMesh) {
+    let boundingSphere = match s.boundingSphere {
+        .Some(sp) => sp
+        .None => three.math.Sphere.empty()
+    }
+    boundingSphere.makeEmpty()
+    let i: u64 = 0u64
+    while i < s._instanceInfo.len() {
+        let info = s._instanceInfo[i]
+        if info.active {
+            let geometryId = info.geometryIndex
+            let matrix = three.math.Matrix4.IDENTITY
+            BatchedMesh.getMatrixAt(s, i, mut matrix)
+            let sphere = three.math.Sphere.empty()
+            if BatchedMesh.getBoundingSphereAt(mut s, geometryId, mut sphere) {
+                sphere.applyMatrix4(matrix)
+                boundingSphere.union(sphere)
+            }
+        }
+        i += 1u64
+    }
+    s.boundingSphere = .Some(boundingSphere)
+}
+
+// ---------------------------------------------------------------------------
+// Instances
+// ---------------------------------------------------------------------------
+
+/// three.js `addInstance(geometryId)` — returns the new instance id, or `std.u64.MAX`
+/// when the maximum item count is reached.
+pub fn BatchedMesh.addInstance(mut s: BatchedMesh, geometryId: u64) -> u64 {
+    let atCapacity = s._instanceInfo.len() >= s._maxInstanceCount
+    if atCapacity && s._availableInstanceIds.len() == 0u64 {
+        return std.u64.MAX
+    }
+    let info = BatchInstanceInfo { visible: true, active: true, geometryIndex: geometryId }
+    let drawId: u64 = if s._availableInstanceIds.len() > 0u64 {
+        let id = bm_min_heap_pop(mut s._availableInstanceIds)
+        s._instanceInfo[id] = info
+        id
+    } else {
+        let id = s._instanceInfo.len()
+        s._instanceInfo.push(info)
+        id
+    }
+    let m = three.math.Matrix4.IDENTITY
+    let base = drawId * 16u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        s._matricesData[base + k] = m.elements[k]
+        k += 1u64
+    }
+    if s._colorsData is .Some(_) {
+        let cbase = drawId * 4u64
+        let data = match s._colorsData {
+            .Some(d) => d.clone()
+            .None => Vec.new<f64>()
+        }
+        data[cbase] = 1.0
+        data[cbase + 1u64] = 1.0
+        data[cbase + 2u64] = 1.0
+        data[cbase + 3u64] = 1.0
+        s._colorsData = .Some(data)
+    }
+    s._visibilityChanged = true
+    return drawId
+}
+
+/// three.js `deleteInstance(instanceId)`.
+pub fn BatchedMesh.deleteInstance(mut s: BatchedMesh, instanceId: u64) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    let mutInfo = s._instanceInfo[instanceId]
+    mutInfo.active = false
+    s._instanceInfo[instanceId] = mutInfo
+    bm_min_heap_push(mut s._availableInstanceIds, instanceId)
+    s._visibilityChanged = true
+}
+
+/// three.js `setVisibleAt(instanceId, visible)`.
+pub fn BatchedMesh.setVisibleAt(mut s: BatchedMesh, instanceId: u64, visible: bool) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    let info = s._instanceInfo[instanceId]
+    if info.visible == visible { return }
+    info.visible = visible
+    s._instanceInfo[instanceId] = info
+    s._visibilityChanged = true
+}
+
+/// three.js `getVisibleAt(instanceId)`.
+pub fn BatchedMesh.getVisibleAt(s: BatchedMesh, instanceId: u64) -> bool {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return false }
+    return s._instanceInfo[instanceId].visible
+}
+
+/// three.js `setGeometryIdAt(instanceId, geometryId)`.
+pub fn BatchedMesh.setGeometryIdAt(mut s: BatchedMesh, instanceId: u64, geometryId: u64) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    if BatchedMesh.validateGeometryId(s, geometryId) == false { return }
+    let info = s._instanceInfo[instanceId]
+    info.geometryIndex = geometryId
+    s._instanceInfo[instanceId] = info
+    s._visibilityChanged = true
+}
+
+/// three.js `getGeometryIdAt(instanceId)`.
+pub fn BatchedMesh.getGeometryIdAt(s: BatchedMesh, instanceId: u64) -> u64 {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return std.u64.MAX }
+    return s._instanceInfo[instanceId].geometryIndex
+}
+
+// ---------------------------------------------------------------------------
+// Matrices / colors
+// ---------------------------------------------------------------------------
+
+/// three.js `setMatrixAt(instanceId, matrix)`.
+pub fn BatchedMesh.setMatrixAt(mut s: BatchedMesh, instanceId: u64, matrix: three.math.Matrix4) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    let base = instanceId * 16u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        s._matricesData[base + k] = matrix.elements[k]
+        k += 1u64
+    }
+}
+
+/// three.js `getMatrixAt(instanceId, matrix)`.
+pub fn BatchedMesh.getMatrixAt(s: BatchedMesh, instanceId: u64, mut matrix: three.math.Matrix4) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    let base = instanceId * 16u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        matrix.elements[k] = s._matricesData[base + k]
+        k += 1u64
+    }
+}
+
+/// three.js `setColorAt(instanceId, color)`.
+pub fn BatchedMesh.setColorAt(mut s: BatchedMesh, instanceId: u64, color: three.math.Color) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    if s._colorsData is .None { BatchedMesh._initColorsTexture(mut s) }
+    let data = match s._colorsData {
+        .Some(d) => d.clone()
+        .None => Vec.new<f64>()
+    }
+    let base = instanceId * 4u64
+    data[base] = color.r
+    data[base + 1u64] = color.g
+    data[base + 2u64] = color.b
+    s._colorsData = .Some(data)
+}
+
+/// three.js `getColorAt(instanceId, color)` — Color form.
+pub fn BatchedMesh.getColorAt(s: BatchedMesh, instanceId: u64, mut color: three.math.Color) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    if s._colorsData is .None {
+        color.setRGBWorking(1.0, 1.0, 1.0)
+        return
+    }
+    let data = s._colorsData ?? Vec.new<f64>()
+    let base = instanceId * 4u64
+    color.r = data[base]
+    color.g = data[base + 1u64]
+    color.b = data[base + 2u64]
+}
+
+/// three.js `getColorAt(instanceId, color)` — Vector4 form.
+pub fn BatchedMesh.getColorAtVector4(s: BatchedMesh, instanceId: u64, mut color: three.math.Vector4) {
+    if BatchedMesh.validateInstanceId(s, instanceId) == false { return }
+    if s._colorsData is .None {
+        color.set(1.0, 1.0, 1.0, 1.0)
+        return
+    }
+    let data = s._colorsData ?? Vec.new<f64>()
+    let base = instanceId * 4u64
+    color.set(data[base], data[base + 1u64], data[base + 2u64], data[base + 3u64])
+}
+
+// ---------------------------------------------------------------------------
+// Geometries
+// ---------------------------------------------------------------------------
+
+/// three.js `addGeometry(geometry, reservedVertexCount = -1, reservedIndexCount = -1)`.
+/// Returns the new geometry id, or `std.u64.MAX` on failure (three.js throws).
+pub fn BatchedMesh.addGeometry(mut s: BatchedMesh, geometry: three.core.BufferGeometry, reservedVertexCount: i64, reservedIndexCount: i64) -> u64 {
+    BatchedMesh._initializeGeometry(mut s, geometry)
+    if BatchedMesh._validateGeometry(s, geometry) == false { return std.u64.MAX }
+
+    let mutInfo = BatchGeometryInfo {}
+    let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    mutInfo.vertexStart = s._nextVertexStart
+    mutInfo.reservedVertexCount = if reservedVertexCount == -1i64 { position.count.to_i64() } else { reservedVertexCount }
+    let index = geometry.getIndex()
+    let hasIndex = index is .Some(_)
+    if hasIndex {
+        let idx = index ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        mutInfo.indexStart = s._nextIndexStart
+        mutInfo.reservedIndexCount = if reservedIndexCount == -1i64 { idx.count.to_i64() } else { reservedIndexCount }
+    }
+    if mutInfo.indexStart != -1i64 && mutInfo.indexStart + mutInfo.reservedIndexCount > s._maxIndexCount.to_i64() || mutInfo.vertexStart + mutInfo.reservedVertexCount > s._maxVertexCount.to_i64() {
+        return std.u64.MAX
+    }
+    let geometryId = if s._availableGeometryIds.len() > 0u64 {
+        let id = bm_min_heap_pop(mut s._availableGeometryIds)
+        s._geometryInfo[id] = mutInfo
+        id
+    } else {
+        let id = s._geometryCount
+        s._geometryCount += 1u64
+        s._geometryInfo.push(mutInfo)
+        id
+    }
+    let result = BatchedMesh.setGeometryAt(mut s, geometryId, geometry)
+    if result == std.u64.MAX { return std.u64.MAX }
+    let stored = s._geometryInfo[geometryId]
+    s._nextIndexStart = stored.indexStart + stored.reservedIndexCount
+    s._nextVertexStart = stored.vertexStart + stored.reservedVertexCount
+    return geometryId
+}
+
+/// Overload of `addGeometry` with three.js defaults (-1, -1).
+pub fn BatchedMesh.addGeometryDefault(mut s: BatchedMesh, geometry: three.core.BufferGeometry) -> u64 {
+    BatchedMesh.addGeometry(mut s, geometry, -1i64, -1i64)
+}
+
+/// three.js `setGeometryAt(geometryId, geometry)` — returns `geometryId` or `std.u64.MAX`.
+pub fn BatchedMesh.setGeometryAt(mut s: BatchedMesh, geometryId: u64, geometry: three.core.BufferGeometry) -> u64 {
+    if geometryId >= s._geometryCount { return std.u64.MAX }
+    if BatchedMesh._validateGeometry(s, geometry) == false { return std.u64.MAX }
+
+    let hasIndex = s.mesh.geometry.getIndex() is .Some(_)
+    let mutInfo = s._geometryInfo[geometryId]
+    let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let mutSrcIndexCount: u64 = 0u64
+    if hasIndex {
+        match geometry.getIndex() {
+            .Some(srcIdx) => mutSrcIndexCount = srcIdx.count
+            .None => mutSrcIndexCount = 0u64
+        }
+        if mutSrcIndexCount > mutInfo.reservedIndexCount.to_u64() { return std.u64.MAX }
+    }
+    if position.count > mutInfo.reservedVertexCount.to_u64() { return std.u64.MAX }
+
+    let vertexStart = mutInfo.vertexStart.to_u64()
+    let reservedVertexCount = mutInfo.reservedVertexCount.to_u64()
+    mutInfo.vertexCount = position.count.to_i64()
+
+    let attrNames = bm_attr_names(s.mesh.geometry)
+    let ai: u64 = 0u64
+    while ai < attrNames.len() {
+        let attributeName = attrNames[ai].clone()
+        let srcAttribute = geometry.getAttribute(attributeName) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let dstAttribute = s.mesh.geometry.getAttribute(attributeName) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        bm_copy_attribute_data(srcAttribute, mut dstAttribute, vertexStart)
+        let itemSize = srcAttribute.itemSize
+        let i = srcAttribute.count
+        while i < reservedVertexCount {
+            let index = vertexStart + i
+            let c: u64 = 0u64
+            while c < itemSize {
+                dstAttribute.setComponent(index, c, 0.0)
+                c += 1u64
+            }
+            i += 1u64
+        }
+        dstAttribute.needsUpdate()
+        dstAttribute.addUpdateRange(vertexStart * itemSize, reservedVertexCount * itemSize)
+        s.mesh.geometry.setAttribute(attributeName, dstAttribute)
+        ai += 1u64
+    }
+
+    if hasIndex {
+        let dstIndex = s.mesh.geometry.getIndex() ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let srcIndex = geometry.getIndex() ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let indexStart = mutInfo.indexStart.to_u64()
+        let reservedIndexCount = mutInfo.reservedIndexCount.to_u64()
+        mutInfo.indexCount = srcIndex.count.to_i64()
+        let i: u64 = 0u64
+        while i < srcIndex.count {
+            dstIndex.setX(indexStart + i, vertexStart.to_f64() + srcIndex.getX(i))
+            i += 1u64
+        }
+        let j = srcIndex.count
+        while j < reservedIndexCount {
+            dstIndex.setX(indexStart + j, vertexStart.to_f64())
+            j += 1u64
+        }
+        dstIndex.needsUpdate()
+        dstIndex.addUpdateRange(indexStart, reservedIndexCount)
+        s.mesh.geometry.setIndex(dstIndex)
+    }
+
+    mutInfo.start = if hasIndex { mutInfo.indexStart } else { mutInfo.vertexStart }
+    mutInfo.count = if hasIndex { mutInfo.indexCount } else { mutInfo.vertexCount }
+    mutInfo.boundingBox = match geometry.boundingBox {
+        .Some(b) => .Some(b.clone())
+        .None => .None
+    }
+    mutInfo.boundingSphere = match geometry.boundingSphere {
+        .Some(sp) => .Some(sp.clone())
+        .None => .None
+    }
+    s._geometryInfo[geometryId] = mutInfo
+    s._visibilityChanged = true
+    return geometryId
+}
+
+/// three.js `deleteGeometry(geometryId)`.
+pub fn BatchedMesh.deleteGeometry(mut s: BatchedMesh, geometryId: u64) {
+    if geometryId >= s._geometryInfo.len() { return }
+    if s._geometryInfo[geometryId].active == false { return }
+    let i: u64 = 0u64
+    while i < s._instanceInfo.len() {
+        let info = s._instanceInfo[i]
+        if info.active && info.geometryIndex == geometryId {
+            BatchedMesh.deleteInstance(mut s, i)
+        }
+        i += 1u64
+    }
+    let mutInfo = s._geometryInfo[geometryId]
+    mutInfo.active = false
+    s._geometryInfo[geometryId] = mutInfo
+    bm_min_heap_push(mut s._availableGeometryIds, geometryId)
+    s._visibilityChanged = true
+}
+
+/// three.js `getGeometryRangeAt(geometryId, target)` — returns false on invalid id.
+pub fn BatchedMesh.getGeometryRangeAt(s: BatchedMesh, geometryId: u64, mut target: BatchGeometryRange) -> bool {
+    if BatchedMesh.validateGeometryId(s, geometryId) == false { return false }
+    let info = s._geometryInfo[geometryId]
+    target.vertexStart = info.vertexStart
+    target.vertexCount = info.vertexCount
+    target.reservedVertexCount = info.reservedVertexCount
+    target.indexStart = info.indexStart
+    target.indexCount = info.indexCount
+    target.reservedIndexCount = info.reservedIndexCount
+    target.start = info.start
+    target.count = info.count
+    return true
+}
+
+/// three.js `getBoundingBoxAt(geometryId, target)` — returns false on invalid id.
+pub fn BatchedMesh.getBoundingBoxAt(mut s: BatchedMesh, geometryId: u64, mut target: three.math.Box3) -> bool {
+    if geometryId >= s._geometryCount { return false }
+    let geometry = s.mesh.geometry
+    let mutInfo = s._geometryInfo[geometryId]
+    if mutInfo.boundingBox is .None {
+        let box = three.math.Box3.empty()
+        let index = geometry.getIndex()
+        let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+        let i = mutInfo.start
+        let l = mutInfo.start + mutInfo.count
+        while i < l {
+            let iv = i.to_u64()
+            match index {
+                .Some(idx) => { iv = idx.getX(iv).to_u64() }
+                .None => {}
+            }
+            let point = three.math.Vector3.new(position.getX(iv), position.getY(iv), position.getZ(iv))
+            box.expandByPoint(point)
+            i += 1i64
+        }
+        mutInfo.boundingBox = .Some(box)
+        s._geometryInfo[geometryId] = mutInfo
+    }
+    let cached = mutInfo.boundingBox ?? three.math.Box3.empty()
+    target.to_copy(cached)
+    return true
+}
+
+/// three.js `getBoundingSphereAt(geometryId, target)` — returns false on invalid id.
+pub fn BatchedMesh.getBoundingSphereAt(mut s: BatchedMesh, geometryId: u64, mut target: three.math.Sphere) -> bool {
+    if geometryId >= s._geometryCount { return false }
+    let geometry = s.mesh.geometry
+    let mutInfo = s._geometryInfo[geometryId]
+    if mutInfo.boundingSphere is .None {
+        let sphere = three.math.Sphere.empty()
+        let box = three.math.Box3.empty()
+        BatchedMesh.getBoundingBoxAt(mut s, geometryId, mut box)
+        box.getCenter(mut sphere.center)
+        let index = geometry.getIndex()
+        let position = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+        let maxRadiusSq = 0.0
+        let i = mutInfo.start
+        let l = mutInfo.start + mutInfo.count
+        while i < l {
+            let iv = i.to_u64()
+            match index {
+                .Some(idx) => { iv = idx.getX(iv).to_u64() }
+                .None => {}
+            }
+            let vector = three.math.Vector3.new(position.getX(iv), position.getY(iv), position.getZ(iv))
+            let d = sphere.center.distanceToSquared(vector)
+            if d > maxRadiusSq { maxRadiusSq = d }
+            i += 1i64
+        }
+        sphere.radius = std.f64.sqrt(maxRadiusSq)
+        mutInfo.boundingSphere = .Some(sphere)
+        s._geometryInfo[geometryId] = mutInfo
+    }
+    let cached = mutInfo.boundingSphere ?? three.math.Sphere.empty()
+    target.to_copy(cached)
+    return true
+}
+
+/// three.js `optimize()` — compacts geometry data to the front of the buffers.
+pub fn BatchedMesh.optimize(mut s: BatchedMesh) {
+    let nextVertexStart: i64 = 0i64
+    let nextIndexStart: i64 = 0i64
+    let count = s._geometryInfo.len()
+    let indices = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < count {
+        indices.push(i)
+        i += 1u64
+    }
+    // stable insertion sort by vertexStart (mirrors JS Array.sort comparator)
+    let a: u64 = 1u64
+    while a < count {
+        let cur = indices[a]
+        let curKey = s._geometryInfo[cur].vertexStart
+        let mutJ = a
+        while mutJ > 0u64 {
+            let prevKey = s._geometryInfo[indices[mutJ - 1u64]].vertexStart
+            if prevKey > curKey {
+                indices[mutJ] = indices[mutJ - 1u64]
+                mutJ -= 1u64
+            } else {
+                break
+            }
+        }
+        indices[mutJ] = cur
+        a += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < count {
+        let index = indices[k]
+        let mutInfo = s._geometryInfo[index]
+        if mutInfo.active == false {
+            k += 1u64
+            continue
+        }
+        if s.mesh.geometry.getIndex() is .Some(_) {
+            if mutInfo.indexStart != nextIndexStart {
+                let indexStart = mutInfo.indexStart.to_u64()
+                let vertexStart = mutInfo.vertexStart
+                let reservedIndexCount = mutInfo.reservedIndexCount.to_u64()
+                let indexAttr = s.mesh.geometry.getIndex() ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+                let elementDelta = nextVertexStart - vertexStart
+                let j = indexStart
+                while j < indexStart + reservedIndexCount {
+                    let v = indexAttr.getX(j)
+                    indexAttr.setX(j, v + elementDelta.to_f64())
+                    j += 1u64
+                }
+                bm_array_copy_within(mut indexAttr.array, nextIndexStart.to_u64(), indexStart, indexStart + reservedIndexCount)
+                indexAttr.addUpdateRange(nextIndexStart.to_u64(), reservedIndexCount)
+                indexAttr.needsUpdate()
+                s.mesh.geometry.setIndex(indexAttr)
+                mutInfo.indexStart = nextIndexStart
+            }
+            nextIndexStart += mutInfo.reservedIndexCount
+        }
+        if mutInfo.vertexStart != nextVertexStart {
+            let vertexStart = mutInfo.vertexStart.to_u64()
+            let reservedVertexCount = mutInfo.reservedVertexCount.to_u64()
+            let attrNames = bm_attr_names(s.mesh.geometry)
+            let ai: u64 = 0u64
+            while ai < attrNames.len() {
+                let key = attrNames[ai].clone()
+                let attribute = s.mesh.geometry.getAttribute(key) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+                let itemSize = attribute.itemSize
+                bm_array_copy_within(mut attribute.array, nextVertexStart.to_u64() * itemSize, vertexStart * itemSize, (vertexStart + reservedVertexCount) * itemSize)
+                attribute.addUpdateRange(nextVertexStart.to_u64() * itemSize, reservedVertexCount * itemSize)
+                attribute.needsUpdate()
+                s.mesh.geometry.setAttribute(key, attribute)
+                ai += 1u64
+            }
+            mutInfo.vertexStart = nextVertexStart
+        }
+        nextVertexStart += mutInfo.reservedVertexCount
+        mutInfo.start = if s.mesh.geometry.getIndex() is .Some(_) { mutInfo.indexStart } else { mutInfo.vertexStart }
+        s._geometryInfo[index] = mutInfo
+        k += 1u64
+    }
+    s._nextIndexStart = nextIndexStart
+    s._nextVertexStart = nextVertexStart
+    s._visibilityChanged = true
+}
+
+// ---------------------------------------------------------------------------
+// Resizing
+// ---------------------------------------------------------------------------
+
+fn bm_resize_i32(old: Vec<i32>, newLen: u64) -> Vec<i32> {
+    let out = bm_fill_i32(newLen, 0i32)
+    let len = if old.len() < newLen { old.len() } else { newLen }
+    let i: u64 = 0u64
+    while i < len {
+        out[i] = old[i]
+        i += 1u64
+    }
+    out
+}
+
+fn bm_resize_f64(old: Vec<f64>, newLen: u64) -> Vec<f64> {
+    let out = bm_fill_f64(newLen, 0.0)
+    let len = if old.len() < newLen { old.len() } else { newLen }
+    let i: u64 = 0u64
+    while i < len {
+        out[i] = old[i]
+        i += 1u64
+    }
+    out
+}
+
+fn bm_resize_u32(old: Vec<u32>, newLen: u64) -> Vec<u32> {
+    let out = bm_fill_u32(newLen, 0u32)
+    let len = if old.len() < newLen { old.len() } else { newLen }
+    let i: u64 = 0u64
+    while i < len {
+        out[i] = old[i]
+        i += 1u64
+    }
+    out
+}
+
+/// three.js `setInstanceCount(maxInstanceCount)` — returns false where three.js throws.
+pub fn BatchedMesh.setInstanceCount(mut s: BatchedMesh, maxInstanceCount: u64) -> bool {
+    // drop trailing free ids (availableInstanceIds is kept sorted ascending)
+    let sorted = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < s._availableInstanceIds.len() {
+        sorted.push(s._availableInstanceIds[i])
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < sorted.len() {
+        let cur = sorted[a]
+        let mutJ = a
+        while mutJ > 0u64 && sorted[mutJ - 1u64] > cur {
+            sorted[mutJ] = sorted[mutJ - 1u64]
+            mutJ -= 1u64
+        }
+        sorted[mutJ] = cur
+        a += 1u64
+    }
+    let avail = sorted
+    while avail.len() > 0u64 && s._instanceInfo.len() > 0u64 && avail[avail.len() - 1u64] == s._instanceInfo.len() - 1u64 {
+        let _p = s._instanceInfo.pop() ?? BatchInstanceInfo {}
+        let _q = avail.pop() ?? 0u64
+    }
+    s._availableInstanceIds = avail
+    if maxInstanceCount < s._instanceInfo.len() {
+        return false
+    }
+    s._multiDrawCounts = bm_resize_i32(s._multiDrawCounts, maxInstanceCount)
+    s._multiDrawStarts = bm_resize_i32(s._multiDrawStarts, maxInstanceCount)
+    s._mergedDrawCounts = bm_resize_i32(s._mergedDrawCounts, maxInstanceCount)
+    s._mergedDrawStarts = bm_resize_i32(s._mergedDrawStarts, maxInstanceCount)
+    s._mergedDrawInstanceCounts = bm_resize_i32(s._mergedDrawInstanceCounts, maxInstanceCount)
+    s._maxInstanceCount = maxInstanceCount
+
+    let oldIndirect = s._indirectData.clone()
+    BatchedMesh._createIndirectTexture(mut s)
+    let minIndirect = if oldIndirect.len() < s._indirectData.len() { oldIndirect.len() } else { s._indirectData.len() }
+    let ii: u64 = 0u64
+    while ii < minIndirect {
+        s._indirectData[ii] = oldIndirect[ii]
+        ii += 1u64
+    }
+
+    let oldMatrices = s._matricesData.clone()
+    BatchedMesh._initMatricesTexture(mut s)
+    let minMatrices = if oldMatrices.len() < s._matricesData.len() { oldMatrices.len() } else { s._matricesData.len() }
+    let mi: u64 = 0u64
+    while mi < minMatrices {
+        s._matricesData[mi] = oldMatrices[mi]
+        mi += 1u64
+    }
+
+    if s._colorsData is .Some(_) {
+        let oldColors = match s._colorsData {
+            .Some(d) => d.clone()
+            .None => Vec.new<f64>()
+        }
+        BatchedMesh._initColorsTexture(mut s)
+        let newColors = match s._colorsData {
+            .Some(d) => d.clone()
+            .None => Vec.new<f64>()
+        }
+        let minColors = if oldColors.len() < newColors.len() { oldColors.len() } else { newColors.len() }
+        let ci: u64 = 0u64
+        while ci < minColors {
+            newColors[ci] = oldColors[ci]
+            ci += 1u64
+        }
+        s._colorsData = .Some(newColors)
+    }
+    return true
+}
+
+/// three.js `setGeometrySize(maxVertexCount, maxIndexCount)` — returns false where
+/// three.js throws.
+pub fn BatchedMesh.setGeometrySize(mut s: BatchedMesh, maxVertexCount: u64, maxIndexCount: u64) -> bool {
+    let requiredVertexLength: i64 = 0i64
+    let requiredIndexLength: i64 = 0i64
+    let i: u64 = 0u64
+    while i < s._geometryInfo.len() {
+        let info = s._geometryInfo[i]
+        if info.active {
+            let v = info.vertexStart + info.reservedVertexCount
+            if v > requiredVertexLength { requiredVertexLength = v }
+            let idx = info.indexStart + info.reservedIndexCount
+            if idx > requiredIndexLength { requiredIndexLength = idx }
+        }
+        i += 1u64
+    }
+    if requiredVertexLength > maxVertexCount.to_i64() { return false }
+    if s.mesh.geometry.index is .Some(_) {
+        if requiredIndexLength > maxIndexCount.to_i64() { return false }
+    }
+
+    let oldGeometry = three.core.BufferGeometry.new()
+    oldGeometry.to_copy(s.mesh.geometry)
+    s.mesh.geometry.dispose()
+    s._maxVertexCount = maxVertexCount
+    s._maxIndexCount = maxIndexCount
+    if s._geometryInitialized {
+        s._geometryInitialized = false
+        s.mesh.geometry = three.core.BufferGeometry.new()
+        BatchedMesh._initializeGeometry(mut s, oldGeometry)
+    }
+    if oldGeometry.getIndex() is .Some(_) {
+        let oldIdx = oldGeometry.getIndex() ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let newIdx = s.mesh.geometry.getIndex() ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        bm_copy_array_contents(oldIdx.array, mut newIdx.array)
+        s.mesh.geometry.setIndex(newIdx)
+    }
+    let names = bm_attr_names(oldGeometry)
+    let ai: u64 = 0u64
+    while ai < names.len() {
+        let key = names[ai].clone()
+        let oldAttr = oldGeometry.getAttribute(key) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let newAttr = s.mesh.geometry.getAttribute(key) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        bm_copy_array_contents(oldAttr.array, mut newAttr.array)
+        s.mesh.geometry.setAttribute(key, newAttr)
+        ai += 1u64
+    }
+    s._visibilityChanged = true
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Raycast
+// ---------------------------------------------------------------------------
+
+fn bm_raycast_impl(mut s: BatchedMesh, raycaster: three.core.Raycaster, mut out: Vec<BatchedIntersection>) {
+    let matrixWorld = s.mesh.object.matrixWorld
+    if s.boundingSphere is .None { BatchedMesh.computeBoundingSphere(mut s) }
+    let bs = s.boundingSphere ?? three.math.Sphere.empty()
+    let sphere = bs.clone()
+    sphere.applyMatrix4(matrixWorld)
+    if raycaster.ray.intersectsSphere(sphere) == false { return }
+
+    let g = three.core.BufferGeometry.new()
+    g.to_copy(s.mesh.geometry)
+    let mat = three.materials.Material.default()
+    mat.to_copy(s.mesh.material)
+    let m = three.objects.Mesh.new(g, mat)
+
+    let i: u64 = 0u64
+    while i < s._instanceInfo.len() {
+        let info = s._instanceInfo[i]
+        if info.visible && info.active {
+            let geometryId = info.geometryIndex
+            let ginfo = s._geometryInfo[geometryId]
+            m.geometry.setDrawRange(ginfo.start.to_u64(), ginfo.count.to_u64())
+            let mutM = three.math.Matrix4.IDENTITY
+            BatchedMesh.getMatrixAt(s, i, mut mutM)
+            mutM.premultiply(matrixWorld)
+            m.object.matrixWorld.to_copy(mutM)
+            let box = three.math.Box3.empty()
+            let sph = three.math.Sphere.empty()
+            BatchedMesh.getBoundingBoxAt(mut s, geometryId, mut box)
+            BatchedMesh.getBoundingSphereAt(mut s, geometryId, mut sph)
+            m.geometry.boundingBox = .Some(box)
+            m.geometry.boundingSphere = .Some(sph)
+            let tmp = Vec.new<three.core.Intersection>()
+            three.objects.Mesh.raycast(m, raycaster, mut tmp)
+            let j: u64 = 0u64
+            while j < tmp.len() {
+                let hit = tmp[j]
+                hit.object_id = s.mesh.object.id
+                out.push(BatchedIntersection { intersection: hit, batchId: i })
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// three.js `raycast(raycaster, intersects)` — pushes plain `Intersection` records.
+pub fn BatchedMesh.raycast(mut s: BatchedMesh, raycaster: three.core.Raycaster, mut intersects: Vec<three.core.Intersection>) {
+    let hits = Vec.new<BatchedIntersection>()
+    bm_raycast_impl(mut s, raycaster, mut hits)
+    let i: u64 = 0u64
+    while i < hits.len() {
+        intersects.push(hits[i].intersection)
+        i += 1u64
+    }
+}
+
+/// three.js `raycast` keeping `batchId` (see `BatchedIntersection`).
+pub fn BatchedMesh.raycastBatched(mut s: BatchedMesh, raycaster: three.core.Raycaster, mut intersects: Vec<BatchedIntersection>) {
+    bm_raycast_impl(mut s, raycaster, mut intersects)
+}
+
+// ---------------------------------------------------------------------------
+// Copy / dispose
+// ---------------------------------------------------------------------------
+
+/// three.js `copy(source, recursive = true)` (called `to_copy` in Blood).
+pub fn BatchedMesh.to_copy(mut s: BatchedMesh, source: BatchedMesh) {
+    BatchedMesh.to_copyRecursive(mut s, source, true)
+}
+
+/// three.js `copy(source, recursive)`.
+pub fn BatchedMesh.to_copyRecursive(mut s: BatchedMesh, source: BatchedMesh, recursive: bool) {
+    s.mesh.to_copyRecursive(source.mesh, recursive)
+    s.perObjectFrustumCulled = source.perObjectFrustumCulled
+    s.sortObjects = source.sortObjects
+    s.boundingBox = match source.boundingBox {
+        .Some(b) => .Some(b.clone())
+        .None => .None
+    }
+    s.boundingSphere = match source.boundingSphere {
+        .Some(sp) => .Some(sp.clone())
+        .None => .None
+    }
+    s._geometryInfo = Vec.new<BatchGeometryInfo>()
+    let gi: u64 = 0u64
+    while gi < source._geometryInfo.len() {
+        let info = source._geometryInfo[gi]
+        let copy = BatchGeometryInfo {
+            vertexStart: info.vertexStart,
+            vertexCount: info.vertexCount,
+            reservedVertexCount: info.reservedVertexCount,
+            indexStart: info.indexStart,
+            indexCount: info.indexCount,
+            reservedIndexCount: info.reservedIndexCount,
+            start: info.start,
+            count: info.count,
+            boundingBox: match info.boundingBox {
+                .Some(b) => .Some(b.clone())
+                .None => .None
+            },
+            boundingSphere: match info.boundingSphere {
+                .Some(sp) => .Some(sp.clone())
+                .None => .None
+            },
+            active: info.active
+        }
+        s._geometryInfo.push(copy)
+        gi += 1u64
+    }
+    s._instanceInfo = Vec.new<BatchInstanceInfo>()
+    let ii: u64 = 0u64
+    while ii < source._instanceInfo.len() {
+        s._instanceInfo.push(source._instanceInfo[ii])
+        ii += 1u64
+    }
+    s._availableInstanceIds = source._availableInstanceIds.clone()
+    s._availableGeometryIds = source._availableGeometryIds.clone()
+    s._nextIndexStart = source._nextIndexStart
+    s._nextVertexStart = source._nextVertexStart
+    s._geometryCount = source._geometryCount
+    s._visibilityChanged = true
+    s._maxInstanceCount = source._maxInstanceCount
+    s._maxVertexCount = source._maxVertexCount
+    s._maxIndexCount = source._maxIndexCount
+    s._geometryInitialized = source._geometryInitialized
+    s._multiDrawCounts = source._multiDrawCounts.clone()
+    s._multiDrawStarts = source._multiDrawStarts.clone()
+    s._multiDrawBytesPerElement = source._multiDrawBytesPerElement
+    s._mergedDrawCounts = source._mergedDrawCounts.clone()
+    s._mergedDrawStarts = source._mergedDrawStarts.clone()
+    s._mergedDrawInstanceCounts = source._mergedDrawInstanceCounts.clone()
+    s._multiDrawCount = source._multiDrawCount
+    s._mergedDrawCount = source._mergedDrawCount
+    s._matricesData = source._matricesData.clone()
+    s._matricesSize = source._matricesSize
+    s._colorsData = match source._colorsData {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    s._colorsSize = source._colorsSize
+    s._indirectData = source._indirectData.clone()
+    s._indirectSize = source._indirectSize
+}
+
+/// three.js `dispose()`.
+pub fn BatchedMesh.dispose(mut s: BatchedMesh) {
+    three.core.Object3D.dispose(mut s.mesh.object)
+    s.mesh.geometry.dispose()
+    s._matricesData = Vec.new<f64>()
+    s._matricesSize = 0u64
+    s._indirectData = Vec.new<u32>()
+    s._indirectSize = 0u64
+    s._colorsData = .None
+    s._colorsSize = 0u64
+}

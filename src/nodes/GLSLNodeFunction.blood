@@ -1,0 +1,264 @@
+/// Port of three/src/nodes/parsers/GLSLNodeFunction.js (three.js r189dev).
+/// Parses a GLSL function declaration (`[precision] type [name]( inputs ) { ... }`,
+/// with an optional `#pragma main` header) into type / inputs / name / precision plus
+/// the raw `inputsCode`, `blockCode` and `headerCode`; `getCode` rebuilds the function
+/// declaration text.
+///
+/// Port notes:
+/// - three.js throws `Error( 'THREE.FunctionNode: Function is not a GLSL code.' )`;
+///   `GLSLNodeFunction.parse` returns `Result<GLSLNodeFunction, str>` with that message
+///   as `.Err`. `GLSLNodeFunction.new(source)` is the constructor shape: it returns the
+///   parsed value or an empty function (type "", no inputs) on error.
+/// - `getCode( name = this.name )` becomes `get_code_name( f, name )`, plus
+///   `get_code_default( f )` for the default-argument call.
+/// - The base `NodeFunction` (type, inputs, name, precision) is embedded as the field
+///   `node_function`.
+/// - The JS regexps are replaced by an explicit byte scanner with identical matching
+///   rules (case-insensitive declaration, `[a-z_0-9]+` property tokens, `parseInt` for
+///   array counts).
+namespace three.nodes
+
+pub struct GLSLNodeFunction {
+    pub node_function: NodeFunction = NodeFunction.new("", Vec.new<NodeFunctionInput>(), "", "")
+    pub inputs_code: str = ""
+    pub block_code: str = ""
+    pub header_code: str = ""
+}
+
+pub const GLSLNodeFunction.PRAGMA_MAIN: str = "#pragma main"
+pub const GLSLNodeFunction.ERROR_MESSAGE: str = "THREE.FunctionNode: Function is not a GLSL code."
+
+/// `new GLSLNodeFunction( source )` — parses `source`; returns an empty function
+/// (type "", no inputs) when the source is not a GLSL declaration.
+pub fn GLSLNodeFunction.new(source: str) -> GLSLNodeFunction {
+    match GLSLNodeFunction.parse(source) {
+        .Ok { value } => return value,
+        .Err { .. } => return GLSLNodeFunction { node_function: NodeFunction.new("", Vec.new<NodeFunctionInput>(), "", "") }
+    }
+}
+
+/// ASCII `\s` byte test.
+priv fn glsl_is_space_byte(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// `[a-z_0-9]+` (case-insensitive) identifier character test.
+priv fn glsl_is_word_byte(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Lower-case ASCII byte.
+priv fn glsl_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    return b
+}
+
+/// Case-insensitive ASCII equality with a lower-case literal.
+priv fn glsl_ci_eq(bytes: [u8], at: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if at + lb.len() > bytes.len() { return false }
+    for k in 0..lb.len() {
+        if glsl_lower_byte(bytes[at + k]) != lb[k] { return false }
+    }
+    return true
+}
+
+/// `^(?:\s*\/\/[^\r\n]*|\s*\/\*[\s\S]*?\*\/|\s*)+` — strips leading whitespace/comments.
+pub fn glsl_strip_leading_comments(s: str) -> str {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let c = bytes[i]
+        if glsl_is_space_byte(c) {
+            i += 1u64
+        } else if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            // line comment: up to (not including) \r or \n
+            i += 2u64
+            while i < n {
+                let d = bytes[i]
+                if d == 10u8 || d == 13u8 { break }
+                i += 1u64
+            }
+        } else if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            // block comment: up to the first "*/" (or end of string)
+            match std.text.find_sub_in(s, i + 2u64, n, "*/") {
+                .Some(end) => { i = end + 2u64 },
+                .None => { i = n }
+            }
+        } else {
+            break
+        }
+    }
+    return s.slice(i, n)
+}
+
+/// A parsed GLSL function declaration header.
+pub struct GLSLDeclaration {
+    pub type_name: str = ""
+    pub name: str = ""
+    pub precision: str = ""
+    pub inputs_code: str = ""
+    pub consumed: u64 = 0u64
+}
+
+/// Matches `^\s*(highp|mediump|lowp)?\s*([a-z_0-9]+)\s*([a-z_0-9]+)?\s*\(([\s\S]*?)\)`
+/// (case-insensitive) at the start of `s`. Returns `.None` when it does not match.
+pub fn glsl_match_declaration(s: str) -> Option<GLSLDeclaration> {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n && glsl_is_space_byte(bytes[i]) { i += 1u64 }
+    let precision: str = if glsl_ci_eq(bytes, i, "highp") {
+        let p = s.slice(i, i + 5u64)
+        i += 5u64
+        p
+    } else if glsl_ci_eq(bytes, i, "mediump") {
+        let p = s.slice(i, i + 7u64)
+        i += 7u64
+        p
+    } else if glsl_ci_eq(bytes, i, "lowp") {
+        let p = s.slice(i, i + 4u64)
+        i += 4u64
+        p
+    } else {
+        ""
+    }
+    while i < n && glsl_is_space_byte(bytes[i]) { i += 1u64 }
+    // type: [a-z_0-9]+
+    let type_start: u64 = i
+    while i < n && glsl_is_word_byte(bytes[i]) { i += 1u64 }
+    if i == type_start { return .None }
+    let type_name = s.slice(type_start, i)
+    while i < n && glsl_is_space_byte(bytes[i]) { i += 1u64 }
+    // optional name: [a-z_0-9]+ followed by \s*
+    let name_start: u64 = i
+    while i < n && glsl_is_word_byte(bytes[i]) { i += 1u64 }
+    let name = s.slice(name_start, i)
+    while i < n && glsl_is_space_byte(bytes[i]) { i += 1u64 }
+    if i >= n || bytes[i] != 40u8 { return .None }
+    i += 1u64
+    let inputs_start: u64 = i
+    match std.text.find_sub_in(s, inputs_start, n, ")") {
+        .None => return .None,
+        .Some(end) => {
+            return .Some(GLSLDeclaration {
+                type_name: type_name,
+                name: name,
+                precision: precision,
+                inputs_code: s.slice(inputs_start, end),
+                consumed: end + 1u64
+            })
+        }
+    }
+}
+
+/// `Number.parseInt( token )` for a `[a-z_0-9]+` token: leading digits, or none.
+priv fn glsl_parse_int(token: str) -> Option<u64> {
+    let bytes: [u8] = token
+    if bytes.len() == 0u64 { return .None }
+    if bytes[0] < 48u8 || bytes[0] > 57u8 { return .None }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { break }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    return .Some(value)
+}
+
+/// `samplerTypes[ type ] || type`.
+pub fn glsl_input_type(type_name: str) -> str {
+    if type_name == "sampler2D" { return "texture" }
+    if type_name == "samplerCube" { return "cubeTexture" }
+    if type_name == "sampler3D" { return "texture3D" }
+    return type_name.clone()
+}
+
+/// `parse( source )` — returns the parsed function or the three.js error message.
+pub fn GLSLNodeFunction.parse(source: str) -> Result<GLSLNodeFunction, str> {
+    let src = source.trim()
+    let pragma_index: Option<u64> = std.text.find_sub_in(src, 0u64, src.len(), GLSLNodeFunction.PRAGMA_MAIN)
+    let main_raw: str = match pragma_index {
+        .Some(idx) => src.slice(idx + GLSLNodeFunction.PRAGMA_MAIN.len(), src.len()),
+        .None => src.clone()
+    }
+    let main_code = glsl_strip_leading_comments(main_raw)
+    let decl: Option<GLSLDeclaration> = glsl_match_declaration(main_code)
+    match decl {
+        .None => return .Err { error: GLSLNodeFunction.ERROR_MESSAGE },
+        .Some(d) => {
+            // collect `[a-z_0-9]+` tokens of inputsCode
+            let code_bytes: [u8] = d.inputs_code
+            let props: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < code_bytes.len() {
+                if glsl_is_word_byte(code_bytes[i]) {
+                    let start: u64 = i
+                    while i < code_bytes.len() && glsl_is_word_byte(code_bytes[i]) { i += 1u64 }
+                    props.push(d.inputs_code.slice(start, i))
+                } else {
+                    i += 1u64
+                }
+            }
+            let inputs: Vec<NodeFunctionInput> = Vec.new()
+            let p: u64 = 0u64
+            while p < props.len() {
+                let is_const: bool = props[p] == "const"
+                if is_const { p += 1u64 }
+                if p >= props.len() { return .Err { error: GLSLNodeFunction.ERROR_MESSAGE } }
+                let qualifier_tok = props[p]
+                let qualifier: str = if qualifier_tok == "in" || qualifier_tok == "out" || qualifier_tok == "inout" {
+                    p += 1u64
+                    qualifier_tok
+                } else {
+                    ""
+                }
+                if p >= props.len() { return .Err { error: GLSLNodeFunction.ERROR_MESSAGE } }
+                let type_tok = props[p]
+                p += 1u64
+                if p >= props.len() { return .Err { error: GLSLNodeFunction.ERROR_MESSAGE } }
+                let count: Option<u64> = glsl_parse_int(props[p])
+                match count {
+                    .Some(_) => { p += 1u64 },
+                    .None => {}
+                }
+                if p >= props.len() { return .Err { error: GLSLNodeFunction.ERROR_MESSAGE } }
+                let name_tok = props[p]
+                p += 1u64
+                inputs.push(NodeFunctionInput.new(glsl_input_type(type_tok), name_tok, count, qualifier, is_const))
+            }
+            let block_code = main_code.slice(d.consumed, main_code.len())
+            let header_code: str = match pragma_index {
+                .Some(idx) => src.slice(0u64, idx),
+                .None => ""
+            }
+            let nf = NodeFunction.new(d.type_name, inputs, d.name, d.precision)
+            return .Ok { value: GLSLNodeFunction {
+                node_function: nf,
+                inputs_code: d.inputs_code,
+                block_code: block_code,
+                header_code: header_code
+            } }
+        }
+    }
+}
+
+/// `getCode( name = this.name )`.
+pub fn GLSLNodeFunction.get_code_name(f: GLSLNodeFunction, name: str) -> str {
+    if f.block_code != "" {
+        let mut declaration_code = "${f.node_function.type_name} ${name} ( ${f.inputs_code.trim()} )"
+        if f.node_function.precision != "" {
+            declaration_code = "${f.node_function.precision} ${declaration_code}"
+        }
+        return "${f.header_code}${declaration_code}${f.block_code}"
+    }
+    return ""
+}
+
+/// `getCode()` with the function's own name.
+pub fn GLSLNodeFunction.get_code_default(f: GLSLNodeFunction) -> str {
+    return GLSLNodeFunction.get_code_name(f, f.node_function.name)
+}

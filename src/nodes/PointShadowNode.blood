@@ -1,0 +1,201 @@
+/// Port of three/src/nodes/lighting/PointShadowNode.js (three.js r189dev).
+/// Point (cube) shadow node: per-face depth comparison against a cube depth texture, the
+/// 5-tap Vogel-disk PCF filter, the point shadow depth remap (`getPointShadowDepthFn`) and
+/// the 6-face cube shadow render loop.
+///
+/// Port notes / deviations:
+/// - Struct embeds `pub base: ShadowNode` (which embeds `ShadowBaseNode` -> `Node`).
+/// - The cube face tables `_cubeDirectionsWebGPU`, `_cubeUpsWebGPU`, `_cubeDirectionsWebGL`,
+///   `_cubeUpsWebGL` are ported verbatim (`cube_directions`, `cube_ups`).
+/// - `getPointShadowDepthFn( distance, near, far, bias, renderer )` is a closure returning a
+///   closure in JS; ported as the scalar `point_shadow_depth( distance, near, far, bias,
+///   reversed_depth_buffer, logarithmic_depth_buffer, max_abs ) -> f64`.
+/// - The filter functions (`BasicPointShadowFilter`, `PointShadowFilter`, `pointShadowFilter`)
+///   are `Fn(...)` shader functions; ported as `PointShadowFilterKind` (`Basic` /
+///   `PCF` — `getShadowFilterFn( BasicShadowMap )` returns the basic one, anything else the
+///   PCF one) plus the scalar helpers `point_shadow_texel_size` and
+///   `point_shadow_in_range`. The expression graphs themselves need the TSL operator layer.
+/// - `setupRenderTarget` creates `CubeDepthTexture` + cube render target through the builder
+///   (renderer-owned): returns `PointShadowRenderTargetHandles` with the compare function.
+/// - `renderShadow( frame )` is the 6-face render loop; the renderer / scene / camera calls
+///   are not available in this layer, so it returns the face count and leaves the per-face
+///   work documented. `_clearColor`, `_projScreenMatrix`, `_lightPositionWorld`,
+///   `_lookTarget` scratch objects are local values in the loop.
+namespace three.nodes
+
+/// Cube face directions for WebGPU coordinate system (faces: +X, -X, +Y, -Y, +Z, -Z).
+pub fn cube_directions_webgpu() -> [three.math.Vector3; 6] {
+    return [
+        three.math.Vector3.new(-1.0, 0.0, 0.0), three.math.Vector3.new(1.0, 0.0, 0.0), three.math.Vector3.new(0.0, 1.0, 0.0),
+        three.math.Vector3.new(0.0, -1.0, 0.0), three.math.Vector3.new(0.0, 0.0, 1.0), three.math.Vector3.new(0.0, 0.0, -1.0)
+    ]
+}
+
+/// Cube face up vectors for WebGPU coordinate system.
+pub fn cube_ups_webgpu() -> [three.math.Vector3; 6] {
+    return [
+        three.math.Vector3.new(0.0, 1.0, 0.0), three.math.Vector3.new(0.0, 1.0, 0.0), three.math.Vector3.new(0.0, 0.0, -1.0),
+        three.math.Vector3.new(0.0, 0.0, 1.0), three.math.Vector3.new(0.0, 1.0, 0.0), three.math.Vector3.new(0.0, 1.0, 0.0)
+    ]
+}
+
+/// Cube face directions for WebGL coordinate system.
+pub fn cube_directions_webgl() -> [three.math.Vector3; 6] {
+    return [
+        three.math.Vector3.new(1.0, 0.0, 0.0), three.math.Vector3.new(-1.0, 0.0, 0.0), three.math.Vector3.new(0.0, 1.0, 0.0),
+        three.math.Vector3.new(0.0, -1.0, 0.0), three.math.Vector3.new(0.0, 0.0, 1.0), three.math.Vector3.new(0.0, 0.0, -1.0)
+    ]
+}
+
+/// Cube face up vectors for WebGL coordinate system.
+pub fn cube_ups_webgl() -> [three.math.Vector3; 6] {
+    return [
+        three.math.Vector3.new(0.0, -1.0, 0.0), three.math.Vector3.new(0.0, -1.0, 0.0), three.math.Vector3.new(0.0, 0.0, 1.0),
+        three.math.Vector3.new(0.0, 0.0, -1.0), three.math.Vector3.new(0.0, -1.0, 0.0), three.math.Vector3.new(0.0, -1.0, 0.0)
+    ]
+}
+
+/// `getPointShadowDepthFn( distance, near, far, bias, renderer )( maxAbs )`:
+///   logarithmicDepthBuffer: viewZToLogarithmicDepth( -maxAbs * distance, near, far ) + bias
+///   else: depthRange = far - near; nearFar = near * far / ( depthRange * distance );
+///         reversed: depthA = -( near / depthRange + bias ), depthB = nearFar
+///         normal:   depthA = far / depthRange + bias,    depthB = -nearFar
+///         return depthA + depthB / maxAbs
+pub fn point_shadow_depth(distance: f64, near: f64, far: f64, bias: f64, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool, max_abs: f64) -> f64 {
+    if logarithmic_depth_buffer == true {
+        return view_z_to_logarithmic_depth(-(max_abs * distance), near, far) + bias
+    }
+    let depth_range = far - near
+    let near_far = near * far / (depth_range * distance)
+    let depth_a = if reversed_depth_buffer {
+        -(near / depth_range + bias)
+    } else {
+        far / depth_range + bias
+    }
+    let depth_b = if reversed_depth_buffer { near_far } else { -near_far }
+    return depth_a + depth_b / max_abs
+}
+
+/// `texelSize = radius.div( mapSize.x )` of `PointShadowFilter`.
+pub fn point_shadow_texel_size(radius: f64, map_size_x: f64) -> f64 {
+    return radius / map_size_x
+}
+
+/// Range test of `pointShadowFilter`:
+///   viewZ - shadowCameraFar <= 0 && viewZ - shadowCameraNear >= 0
+pub fn point_shadow_in_range(view_z: f64, near: f64, far: f64) -> bool {
+    return view_z - far <= 0.0 && view_z - near >= 0.0
+}
+
+/// `viewZ = max( |x|, |y|, |z| )` of the shadow position (`shadowPositionAbs.x.max(y).max(z)`).
+pub fn point_shadow_view_z(x: f64, y: f64, z: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let az = std.f64.abs(z)
+    let m = if ax > ay { ax } else { ay }
+    return if m > az { m } else { az }
+}
+
+/// The two point-shadow filter functions.
+pub enum PointShadowFilterKind {
+    Basic
+    PCF
+}
+
+/// `getShadowFilterFn( type )` — `type === BasicShadowMap ? BasicPointShadowFilter : PointShadowFilter`.
+pub fn point_shadow_filter_for_type(shadow_type: i64) -> PointShadowFilterKind {
+    if shadow_type == three.constants.BasicShadowMap { return .Basic }
+    return .PCF
+}
+
+/// `{ shadowMap, depthTexture }` of `setupRenderTarget`.
+@derive(Copy)
+pub struct PointShadowRenderTargetHandles {
+    pub shadow_map: u64 = 0u64
+    pub depth_texture: u64 = 0u64
+    pub depth_compare_function: u64 = 0u64
+}
+
+pub struct PointShadowNode {
+    pub base: ShadowNode = ShadowNode {}
+}
+
+/// `new PointShadowNode( light, shadow = null )`.
+pub fn PointShadowNode.new(light: Option<u64>, shadow: Option<u64>) -> PointShadowNode {
+    return PointShadowNode { base: ShadowNode.new(light, shadow) }
+}
+
+/// `static get type()`.
+pub fn PointShadowNode.type_name(p: PointShadowNode) -> str { return "PointShadowNode" }
+
+/// `isCacheable()` — false.
+pub fn PointShadowNode.is_cacheable(p: PointShadowNode) -> bool { return false }
+
+/// `getShadowFilterFn( type )`.
+pub fn PointShadowNode.get_shadow_filter_fn(p: PointShadowNode, shadow_type: i64) -> PointShadowFilterKind {
+    let _ = p
+    return point_shadow_filter_for_type(shadow_type)
+}
+
+/// `setupShadowCoord( builder, shadowPosition )` — identity for point shadows.
+pub fn PointShadowNode.setup_shadow_coord(p: PointShadowNode, shadow_position: three.math.Vector3) -> three.math.Vector3 {
+    let _ = p
+    return shadow_position
+}
+
+/// `setupShadowFilter( builder, { filterFn, depthTexture, shadowCoord, shadow } )` —
+/// `pointShadowFilter( ... )`:
+///   shadowPosition = shadowCoord.xyz; viewZ = max( |x|, |y|, |z| );
+///   result = 1; if ( viewZ - far <= 0 && viewZ - near >= 0 ) {
+///       bd3D = normalize( shadowPosition ); distance = length( shadowPosition );
+///       dp = getDepth( viewZ / distance );
+///       result = ( context.shadowFilter || filterFn )( { depthTexture, bd3D, dp, distance, shadow } );
+///   }
+/// Port note: the expression graph is not built; returns a placeholder `float` node.
+pub fn PointShadowNode.setup_shadow_filter(p: PointShadowNode, builder: NodeBuilder, shadow_coord: three.math.Vector3, near: f64, far: f64) -> Node {
+    let _ = p
+    let _ = builder
+    let _ = point_shadow_in_range(point_shadow_view_z(shadow_coord.x, shadow_coord.y, shadow_coord.z), near, far)
+    return Node.new("float")
+}
+
+/// `setupRenderTarget( shadow, builder )`:
+///   depthTexture = new CubeDepthTexture( shadow.mapSize.width ); name 'Point Shadow / Cube Depth';
+///   compareFunction = reversedDepthBuffer ? GreaterEqualCompare : LessEqualCompare;
+///   shadowMap = builder.createCubeRenderTarget( shadow.mapSize.width );
+///   shadowMap.texture.name = 'Point Shadow / Cube Target'; shadowMap.depthTexture = depthTexture;
+/// Port note: the cube depth texture / render target are renderer-owned (handles stay 0).
+pub fn PointShadowNode.setup_render_target(p: PointShadowNode, reversed_depth_buffer: bool) -> PointShadowRenderTargetHandles {
+    let _ = p
+    return PointShadowRenderTargetHandles {
+        depth_compare_function: if reversed_depth_buffer { three.constants.GreaterEqualCompare.to_u64() } else { three.constants.LessEqualCompare.to_u64() }
+    }
+}
+
+/// `renderShadow( frame )` — 6-face cube shadow render loop:
+///   shadowMap.setSize( w, w ); save autoClear / clearColor / clearAlpha;
+///   for face in 0..6: setRenderTarget( shadowMap, face ), clear(), far = light.distance || camera.far,
+///     camera.far = far (+ updateProjectionMatrix), camera position = light.matrixWorld position,
+///     lookAt( position + cubeDirection[ face ] ), up = cubeUp[ face ], lookAt, updateMatrixWorld,
+///     shadowMatrix.makeTranslation( -lightPos ), projScreenMatrix = projection * matrixWorldInverse,
+///     shadow._frustum.setFromProjectionMatrix(...), scene.name = 'Point Light Shadow / ...', render( scene, camera );
+///   restore autoClear / clearColor / clearAlpha.
+/// Port note: renderer calls are not available in this layer; returns the face count (6).
+pub fn PointShadowNode.render_shadow(p: PointShadowNode, is_webgpu: bool) -> u64 {
+    let _ = p
+    let dirs = if is_webgpu { cube_directions_webgpu() } else { cube_directions_webgl() }
+    let ups = if is_webgpu { cube_ups_webgpu() } else { cube_ups_webgl() }
+    let _ = dirs
+    let _ = ups
+    return 6u64
+}
+
+/// `build( builder, output )` — forwards to the embedded node.
+pub fn PointShadowNode.build(p: PointShadowNode, mut builder: NodeBuilder, output: str) -> str {
+    return p.base.base.node.build(mut builder, output)
+}
+
+/// `pointShadow( light, shadow )` — `new PointShadowNode( light, shadow )`.
+pub fn point_shadow(light: Option<u64>, shadow: Option<u64>) -> PointShadowNode {
+    return PointShadowNode.new(light, shadow)
+}

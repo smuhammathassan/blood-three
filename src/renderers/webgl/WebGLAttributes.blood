@@ -1,0 +1,368 @@
+/// Port of three/src/renderers/webgl/WebGLAttributes.js (three.js r189dev).
+/// Per-attribute GPU buffer cache: create / update / remove buffers.
+///
+/// Port notes:
+/// - GL calls go through the `three.gl.Gl` extern service. Typed arrays cross the
+///   contract as raw `[u8]` byte views (`bufferData` / `bufferSubData` /
+///   `bufferSubDataRange`), so `AttributeArray` values are serialized to little-endian
+///   bytes (`F64` = Float32Array → 4-byte f32; `U32`/`I32` 4; `U16`/`I16` 2;
+///   `U8`/`I8` 1). The helpers `attributeArrayBytes`, `attributeArrayBytesPerElement`
+///   and `attributeArrayGLType` are pure and tested.
+/// - three.js keys the cache with a `WeakMap` on the attribute object. Blood has value
+///   semantics and no weak references, so the cache is `std.Map<str, BufferData>`
+///   keyed by an explicit string key (`attributeKey(geometryId, name)`,
+///   `indexKey(geometryId)`, `wireframeKey(geometryId)`, `objectAttributeKey(objectId, name)`).
+/// - `InterleavedBufferAttribute` and `GLBufferAttribute` are distinct Blood types, so
+///   they get their own entry points: `updateInterleaved` (for `InterleavedBuffer.data`)
+///   and `updateGLBuffer` (for `GLBufferAttribute`).
+/// - `attribute.onUploadCallback()` is skipped (Blood cannot store closures).
+/// - `throw new Error(...)` (unsupported array format / resized buffer) cannot throw:
+///   the message is stored in `attrs.lastError` and the update is skipped.
+namespace three.webgl
+
+/// WebGL enum values used by WebGLAttributes (spec-fixed).
+pub struct AttrGL {}
+
+pub const AttrGL.ARRAY_BUFFER: i32 = 0x8892
+pub const AttrGL.ELEMENT_ARRAY_BUFFER: i32 = 0x8893
+pub const AttrGL.FLOAT: i32 = 0x1406
+pub const AttrGL.HALF_FLOAT: i32 = 0x140B
+pub const AttrGL.UNSIGNED_SHORT: i32 = 0x1403
+pub const AttrGL.SHORT: i32 = 0x1402
+pub const AttrGL.UNSIGNED_INT: i32 = 0x1405
+pub const AttrGL.INT: i32 = 0x1404
+pub const AttrGL.BYTE: i32 = 0x1400
+pub const AttrGL.UNSIGNED_BYTE: i32 = 0x1401
+
+/// Cache key for a geometry attribute.
+pub fn attributeKey(geometryId: u64, name: str) -> str {
+    "$geometryId/$name"
+}
+
+/// Cache key for a geometry index attribute.
+pub fn indexKey(geometryId: u64) -> str {
+    "$geometryId/#index"
+}
+
+/// Cache key for a geometry's generated wireframe index attribute.
+pub fn wireframeKey(geometryId: u64) -> str {
+    "$geometryId/#wireframe"
+}
+
+/// Cache key for an object-owned attribute (`instanceMatrix` / `instanceColor`).
+pub fn objectAttributeKey(objectId: u64, name: str) -> str {
+    "o$objectId/$name"
+}
+
+priv fn pushU32LE(mut out: Vec<u8>, bits: u32) {
+    out.push((bits & 255u32).to_u8())
+    out.push(((bits >> 8u32) & 255u32).to_u8())
+    out.push(((bits >> 16u32) & 255u32).to_u8())
+    out.push(((bits >> 24u32) & 255u32).to_u8())
+}
+
+/// Serializes a `Float32Array`-like `Vec<f64>` (values narrowed to f32) to LE bytes.
+pub fn f64ArrayBytes(v: [f64]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.reserve(v.len() * 4u64)
+    for i in 0..v.len() {
+        pushU32LE(mut out, std.f32.to_bits(std.f64.to_f32(v[i])))
+    }
+    out
+}
+
+/// Serializes an `AttributeArray` to the raw bytes WebGL expects for its typed array.
+pub fn attributeArrayBytes(a: three.core.AttributeArray) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    match a {
+        .F64(v) => {
+            out.reserve(v.len() * 4u64)
+            for i in 0..v.len() {
+                pushU32LE(mut out, std.f32.to_bits(std.f64.to_f32(v[i])))
+            }
+        }
+        .U32(v) => {
+            out.reserve(v.len() * 4u64)
+            for i in 0..v.len() { pushU32LE(mut out, v[i]) }
+        }
+        .U16(v) => {
+            out.reserve(v.len() * 2u64)
+            for i in 0..v.len() {
+                out.push((v[i] & 255u16).to_u8())
+                out.push((v[i] >> 8u16).to_u8())
+            }
+        }
+        .U8(v) => {
+            for i in 0..v.len() { out.push(v[i]) }
+        }
+        .I8(v) => {
+            for i in 0..v.len() { out.push(v[i].to_u8()) }
+        }
+        .I16(v) => {
+            out.reserve(v.len() * 2u64)
+            for i in 0..v.len() {
+                let bits = v[i].to_u16()
+                out.push((bits & 255u16).to_u8())
+                out.push((bits >> 8u16).to_u8())
+            }
+        }
+        .I32(v) => {
+            out.reserve(v.len() * 4u64)
+            for i in 0..v.len() { pushU32LE(mut out, v[i].to_u32()) }
+        }
+    }
+    out
+}
+
+/// `array.BYTES_PER_ELEMENT`.
+pub fn attributeArrayBytesPerElement(a: three.core.AttributeArray) -> u64 {
+    match a {
+        .F64(_) => 4u64
+        .U32(_) => 4u64
+        .U16(_) => 2u64
+        .U8(_) => 1u64
+        .I8(_) => 1u64
+        .I16(_) => 2u64
+        .I32(_) => 4u64
+    }
+}
+
+/// `array.byteLength`.
+pub fn attributeArrayByteLength(a: three.core.AttributeArray) -> u64 {
+    three.core.AttributeArray.len(a) * attributeArrayBytesPerElement(a)
+}
+
+/// GL element type for an attribute array (the `instanceof` chain in `createBuffer`).
+pub fn attributeArrayGLType(a: three.core.AttributeArray) -> i32 {
+    match a {
+        .F64(_) => AttrGL.FLOAT
+        .U32(_) => AttrGL.UNSIGNED_INT
+        .U16(_) => AttrGL.UNSIGNED_SHORT
+        .I16(_) => AttrGL.SHORT
+        .I32(_) => AttrGL.INT
+        .I8(_) => AttrGL.BYTE
+        .U8(_) => AttrGL.UNSIGNED_BYTE
+    }
+}
+
+/// The cached GPU buffer record (`{ buffer, type, bytesPerElement, version, size }`).
+@derive(Copy)
+pub struct BufferData {
+    pub buffer: u64 = 0
+    pub type_: i32 = 0
+    pub bytesPerElement: u64 = 0
+    pub version: u64 = 0
+    pub size: u64 = 0
+}
+
+/// Sorts update ranges by `start` and merges adjacent / overlapping ranges, like the
+/// in-place pass in `updateBuffer`.
+pub fn mergeUpdateRanges(ranges: Vec<three.core.UpdateRange>) -> Vec<three.core.UpdateRange> {
+    let out = Vec.new<three.core.UpdateRange>()
+    for i in 0..ranges.len() {
+        out.push(ranges[i].clone())
+    }
+    // insertion sort by start (stable, matches Array.prototype.sort(ascStartSort))
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].start > key.start {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    let merged = Vec.new<three.core.UpdateRange>()
+    if n == 0u64 {
+        return merged
+    }
+    merged.push(out[0].clone())
+    let mergeIndex = 0u64
+    for k in 1..n {
+        let previousRange = merged[mergeIndex].clone()
+        let range = out[k].clone()
+        if range.start <= previousRange.start + previousRange.count + 1u64 {
+            let end = range.start + range.count - previousRange.start
+            let count = if previousRange.count > end { previousRange.count } else { end }
+            merged[mergeIndex] = three.core.UpdateRange { start: previousRange.start, count }
+        } else {
+            mergeIndex += 1u64
+            merged.push(range)
+        }
+    }
+    merged
+}
+
+/// The `WebGLAttributes` cache returned by `WebGLAttributes(gl)`.
+pub struct WebGLAttributes {
+    pub buffers: std.Map<str, BufferData> = std.Map.new()
+    pub lastError: str = ""
+}
+
+pub fn WebGLAttributes.new() -> WebGLAttributes {
+    WebGLAttributes {}
+}
+
+/// JS `createBuffer(attribute, bufferType)`; also inserts the record under `key`.
+pub fn WebGLAttributes.createBuffer(mut a: WebGLAttributes, move ctx: three.gl.GlContext, key: str, attribute: three.core.BufferAttribute, bufferType: i32) -> BufferData needs { three.gl.Gl } {
+    let size = attributeArrayByteLength(attribute.array)
+    let type_ = attributeArrayGLType(attribute.array)
+    let bytesPerElement = attributeArrayBytesPerElement(attribute.array)
+    let buffer = three.gl.Gl.createBuffer(move ctx)
+    three.gl.Gl.bindBuffer(move ctx, bufferType, buffer)
+    let bytes = attributeArrayBytes(attribute.array)
+    three.gl.Gl.bufferData(move ctx, bufferType, bytes, attribute.usage.to_i32())
+    // attribute.onUploadCallback() — skipped (no stored closures)
+    let data = BufferData {
+        buffer
+        type_
+        bytesPerElement
+        version: attribute.version
+        size
+    }
+    a.buffers.insert(key.clone(), data)
+    data
+}
+
+/// JS `updateBuffer(buffer, attribute, bufferType)`; returns the record with the new version.
+pub fn WebGLAttributes.updateBuffer(mut a: WebGLAttributes, move ctx: three.gl.GlContext, data: BufferData, mut attribute: three.core.BufferAttribute, bufferType: i32) -> BufferData needs { three.gl.Gl } {
+    let _ = a
+    three.gl.Gl.bindBuffer(move ctx, bufferType, data.buffer)
+    if attribute.updateRanges.len() == 0u64 {
+        let bytes = attributeArrayBytes(attribute.array)
+        three.gl.Gl.bufferSubData(move ctx, bufferType, 0i64, bytes)
+    } else {
+        let merged = mergeUpdateRanges(attribute.updateRanges)
+        let bytes = attributeArrayBytes(attribute.array)
+        let bpe = attributeArrayBytesPerElement(attribute.array)
+        for i in 0..merged.len() {
+            let range = merged[i].clone()
+            three.gl.Gl.bufferSubDataRange(
+                move ctx,
+                bufferType,
+                (range.start * bpe).to_i64(),
+                bytes,
+                (range.start * bpe).to_i64(),
+                (range.count * bpe).to_i64()
+            )
+        }
+        attribute.clearUpdateRanges()
+    }
+    // attribute.onUploadCallback() — skipped
+    let out = data
+    out.version = attribute.version
+    out
+}
+
+/// JS `get(attribute)`.
+pub fn WebGLAttributes.get(a: WebGLAttributes, key: str) -> Option<BufferData> {
+    a.buffers.lookup(key)
+}
+
+/// JS `remove(attribute)`.
+pub fn WebGLAttributes.remove(mut a: WebGLAttributes, move ctx: three.gl.GlContext, key: str) needs { three.gl.Gl } {
+    match a.buffers.lookup(key) {
+        .Some(data) => {
+            three.gl.Gl.deleteBuffer(move ctx, data.buffer)
+            let _ = a.buffers.remove(key)
+        }
+        .None => {}
+    }
+}
+
+/// JS `update(attribute, bufferType)` for a `BufferAttribute`.
+pub fn WebGLAttributes.update(mut a: WebGLAttributes, move ctx: three.gl.GlContext, key: str, mut attribute: three.core.BufferAttribute, bufferType: i32) needs { three.gl.Gl } {
+    match a.buffers.lookup(key) {
+        .None => {
+            let _ = a.createBuffer(move ctx, key, attribute, bufferType)
+        }
+        .Some(data) => {
+            if data.version < attribute.version {
+                if data.size != attributeArrayByteLength(attribute.array) {
+                    a.lastError = "THREE.WebGLAttributes: The size of the buffer attribute's array buffer does not match the original size. Resizing buffer attributes is not supported."
+                    return
+                }
+                let updated = a.updateBuffer(move ctx, data, mut attribute, bufferType)
+                a.buffers.insert(key.clone(), updated)
+            }
+        }
+    }
+}
+
+/// `update` for an `InterleavedBuffer` (three.js reaches it through an
+/// `InterleavedBufferAttribute`'s `.data`; the port has no such attribute in
+/// `BufferGeometry.attributes`, so callers key the buffer explicitly).
+pub fn WebGLAttributes.updateInterleaved(mut a: WebGLAttributes, move ctx: three.gl.GlContext, key: str, mut buffer: three.core.InterleavedBuffer, bufferType: i32) needs { three.gl.Gl } {
+    let size = buffer.array.len() * 4u64
+    match a.buffers.lookup(key) {
+        .None => {
+            let handle = three.gl.Gl.createBuffer(move ctx)
+            three.gl.Gl.bindBuffer(move ctx, bufferType, handle)
+            let bytes = f64ArrayBytes(buffer.array)
+            three.gl.Gl.bufferData(move ctx, bufferType, bytes, buffer.usage.to_i32())
+            let data = BufferData { buffer: handle, type_: AttrGL.FLOAT, bytesPerElement: 4u64, version: buffer.version, size }
+            a.buffers.insert(key.clone(), data)
+        }
+        .Some(data) => {
+            if data.version < buffer.version {
+                if data.size != size {
+                    a.lastError = "THREE.WebGLAttributes: The size of the buffer attribute's array buffer does not match the original size. Resizing buffer attributes is not supported."
+                    return
+                }
+                three.gl.Gl.bindBuffer(move ctx, bufferType, data.buffer)
+                if buffer.updateRanges.len() == 0u64 {
+                    let bytes = f64ArrayBytes(buffer.array)
+                    three.gl.Gl.bufferSubData(move ctx, bufferType, 0i64, bytes)
+                } else {
+                    let merged = mergeUpdateRanges(buffer.updateRanges)
+                    let bytes = f64ArrayBytes(buffer.array)
+                    for i in 0..merged.len() {
+                        let range = merged[i].clone()
+                        three.gl.Gl.bufferSubDataRange(
+                            move ctx,
+                            bufferType,
+                            (range.start * 4u64).to_i64(),
+                            bytes,
+                            (range.start * 4u64).to_i64(),
+                            (range.count * 4u64).to_i64()
+                        )
+                    }
+                    buffer.clearUpdateRanges()
+                }
+                let updated = data
+                updated.version = buffer.version
+                a.buffers.insert(key.clone(), updated)
+            }
+        }
+    }
+}
+
+/// `update` for an externally owned `GLBufferAttribute` (no GL call: it records the
+/// user-supplied handle / type / elementSize).
+pub fn WebGLAttributes.updateGLBuffer(mut a: WebGLAttributes, key: str, attribute: three.core.GLBufferAttribute) {
+    match a.buffers.lookup(key) {
+        .Some(cached) => {
+            if cached.version < attribute.version {
+                a.buffers.insert(key.clone(), BufferData {
+                    buffer: attribute.buffer
+                    type_: attribute.type.to_i32()
+                    bytesPerElement: attribute.elementSize
+                    version: attribute.version
+                    size: 0u64
+                })
+            }
+        }
+        .None => {
+            a.buffers.insert(key.clone(), BufferData {
+                buffer: attribute.buffer
+                type_: attribute.type.to_i32()
+                bytesPerElement: attribute.elementSize
+                version: attribute.version
+                size: 0u64
+            })
+        }
+    }
+}

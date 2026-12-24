@@ -1,0 +1,508 @@
+/// Port of three/src/nodes/core/Node.js (three.js r189dev).
+/// Base TSL node: common node state (id, nodeType, update types, version, name,
+/// global/parents/assignable flags, value) plus the tagged `NodeKind` payload that
+/// replaces three.js's class hierarchy.
+///
+/// Port notes / design:
+/// - Blood has no inheritance and no closures stored in fields, so every core node type
+///   is a variant of the `NodeKind` enum carried by the single `Node` struct. Each
+///   `src/nodes/<Name>.blood` file owns one variant: its constructor (`const_node`,
+///   `var_node`, ...), its `generate` / `generate_node_type` / `is_cacheable` logic,
+///   and registers its arm in the `Node.generate` / `Node.generate_node_type` /
+///   `Node.is_cacheable` dispatch matches defined here.
+/// - `Node.new(node_type)` takes a `str` (empty string = JS `null` nodeType).
+/// - `id` defaults to 0 (no module-level counter, same convention as Object3D); use
+///   `NodeBuilder.assign_ids` / `Node.with_id` to give nodes unique ids for builder data.
+/// - `onUpdate` / `onFrameUpdate` / `onRenderUpdate` / `onObjectUpdate` / `onReference`
+///   are omitted: they store bound JS closures. `update`, `updateBefore`, `updateAfter`
+///   have no bodies (abstract in three.js).
+/// - `getChildren` / `traverse` / `getCacheKey` work from the explicit `children()` list
+///   (no `Object.getOwnPropertyNames` reflection).
+/// - `serialize` / `deserialize` / `toJSON` are skipped.
+/// - `Node` does not embed an EventDispatcher; `dispose()` is a no-op kept for API shape.
+/// - `getNodeType(builder)` computes `generate_node_type` directly (no per-output type
+///   cache in the node; the builder's NodeData is only written during `build`).
+namespace three.nodes
+
+/// A TSL node. `kind` selects the concrete node type; the other fields are the base
+/// state shared by every three.js Node subclass.
+pub struct Node {
+    pub id: u64 = 0
+    pub node_type: Option<str> = .None
+    pub value: NodeValue = .Null
+    pub update_type: str = "none"
+    pub update_before_type: str = "none"
+    pub update_after_type: str = "none"
+    pub version: u64 = 0
+    pub name: str = ""
+    pub global: bool = false
+    pub parents: bool = false
+    pub assignable: bool = false
+    pub kind: NodeKind
+}
+
+pub enum NodeKind {
+    Bare
+    Const { is_weak: bool }
+    Temp
+    Input { precision: Option<str> }
+    Property { varying: bool, placeholder: Option<Node> }
+    Parameter
+    Var { node: Node, read_only: bool, address_space: Option<str> }
+    Assign { target: Node, source: Node }
+    Array { count: u64, values: Vec<Node> }
+    Index { scope: str }
+    Attribute { attribute_name: str }
+    OutputStruct { members: Vec<Node> }
+    Bypass { output: Node, call: Node }
+    Context { node: Option<Node>, value: NodeContext }
+    Varying { node: Node, interpolation_type: Option<str>, interpolation_sampling: Option<str> }
+    Uniform { group: UniformGroup }
+    UniformGroup { shared: bool, order: f64 }
+    Struct { struct_type: Node, values: Vec<Node> }
+    StructType { members_layout: Vec<StructMember> }
+    MRT { output_nodes: Vec<Node>, blend_modes: Vec<MrtBlendMode>, clear_colors: Vec<MrtClearColor> }
+    Stack { nodes: Vec<Node>, output_node: Option<Node> }
+    Isolate { node: Node, parent: bool }
+    Deferred { node: Node, name: str, params: Vec<Node> }
+    SubBuild { node: Node, name: str }
+    OverrideContext { override_nodes: Vec<Node>, flow_node: Option<Node>, shader_stage: Option<str> }
+    Inspector { node: Node, name: str }
+}
+
+/// `new Node( nodeType = null )` — pass "" for the null nodeType.
+pub fn Node.new(node_type: str) -> Node {
+    let nt: Option<str> = if node_type == "" {.None } else { .Some(node_type.clone()) }
+    return Node { id: 0u64, node_type: nt, value: .Null, kind: .Bare }
+}
+
+/// Builds a `Node` with the given kind and the base defaults (id 0, no nodeType).
+pub fn Node.with_kind(move kind: NodeKind) -> Node {
+    return Node { id: 0u64, node_type: .None, value: .Null, kind }
+}
+
+/// Copy of `n` with a different id.
+pub fn Node.with_id(n: Node, id: u64) -> Node {
+    let out = n.clone()
+    out.id = id
+    return out
+}
+
+/// `static get type()` — the three.js class name of this node kind.
+pub fn Node.type_name(n: Node) -> str {
+    match n.kind.clone() {
+        .Bare => "Node",
+        .Const { .. } => "ConstNode",
+        .Temp => "TempNode",
+        .Input { .. } => "InputNode",
+        .Property { .. } => "PropertyNode",
+        .Parameter => "ParameterNode",
+        .Var { .. } => "VarNode",
+        .Assign { .. } => "AssignNode",
+        .Array { .. } => "ArrayNode",
+        .Index { .. } => "IndexNode",
+        .Attribute { .. } => "AttributeNode",
+        .OutputStruct { .. } => "OutputStructNode",
+        .Bypass { .. } => "BypassNode",
+        .Context { .. } => "ContextNode",
+        .Varying { .. } => "VaryingNode",
+        .Uniform { .. } => "UniformNode",
+        .UniformGroup { .. } => "UniformGroupNode",
+        .Struct { .. } => "StructNode",
+        .StructType { .. } => "StructTypeNode",
+        .MRT { .. } => "MRTNode",
+        .Stack { .. } => "StackNode",
+        .Isolate { .. } => "IsolateNode",
+        .Deferred { .. } => "DeferredNode",
+        .SubBuild { .. } => "SubBuild",
+        .OverrideContext { .. } => "OverrideContextNode",
+        .Inspector { .. } => "InspectorNode"
+    }
+}
+
+/// `isCacheable()` — true unless the node kind overrides it to false.
+pub fn Node.is_cacheable(n: Node) -> bool {
+    match n.kind.clone() {
+        .Temp => true,
+        .Input { .. } => false,
+        .Property { .. } => false,
+        .Var { .. } => false,
+        .Assign { .. } => false,
+        .Attribute { .. } => false,
+        .OutputStruct { .. } => false,
+        .Bypass { .. } => false,
+        .Context { .. } => false,
+        .Varying { .. } => false,
+        .Struct { .. } => false,
+        .StructType { .. } => false,
+        .Stack { .. } => false,
+        .Isolate { .. } => false,
+        .Deferred { .. } => false,
+        .SubBuild { .. } => false,
+        .Inspector { .. } => false,
+        _ => true
+    }
+}
+
+/// `isDeadCode( builder )` — default false; PropertyNode / VarNode / AssignNode / ContextNode
+/// delegate to their own rules (simplified: only the kind-local conditions that do not
+/// require usage counts are evaluated).
+pub fn Node.is_dead_code(n: Node, builder: NodeBuilder) -> bool {
+    match n.kind.clone() {
+        .Context { node, .. } => match node {
+            .Some(child) => child.is_dead_code(builder),
+            .None => false
+        },
+        .Assign { target, .. } => target.is_dead_code(builder),
+        _ => false
+    }
+}
+
+/// `toAssignable()` — marks the node assignable (returns the copy).
+pub fn Node.to_assignable(n: Node) -> Node {
+    let out = n.clone()
+    out.assignable = true
+    return out
+}
+
+/// `needsUpdate = true` setter — increments the version.
+pub fn Node.set_needs_update(mut n: Node) {
+    n.version += 1u64
+}
+
+/// `getUpdateType()`.
+pub fn Node.get_update_type(n: Node) -> str {
+    return n.update_type.clone()
+}
+
+/// `getUpdateBeforeType()`.
+pub fn Node.get_update_before_type(n: Node) -> str {
+    return n.update_before_type.clone()
+}
+
+/// `getUpdateAfterType()`.
+pub fn Node.get_update_after_type(n: Node) -> str {
+    return n.update_after_type.clone()
+}
+
+/// `updateReference()` — returns the node itself.
+pub fn Node.update_reference(n: Node) -> Node {
+    return n.clone()
+}
+
+/// `isGlobal()`.
+pub fn Node.is_global(n: Node) -> bool {
+    return n.global
+}
+
+/// `getHash()` — the node id by default; named nodes (Property/Varying/Attribute) override.
+pub fn Node.get_hash(n: Node) -> f64 {
+    match n.kind.clone() {
+        .Property { .. } => {
+            if n.name != "" { return hash_string(n.name) }
+            return n.id.to_f64()
+        },
+        .Varying { .. } => {
+            if n.name != "" { return hash_string(n.name) }
+            return n.id.to_f64()
+        },
+        .Attribute { .. } => {
+            return hash_string(n.name)
+        },
+        .Parameter => {
+            return n.id.to_f64()
+        },
+        _ => return n.id.to_f64()
+    }
+}
+
+/// `customCacheKey()` — `hashString( type + ':' + name + ':' + varying )` for
+/// PropertyNode; the node id otherwise.
+pub fn Node.custom_cache_key(n: Node) -> f64 {
+    match n.kind.clone() {
+        .Property { varying, .. } => {
+            let v = if varying { "1" } else { "0" }
+            return hash_string("PropertyNode:${n.name}:${v}")
+        },
+        _ => return n.id.to_f64()
+    }
+}
+
+/// `getCacheKey( force )` — recursive hash of the type name, children cache keys and
+/// custom cache key. (three.js hashes property names too; the port hashes child order.)
+pub fn Node.get_cache_key(n: Node) -> f64 {
+    let values: Vec<f64> = Vec.new()
+    values.push(hash_string(n.type_name()))
+    for c in n.children() {
+        values.push(c.get_cache_key())
+    }
+    values.push(n.custom_cache_key())
+    return hash(values.view_of())
+}
+
+/// `getChildren()` — the direct child nodes of this node (in three.js this is derived
+/// from own properties; here it is derived from the `NodeKind` payload).
+pub fn Node.children(n: Node) -> Vec<Node> {
+    let out: Vec<Node> = Vec.new()
+    match n.kind.clone() {
+        .Property { placeholder, .. } => {
+            match placeholder {
+                .Some(p) => out.push(p.clone()),
+                .None => {}
+            }
+        },
+        .Var { node, .. } => { out.push(node.clone()) },
+        .Assign { target, source } => {
+            out.push(target.clone())
+            out.push(source.clone())
+        },
+        .Array { values, .. } => {
+            for v in values { out.push(v.clone()) }
+        },
+        .OutputStruct { members } => {
+            for v in members { out.push(v.clone()) }
+        },
+        .Bypass { output, call } => {
+            out.push(output.clone())
+            out.push(call.clone())
+        },
+        .Context { node, .. } => {
+            match node {
+                .Some(c) => out.push(c.clone()),
+                .None => {}
+            }
+        },
+        .Varying { node, .. } => { out.push(node.clone()) },
+        .Struct { struct_type, values } => {
+            for v in values { out.push(v.clone()) }
+            out.push(struct_type.clone())
+        },
+        .MRT { output_nodes, .. } => {
+            for v in output_nodes { out.push(v.clone()) }
+        },
+        .Stack { nodes, output_node } => {
+            for v in nodes { out.push(v.clone()) }
+            match output_node {
+                .Some(o) => out.push(o.clone()),
+                .None => {}
+            }
+        },
+        .Isolate { node, .. } => { out.push(node.clone()) },
+        .Deferred { node, params, .. } => {
+            out.push(node.clone())
+            for p in params { out.push(p.clone()) }
+        },
+        .SubBuild { node, .. } => { out.push(node.clone()) },
+        .OverrideContext { override_nodes, flow_node, .. } => {
+            for v in override_nodes { out.push(v.clone()) }
+            match flow_node {
+                .Some(f) => out.push(f.clone()),
+                .None => {}
+            }
+        },
+        .Inspector { node, .. } => { out.push(node.clone()) },
+        _ => {}
+    }
+    return out
+}
+
+/// `traverse( callback )` — pre-order visit of the node tree, collected into a Vec
+/// (Blood has no closures; callers iterate the returned list).
+pub fn Node.collect(n: Node) -> Vec<Node> {
+    let out: Vec<Node> = Vec.new()
+    out.push(n.clone())
+    let i: u64 = 0
+    while i < out.len() {
+        let cur = out[i].clone()
+        for c in cur.children() {
+            out.push(c.clone())
+        }
+        i += 1
+    }
+    return out
+}
+
+/// `dispose()` — three.js dispatches a `'dispose'` event; nodes are values here so this
+/// is a no-op kept for API shape.
+pub fn Node.dispose(n: Node) {}
+
+/// `getArrayCount()` — null unless overridden (VarNode / ArrayNode).
+pub fn Node.get_array_count(n: Node, builder: NodeBuilder) -> Option<u64> {
+    match n.kind.clone() {
+        .Array { count, .. } => return .Some(count.clone()),
+        .Var { node, .. } => return node.get_array_count(builder),
+        _ => return .None
+    }
+}
+
+/// `getMemberType( builder, name )` — "void" unless overridden.
+pub fn Node.get_member_type(n: Node, builder: NodeBuilder, name: str) -> str {
+    match n.kind.clone() {
+        .Var { node, .. } => return node.get_member_type(builder, name),
+        .Context { node, .. } => {
+            match node {
+                .Some(c) => return c.get_member_type(builder, name),
+                .None => return "void"
+            }
+        },
+        .Array { values, .. } => {
+            match n.node_type {
+                .None => {
+                    if values.len() > 0u64 { return values[0].get_member_type(builder, name) }
+                },
+                .Some(_) => {}
+            }
+            return "void"
+        },
+        .Parameter => {
+            let type = n.get_node_type(builder)
+            let st = builder.getStructTypeNode(type)
+            let mt = st.get_member_type(builder, name)
+            if mt == "void" { return "float" }
+            return mt
+        },
+        .Struct { struct_type, .. } => return struct_type.get_member_type(builder, name),
+        _ => return "void"
+    }
+}
+
+/// `getElementType( builder )`.
+pub fn Node.get_element_type(n: Node, builder: NodeBuilder) -> str {
+    match n.kind.clone() {
+        .Array { .. } => return n.get_node_type(builder),
+        .Var { node, .. } => return node.get_element_type(builder),
+        .Context { node, .. } => {
+            match node {
+                .Some(c) => return c.get_element_type(builder),
+                .None => return builder.get_element_type(n.get_node_type(builder))
+            }
+        },
+        .Struct { struct_type, .. } => return struct_type.get_element_type(builder),
+        _ => return builder.get_element_type(n.get_node_type(builder))
+    }
+}
+
+/// `getPaddedType( builder )` — helper used by ArrayElementNode (returns the node type).
+pub fn Node.get_padded_type(n: Node, builder: NodeBuilder) -> str {
+    return n.get_node_type(builder)
+}
+
+/// `getInputType( builder )` — the node type, except UniformNode maps `bool` to `uint`.
+pub fn Node.get_input_type(n: Node, builder: NodeBuilder) -> str {
+    let t = n.get_node_type(builder)
+    match n.kind.clone() {
+        .Uniform { .. } => {
+            if t == "bool" { return "uint" }
+        },
+        _ => {}
+    }
+    return t
+}
+
+/// `getNodeType( builder, output = null )` — computes the node type (pass "" for the JS
+/// `null` output; output-dependent types are handled by `generate_node_type_output`).
+pub fn Node.get_node_type(n: Node, builder: NodeBuilder) -> str {
+    return n.generate_node_type(builder)
+}
+
+/// `getNodeType( builder, output )` for an explicit output type string (used by
+/// AssignNode, whose type is `void` when output is `void`).
+pub fn Node.get_node_type_for_output(n: Node, builder: NodeBuilder, output: str) -> str {
+    match n.kind.clone() {
+        .Assign { target, .. } => {
+            if output != "void" { return target.get_node_type(builder) }
+            return "void"
+        },
+        _ => return n.generate_node_type(builder)
+    }
+}
+
+/// `generateNodeType( builder, output = null )` — node-kind specific type inference.
+pub fn Node.generate_node_type(n: Node, builder: NodeBuilder) -> str {
+    match n.kind.clone() {
+        .Bare => return match n.node_type { .Some(t) => t.clone(), .None => "" },
+        .Temp => return match n.node_type { .Some(t) => t.clone(), .None => "" },
+        .Const { .. } => return const_generate_node_type(n),
+        .Input { .. } => return input_generate_node_type(n),
+        .Uniform { .. } => return uniform_generate_node_type(n),
+        .Property { .. } => return property_generate_node_type(n, builder),
+        .Parameter => return match n.node_type { .Some(t) => t.clone(), .None => "" },
+        .Var { node, .. } => return node.get_node_type(builder),
+        .Assign { target, .. } => return target.get_node_type(builder),
+        .Array { .. } => return array_generate_node_type(n, builder),
+        .Index { .. } => return "uint",
+        .Attribute { .. } => return attribute_generate_node_type(n, builder),
+        .OutputStruct { .. } => return "OutputType",
+        .MRT { .. } => return "OutputType",
+        .Bypass { output, .. } => return output.get_node_type(builder),
+        .Context { node, .. } => {
+            match node {
+                .Some(c) => return c.get_node_type(builder),
+                .None => return ""
+            }
+        },
+        .Varying { node, .. } => return node.get_node_type(builder),
+        .UniformGroup { .. } => return "",
+        .Struct { struct_type, .. } => return struct_type.get_node_type(builder),
+        .StructType { .. } => return struct_type_generate_node_type(n, builder),
+        .Stack { output_node, .. } => {
+            match output_node {
+                .Some(o) => return o.get_node_type(builder),
+                .None => return "void"
+            }
+        },
+        .Isolate { node, .. } => return node.get_node_type(builder),
+        .Deferred { node, .. } => return node.get_node_type(builder),
+        .SubBuild { node, .. } => return node.get_node_type(builder),
+        .OverrideContext { .. } => return "",
+        .Inspector { node, .. } => return node.get_node_type(builder)
+    }
+}
+
+/// `generate( builder, output )` — emits the shader snippet for this node.
+pub fn Node.generate(n: Node, mut builder: NodeBuilder, output: str) -> str {
+    match n.kind.clone() {
+        .Bare => return "",
+        .Temp => return "",
+        .Const { .. } => return const_generate(n, mut builder, output),
+        .Input { .. } => return input_generate(n, builder, output),
+        .Uniform { .. } => return uniform_generate(n, mut builder, output),
+        .Property { .. } => return property_generate(n, mut builder),
+        .Parameter => return n.name.clone(),
+        .Var { .. } => return var_generate(n, mut builder),
+        .Assign { .. } => return assign_generate(n, mut builder, output),
+        .Array { .. } => return array_generate(n, mut builder),
+        .Index { .. } => return index_generate(n, mut builder),
+        .Attribute { .. } => return attribute_generate(n, mut builder),
+        .OutputStruct { .. } => return output_struct_generate(n, mut builder),
+        .MRT { .. } => return mrt_generate(n, mut builder),
+        .Bypass { .. } => return bypass_generate(n, mut builder),
+        .Context { .. } => return context_generate(n, mut builder, output),
+        .Varying { .. } => return varying_generate(n, mut builder),
+        .UniformGroup { .. } => return "",
+        .Struct { .. } => return struct_generate(n, mut builder),
+        .StructType { .. } => return struct_type_generate(n, builder),
+        .Stack { .. } => return stack_generate(n, mut builder),
+        .Isolate { node, .. } => return node.build(mut builder, output),
+        .Deferred { node, .. } => return node.build(mut builder, output),
+        .SubBuild { node, .. } => return node.build(mut builder, output),
+        .OverrideContext { .. } => return context_generate(n, mut builder, output),
+        .Inspector { node, .. } => return node.build(mut builder, output)
+    }
+}
+
+/// `build( builder, output = null )` — pass "" for the JS `null` output.
+/// Runs the builder's single-pass build (see NodeBuilder.build).
+pub fn Node.build(n: Node, mut builder: NodeBuilder, output: str) -> str {
+    return builder.build_node(n, output)
+}
+
+/// `setup( builder )` — returns the output node override, if any (default: none).
+pub fn Node.setup(n: Node, builder: NodeBuilder) -> Option<Node> {
+    return .None
+}
+
+/// `isAssignable( builder )`.
+pub fn Node.is_assignable(n: Node, builder: NodeBuilder) -> bool {
+    return n.assignable
+}

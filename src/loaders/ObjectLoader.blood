@@ -1,0 +1,464 @@
+/// Port of three/src/loaders/ObjectLoader.js (three.js r189dev).
+/// Deserializes a scene graph plus its geometries, materials, textures and animations.
+///
+/// Port notes / deviations:
+/// - Blood has no inheritance / dynamic values, so the parsed scene graph is a
+///   `ParsedNode` tree: each node owns a `three.core.Object3D` (`object`, with its
+///   children attached) plus the typed payload (`object_type`, `geometry_uuid`,
+///   `material_uuid` / `material_uuids`, `animations`, raw `data` JSON). Callers map the
+///   payload onto the concrete structs (`Mesh`, `Line`, lights, cameras, ...).
+/// - `parse(json: str) -> Option<ObjectLoaderResult>` takes JSON text and returns the
+///   bundle `{ object, geometries, materials, textures, images, animations }`.
+/// - `parseShapes` is skipped (no `Shape.fromJSON`); `parseSkeletons` / `bindSkeletons`
+///   are skipped (`Skeleton.fromJSON` is not ported); `bindLightTargets` is a no-op.
+/// - `parseImages` does not fetch: string URLs yield empty `TextureSource`s (recorded so
+///   textures keep their shape); inline `{ data, width, height }` images become
+///   `TextureSource`s with raw bytes.
+/// - `parseGeometries` handles `BufferGeometry` / `InstancedBufferGeometry` through
+///   `BufferGeometryLoader`; other geometry types (BoxGeometry.fromJSON etc.) are skipped.
+/// - `parseMaterials` uses `MaterialLoader`, which fills base-material fields only
+///   (subtype `fromJSON` is not ported).
+/// - `parseObject` handles all object types generically (no `new Mesh(...)` etc.): the
+///   type string, transform, flags and layers are applied to the owned `Object3D`.
+/// - `load` takes a host callback `host(resolvedUrl) -> Option<str>` instead of fetch.
+namespace three.loaders
+
+/// One deserialized scene-graph node (see file header).
+pub struct ParsedNode {
+    pub object_type: str = "Object3D"
+    pub uuid: str = ""
+    pub name: str = ""
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub geometry_uuid: Option<str> = .None
+    pub material_uuid: Option<str> = .None
+    pub material_uuids: Vec<str> = Vec.new()
+    pub animations: Vec<str> = Vec.new()
+    pub data: JsonValue = JsonValue.Null
+    pub children: Vec<ParsedNode> = Vec.new()
+}
+
+/// A deserialized `images[]` entry: one source or an array of face sources.
+pub struct ParsedImage {
+    pub sources: Vec<three.textures.TextureSource> = Vec.new()
+    pub is_array: bool = false
+}
+
+/// Result of `ObjectLoader.parse`.
+pub struct ObjectLoaderResult {
+    pub object: ParsedNode = ParsedNode {}
+    pub geometries: std.Map<str, three.core.BufferGeometry> = std.Map.new()
+    pub materials: std.Map<str, three.materials.Material> = std.Map.new()
+    pub textures: std.Map<str, three.textures.Texture> = std.Map.new()
+    pub images: std.Map<str, ParsedImage> = std.Map.new()
+    pub animations: std.Map<str, JsonValue> = std.Map.new()
+}
+
+pub struct ObjectLoader {
+    pub loader: Loader = Loader.default()
+}
+
+/// `new ObjectLoader(manager)`.
+pub fn ObjectLoader.new(manager: LoadingManager) -> ObjectLoader {
+    ObjectLoader { loader: Loader.new(manager) }
+}
+
+/// `new ObjectLoader()` with a fresh default manager.
+pub fn ObjectLoader.default() -> ObjectLoader {
+    ObjectLoader {}
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn ol_f64_array(v: JsonValue) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if v.as_arr() is .Some(a) {
+        for i in 0..a.len() {
+            out.push(a[i].as_f64() ?? 0.0)
+        }
+    }
+    return out
+}
+
+fn ol_parse_constant(value: JsonValue, kind: str) -> i64 {
+    if value.as_f64() is .Some(n) {
+        return n.to_i64()
+    }
+    let name = value.as_str() ?? ""
+    if kind == "mapping" {
+        if name == "UVMapping" { return three.constants.UVMapping }
+        if name == "CubeReflectionMapping" { return three.constants.CubeReflectionMapping }
+        if name == "CubeRefractionMapping" { return three.constants.CubeRefractionMapping }
+        if name == "EquirectangularReflectionMapping" { return three.constants.EquirectangularReflectionMapping }
+        if name == "EquirectangularRefractionMapping" { return three.constants.EquirectangularRefractionMapping }
+        return three.constants.UVMapping
+    }
+    if kind == "wrapping" {
+        if name == "RepeatWrapping" { return three.constants.RepeatWrapping }
+        if name == "ClampToEdgeWrapping" { return three.constants.ClampToEdgeWrapping }
+        if name == "MirroredRepeatWrapping" { return three.constants.MirroredRepeatWrapping }
+        return three.constants.ClampToEdgeWrapping
+    }
+    // filter
+    if name == "NearestFilter" { return three.constants.NearestFilter }
+    if name == "NearestMipmapNearestFilter" { return three.constants.NearestMipmapNearestFilter }
+    if name == "NearestMipmapLinearFilter" { return three.constants.NearestMipmapLinearFilter }
+    if name == "LinearFilter" { return three.constants.LinearFilter }
+    if name == "LinearMipmapNearestFilter" { return three.constants.LinearMipmapNearestFilter }
+    if name == "LinearMipmapLinearFilter" { return three.constants.LinearMipmapLinearFilter }
+    return three.constants.LinearFilter
+}
+
+fn ol_opt_i64(data: JsonValue, key: str) -> Option<i64> {
+    let v = data.get(key) ?? return .None
+    if v.is_null() { return .None }
+    return .Some((v.as_f64() ?? 0.0).to_i64())
+}
+
+fn ol_apply_texture_fields(mut t: three.textures.Texture, data: JsonValue) {
+    t.uuid = data.get_str("uuid", "")
+    if data.has("name") { t.name = data.get_str("name", "") }
+    if data.get("mapping") is .Some(v) { t.mapping = ol_parse_constant(v.clone(), "mapping") }
+    if data.has("channel") { t.channel = data.get_u64("channel", t.channel) }
+    if data.get("offset") is .Some(v) { t.offset.fromArray(ol_f64_array(v.clone()), 0u64) }
+    if data.get("repeat") is .Some(v) { t.repeat.fromArray(ol_f64_array(v.clone()), 0u64) }
+    if data.get("center") is .Some(v) { t.center.fromArray(ol_f64_array(v.clone()), 0u64) }
+    if data.has("rotation") { t.rotation = data.get_f64("rotation", t.rotation) }
+    if data.get("wrap") is .Some(wv) {
+        if wv.as_arr() is .Some(wa) {
+            if wa.len() >= 2u64 {
+                t.wrapS = ol_parse_constant(wa[0].clone(), "wrapping")
+                t.wrapT = ol_parse_constant(wa[1].clone(), "wrapping")
+            }
+        }
+    }
+    if data.has("format") { t.format = (data.get_f64("format", t.format.to_f64())).to_i64() }
+    if data.has("internalFormat") { t.internalFormat = ol_opt_i64(data, "internalFormat") }
+    if data.has("type") { t.type = (data.get_f64("type", t.type.to_f64())).to_i64() }
+    if data.has("colorSpace") { t.colorSpace = data.get_str("colorSpace", "") }
+    if data.get("minFilter") is .Some(v) { t.minFilter = ol_parse_constant(v.clone(), "filter") }
+    if data.get("magFilter") is .Some(v) { t.magFilter = ol_parse_constant(v.clone(), "filter") }
+    if data.has("anisotropy") { t.anisotropy = data.get_f64("anisotropy", t.anisotropy) }
+    if data.has("flipY") { t.flipY = data.get_bool("flipY", t.flipY) }
+    if data.has("generateMipmaps") { t.generateMipmaps = data.get_bool("generateMipmaps", t.generateMipmaps) }
+    if data.has("mipmapsAutoUpdate") { t.mipmapsAutoUpdate = data.get_bool("mipmapsAutoUpdate", t.mipmapsAutoUpdate) }
+    if data.has("premultiplyAlpha") { t.premultiplyAlpha = data.get_bool("premultiplyAlpha", t.premultiplyAlpha) }
+    if data.has("unpackAlignment") { t.unpackAlignment = data.get_u64("unpackAlignment", t.unpackAlignment) }
+    if data.has("compareFunction") { t.compareFunction = ol_opt_i64(data, "compareFunction") }
+    if data.has("normalized") { t.normalized = data.get_bool("normalized", t.normalized) }
+}
+
+fn ol_source_from_object(obj: JsonValue) -> three.textures.TextureSource {
+    let bytes = Vec.new<u8>()
+    if obj.get("data") is .Some(dv) {
+        if dv.as_arr() is .Some(da) {
+            for i in 0..da.len() {
+                let n = da[i].as_f64() ?? 0.0
+                bytes.push(n.to_i64().to_u8())
+            }
+        }
+    }
+    let w = obj.get_f64("width", 0.0)
+    let h = obj.get_f64("height", 0.0)
+    let src = three.textures.TextureSource.new(bytes, w, h)
+    src.isDataTexture = true
+    return src
+}
+
+fn ol_deserialize_image(image: JsonValue) -> three.textures.TextureSource {
+    if image.as_str() is .Some(_u) {
+        // Remote image URL: not fetched (host IO would be required).
+        return three.textures.TextureSource.empty()
+    }
+    if image.as_obj() is .Some(_) {
+        return ol_source_from_object(image)
+    }
+    return three.textures.TextureSource.empty()
+}
+
+fn ol_parse_images(json: JsonValue) -> std.Map<str, ParsedImage> {
+    let images = std.Map.new<str, ParsedImage>()
+    let items = json.as_arr() ?? return images
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let uuid = item.get_str("uuid", "")
+        let entry = ParsedImage {}
+        let url = item.get("url") ?? JsonValue.Null
+        if url.as_arr() is .Some(ua) {
+            entry.is_array = true
+            for j in 0..ua.len() {
+                entry.sources.push(ol_deserialize_image(ua[j].clone()))
+            }
+        } else if url.as_str() is .Some(_u) {
+            entry.sources.push(ol_deserialize_image(url.clone()))
+        } else if url.as_obj() is .Some(_) {
+            entry.sources.push(ol_deserialize_image(url.clone()))
+        }
+        images.insert(uuid, entry)
+    }
+    return images
+}
+
+fn ol_parse_textures(json: JsonValue, images: std.Map<str, ParsedImage>) -> std.Map<str, three.textures.Texture> {
+    let textures = std.Map.new<str, three.textures.Texture>()
+    let items = json.as_arr() ?? return textures
+    for i in 0..items.len() {
+        let data = items[i].clone()
+        let uuid = data.get_str("uuid", "")
+        let image_key = data.get_str("image", "")
+        let entry = images.get_cloned(image_key) ?? ParsedImage {}
+        let tex = three.textures.Texture.default()
+        if entry.is_array {
+            let cube = three.textures.CubeTexture.default()
+            cube.images = entry.sources.clone()
+            if entry.sources.len() > 0u64 {
+                cube.texture.source = entry.sources[0].clone()
+            }
+            ol_apply_texture_fields(mut cube.texture, data.clone())
+            if entry.sources.len() == 6u64 {
+                cube.needsUpdate()
+            }
+            textures.insert(uuid, cube.texture.clone())
+            continue
+        }
+        let has_src = entry.sources.len() > 0u64
+        if has_src {
+            let src = entry.sources[0].clone()
+            if src.isDataTexture {
+                let dt = three.textures.DataTexture.default()
+                dt.texture.source = src
+                ol_apply_texture_fields(mut dt.texture, data.clone())
+                dt.needsUpdate()
+                textures.insert(uuid, dt.texture.clone())
+                continue
+            }
+            tex.source = src
+        }
+        ol_apply_texture_fields(mut tex, data.clone())
+        if has_src {
+            tex.needsUpdate()
+        }
+        textures.insert(uuid, tex)
+    }
+    return textures
+}
+
+fn ol_parse_materials(json: JsonValue, move textures: std.Map<str, three.textures.Texture>) -> std.Map<str, three.materials.Material> {
+    let materials = std.Map.new<str, three.materials.Material>()
+    let items = json.as_arr() ?? return materials
+    let ml = MaterialLoader.default()
+    ml.setTextures(move textures)
+    for i in 0..items.len() {
+        let data = items[i].clone()
+        let uuid = data.get_str("uuid", "")
+        let parsed = ml.parse_value(data)
+        if parsed is .Some(m) {
+            let mx = m.clone()
+            materials.insert(uuid, mx)
+        }
+    }
+    return materials
+}
+
+fn ol_parse_object(data: JsonValue, result: ObjectLoaderResult) -> ParsedNode {
+    let node = ParsedNode {}
+    let type_name = data.get_str("type", "Object3D")
+    node.object_type = type_name.clone()
+    node.uuid = data.get_str("uuid", "")
+    node.name = data.get_str("name", "")
+    node.object.uuid = node.uuid.clone()
+    node.object.name = node.name.clone()
+    node.object.type = type_name.clone()
+    if data.has("geometry") {
+        node.geometry_uuid = .Some(data.get_str("geometry", ""))
+    }
+    if data.get("material") is .Some(mv) {
+        if mv.as_arr() is .Some(ma) {
+            for i in 0..ma.len() {
+                node.material_uuids.push(ma[i].as_str() ?? "")
+            }
+        } else if mv.as_str() is .Some(u) {
+            node.material_uuid = .Some(u.clone())
+        }
+    }
+    // transform
+    if data.get("matrix") is .Some(mx) {
+        let arr = ol_f64_array(mx.clone())
+        if arr.len() == 16u64 {
+            let fixed: [f64; 16] = [
+                arr[0], arr[1], arr[2], arr[3],
+                arr[4], arr[5], arr[6], arr[7],
+                arr[8], arr[9], arr[10], arr[11],
+                arr[12], arr[13], arr[14], arr[15]
+            ]
+            node.object.matrix.fromArray(fixed, 0u64)
+            if data.has("matrixAutoUpdate") {
+                node.object.matrixAutoUpdate = data.get_bool("matrixAutoUpdate", true)
+            }
+            if node.object.matrixAutoUpdate {
+                node.object.matrix.decompose(mut node.object.position, mut node.object.quaternion, mut node.object.scale)
+                three.core.syncEulerFromQuaternion(mut node.object)
+            }
+        }
+    } else {
+        if data.get("position") is .Some(v) {
+            let a = ol_f64_array(v.clone())
+            if a.len() >= 3u64 { node.object.position.fromArray(a.clone(), 0u64) }
+        }
+        if data.get("rotation") is .Some(v) {
+            let a = ol_f64_array(v.clone())
+            if a.len() >= 3u64 {
+                node.object.rotation.fromArray(a.clone())
+                three.core.syncQuaternionFromEuler(mut node.object)
+            }
+        }
+        if data.get("quaternion") is .Some(v) {
+            let a = ol_f64_array(v.clone())
+            if a.len() >= 4u64 {
+                node.object.quaternion.fromArray(a.clone(), 0u64)
+                three.core.syncEulerFromQuaternion(mut node.object)
+            }
+        }
+        if data.get("scale") is .Some(v) {
+            let a = ol_f64_array(v.clone())
+            if a.len() >= 3u64 { node.object.scale.fromArray(a.clone(), 0u64) }
+        }
+    }
+    if data.has("matrixWorldAutoUpdate") {
+        node.object.matrixWorldAutoUpdate = data.get_bool("matrixWorldAutoUpdate", true)
+    }
+    if data.get("up") is .Some(v) {
+        let a = ol_f64_array(v.clone())
+        if a.len() >= 3u64 { node.object.up.fromArray(a.clone(), 0u64) }
+    }
+    if data.has("castShadow") { node.object.castShadow = data.get_bool("castShadow", false) }
+    if data.has("receiveShadow") { node.object.receiveShadow = data.get_bool("receiveShadow", false) }
+    if data.has("visible") { node.object.visible = data.get_bool("visible", true) }
+    if data.has("frustumCulled") { node.object.frustumCulled = data.get_bool("frustumCulled", true) }
+    if data.has("renderOrder") { node.object.renderOrder = data.get_f64("renderOrder", 0.0) }
+    if data.has("layers") { node.object.layers.mask = data.get_u64("layers", 1u64).to_u32() }
+    if data.get("animations") is .Some(av) {
+        if av.as_arr() is .Some(aa) {
+            for i in 0..aa.len() {
+                node.animations.push(aa[i].as_str() ?? "")
+            }
+        }
+    }
+    node.data = data.clone()
+    if data.get("children") is .Some(cv) {
+        if cv.as_arr() is .Some(children) {
+            for i in 0..children.len() {
+                let child = ol_parse_object(children[i].clone(), result)
+                node.object.add(child.object.clone())
+                node.children.push(move child)
+            }
+        }
+    }
+    return node
+}
+
+/// `parse(json, onLoad)`.
+pub fn ObjectLoader.parse(l: ObjectLoader, json: str) -> Option<ObjectLoaderResult> {
+    let _l = l
+    let root = parse_json(json) ?? return .None
+    if root.as_obj() is .None { return .None }
+    let result = ObjectLoaderResult {}
+    // animations
+    if root.get("animations") is .Some(av) {
+        if av.as_arr() is .Some(items) {
+            for i in 0..items.len() {
+                let clip = items[i].clone()
+                let uuid = clip.get_str("uuid", "")
+                result.animations.insert(uuid, clip)
+            }
+        }
+    }
+    // geometries
+    if root.get("geometries") is .Some(gv) {
+        if gv.as_arr() is .Some(items) {
+            for i in 0..items.len() {
+                let data = items[i].clone()
+                let tp = data.get_str("type", "")
+                if tp == "BufferGeometry" || tp == "InstancedBufferGeometry" {
+                    let parsed = parseBufferGeometryValue(data.clone())
+                    if parsed is .Some(geo) {
+                        let gx = geo.clone()
+                        let uuid = data.get_str("uuid", "")
+                        gx.uuid = uuid.clone()
+                        if data.has("name") { gx.name = data.get_str("name", "") }
+                        result.geometries.insert(uuid, gx)
+                    }
+                }
+            }
+        }
+    }
+    // images
+    if root.get("images") is .Some(iv) {
+        let images = ol_parse_images(iv.clone())
+        result.images = images
+    }
+    // textures
+    if root.get("textures") is .Some(tv) {
+        let textures = ol_parse_textures(tv.clone(), result.images.clone())
+        result.textures = textures
+    }
+    // materials
+    if root.get("materials") is .Some(mv) {
+        let tex_copy = result.textures.clone()
+        let materials = ol_parse_materials(mv.clone(), move tex_copy)
+        result.materials = materials
+    }
+    // object
+    if root.get("object") is .Some(ov) {
+        let node = ol_parse_object(ov.clone(), result)
+        result.object = move node
+    }
+    return .Some(result)
+}
+
+/// `load(url, onLoad, onProgress, onError)`.
+pub fn ObjectLoader.load(
+    mut l: ObjectLoader,
+    url: str,
+    onLoad: Option<fn(ObjectLoaderResult)>,
+    host: Option<fn(str) -> Option<str>>,
+    mut cache: Cache
+) -> Option<ObjectLoaderResult> {
+    let path = if l.loader.path == "" { extractUrlBase(url) } else { l.loader.path.clone() }
+    if l.loader.resourcePath == "" {
+        l.loader.resourcePath = path.clone()
+    }
+    let joined = "${l.loader.path}$url"
+    let resolved0 = l.loader.manager.resolveURL(joined)
+    let resolved = resolved0.clone()
+    let key = "file:$resolved"
+    l.loader.manager.itemStart(resolved)
+    let mut_text: Option<str> = .None
+    let cached = cache.get(key)
+    if cached is .Some(entry) {
+        if entry is .Text(t) {
+            mut_text = .Some(t.clone())
+        }
+    }
+    if mut_text is .None && host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(t) {
+            cache.add(key, .Text(t.clone()))
+            mut_text = .Some(t.clone())
+        }
+    }
+    if mut_text is .Some(text) {
+        let tx = text.clone()
+        let parsed = l.parse(tx)
+        if parsed is .Some(res) {
+            let rx = res.clone()
+            if onLoad is .Some(cb) { cb(rx.clone()) }
+            l.loader.manager.itemEnd(resolved)
+            return .Some(rx)
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .None
+}

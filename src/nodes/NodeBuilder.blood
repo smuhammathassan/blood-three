@@ -1,0 +1,969 @@
+/// Port of three/src/nodes/core/NodeBuilder.js (three.js r189dev) — TSL shader builder.
+/// Simplified single-pass builder for the node system: per-node data, declarations
+/// (vars / consts / varyings / uniforms / attributes / structs), flow code, type
+/// helpers, constant/array/struct generation and snippet `format`.
+///
+/// Port notes / deviations (read before building on this):
+/// - Blood has no WeakMap; per-node data is keyed by `Node.id` in `node_data`
+///   (`std.Map<u64, NodeData>`). Nodes created with `id == 0` get fresh ids from
+///   `assign_ids` when they enter `build_node` / `build`. A node whose id is 0 is
+///   treated as a fresh value, not as a shared identity.
+/// - three.js runs three build stages (`setup` -> `analyze` -> `generate`) through a
+///   `build()` trampoline; this port performs a single `generate` pass and tracks the
+///   stage name in `build_stage` (kept for API compatibility). `setup`/`analyze`
+///   side effects that only matter for declaration ordering are folded into the
+///   per-kind `generate` functions.
+/// - The builder is mutable (`mut builder: NodeBuilder`); every mutating method takes
+///   `mut b`. Pure queries (type helpers, `format`, `generateConst`) borrow.
+/// - `context` is the plain `NodeContext` struct (ContextNode.blood), not a JS Proxy.
+/// - Renderer / material / geometry / shader-stage backends, function nodes, layout
+///   inputs, sub-build layers and binding groups are NOT ported (they belong to the
+///   renderers and nodes/code layers).
+/// - Generated code is GLSL-flavoured (`gl_VertexID`, `gl_InstanceID`, `gl_DrawID`).
+/// - `isAvailable` returns true for 'swizzleAssign' (WebGL2/GLSL 3 supports it) and
+///   false for everything else, matching the common WebGPU path.
+namespace three.nodes
+
+/// Per-node, per-shader-stage builder data (three.js `NodeData` + `nodeProperties`).
+pub struct NodeData {
+    pub type_name: Option<str> = .None
+    pub usage_count: u64 = 0
+    pub read_usage_count: u64 = 0
+    pub write_usage_count: u64 = 0
+    pub property_name: Option<str> = .None
+    pub snippet: Option<str> = .None
+    pub assign: bool = false
+    pub force_declaration: bool = false
+    pub initialized: bool = false
+    pub output_node: Option<Node> = .None
+    pub properties: std.Map<str, Node> = std.Map.new<str, Node>()
+    pub struct_type: Option<StructType> = .None
+    pub varying: Option<NodeVarying> = .None
+    pub variable: Option<NodeVar> = .None
+    pub uniform: Option<NodeUniform> = .None
+    pub code: Option<NodeCode> = .None
+    pub stage: str = ""
+}
+
+pub struct NodeBuilder {
+    pub shader_stage: str = "fragment"
+    pub build_stage: str = "generate"
+    pub context: NodeContext = NodeContext.new()
+    pub node_data: std.Map<u64, NodeData> = std.Map.new<u64, NodeData>()
+    pub flow_code: str = ""
+    pub tab: str = "\t"
+    pub next_id: u64 = 1
+    pub next_var: u64 = 1
+    pub next_const: u64 = 1
+    pub next_varying: u64 = 0
+    pub next_uniform: u64 = 0
+    pub next_struct: u64 = 0
+    pub next_attribute: u64 = 0
+    pub next_code: u64 = 0
+    pub vars: Vec<NodeVar> = Vec.new()
+    pub consts: Vec<NodeVar> = Vec.new()
+    pub varyings: Vec<NodeVarying> = Vec.new()
+    pub uniforms: Vec<NodeUniform> = Vec.new()
+    pub attributes: Vec<NodeAttribute> = Vec.new()
+    pub structs: Vec<StructType> = Vec.new()
+    pub struct_types: std.Map<str, StructType> = std.Map.new<str, StructType>()
+    pub geometry_attributes: std.Map<str, str> = std.Map.new<str, str>()
+    pub hash_nodes: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    pub declarations: std.Map<str, bool> = std.Map.new<str, bool>()
+    pub output_type: str = "vec4"
+    pub codes: Vec<NodeCode> = Vec.new()
+}
+
+pub fn NodeBuilder.new() -> NodeBuilder {
+    return NodeBuilder {}
+}
+
+// ---------------------------------------------------------------------------
+// Node ids
+// ---------------------------------------------------------------------------
+
+/// Returns a clone of `node` whose subtree has fresh unique ids wherever `id == 0`.
+pub fn NodeBuilder.assign_ids(mut b: NodeBuilder, node: Node) -> Node {
+    let n = node.clone()
+    if n.id == 0u64 {
+        n.id = b.next_id
+        b.next_id += 1u64
+    }
+    match n.kind.clone() {
+        .Property { varying, placeholder } => {
+            match placeholder {
+                .Some(p) => {
+                    let np = b.assign_ids(p)
+                    let out = n.clone()
+                    out.kind = .Property { varying, placeholder: .Some(np.clone()) }
+                    return out
+                },
+                .None => {}
+            }
+        },
+        .Var { node: child, read_only, address_space } => {
+            let nc = b.assign_ids(child)
+            let out = n.clone()
+            out.kind = .Var { node: nc, read_only, address_space }
+            return out
+        },
+        .Assign { target, source } => {
+            let nt = b.assign_ids(target)
+            let ns = b.assign_ids(source)
+            let out = n.clone()
+            out.kind = .Assign { target: nt, source: ns }
+            return out
+        },
+        .Array { count, values } => {
+            let nv: Vec<Node> = Vec.new()
+            for v in values { nv.push(b.assign_ids(v)) }
+            let out = n.clone()
+            out.kind = .Array { count, values: nv }
+            return out
+        },
+        .OutputStruct { members } => {
+            let nm: Vec<Node> = Vec.new()
+            for v in members { nm.push(b.assign_ids(v)) }
+            let out = n.clone()
+            out.kind = .OutputStruct { members: nm }
+            return out
+        },
+        .Bypass { output, call } => {
+            let no = b.assign_ids(output)
+            let nc = b.assign_ids(call)
+            let out = n.clone()
+            out.kind = .Bypass { output: no, call: nc }
+            return out
+        },
+        .Context { node: child, value } => {
+            match child {
+                .Some(c) => {
+                    let nc = b.assign_ids(c)
+                    let out = n.clone()
+                    out.kind = .Context { node: .Some(nc.clone()), value }
+                    return out
+                },
+                .None => {}
+            }
+        },
+        .Varying { node: child, interpolation_type, interpolation_sampling } => {
+            let nc = b.assign_ids(child)
+            let out = n.clone()
+            out.kind = .Varying { node: nc, interpolation_type, interpolation_sampling }
+            return out
+        },
+        .Struct { struct_type, values } => {
+            let nv: Vec<Node> = Vec.new()
+            for v in values { nv.push(b.assign_ids(v)) }
+            let nt = b.assign_ids(struct_type)
+            let out = n.clone()
+            out.kind = .Struct { struct_type: nt, values: nv }
+            return out
+        },
+        .MRT { output_nodes, blend_modes, clear_colors } => {
+            let nv: Vec<Node> = Vec.new()
+            for v in output_nodes { nv.push(b.assign_ids(v)) }
+            let out = n.clone()
+            out.kind = .MRT { output_nodes: nv, blend_modes, clear_colors }
+            return out
+        },
+        .Stack { nodes, output_node } => {
+            let nv: Vec<Node> = Vec.new()
+            for v in nodes { nv.push(b.assign_ids(v)) }
+            let no: Option<Node> = .None
+            match output_node {
+                .Some(o) => { no = .Some(b.assign_ids(o)) },
+                .None => {}
+            }
+            let out = n.clone()
+            out.kind = .Stack { nodes: nv, output_node: no }
+            return out
+        },
+        .Isolate { node: child, parent } => {
+            let nc = b.assign_ids(child)
+            let out = n.clone()
+            out.kind = .Isolate { node: nc, parent }
+            return out
+        },
+        .Deferred { node: child, name, params } => {
+            let nc = b.assign_ids(child)
+            let np: Vec<Node> = Vec.new()
+            for v in params { np.push(b.assign_ids(v)) }
+            let out = n.clone()
+            out.kind = .Deferred { node: nc, name, params: np }
+            return out
+        },
+        .SubBuild { node: child, name } => {
+            let nc = b.assign_ids(child)
+            let out = n.clone()
+            out.kind = .SubBuild { node: nc, name }
+            return out
+        },
+        .OverrideContext { override_nodes, flow_node, shader_stage } => {
+            let nv: Vec<Node> = Vec.new()
+            for v in override_nodes { nv.push(b.assign_ids(v)) }
+            let nf: Option<Node> = .None
+            match flow_node {
+                .Some(f) => { nf = .Some(b.assign_ids(f)) },
+                .None => {}
+            }
+            let out = n.clone()
+            out.kind = .OverrideContext { override_nodes: nv, flow_node: nf, shader_stage }
+            return out
+        },
+        .Inspector { node: child, name } => {
+            let nc = b.assign_ids(child)
+            let out = n.clone()
+            out.kind = .Inspector { node: nc, name }
+            return out
+        },
+        _ => {}
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Per-node data
+// ---------------------------------------------------------------------------
+
+/// `getDataFromNode( node )` (current shader stage; returns a copy — write it back
+/// with `set_data_from_node`).
+pub fn NodeBuilder.get_data_from_node(b: NodeBuilder, node: Node) -> NodeData {
+    match b.node_data.lookup(node.id) {
+        .Some(d) => return d.clone(),
+        .None => return NodeData {}
+    }
+}
+
+/// Writes `data` back for `node`.
+pub fn NodeBuilder.set_data_from_node(mut b: NodeBuilder, node: Node, data: NodeData) {
+    b.node_data.insert(node.id, data.clone())
+}
+
+/// `getNodeProperties( node )` — the `properties` bag lives in NodeData in this port.
+pub fn NodeBuilder.get_node_properties(b: NodeBuilder, node: Node) -> NodeData {
+    return b.get_data_from_node(node)
+}
+
+/// `increaseUsage( node )` — bumps usageCount (and read/write usage from context.assign).
+pub fn NodeBuilder.increase_usage(mut b: NodeBuilder, node: Node) -> u64 {
+    let d = b.get_data_from_node(node)
+    d.usage_count += 1u64
+    if b.isContextAssign() {
+        d.write_usage_count += 1u64
+    } else {
+        d.read_usage_count += 1u64
+    }
+    let count = d.usage_count
+    b.set_data_from_node(node, d)
+    return count
+}
+
+/// `hasReadUsage( node )`.
+pub fn NodeBuilder.has_read_usage(b: NodeBuilder, node: Node) -> bool {
+    return b.get_data_from_node(node).read_usage_count > 0u64
+}
+
+/// `hasWriteUsage( node )`.
+pub fn NodeBuilder.has_write_usage(b: NodeBuilder, node: Node) -> bool {
+    return b.get_data_from_node(node).write_usage_count > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Build
+// ---------------------------------------------------------------------------
+
+/// `build( node, output = null )` — build entry point. Pass "" for the JS null output.
+/// Assigns fresh ids to any id-less nodes in the subtree, then builds `node`.
+pub fn NodeBuilder.build(mut b: NodeBuilder, node: Node, output: str) -> str {
+    let n = if node.id == 0u64 { b.assign_ids(node) } else { node.clone() }
+    return b.build_node(n, output)
+}
+
+/// `build()` with a pre-assigned node (internal recursion target; public via `build`).
+pub fn NodeBuilder.build_node(mut b: NodeBuilder, node: Node, output: str) -> str {
+    let n = if node.id == 0u64 { b.assign_ids(node) } else { node.clone() }
+    // Record usage like Node.analyze does.
+    let d = b.get_data_from_node(n)
+    d.usage_count += 1u64
+    if b.isContextAssign() {
+        d.write_usage_count += 1u64
+    } else {
+        d.read_usage_count += 1u64
+    }
+    b.set_data_from_node(n, d)
+    let result = n.generate(mut b, output)
+    let out_type = if output == "" { n.get_node_type(b) } else { output }
+    if result == "" && out_type != "" && out_type != "void" && out_type != "OutputType" {
+        result = b.generateConst(out_type)
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// Flow code
+// ---------------------------------------------------------------------------
+
+/// `addLineFlowCode( code )` — appends `tab + code` (plus `;\n` when missing).
+pub fn NodeBuilder.add_line_flow_code(mut b: NodeBuilder, code: str) {
+    if code == "" { return }
+    let c = "${b.tab}${code}"
+    if c.ends_with(";") == false {
+        c = "${c};\n"
+    }
+    b.flow_code = "${b.flow_code}${c}"
+}
+
+/// `addFlowCode( code )` — appends raw code.
+pub fn NodeBuilder.add_flow_code(mut b: NodeBuilder, code: str) {
+    b.flow_code = "${b.flow_code}${code}"
+}
+
+/// `addFlowTab()` / `removeFlowTab()`.
+pub fn NodeBuilder.add_flow_tab(mut b: NodeBuilder) {
+    b.tab = "${b.tab}\t"
+}
+
+pub fn NodeBuilder.remove_flow_tab(mut b: NodeBuilder) {
+    if b.tab.len() > 0u64 { b.tab = b.tab[0..b.tab.len() - 1u64].clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Type helpers
+// ---------------------------------------------------------------------------
+
+/// `getType( type )` — `color` -> `vec3`.
+pub fn NodeBuilder.get_type(b: NodeBuilder, type_name: str) -> str {
+    if type_name == "color" { return "vec3" }
+    return type_name.clone()
+}
+
+/// `getVectorType( type )`.
+pub fn NodeBuilder.get_vector_type(b: NodeBuilder, type_name: str) -> str {
+    if type_name == "color" { return "vec3" }
+    if type_name == "texture" || type_name == "cubeTexture" || type_name == "storageTexture" || type_name == "texture3D" { return "vec4" }
+    return type_name.clone()
+}
+
+/// `isScalar( type )`.
+pub fn NodeBuilder.is_scalar(b: NodeBuilder, type_name: str) -> bool {
+    return type_name == "float" || type_name == "bool" || type_name == "int" || type_name == "uint"
+}
+
+/// `isVector( type )` — /vec\d/.
+pub fn NodeBuilder.isVector(b: NodeBuilder, type_name: str) -> bool {
+    if type_name.len() < 4u64 { return false }
+    return type_name.contains("vec") && (type_name.ends_with("2") || type_name.ends_with("3") || type_name.ends_with("4"))
+}
+
+/// `isMatrix( type )` — /mat\d/.
+pub fn NodeBuilder.is_matrix(b: NodeBuilder, type_name: str) -> bool {
+    if type_name.len() < 4u64 { return false }
+    return type_name.contains("mat") && (type_name.ends_with("2") || type_name.ends_with("3") || type_name.ends_with("4"))
+}
+
+/// `isInteger( type )` — /int|uint|(i|u)vec/.
+pub fn NodeBuilder.isInteger(b: NodeBuilder, type_name: str) -> bool {
+    if type_name.contains("int") || type_name.contains("uint") { return true }
+    if type_name.starts_with("ivec") || type_name.starts_with("uvec") { return true }
+    return false
+}
+
+/// `isReference( type )`.
+pub fn NodeBuilder.is_reference(b: NodeBuilder, type_name: str) -> bool {
+    if type_name == "void" || type_name == "property" || type_name == "sampler" || type_name == "samplerComparison" { return true }
+    if type_name == "texture" || type_name == "cubeTexture" || type_name == "storageTexture" || type_name == "depthTexture" || type_name == "texture3D" { return true }
+    return false
+}
+
+/// `getComponentType( type )` — float/int/uint/bool for vector/matrix types.
+pub fn NodeBuilder.getComponentType(b: NodeBuilder, type_name: str) -> str {
+    let t = b.get_vector_type(type_name)
+    if t == "float" || t == "bool" || t == "int" || t == "uint" { return t }
+    if t.starts_with("bvec") || t.starts_with("bmat") { return "bool" }
+    if t.starts_with("ivec") || t.starts_with("imat") { return "int" }
+    if t.starts_with("uvec") || t.starts_with("umat") { return "uint" }
+    if t.contains("vec") || t.contains("mat") { return "float" }
+    return ""
+}
+
+/// Alias with three.js camelCase name.
+pub fn NodeBuilder.getComponentType2(b: NodeBuilder, type_name: str) -> str {
+    return b.getComponentType(type_name)
+}
+
+/// `getElementType( type )` — matN -> vecN, otherwise the component type.
+pub fn NodeBuilder.get_element_type(b: NodeBuilder, type_name: str) -> str {
+    if type_name == "mat2" { return "vec2" }
+    if type_name == "mat3" { return "vec3" }
+    if type_name == "mat4" { return "vec4" }
+    return b.getComponentType(type_name)
+}
+
+/// `getTypeLength( type )`.
+pub fn NodeBuilder.getTypeLength(b: NodeBuilder, type_name: str) -> u64 {
+    let t = b.get_vector_type(type_name)
+    if t == "float" || t == "bool" || t == "int" || t == "uint" { return 1u64 }
+    if t.ends_with("vec2") { return 2u64 }
+    if t.ends_with("vec3") { return 3u64 }
+    if t.ends_with("vec4") { return 4u64 }
+    if t.contains("mat2") { return 4u64 }
+    if t.contains("mat3") { return 9u64 }
+    if t.contains("mat4") { return 16u64 }
+    return 0u64
+}
+
+/// snake_case alias of `getTypeLength`.
+pub fn NodeBuilder.get_type_length(b: NodeBuilder, type_name: str) -> u64 {
+    return b.getTypeLength(type_name)
+}
+
+/// `getTypeFromLength( length, componentType = 'float' )`.
+pub fn NodeBuilder.getTypeFromLength(b: NodeBuilder, length: u64, component_type: str) -> str {
+    if length == 1u64 { return component_type.clone() }
+    let base: str = get_type_from_length(length) ?? "float"
+    let prefix: str = if component_type == "float" { "" } else { component_type[0..1].clone() }
+    let b2: str = base.clone()
+    if component_type.contains("mat2") { b2 = base.replace("vec", "mat") }
+    return "${prefix}${b2}"
+}
+
+/// 2-arg `getTypeFromLengthComp( length, componentType )` alias used by node utils.
+pub fn NodeBuilder.getTypeFromLengthComp(b: NodeBuilder, length: u64, component_type: str) -> str {
+    return b.getTypeFromLength(length, component_type)
+}
+
+/// `changeComponentType( type, newComponentType )`.
+pub fn NodeBuilder.change_component_type(b: NodeBuilder, type_name: str, new_component_type: str) -> str {
+    return b.getTypeFromLength(b.getTypeLength(type_name), new_component_type)
+}
+
+/// `getIntegerType( type )`.
+pub fn NodeBuilder.get_integer_type(b: NodeBuilder, type_name: str) -> str {
+    let ct = b.getComponentType(type_name)
+    if ct == "int" || ct == "uint" { return type_name.clone() }
+    return b.change_component_type(type_name, "int")
+}
+
+/// `getVectorFromMatrix( type )` — `matN` -> `vecN`.
+pub fn NodeBuilder.get_vector_from_matrix(b: NodeBuilder, type_name: str) -> str {
+    return type_name.replace("mat", "vec")
+}
+
+/// `isContextAssign()`.
+pub fn NodeBuilder.isContextAssign(b: NodeBuilder) -> bool {
+    match b.context.assign {
+        .Some(v) => return v,
+        .None => return false
+    }
+}
+
+/// `isAvailable( name )` — true only for 'swizzleAssign'.
+pub fn NodeBuilder.is_available(b: NodeBuilder, name: str) -> bool {
+    return name == "swizzleAssign"
+}
+
+/// `getOutputType( index = 0 )`.
+pub fn NodeBuilder.get_output_type(b: NodeBuilder, index: u64) -> str {
+    return b.output_type.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Constant / array / struct generation
+// ---------------------------------------------------------------------------
+
+/// JS `_toFloat( value )`: integer-valued numbers get a trailing `.0`.
+pub fn to_float(value: f64) -> str {
+    return "$value"
+}
+
+/// `generateConst( type, value )` for a `NodeValue` (three.js takes a raw JS value).
+pub fn NodeBuilder.generate_const_value(b: NodeBuilder, type_name: str, value: NodeValue) -> str {
+    if type_name == "float" { return to_float(value_to_f64(value)) }
+    if type_name == "int" {
+        let v = std.f64.trunc(value_to_f64(value)).to_i64()
+        return "$v"
+    }
+    if type_name == "uint" {
+        let f = value_to_f64(value)
+        if f >= 0.0 {
+            let v = std.f64.trunc(f).to_i64()
+            return "${v}u"
+        }
+        return "0u"
+    }
+    if type_name == "bool" {
+        let flag = match value {
+            .Bool(flag) => flag,
+            .F64(f) => f != 0.0,
+            _ => false
+        }
+        if flag { return "true" }
+        return "false"
+    }
+    if type_name == "color" {
+        let c = match value {
+            .Color(c) => c,
+            _ => three.math.Color.new(1.0, 1.0, 1.0)
+        }
+        return "${b.get_type("vec3")}( ${to_float(c.r)}, ${to_float(c.g)}, ${to_float(c.b)} )"
+    }
+    let type_length = b.getTypeLength(type_name)
+    let component_type = b.getComponentType(type_name)
+    if type_length == 2u64 {
+        let v = match value { .Vec2(v) => v, _ => three.math.Vector2.new(0.0, 0.0) }
+        return "${b.get_type(type_name)}( ${b.generate_const_value(component_type, .F64(v.x))}, ${b.generate_const_value(component_type, .F64(v.y))} )"
+    }
+    if type_length == 3u64 {
+        let v = match value { .Vec3(v) => v, _ => three.math.Vector3.new(0.0, 0.0, 0.0) }
+        return "${b.get_type(type_name)}( ${b.generate_const_value(component_type, .F64(v.x))}, ${b.generate_const_value(component_type, .F64(v.y))}, ${b.generate_const_value(component_type, .F64(v.z))} )"
+    }
+    if type_length == 4u64 && type_name != "mat2" {
+        let v = match value { .Vec4(v) => v, _ => three.math.Vector4.new(0.0, 0.0, 0.0, 0.0) }
+        return "${b.get_type(type_name)}( ${b.generate_const_value(component_type, .F64(v.x))}, ${b.generate_const_value(component_type, .F64(v.y))}, ${b.generate_const_value(component_type, .F64(v.z))}, ${b.generate_const_value(component_type, .F64(v.w))} )"
+    }
+    if type_length >= 4u64 {
+        let parts = ""
+        match value {
+            .Mat3(m) => {
+                for i in 0..9u64 {
+                    if i > 0u64 { parts = "${parts}, " }
+                    parts = "${parts}${b.generate_const_value(component_type, .F64(m.elements[i]))}"
+                }
+            },
+            .Mat4(m) => {
+                for i in 0..16u64 {
+                    if i > 0u64 { parts = "${parts}, " }
+                    parts = "${parts}${b.generate_const_value(component_type, .F64(m.elements[i]))}"
+                }
+            },
+            _ => { return "${b.get_type(type_name)}()" }
+        }
+        return "${b.get_type(type_name)}( ${parts} )"
+    }
+    return ""
+}
+
+/// `generateConst( type )` — the zero/default constant for `type`.
+pub fn NodeBuilder.generateConst(b: NodeBuilder, type_name: str) -> str {
+    if type_name == "float" || type_name == "int" || type_name == "uint" { return b.generate_const_value(type_name, .F64(0.0)) }
+    if type_name == "bool" { return "false" }
+    if type_name == "color" { return b.generate_const_value("color", .Color(three.math.Color.new(1.0, 1.0, 1.0))) }
+    if type_name.ends_with("vec2") {
+        let ct = b.getComponentType(type_name)
+        return "${b.get_type(type_name)}( ${b.generate_const_value(ct, .F64(0.0))}, ${b.generate_const_value(ct, .F64(0.0))} )"
+    }
+    if type_name.ends_with("vec3") {
+        let ct = b.getComponentType(type_name)
+        return "${b.get_type(type_name)}( ${b.generate_const_value(ct, .F64(0.0))}, ${b.generate_const_value(ct, .F64(0.0))}, ${b.generate_const_value(ct, .F64(0.0))} )"
+    }
+    if type_name.ends_with("vec4") {
+        let ct = b.getComponentType(type_name)
+        return "${b.get_type(type_name)}( ${b.generate_const_value(ct, .F64(0.0))}, ${b.generate_const_value(ct, .F64(0.0))}, ${b.generate_const_value(ct, .F64(0.0))}, ${b.generate_const_value(ct, .F64(0.0))} )"
+    }
+    if b.getTypeLength(type_name) > 4u64 { return "${b.get_type(type_name)}()" }
+    return ""
+}
+
+/// `generateArrayDeclaration( type, count )`.
+pub fn NodeBuilder.generate_array_declaration(b: NodeBuilder, type_name: str, count: u64) -> str {
+    return "${b.get_type(type_name)}[ ${count} ]"
+}
+
+/// `generateArray( type, count, values )` — builds each value at `type` or emits defaults.
+pub fn NodeBuilder.generate_array(mut b: NodeBuilder, type_name: str, count: u64, values: Vec<Node>) -> str {
+    let snippet = "${b.generate_array_declaration(type_name, count)}( "
+    let i: u64 = 0
+    while i < count {
+        if i < values.len() {
+            let v = values[i].clone()
+            snippet = "${snippet}${v.build(mut b, type_name)}"
+        } else {
+            snippet = "${snippet}${b.generateConst(type_name)}"
+        }
+        if i < count - 1u64 { snippet = "${snippet}, " }
+        i += 1u64
+    }
+    return "${snippet} )"
+}
+
+/// `generateStruct( type, membersLayout, values )`.
+pub fn NodeBuilder.generate_struct(mut b: NodeBuilder, type_name: str, members_layout: Vec<StructMember>, values: Vec<Node>) -> str {
+    let snippets = ""
+    let i: u64 = 0
+    while i < members_layout.len() {
+        let m = members_layout[i]
+        let found: Option<Node> = .None
+        for v in values {
+            if v.name == m.name { found = .Some(v.clone()) }
+        }
+        let piece = match found {
+            .Some(v) => v.build(mut b, m.type_name),
+            .None => b.generateConst(m.type_name)
+        }
+        if i > 0u64 { snippets = "${snippets}, " }
+        snippets = "${snippets}${piece}"
+        i += 1u64
+    }
+    return "${type_name}( ${snippets} )"
+}
+
+/// `getVar( type, name, count = null )`.
+pub fn NodeBuilder.get_var(b: NodeBuilder, type_name: str, name: str, count: Option<u64>) -> str {
+    match count {
+        .Some(c) => return "${b.generate_array_declaration(type_name, c)} ${name}",
+        .None => return "${b.get_type(type_name)} ${name}"
+    }
+}
+
+/// `generateConstStatement( type, name, count = null )`.
+pub fn NodeBuilder.generate_const_statement(b: NodeBuilder, type_name: str, name: str, count: Option<u64>) -> str {
+    return "const ${b.get_var(type_name, name, count)}"
+}
+
+/// `generateVarStatement( type, name, count = null )`.
+pub fn NodeBuilder.generate_var_statement(b: NodeBuilder, type_name: str, name: str, count: Option<u64>) -> str {
+    return b.get_var(type_name, name, count)
+}
+
+/// `generateLetStatement( type, name, count = null )`.
+pub fn NodeBuilder.generate_let_statement(b: NodeBuilder, type_name: str, name: str, count: Option<u64>) -> str {
+    return b.generate_var_statement(type_name, name, count)
+}
+
+/// `format( snippet, fromType, toType )` — inserts GLSL conversions between types.
+pub fn NodeBuilder.format(b: NodeBuilder, snippet: str, from_type: str, to_type: str) -> str {
+    let ft = b.get_vector_type(from_type)
+    let tt = b.get_vector_type(to_type)
+    if ft == tt || tt == "" || b.is_reference(tt) { return snippet.clone() }
+    let from_length = b.getTypeLength(ft)
+    let to_length = b.getTypeLength(tt)
+    if from_length == 16u64 && to_length == 9u64 {
+        return "${b.get_type(tt)}( ${snippet}[ 0 ].xyz, ${snippet}[ 1 ].xyz, ${snippet}[ 2 ].xyz )"
+    }
+    if from_length == 9u64 && to_length == 4u64 {
+        return "${b.get_type(tt)}( ${snippet}[ 0 ].xy, ${snippet}[ 1 ].xy )"
+    }
+    if from_length > 4u64 { return snippet.clone() }
+    if to_length > 4u64 || to_length == 0u64 { return snippet.clone() }
+    if from_length == to_length {
+        return "${b.get_type(tt)}( ${snippet} )"
+    }
+    if from_length > to_length {
+        let s = if tt == "bool" { "all( ${snippet} )" } else { "${snippet}.${"xyz"[0..to_length]}" }
+        return b.format(s, b.getTypeFromLength(to_length, b.getComponentType(ft)), tt)
+    }
+    if to_length == 4u64 && from_length > 1u64 {
+        let component_type = b.getComponentType(tt)
+        let vector_type = b.getTypeFromLength(3u64, component_type)
+        let tail = if component_type == "bool" {
+            b.generate_const_value(component_type, .Bool(true))
+        } else {
+            b.generate_const_value(component_type, .F64(1.0))
+        }
+        return "${b.get_type(tt)}( ${b.format(snippet, ft, vector_type)}, ${tail} )"
+    }
+    if from_length == 2u64 {
+        let component_type = b.getComponentType(tt)
+        let vector_type = b.getTypeFromLength(2u64, component_type)
+        let tail = if component_type == "bool" {
+            b.generate_const_value(component_type, .Bool(false))
+        } else {
+            b.generate_const_value(component_type, .F64(0.0))
+        }
+        return "${b.get_type(tt)}( ${b.format(snippet, ft, vector_type)}, ${tail} )"
+    }
+    let s = snippet
+    if from_length == 1u64 && to_length > 1u64 && ft != b.getComponentType(tt) {
+        s = "${b.get_type(b.getComponentType(tt))}( ${s} )"
+    }
+    return "${b.get_type(tt)}( ${s} )"
+}
+
+/// `format1( snippet, type )` — format from `type` to itself (identity, kept for the
+/// node-utils call sites that use it as a type check).
+pub fn NodeBuilder.format1(b: NodeBuilder, snippet: str, type_name: str) -> str {
+    return b.format(snippet, type_name, type_name)
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+/// `getVarFromNode( node )` — one-argument form used by node utils.
+pub fn NodeBuilder.getVarFromNode(mut b: NodeBuilder, node: Node) -> NodeVar {
+    let type_name = node.get_node_type(b)
+    return b.get_var_from_node(node, .None, type_name, false, false, .None)
+}
+
+/// `getVarFromNode( node, name, type, shaderStage, readOnly, local, property, addressSpace )`
+/// (name / addressSpace optional; property is accepted for signature parity and unused).
+pub fn NodeBuilder.get_var_from_node(mut b: NodeBuilder, node: Node, name: Option<str>, type_name: str, read_only: bool, local: bool, address_space: Option<str>) -> NodeVar {
+    let d = b.get_data_from_node(node)
+    match d.variable {
+        .Some(v) => {
+            if v.type_name == type_name && v.read_only == read_only {
+                return v
+            }
+        },
+        .None => {}
+    }
+    let var_name = ""
+    match name {
+        .Some(s) => { var_name = s },
+        .None => {
+            if read_only {
+                var_name = "nodeConst${b.next_const}"
+                b.next_const += 1u64
+            } else if address_space.is_some() {
+                let space = address_space ?? "private"
+                var_name = "${space}Var${b.next_var}"
+                b.next_var += 1u64
+            } else {
+                var_name = "nodeVar${b.next_var}"
+                b.next_var += 1u64
+            }
+        }
+    }
+    let count = node.get_array_count(b)
+    let nv = NodeVar.full(var_name, type_name, read_only, count, local, address_space)
+    b.declarations.insert(nv.name.clone(), true)
+    if !read_only && !local { b.vars.push(nv.clone()) }
+    if read_only { b.consts.push(nv.clone()) }
+    d.variable = .Some(nv.clone())
+    b.set_data_from_node(node, d)
+    return nv
+}
+
+/// `getPropertyName( node )` — the declaration name (var.name).
+pub fn NodeBuilder.getPropertyName(b: NodeBuilder, var_node: NodeVar) -> str {
+    return var_node.name.clone()
+}
+
+/// `getPropertyName` for varyings.
+pub fn NodeBuilder.get_property_name_varying(b: NodeBuilder, varying: NodeVarying) -> str {
+    return varying.var.name.clone()
+}
+
+/// `getPropertyName` for uniforms.
+pub fn NodeBuilder.get_property_name_uniform(b: NodeBuilder, uniform: NodeUniform) -> str {
+    return uniform.name.clone()
+}
+
+/// `getVaryingFromNode( node, name, type, interpolationType, interpolationSampling )`.
+pub fn NodeBuilder.get_varying_from_node(mut b: NodeBuilder, node: Node, name: Option<str>, type_name: str, interpolation_type: Option<str>, interpolation_sampling: Option<str>) -> NodeVarying {
+    let d = b.get_data_from_node(node)
+    match d.varying {
+        .Some(v) => return v,
+        .None => {}
+    }
+    let var_name = match name {
+        .Some(s) => s,
+        .None => {
+            let n = "nodeVarying${b.next_varying}"
+            b.next_varying += 1u64
+            n
+        }
+    }
+    let nv = NodeVarying.new(var_name, type_name, interpolation_type, interpolation_sampling)
+    b.varyings.push(nv.clone())
+    b.declarations.insert(nv.var.name.clone(), true)
+    d.varying = .Some(nv.clone())
+    b.set_data_from_node(node, d)
+    return nv
+}
+
+/// Updates a registered varying in place (by name) after its flags changed.
+pub fn NodeBuilder.update_varying(mut b: NodeBuilder, v: NodeVarying) {
+    let mut_i: u64 = 0
+    while mut_i < b.varyings.len() {
+        if b.varyings[mut_i].var.name == v.var.name {
+            b.varyings[mut_i] = v.clone()
+            return
+        }
+        mut_i += 1u64
+    }
+}
+
+/// `getUniformFromNode( node, type, shaderStage, name )`.
+pub fn NodeBuilder.get_uniform_from_node(mut b: NodeBuilder, node: Node, type_name: str, name: Option<str>) -> NodeUniform {
+    let d = b.get_data_from_node(node)
+    match d.uniform {
+        .Some(u) => return u,
+        .None => {}
+    }
+    let uname = match name {
+        .Some(s) => s,
+        .None => {
+            let n = "nodeUniform${b.next_uniform}"
+            b.next_uniform += 1u64
+            n
+        }
+    }
+    let nu = NodeUniform.new(uname, type_name, node)
+    b.uniforms.push(nu.clone())
+    b.declarations.insert(nu.name.clone(), true)
+    d.uniform = .Some(nu.clone())
+    b.set_data_from_node(node, d)
+    return nu
+}
+
+/// `getStructTypeFromNode( node, membersLayout, name )`.
+pub fn NodeBuilder.get_struct_type_from_node(mut b: NodeBuilder, node: Node, members_layout: Vec<StructMember>, name: Option<str>) -> StructType {
+    let d = b.get_data_from_node(node)
+    match d.struct_type {
+        .Some(s) => return s,
+        .None => {}
+    }
+    let sname = match name {
+        .Some(s) => s,
+        .None => {
+            let n = "StructType${b.next_struct}"
+            b.next_struct += 1u64
+            n
+        }
+    }
+    let st = StructType.new(sname, members_layout)
+    b.structs.push(st.clone())
+    b.struct_types.insert(st.name.clone(), st.clone())
+    d.struct_type = .Some(st.clone())
+    b.set_data_from_node(node, d)
+    return st
+}
+
+/// `getOutputStructTypeFromNode( node, membersLayout )` — struct named "OutputType".
+pub fn NodeBuilder.get_output_struct_type_from_node(mut b: NodeBuilder, node: Node, members_layout: Vec<StructMember>) -> StructType {
+    let st = b.get_struct_type_from_node(node, members_layout, .Some("OutputType"))
+    st.output = true
+    return st
+}
+
+/// `getStructTypeNode( name )` — returns the StructTypeNode registered under `name`
+/// (an empty one when unknown, so `getMemberType` yields "void").
+pub fn NodeBuilder.getStructTypeNode(b: NodeBuilder, name: str) -> StructTypeNode {
+    match b.struct_types.lookup(name) {
+        .Some(st) => {
+            let n = Node.new("struct")
+            n.name = st.name.clone()
+            return StructTypeNode { node: n, members_layout: st.members.clone() }
+        },
+        .None => {
+            let n = Node.new("struct")
+            return StructTypeNode { node: n, members_layout: Vec.new() }
+        }
+    }
+}
+
+/// `getCodeFromNode( node, type )`.
+pub fn NodeBuilder.get_code_from_node(mut b: NodeBuilder, node: Node, type_name: str) -> NodeCode {
+    let d = b.get_data_from_node(node)
+    match d.code {
+        .Some(c) => return c,
+        .None => {}
+    }
+    let name = "nodeCode${b.next_code}"
+    b.next_code += 1u64
+    let code = NodeCode.new(name, type_name, "")
+    d.code = .Some(code.clone())
+    b.set_data_from_node(node, d)
+    return code
+}
+
+/// `setHashNode( node, hash )` / `getNodeFromHash( hash )`.
+pub fn NodeBuilder.set_hash_node(mut b: NodeBuilder, node: Node, hash_value: f64) {
+    b.hash_nodes.insert(hash_value.to_u64(), node.id)
+}
+
+pub fn NodeBuilder.get_node_from_hash(b: NodeBuilder, hash_value: f64) -> Option<u64> {
+    return b.hash_nodes.lookup(hash_value.to_u64())
+}
+
+/// `hasGeometryAttribute( name )` / `getAttribute( name, type )`.
+pub fn NodeBuilder.has_geometry_attribute(b: NodeBuilder, name: str) -> bool {
+    return b.geometry_attributes.lookup(name).is_some()
+}
+
+pub fn NodeBuilder.get_attribute(mut b: NodeBuilder, name: str, type_name: str) -> NodeAttribute {
+    for a in b.attributes {
+        if a.name == name { return a.clone() }
+    }
+    let a = NodeAttribute.new(name, type_name)
+    b.attributes.push(a.clone())
+    b.declarations.insert(a.name.clone(), true)
+    return a
+}
+
+// ---------------------------------------------------------------------------
+// Context / stage
+// ---------------------------------------------------------------------------
+
+/// `addContext( context )` — merges `ctx` into the current context, returns the previous.
+pub fn NodeBuilder.add_context(mut b: NodeBuilder, ctx: NodeContext) -> NodeContext {
+    let previous = b.context.clone()
+    b.context = merge_context(b.context, ctx)
+    return previous
+}
+
+/// `setContext( context )`.
+pub fn NodeBuilder.set_context(mut b: NodeBuilder, ctx: NodeContext) {
+    b.context = ctx.clone()
+}
+
+/// `setShaderStage` / `getShaderStage` / `setBuildStage` / `getBuildStage`.
+pub fn NodeBuilder.set_shader_stage(mut b: NodeBuilder, stage: str) {
+    b.shader_stage = stage.clone()
+}
+
+pub fn NodeBuilder.get_shader_stage(b: NodeBuilder) -> str {
+    return b.shader_stage.clone()
+}
+
+pub fn NodeBuilder.set_build_stage(mut b: NodeBuilder, stage: str) {
+    b.build_stage = stage.clone()
+}
+
+pub fn NodeBuilder.get_build_stage(b: NodeBuilder) -> str {
+    return b.build_stage.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Builtins / backend hooks
+// ---------------------------------------------------------------------------
+
+/// `getVertexIndex()` / `getInstanceIndex()` / `getDrawIndex()` / subgroup indices.
+pub fn NodeBuilder.get_vertex_index(b: NodeBuilder) -> str { return "gl_VertexID" }
+pub fn NodeBuilder.get_instance_index(b: NodeBuilder) -> str { return "gl_InstanceID" }
+pub fn NodeBuilder.get_draw_index(b: NodeBuilder) -> str { return "gl_DrawID" }
+pub fn NodeBuilder.get_subgroup_index(b: NodeBuilder) -> str { return "gl_SubgroupInvocationID" }
+pub fn NodeBuilder.get_invocation_local_index(b: NodeBuilder) -> str { return "gl_LocalInvocationID" }
+pub fn NodeBuilder.get_invocation_subgroup_index(b: NodeBuilder) -> str { return "gl_SubgroupInvocationID" }
+pub fn NodeBuilder.get_front_facing(b: NodeBuilder) -> str { return "gl_FrontFacing" }
+pub fn NodeBuilder.get_frag_coord(b: NodeBuilder) -> str { return "gl_FragCoord" }
+
+/// `generateTextureSize( texture, textureProperty, level )` — backend hook; the
+/// renderer supplies real texture sizes, this fallback emits `textureSize(...)`.
+pub fn NodeBuilder.generateTextureSize(b: NodeBuilder, value: NodeValue, texture_property: str, level: str) -> str {
+    return "textureSize( ${texture_property}, ${level} )"
+}
+
+/// `isDeterministic( node )` — true for ConstNodes and pure ArrayNodes of deterministic
+/// children (Math/Operator nodes are outside core and are not inspected here).
+pub fn NodeBuilder.is_deterministic(b: NodeBuilder, node: Node) -> bool {
+    let n = node.clone()
+    match n.kind.clone() {
+        .Var { node: child, read_only, address_space } => {
+            if n.assignable { n = child.clone() }
+        },
+        _ => {}
+    }
+    match n.kind.clone() {
+        .Const { .. } => return true,
+        .Array { values, .. } => {
+            for v in values {
+                if !b.is_deterministic(v) { return false }
+            }
+            return true
+        },
+        _ => return false
+    }
+}

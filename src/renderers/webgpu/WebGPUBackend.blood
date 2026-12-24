@@ -1,0 +1,513 @@
+/// Port of three/src/renderers/webgpu/WebGPUBackend.js (three.js r189dev).
+/// WebGPU renderer backend surface (`WebGPUBackend extends Backend`).
+///
+/// ## What is ported and what is stubbed
+///
+/// three.js `WebGPUBackend` is ~1600 statements that drive `navigator.gpu`,
+/// `GPUAdapter`, `GPUDevice`, `GPUQueue`, `GPUCommandEncoder`, render/compute pass
+/// encoders, render bundles and every `backend.get(obj)` data record. Blood cannot
+/// call real WebGPU, and the common `Backend` / `Renderer` / `RenderContext` /
+/// `BindGroup` layers are in flight. So this file defines the **backend surface**
+/// (struct + methods with the three.js names) and a **function-pointer hook
+/// contract** (`WebGPUDeviceOps`) that the host JS/native glue implements. The full
+/// contract is in docs/renderer-webgpu.md.
+///
+/// **Implemented here (bookkeeping + delegation to the hook table):**
+/// - `new(deviceOps, isAndroid)` — fills the constructor fields (`utils`,
+///   `attributeUtils`, `bindingUtils`, `capabilities`, `pipelineUtils`,
+///   `textureUtils`, `alpha`, `compatibilityTextureCompare = !isAndroid`).
+/// - `init(renderer_id, adapterFeatures)` — requests the adapter/device through the
+///   hooks, records the enabled feature set, `compatibilityMode =
+///   !features.has('core-features-and-limits')`, mirrors
+///   `device.limits.maxUniformBufferBindingSize` into `capabilities`, caches the
+///   capability flags (`timestamp-query`, `float32-filterable`, `clip-distances`,
+///   `depth32float-stencil8`, `texture-compression-bc/-etc2/-astc`, `shader-f16`,
+///   `subgroups`). Returns `false` when no adapter/device is available (three.js
+///   throws 'Unable to create WebGPU adapter.').
+/// - `hasFeature(name)`, `hasCompatibility(name)`, `getCoordinateSystem()`.
+/// - Thin device-op wrappers that forward to `WebGPUDeviceOps` (returning 0 when
+///   the hook is unset): `createBuffer`, `createTexture`, `createTextureView`,
+///   `destroyTexture`, `destroyBuffer`, `createSampler`, `createShaderModule`,
+///   `createBindGroupLayout`, `createBindGroup`, `createPipelineLayout`,
+///   `createRenderPipeline`, `createComputePipeline`, `createQuerySet`,
+///   `createCommandEncoder`, `finishEncoder`, `submit`, `writeBuffer`,
+///   `writeTexture`, `copyExternalImageToTexture`.
+/// - `dispose()` — calls the device destroy hook and clears the local caches.
+/// - `createNodeBuilder(object_id, renderer_id)` -> `WGSLNodeBuilder` shell.
+///
+/// **NOT ported (stubbed as surface methods, no device calls):**
+/// - Render/compute/pass lifecycle: `beginRender`, `finishRender`, `draw`, `_draw`,
+///   `_getRenderPassDescriptor`, `_getDefaultRenderPassDescriptor`,
+///   `_resetRenderContextData`, `_createArrayCameraBundleEncoders`,
+///   `_finishArrayCameraBundleEncoders`, `_createArrayCameraLayerDescriptors`,
+///   `_updateArrayCameraLayerDescriptors`, `beginCompute`, `compute`,
+///   `finishCompute`, `beginBundle`, `finishBundle`, `addBundle`, `clear`,
+///   `updateViewport`, `updateScissor`, `getClearColor`, `isOccluded`,
+///   `resolveOccludedAsync`, `needsRenderUpdate`, `getRenderCacheKey`.
+/// - Copies: `copyTextureToTexture`, `copyFramebufferToTexture`,
+///   `_copyFramebufferToTexture`, `copyTextureToBuffer`, `getArrayBufferAsync`.
+/// - Resource managers: `createAttribute`, `updateAttribute`, `destroyAttribute`,
+///   `createIndexAttribute`, `createStorageAttribute`,
+///   `createIndirectStorageAttribute`, `createBindings`, `updateBindings`,
+///   `updateBinding`, `deleteBindGroupData`, `createUniformBuffer`,
+///   `destroyUniformBuffer`, `createProgram`, `destroyProgram`,
+///   `createRenderPipeline`/`createComputePipeline` pipeline objects, texture
+///   methods (`createDefaultTexture`, `createTexture(texture, options)`,
+///   `updateTexture`, `generateMipmaps`, `destroyTexture(texture)`,
+///   `updateSampler`, `destroySampler`, `copyTextureToBuffer(texture, ...)`),
+///   timestamps (`initTimestampQuery`, `_continueTimestampQuery`,
+///   `createTimestampQueryPool`), `updateSize`, `destroyCanvasTarget`,
+///   `setXRRenderTargetTextures`, `getContext`, `context`, `getArrayBufferAsync`.
+///   These depend on `three.renderers.common` records (`RenderContext`,
+///   `RenderObject`, `BindGroup`, `Pipeline`, `Info`, …) and on the device glue;
+///   their behaviour is described in docs/renderer-webgpu.md.
+///
+/// Port notes:
+/// - `parameters` (three.js plain object: `alpha`, `requiredLimits`, `device`,
+///   `outputType`, `reversedDepthBuffer`, `context`, `powerPreference`) is stored as
+///   explicit fields on the struct.
+/// - `backend.get(obj)` data records are not modelled here (see `common.Backend`).
+/// - `occludedResolveCache` is a `std.Map<u64, u64>` keyed by render-context id.
+namespace three.renderers.webgpu
+
+/// Host glue hooks for the WebGPU device / queue. Every op takes the opaque
+/// `device` handle first unless noted; `0` always means `null`/failure.
+/// Implemented by the JS or native glue (see docs/renderer-webgpu.md).
+pub struct WebGPUDeviceOps {
+    /// `navigator.gpu.requestAdapter(...)` -> adapter handle (0 = null).
+    pub requestAdapter: Option<fn() -> u64> = .None
+    /// `adapter.requestDevice({ requiredFeatures, requiredLimits })` -> device handle.
+    pub requestDevice: Option<fn(u64) -> u64> = .None
+    /// `adapter.features.has(name)` (used to build `requiredFeatures`).
+    pub adapterHasFeature: Option<fn(u64, str) -> bool> = .None
+    /// `device.features.has(name)`.
+    pub deviceHasFeature: Option<fn(u64, str) -> bool> = .None
+    /// `device.limits.maxUniformBufferBindingSize`.
+    pub maxUniformBufferBindingSize: Option<fn(u64) -> f64> = .None
+    /// `device.destroy()`.
+    pub deviceDestroy: Option<fn(u64)> = .None
+    /// `device.createBuffer({ label, size, usage, mappedAtCreation })`.
+    pub createBuffer: Option<fn(u64, str, u64, u32, bool) -> u64> = .None
+    /// `device.createTexture(GPUTextureDescriptor)`.
+    pub createTexture: Option<fn(u64, str, u32, u32, u32, u32, u32, str, str, u32, str) -> u64> = .None
+    /// `texture.createView(GPUTextureViewDescriptor)`.
+    pub createTextureView: Option<fn(u64, str, str, str, u32, str, u32, u32, u32, u32, str) -> u64> = .None
+    /// `texture.destroy()`.
+    pub textureDestroy: Option<fn(u64)> = .None
+    /// `buffer.destroy()`.
+    pub bufferDestroy: Option<fn(u64)> = .None
+    /// `device.createSampler(GPUSamplerDescriptor)`.
+    pub createSampler: Option<fn(u64, u64) -> u64> = .None
+    /// `device.createShaderModule({ label, code })`.
+    pub createShaderModule: Option<fn(u64, str, str) -> u64> = .None
+    /// `device.createBindGroupLayout({ entries })` (descriptor = glue-side handle).
+    pub createBindGroupLayout: Option<fn(u64, u64) -> u64> = .None
+    /// `device.createPipelineLayout(GPUPipelineLayoutDescriptor)`.
+    pub createPipelineLayout: Option<fn(u64, u64) -> u64> = .None
+    /// `device.createBindGroup(GPUBindGroupDescriptor)`.
+    pub createBindGroup: Option<fn(u64, u64) -> u64> = .None
+    /// `device.createRenderPipeline(GPURenderPipelineDescriptor)`.
+    pub createRenderPipeline: Option<fn(u64, u64) -> u64> = .None
+    /// `device.createComputePipeline(GPUComputePipelineDescriptor)`.
+    pub createComputePipeline: Option<fn(u64, u64) -> u64> = .None
+    /// `device.createQuerySet({ label, type, count })`.
+    pub createQuerySet: Option<fn(u64, str, str, u32) -> u64> = .None
+    /// `device.createCommandEncoder({ label })`.
+    pub createCommandEncoder: Option<fn(u64, str) -> u64> = .None
+    /// `commandEncoder.finish()` -> GPUCommandBuffer handle.
+    pub finishEncoder: Option<fn(u64) -> u64> = .None
+    /// `device.queue.submit([commandBuffer])`.
+    pub queueSubmit: Option<fn(u64, u64)> = .None
+    /// `device.queue.writeBuffer(buffer, bufferOffset, data)`.
+    pub writeBuffer: Option<fn(u64, u64, u64, Vec<u8>)> = .None
+    /// `device.queue.writeTexture(destination, data, layout, size)`.
+    pub writeTexture: Option<fn(u64, u64, u32, u32, Vec<u8>, u64, u32, u32, u32, u32) -> bool> = .None
+    /// `device.queue.copyExternalImageToTexture(source, destination, size)`.
+    pub copyExternalImageToTexture: Option<fn(u64, u64, u64, u32, u32, bool, u32, u32) -> bool> = .None
+    /// `texture.createView(...)` for a depth/stencil attachment; `aspect` selects the view.
+    pub copyTextureToTexture: Option<fn(u64, u64, u32, u32, u32, u32, u64, u32, u32, u32, u32, u32, u32, u32) -> bool> = .None
+}
+
+pub fn WebGPUDeviceOps.new() -> WebGPUDeviceOps {
+    return WebGPUDeviceOps {}
+}
+
+pub fn WebGPUDeviceOps.default() -> WebGPUDeviceOps {
+    return WebGPUDeviceOps {}
+}
+
+pub struct WebGPUBackend {
+    pub backend: u64 = 0
+    pub isWebGPUBackend: bool = true
+    pub parameters_alpha: bool = true
+    pub parameters_outputType: Option<i64> = .None
+    pub parameters_reversedDepthBuffer: bool = false
+    pub parameters_trackTimestamp: bool = false
+    pub parameters_context: Option<u64> = .None
+    pub compatibilityMode: bool = false
+    pub device: u64 = 0
+    pub adapter: u64 = 0
+    pub utils: WebGPUUtils = WebGPUUtils {}
+    pub attributeUtils: WebGPUAttributeUtils = WebGPUAttributeUtils {}
+    pub bindingUtils: WebGPUBindingUtils = WebGPUBindingUtils {}
+    pub capabilities: WebGPUCapabilities = WebGPUCapabilities {}
+    pub pipelineUtils: WebGPUPipelineUtils = WebGPUPipelineUtils {}
+    pub textureUtils: WebGPUTextureUtils = WebGPUTextureUtils {}
+    pub occludedResolveCache: std.Map<u64, u64> = std.Map.new()
+    pub compatibilityTextureCompare: bool = true
+    pub features: std.Map<str, bool> = std.Map.new()
+    pub timestampQueryPool: Option<u64> = .None
+    pub renderer_id: u64 = 0
+    pub ops: WebGPUDeviceOps = WebGPUDeviceOps {}
+}
+
+/// `new WebGPUBackend(parameters)` — `isAndroid` mirrors
+/// `/Android/.test(navigator.userAgent)` for the `TEXTURE_COMPARE` compatibility flag.
+pub fn WebGPUBackend.new(ops: WebGPUDeviceOps, isAndroid: bool) -> WebGPUBackend {
+    let b = WebGPUBackend { ops: ops }
+    b.compatibilityTextureCompare = !isAndroid
+    b.utils = WebGPUUtils.new(0)
+    b.attributeUtils = WebGPUAttributeUtils.new(0)
+    b.bindingUtils = WebGPUBindingUtils.new(0)
+    b.capabilities = WebGPUCapabilities.new(0)
+    b.pipelineUtils = WebGPUPipelineUtils.new(0)
+    b.textureUtils = WebGPUTextureUtils.new(0)
+    return b
+}
+
+pub fn WebGPUBackend.default() -> WebGPUBackend {
+    return WebGPUBackend {}
+}
+
+/// `async init(renderer)`: requests the adapter/device through the hooks, records
+/// the enabled features and caches the capability flags. Returns `false` when no
+/// adapter/device could be created.
+pub fn WebGPUBackend.init(mut b: WebGPUBackend, renderer_id: u64) -> bool {
+    b.renderer_id = renderer_id
+    let device: u64 = 0
+    if b.device != 0 {
+        device = b.device
+    } else {
+        match b.ops.requestAdapter {
+            .Some(requestAdapter) => {
+                let adapter = requestAdapter()
+                if adapter == 0 { return false }
+                b.adapter = adapter
+                match b.ops.requestDevice {
+                    .Some(requestDevice) => { device = requestDevice(adapter) }
+                    .None => { device = 0 }
+                }
+            }
+            .None => { device = 0 }
+        }
+    }
+    if device == 0 { return false }
+    b.device = device
+
+    // cache enabled features (`device.features.has(name)`)
+    let names = gpuFeatureNames()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        let enabled: bool = match b.ops.deviceHasFeature {
+            .Some(has) => has(device, name.clone())
+            .None => false
+        }
+        if enabled {
+            b.setFeature(name, true)
+        }
+        i += 1
+    }
+    b.compatibilityMode = !b.hasFeature(GPUFeatureName_CoreFeaturesAndLimits)
+
+    // mirror device.limits.maxUniformBufferBindingSize
+    match b.ops.maxUniformBufferBindingSize {
+        .Some(limit) => { b.capabilities.maxUniformBufferBindingSize = limit(device) }
+        .None => {}
+    }
+    return true
+}
+
+/// All `GPUFeatureName` values, in the order of WebGPUConstants.js.
+pub fn gpuFeatureNames() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(GPUFeatureName_CoreFeaturesAndLimits)
+    out.push(GPUFeatureName_DepthClipControl)
+    out.push(GPUFeatureName_Depth32FloatStencil8)
+    out.push(GPUFeatureName_TextureCompressionBC)
+    out.push(GPUFeatureName_TextureCompressionBCSliced3D)
+    out.push(GPUFeatureName_TextureCompressionETC2)
+    out.push(GPUFeatureName_TextureCompressionASTC)
+    out.push(GPUFeatureName_TextureCompressionASTCSliced3D)
+    out.push(GPUFeatureName_TimestampQuery)
+    out.push(GPUFeatureName_IndirectFirstInstance)
+    out.push(GPUFeatureName_ShaderF16)
+    out.push(GPUFeatureName_RG11B10UFloat)
+    out.push(GPUFeatureName_BGRA8UNormStorage)
+    out.push(GPUFeatureName_Float32Filterable)
+    out.push(GPUFeatureName_Float32Blendable)
+    out.push(GPUFeatureName_ClipDistances)
+    out.push(GPUFeatureName_DualSourceBlending)
+    out.push(GPUFeatureName_Subgroups)
+    out.push(GPUFeatureName_TextureFormatsTier1)
+    out.push(GPUFeatureName_TextureFormatsTier2)
+    return out
+}
+
+/// Records a feature flag in `features` (used by `hasFeature`).
+pub fn WebGPUBackend.setFeature(mut b: WebGPUBackend, name: str, enabled: bool) {
+    b.features.insert(name.clone(), enabled)
+    if name == GPUFeatureName_CoreFeaturesAndLimits {
+        b.compatibilityMode = !enabled
+    }
+}
+
+/// `hasFeature(name)` — `device.features.has(name)`.
+pub fn WebGPUBackend.hasFeature(b: WebGPUBackend, name: str) -> bool {
+    match b.features.get(name) {
+        .Some(v) => return v
+        .None => {}
+    }
+    match b.ops.deviceHasFeature {
+        .Some(has) => return has(b.device, name)
+        .None => return false
+    }
+}
+
+/// `hasCompatibility(name)` — `this._compatibility[name]`.
+pub fn WebGPUBackend.hasCompatibility(b: WebGPUBackend, name: str) -> bool {
+    if name == three.constants.Compatibility_TEXTURE_COMPARE {
+        return b.compatibilityTextureCompare
+    }
+    return false
+}
+
+/// `get coordinateSystem()`.
+pub fn WebGPUBackend.getCoordinateSystem(b: WebGPUBackend) -> i64 {
+    return three.constants.WebGPUCoordinateSystem
+}
+
+/// `createNodeBuilder(object, renderer)`.
+pub fn WebGPUBackend.createNodeBuilder(b: WebGPUBackend, object_id: u64, renderer_id: u64) -> WGSLNodeBuilder {
+    return WGSLNodeBuilder.new(object_id)
+}
+
+// --- device-op wrappers (return 0 when the hook is not installed) ---
+
+pub fn WebGPUBackend.createBuffer(b: WebGPUBackend, label: str, size: u64, usage: u32, mappedAtCreation: bool) -> u64 {
+    match b.ops.createBuffer {
+        .Some(f) => return f(b.device, label, size, usage, mappedAtCreation)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createTexture(b: WebGPUBackend, label: str, width: u32, height: u32, depthOrArrayLayers: u32, mipLevelCount: u32, sampleCount: u32, dimension: str, format: str, usage: u32, textureBindingViewDimension: str) -> u64 {
+    match b.ops.createTexture {
+        .Some(f) => return f(b.device, label, width, height, depthOrArrayLayers, mipLevelCount, sampleCount, dimension, format, usage, textureBindingViewDimension)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createTextureView(b: WebGPUBackend, texture: u64, label: str, format: str, dimension: str, usage: u32, aspect: str, baseMipLevel: u32, mipLevelCount: u32, baseArrayLayer: u32, arrayLayerCount: u32, swizzle: str) -> u64 {
+    match b.ops.createTextureView {
+        .Some(f) => return f(texture, label, format, dimension, usage, aspect, baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount, swizzle)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.destroyTexture(b: WebGPUBackend, texture: u64) {
+    match b.ops.textureDestroy {
+        .Some(f) => f(texture)
+        .None => {}
+    }
+}
+
+pub fn WebGPUBackend.destroyBuffer(b: WebGPUBackend, buffer: u64) {
+    match b.ops.bufferDestroy {
+        .Some(f) => f(buffer)
+        .None => {}
+    }
+}
+
+pub fn WebGPUBackend.createSampler(b: WebGPUBackend, descriptor: u64) -> u64 {
+    match b.ops.createSampler {
+        .Some(f) => return f(b.device, descriptor)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createShaderModule(b: WebGPUBackend, label: str, code: str) -> u64 {
+    match b.ops.createShaderModule {
+        .Some(f) => return f(b.device, label, code)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createBindGroupLayout(b: WebGPUBackend, descriptor: u64) -> u64 {
+    match b.ops.createBindGroupLayout {
+        .Some(f) => return f(b.device, descriptor)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createBindGroup(b: WebGPUBackend, descriptor: u64) -> u64 {
+    match b.ops.createBindGroup {
+        .Some(f) => return f(b.device, descriptor)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createPipelineLayout(b: WebGPUBackend, descriptor: u64) -> u64 {
+    match b.ops.createPipelineLayout {
+        .Some(f) => return f(b.device, descriptor)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createRenderPipeline(b: WebGPUBackend, descriptor: u64) -> u64 {
+    match b.ops.createRenderPipeline {
+        .Some(f) => return f(b.device, descriptor)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createComputePipeline(b: WebGPUBackend, descriptor: u64) -> u64 {
+    match b.ops.createComputePipeline {
+        .Some(f) => return f(b.device, descriptor)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createQuerySet(b: WebGPUBackend, label: str, kind: str, count: u32) -> u64 {
+    match b.ops.createQuerySet {
+        .Some(f) => return f(b.device, label, kind, count)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.createCommandEncoder(b: WebGPUBackend, label: str) -> u64 {
+    match b.ops.createCommandEncoder {
+        .Some(f) => return f(b.device, label)
+        .None => return 0
+    }
+}
+
+pub fn WebGPUBackend.finishEncoder(b: WebGPUBackend, encoder: u64) -> u64 {
+    match b.ops.finishEncoder {
+        .Some(f) => return f(encoder)
+        .None => return 0
+    }
+}
+
+/// `submit(device, command)` — finishes the encoder and submits the command buffer.
+pub fn WebGPUBackend.submit(b: WebGPUBackend, encoder: u64) -> bool {
+    let command: u64 = 0
+    match b.ops.finishEncoder {
+        .Some(finish) => command = finish(encoder)
+        .None => return false
+    }
+    if command == 0 { return false }
+    match b.ops.queueSubmit {
+        .Some(submitFn) => {
+            submitFn(b.device, command)
+            return true
+        }
+        .None => return false
+    }
+}
+
+pub fn WebGPUBackend.writeBuffer(b: WebGPUBackend, buffer: u64, bufferOffset: u64, data: Vec<u8>) -> bool {
+    match b.ops.writeBuffer {
+        .Some(f) => {
+            f(b.device, buffer, bufferOffset, data)
+            return true
+        }
+        .None => return false
+    }
+}
+
+pub fn WebGPUBackend.writeTexture(b: WebGPUBackend, texture: u64, mipLevel: u32, originZ: u32, data: Vec<u8>, dataOffset: u64, bytesPerRow: u32, rowsPerImage: u32, width: u32, height: u32) -> bool {
+    match b.ops.writeTexture {
+        .Some(f) => return f(b.device, texture, mipLevel, originZ, data, dataOffset, bytesPerRow, rowsPerImage, width, height)
+        .None => return false
+    }
+}
+
+pub fn WebGPUBackend.copyExternalImageToTexture(b: WebGPUBackend, source: u64, texture: u64, mipLevel: u32, originZ: u32, premultipliedAlpha: bool, width: u32, height: u32) -> bool {
+    match b.ops.copyExternalImageToTexture {
+        .Some(f) => return f(b.device, source, texture, mipLevel, originZ, premultipliedAlpha, width, height)
+        .None => return false
+    }
+}
+
+/// `copyTextureToTexture(srcTexture, dstTexture, srcRegion, dstPosition, srcLevel, dstLevel)`
+/// — forwards the resolved texel copy to the hook.
+pub fn WebGPUBackend.copyTextureToTexture(b: WebGPUBackend, srcTexture: u64, dstTexture: u64, srcOriginX: u32, srcOriginY: u32, srcOriginZ: u32, dstOriginX: u32, dstOriginY: u32, dstOriginZ: u32, width: u32, height: u32, depthOrArrayLayers: u32, srcLevel: u32, dstLevel: u32) -> bool {
+    match b.ops.copyTextureToTexture {
+        .Some(f) => return f(b.device, srcTexture, srcLevel, srcOriginX, srcOriginY, srcOriginZ, dstTexture, dstLevel, dstOriginX, dstOriginY, dstOriginZ, width, height, depthOrArrayLayers)
+        .None => return false
+    }
+}
+
+// --- render / compute surface (stubbed: needs common RenderContext + pass glue) ---
+
+/// `beginRender(renderContext)` — starts a render pass for the context and returns
+/// the pass encoder handle (0 = no glue).
+pub fn WebGPUBackend.beginRender(b: WebGPUBackend, render_context_id: u64) -> u64 {
+    return 0
+}
+
+/// `finishRender(renderContext)` — ends the render pass.
+pub fn WebGPUBackend.finishRender(b: WebGPUBackend, render_context_id: u64) {
+}
+
+/// `draw(renderObject, info)` — issues the draw call(s) for a render object.
+pub fn WebGPUBackend.draw(b: WebGPUBackend, render_object_id: u64, info_id: u64) {
+}
+
+/// `beginCompute(computeGroup)`.
+pub fn WebGPUBackend.beginCompute(b: WebGPUBackend, compute_group_id: u64) -> u64 {
+    return 0
+}
+
+/// `compute(computeGroup, computeNode, bindings, pipeline, dispatchSize)`.
+pub fn WebGPUBackend.compute(b: WebGPUBackend, compute_group_id: u64, compute_node_id: u64, bindings_id: u64, pipeline_id: u64, dispatch_x: u64, dispatch_y: u64, dispatch_z: u64) {
+}
+
+/// `finishCompute(computeGroup)`.
+pub fn WebGPUBackend.finishCompute(b: WebGPUBackend, compute_group_id: u64) {
+}
+
+/// `clear(color, depth, stencil, renderTargetContext)`.
+pub fn WebGPUBackend.clear(b: WebGPUBackend, color: bool, depth: bool, stencil: bool) {
+}
+
+/// `copyFramebufferToTexture(texture, renderContext, rectangle)`.
+pub fn WebGPUBackend.copyFramebufferToTexture(b: WebGPUBackend, texture_id: u64, render_context_id: u64, x: f64, y: f64, width: f64, height: f64) {
+}
+
+/// `async copyTextureToBuffer(texture, x, y, width, height, faceIndex)` — readback
+/// goes through the device glue; returns an empty `Vec<u8>`.
+pub fn WebGPUBackend.copyTextureToBuffer(b: WebGPUBackend, texture_id: u64, x: u64, y: u64, width: u64, height: u64, face_index: u64) -> Vec<u8> {
+    return Vec.new()
+}
+
+/// `updateSize()`.
+pub fn WebGPUBackend.updateSize(b: WebGPUBackend) {
+}
+
+/// `async dispose()` — destroys the device through the hook and clears caches.
+pub fn WebGPUBackend.dispose(mut b: WebGPUBackend) {
+    if b.device != 0 {
+        match b.ops.deviceDestroy {
+            .Some(f) => f(b.device)
+            .None => {}
+        }
+        b.device = 0
+    }
+    b.features.clear()
+    b.occludedResolveCache.clear()
+    WebGPUTextureUtils.dispose(b.textureUtils)
+    b.bindingUtils._bindGroupLayoutCache.clear()
+    b.timestampQueryPool = .None
+}

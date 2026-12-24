@@ -1,0 +1,896 @@
+/// Port of three/src/renderers/webgl/WebGLUniforms.js (three.js r189dev).
+/// Parses a linked program's active uniforms into a tree of uniform nodes
+/// (single / pure array / structured) and uploads values through the cached
+/// `setValue*` setter table.
+///
+/// Port notes / deviations:
+/// - three.js keeps a `this.cache = []` array per uniform and reads JS values
+///   dynamically (`v.x`, `v.elements`, `Array.isArray(v)`, textures...). Blood has no
+///   dynamic values, so uniform inputs are the flat `UniformInput` record: the kind
+///   tag plus scalar/vector/matrix/texture payloads (structured uniforms carry
+///   parallel `field_ids` / `fields` lists).
+/// - Textures are opaque `u64` handles. `0` means "no texture"; the empty-texture
+///   singletons (`emptyTexture`, `emptyShadowTexture`, `emptyCubeShadowTexture`,
+///   `emptyArrayTexture`, `empty3dTexture`, `emptyCubeTexture`) are the constants
+///   `EMPTY_TEXTURE` .. `EMPTY_CUBE_TEXTURE` (real texture objects live in the
+///   texture layer, which is not ported here).
+/// - `textures.allocateTextureUnit()` / `setTexture2D/3D/Cube/2DArray` are provided by
+///   the small `TextureUnits` recorder in this file; the real WebGLTextures layer can
+///   mirror those calls. `initShadowTexture` (which only marks the empty shadow
+///   texture dirty) has no analogue on a handle and is a no-op returning the handle.
+/// - `flatten(array, nBlocks, blockSize)` already receives flat number arrays, so it
+///   just validates the length and returns the numbers.
+/// - The module-level `arrayCacheF32` / `arrayCacheI32` scratch arrays are allocated
+///   per call (no module mutable state).
+/// - `upload` always uploads a uniform that is present in `values` (the
+///   `v.needsUpdate !== false` guard has no field on `three.core.Uniform`).
+/// - `setOptional(gl, object, name)` takes a `std.Map<str, UniformInput>` instead of
+///   a dynamic JS object.
+namespace three.webgl
+
+// GL enum values used by the setter tables (kept local so this file does not depend
+// on constants living in the gl layer).
+pub const U_GL_FLOAT: i32 = 0x1406
+pub const U_GL_FLOAT_VEC2: i32 = 0x8B50
+pub const U_GL_FLOAT_VEC3: i32 = 0x8B51
+pub const U_GL_FLOAT_VEC4: i32 = 0x8B52
+pub const U_GL_FLOAT_MAT2: i32 = 0x8B5A
+pub const U_GL_FLOAT_MAT3: i32 = 0x8B5B
+pub const U_GL_FLOAT_MAT4: i32 = 0x8B5C
+pub const U_GL_INT: i32 = 0x1404
+pub const U_GL_BOOL: i32 = 0x8B56
+pub const U_GL_INT_VEC2: i32 = 0x8B53
+pub const U_GL_BOOL_VEC2: i32 = 0x8B57
+pub const U_GL_INT_VEC3: i32 = 0x8B54
+pub const U_GL_BOOL_VEC3: i32 = 0x8B58
+pub const U_GL_INT_VEC4: i32 = 0x8B55
+pub const U_GL_BOOL_VEC4: i32 = 0x8B59
+pub const U_GL_UNSIGNED_INT: i32 = 0x1405
+pub const U_GL_UNSIGNED_INT_VEC2: i32 = 0x8DC6
+pub const U_GL_UNSIGNED_INT_VEC3: i32 = 0x8DC7
+pub const U_GL_UNSIGNED_INT_VEC4: i32 = 0x8DC8
+pub const U_GL_SAMPLER_2D: i32 = 0x8B5E
+pub const U_GL_SAMPLER_EXTERNAL_OES: i32 = 0x8D66
+pub const U_GL_INT_SAMPLER_2D: i32 = 0x8DCA
+pub const U_GL_UNSIGNED_INT_SAMPLER_2D: i32 = 0x8DD2
+pub const U_GL_SAMPLER_2D_SHADOW: i32 = 0x8B62
+pub const U_GL_SAMPLER_3D: i32 = 0x8B5F
+pub const U_GL_INT_SAMPLER_3D: i32 = 0x8DCB
+pub const U_GL_UNSIGNED_INT_SAMPLER_3D: i32 = 0x8DD3
+pub const U_GL_SAMPLER_CUBE: i32 = 0x8B60
+pub const U_GL_INT_SAMPLER_CUBE: i32 = 0x8DCC
+pub const U_GL_UNSIGNED_INT_SAMPLER_CUBE: i32 = 0x8DD4
+pub const U_GL_SAMPLER_CUBE_SHADOW: i32 = 0x8DC5
+pub const U_GL_SAMPLER_2D_ARRAY: i32 = 0x8DC1
+pub const U_GL_INT_SAMPLER_2D_ARRAY: i32 = 0x8DCF
+pub const U_GL_UNSIGNED_INT_SAMPLER_2D_ARRAY: i32 = 0x8DD7
+pub const U_GL_SAMPLER_2D_ARRAY_SHADOW: i32 = 0x8DC4
+pub const U_GL_ACTIVE_UNIFORMS: i32 = 0x8B86
+
+// Empty-texture handle singletons (three.js `emptyTexture`, `emptyShadowTexture`,
+// `emptyCubeShadowTexture`, `emptyArrayTexture`, `empty3dTexture`, `emptyCubeTexture`).
+pub const EMPTY_TEXTURE: u64 = 0u64
+pub const EMPTY_SHADOW_TEXTURE: u64 = 1u64
+pub const EMPTY_CUBE_SHADOW_TEXTURE: u64 = 2u64
+pub const EMPTY_ARRAY_TEXTURE: u64 = 3u64
+pub const EMPTY_3D_TEXTURE: u64 = 4u64
+pub const EMPTY_CUBE_TEXTURE: u64 = 5u64
+
+/// Kind tag of a `UniformInput`.
+@derive(Eq)
+pub enum UniformKind {
+    Missing
+    F64
+    I64
+    Bool
+    F64Vec
+    I64Vec
+    U32Vec
+    Mat2
+    Mat3
+    Mat4
+    Tex
+    TexVec
+    Struct
+}
+
+/// A uniform value to upload.
+pub struct UniformInput {
+    pub kind: UniformKind = .Missing
+    pub f: f64 = 0.0
+    pub i: i64 = 0
+    pub b: bool = false
+    pub nums: Vec<f64> = Vec.new()
+    pub ints: Vec<i64> = Vec.new()
+    pub uints: Vec<u32> = Vec.new()
+    pub tex: u64 = 0
+    pub texes: Vec<u64> = Vec.new()
+    /// Structured uniforms: field names and values (parallel lists).
+    pub field_ids: Vec<str> = Vec.new()
+    pub fields: Vec<UniformInput> = Vec.new()
+}
+
+pub fn UniformInput.missing() -> UniformInput { return UniformInput { kind: .Missing } }
+pub fn UniformInput.f64(x: f64) -> UniformInput { return UniformInput { kind: .F64, f: x } }
+pub fn UniformInput.i64(x: i64) -> UniformInput { return UniformInput { kind: .I64, i: x } }
+pub fn UniformInput.bool(b: bool) -> UniformInput { return UniformInput { kind: .Bool, b: b } }
+pub fn UniformInput.vec(move v: Vec<f64>) -> UniformInput { return UniformInput { kind: .F64Vec, nums: v } }
+pub fn UniformInput.ivec(move v: Vec<i64>) -> UniformInput { return UniformInput { kind: .I64Vec, ints: v } }
+pub fn UniformInput.uivec(move v: Vec<u32>) -> UniformInput { return UniformInput { kind: .U32Vec, uints: v } }
+pub fn UniformInput.mat2(move v: Vec<f64>) -> UniformInput { return UniformInput { kind: .Mat2, nums: v } }
+pub fn UniformInput.mat3(move v: Vec<f64>) -> UniformInput { return UniformInput { kind: .Mat3, nums: v } }
+pub fn UniformInput.mat4(move v: Vec<f64>) -> UniformInput { return UniformInput { kind: .Mat4, nums: v } }
+pub fn UniformInput.tex(h: u64) -> UniformInput { return UniformInput { kind: .Tex, tex: h } }
+pub fn UniformInput.texvec(move v: Vec<u64>) -> UniformInput { return UniformInput { kind: .TexVec, texes: v } }
+
+pub fn UniformInput.strct(move ids: Vec<str>, move fields: Vec<UniformInput>) -> UniformInput {
+    return UniformInput { kind: .Struct, field_ids: ids, fields: fields }
+}
+
+/// Convert a `three.core.Uniform` value to a `UniformInput` (`Str` has no GL setter
+/// and becomes `.Missing`).
+pub fn UniformInput.from_uniform(u: three.core.Uniform) -> UniformInput {
+    match u.value {
+        .F64(x) => return UniformInput.f64(x)
+        .I64(x) => return UniformInput.i64(x)
+        .Bool(x) => return UniformInput.bool(x)
+        .Str(_) => return UniformInput.missing()
+        .F64Vec(xs) => return UniformInput.vec(xs.clone())
+        .I64Vec(xs) => return UniformInput.ivec(xs.clone())
+    }
+}
+
+/// Texture-unit allocator and binding recorder standing in for `WebGLTextures`
+/// (`allocateTextureUnit`, `setTexture2D`, `setTexture3D`, `setTextureCube`,
+/// `setTexture2DArray`).
+pub struct TextureBinding {
+    pub target: i32 = 0
+    pub unit: u64 = 0
+    pub texture: u64 = 0
+}
+
+pub struct TextureUnits {
+    pub next_unit: u64 = 0
+    pub bindings: Vec<TextureBinding> = Vec.new()
+}
+
+pub fn TextureUnits.new() -> TextureUnits { return TextureUnits {} }
+
+pub fn TextureUnits.allocateTextureUnit(mut t: TextureUnits) -> u64 {
+    let unit = t.next_unit
+    t.next_unit += 1
+    return unit
+}
+
+pub fn TextureUnits.setTexture2D(mut t: TextureUnits, texture: u64, unit: u64) {
+    t.bindings.push(TextureBinding { target: 0x0DE1, unit: unit, texture: texture })
+}
+
+pub fn TextureUnits.setTexture3D(mut t: TextureUnits, texture: u64, unit: u64) {
+    t.bindings.push(TextureBinding { target: 0x806F, unit: unit, texture: texture })
+}
+
+pub fn TextureUnits.setTextureCube(mut t: TextureUnits, texture: u64, unit: u64) {
+    t.bindings.push(TextureBinding { target: 0x8513, unit: unit, texture: texture })
+}
+
+pub fn TextureUnits.setTexture2DArray(mut t: TextureUnits, texture: u64, unit: u64) {
+    t.bindings.push(TextureBinding { target: 0x8C1A, unit: unit, texture: texture })
+}
+
+/// `initShadowTexture(texture)`: marks the empty shadow texture dirty in three.js;
+/// handles carry no version, so this is the identity.
+pub fn initShadowTexture(texture: u64) -> u64 { return texture }
+
+/// Setter ids mirroring the `setValue*` functions of WebGLUniforms.js.
+@derive(Eq)
+pub enum UniformSetter {
+    None
+    V1f
+    V2f
+    V3f
+    V4f
+    M2
+    M3
+    M4
+    V1i
+    V2i
+    V3i
+    V4i
+    V1ui
+    V2ui
+    V3ui
+    V4ui
+    T1
+    T3D1
+    T6
+    T2DArray1
+    V1fArray
+    V2fArray
+    V3fArray
+    V4fArray
+    M2Array
+    M3Array
+    M4Array
+    V1iArray
+    V2iArray
+    V3iArray
+    V4iArray
+    V1uiArray
+    V2uiArray
+    V3uiArray
+    V4uiArray
+    T1Array
+    T3DArray
+    T6Array
+    T2DArrayArray
+}
+
+/// `getSingularSetter(type)`.
+pub fn getSingularSetter(type_: i32) -> UniformSetter {
+    if type_ == U_GL_FLOAT { return .V1f }
+    if type_ == U_GL_FLOAT_VEC2 { return .V2f }
+    if type_ == U_GL_FLOAT_VEC3 { return .V3f }
+    if type_ == U_GL_FLOAT_VEC4 { return .V4f }
+    if type_ == U_GL_FLOAT_MAT2 { return .M2 }
+    if type_ == U_GL_FLOAT_MAT3 { return .M3 }
+    if type_ == U_GL_FLOAT_MAT4 { return .M4 }
+    if type_ == U_GL_INT || type_ == U_GL_BOOL { return .V1i }
+    if type_ == U_GL_INT_VEC2 || type_ == U_GL_BOOL_VEC2 { return .V2i }
+    if type_ == U_GL_INT_VEC3 || type_ == U_GL_BOOL_VEC3 { return .V3i }
+    if type_ == U_GL_INT_VEC4 || type_ == U_GL_BOOL_VEC4 { return .V4i }
+    if type_ == U_GL_UNSIGNED_INT { return .V1ui }
+    if type_ == U_GL_UNSIGNED_INT_VEC2 { return .V2ui }
+    if type_ == U_GL_UNSIGNED_INT_VEC3 { return .V3ui }
+    if type_ == U_GL_UNSIGNED_INT_VEC4 { return .V4ui }
+    if type_ == U_GL_SAMPLER_2D || type_ == U_GL_SAMPLER_EXTERNAL_OES || type_ == U_GL_INT_SAMPLER_2D ||
+        type_ == U_GL_UNSIGNED_INT_SAMPLER_2D || type_ == U_GL_SAMPLER_2D_SHADOW {
+        return .T1
+    }
+    if type_ == U_GL_SAMPLER_3D || type_ == U_GL_INT_SAMPLER_3D || type_ == U_GL_UNSIGNED_INT_SAMPLER_3D {
+        return .T3D1
+    }
+    if type_ == U_GL_SAMPLER_CUBE || type_ == U_GL_INT_SAMPLER_CUBE || type_ == U_GL_UNSIGNED_INT_SAMPLER_CUBE ||
+        type_ == U_GL_SAMPLER_CUBE_SHADOW {
+        return .T6
+    }
+    if type_ == U_GL_SAMPLER_2D_ARRAY || type_ == U_GL_INT_SAMPLER_2D_ARRAY ||
+        type_ == U_GL_UNSIGNED_INT_SAMPLER_2D_ARRAY || type_ == U_GL_SAMPLER_2D_ARRAY_SHADOW {
+        return .T2DArray1
+    }
+    return .None
+}
+
+/// `getPureArraySetter(type)`.
+pub fn getPureArraySetter(type_: i32) -> UniformSetter {
+    if type_ == U_GL_FLOAT { return .V1fArray }
+    if type_ == U_GL_FLOAT_VEC2 { return .V2fArray }
+    if type_ == U_GL_FLOAT_VEC3 { return .V3fArray }
+    if type_ == U_GL_FLOAT_VEC4 { return .V4fArray }
+    if type_ == U_GL_FLOAT_MAT2 { return .M2Array }
+    if type_ == U_GL_FLOAT_MAT3 { return .M3Array }
+    if type_ == U_GL_FLOAT_MAT4 { return .M4Array }
+    if type_ == U_GL_INT || type_ == U_GL_BOOL { return .V1iArray }
+    if type_ == U_GL_INT_VEC2 || type_ == U_GL_BOOL_VEC2 { return .V2iArray }
+    if type_ == U_GL_INT_VEC3 || type_ == U_GL_BOOL_VEC3 { return .V3iArray }
+    if type_ == U_GL_INT_VEC4 || type_ == U_GL_BOOL_VEC4 { return .V4iArray }
+    if type_ == U_GL_UNSIGNED_INT { return .V1uiArray }
+    if type_ == U_GL_UNSIGNED_INT_VEC2 { return .V2uiArray }
+    if type_ == U_GL_UNSIGNED_INT_VEC3 { return .V3uiArray }
+    if type_ == U_GL_UNSIGNED_INT_VEC4 { return .V4uiArray }
+    if type_ == U_GL_SAMPLER_2D || type_ == U_GL_SAMPLER_EXTERNAL_OES || type_ == U_GL_INT_SAMPLER_2D ||
+        type_ == U_GL_UNSIGNED_INT_SAMPLER_2D || type_ == U_GL_SAMPLER_2D_SHADOW {
+        return .T1Array
+    }
+    if type_ == U_GL_SAMPLER_3D || type_ == U_GL_INT_SAMPLER_3D || type_ == U_GL_UNSIGNED_INT_SAMPLER_3D {
+        return .T3DArray
+    }
+    if type_ == U_GL_SAMPLER_CUBE || type_ == U_GL_INT_SAMPLER_CUBE || type_ == U_GL_UNSIGNED_INT_SAMPLER_CUBE ||
+        type_ == U_GL_SAMPLER_CUBE_SHADOW {
+        return .T6Array
+    }
+    if type_ == U_GL_SAMPLER_2D_ARRAY || type_ == U_GL_INT_SAMPLER_2D_ARRAY ||
+        type_ == U_GL_UNSIGNED_INT_SAMPLER_2D_ARRAY || type_ == U_GL_SAMPLER_2D_ARRAY_SHADOW {
+        return .T2DArrayArray
+    }
+    return .None
+}
+
+/// `arraysEqual(a, b)`.
+pub fn arraysEqual(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+/// `copyArray(a, b)`.
+pub fn copyArray(mut a: Vec<f64>, b: Vec<f64>) {
+    for i in 0..b.len() {
+        if i < a.len() { a[i] = b[i] } else { a.push(b[i]) }
+    }
+}
+
+/// `flatten(array, nBlocks, blockSize)`: the numbers are already flat in Blood.
+pub fn flatten(nums: Vec<f64>, nBlocks: u64, blockSize: u64) -> Vec<f64> {
+    let n = nBlocks * blockSize
+    let out = Vec.new<f64>()
+    for i in 0..n {
+        if i < nums.len() { out.push(nums[i]) } else { out.push(0.0) }
+    }
+    return out
+}
+
+pub fn to_f32(nums: Vec<f64>) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    for i in 0..nums.len() { out.push(nums[i].to_f32()) }
+    return out
+}
+
+pub fn to_i32_vec(ints: Vec<i64>) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    for i in 0..ints.len() { out.push(ints[i].to_i32()) }
+    return out
+}
+
+pub fn to_u32_vec(uints: Vec<u32>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0..uints.len() { out.push(uints[i]) }
+    return out
+}
+
+pub fn to_f64_vec(units: Vec<u64>) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for i in 0..units.len() { out.push(units[i].to_f64()) }
+    return out
+}
+
+priv fn f_at(v: UniformInput, i: u64) -> f64 {
+    if i < v.nums.len() { return v.nums[i] }
+    return 0.0
+}
+
+priv fn i_at(v: UniformInput, i: u64) -> i64 {
+    if i < v.ints.len() { return v.ints[i] }
+    if i < v.nums.len() { return v.nums[i].to_i64() }
+    if v.kind == .Bool && i == 0 { return if v.b { 1 } else { 0 } }
+    if v.kind == .I64 && i == 0 { return v.i }
+    if v.kind == .F64 && i == 0 { return v.f.to_i64() }
+    return 0
+}
+
+priv fn ui_at(v: UniformInput, i: u64) -> u32 {
+    if i < v.uints.len() { return v.uints[i] }
+    if i < v.ints.len() { return v.ints[i].to_u32() }
+    if i < v.nums.len() { return v.nums[i].to_u64().to_u32() }
+    if v.kind == .I64 && i == 0 { return v.i.to_u32() }
+    if v.kind == .F64 && i == 0 { return v.f.to_u64().to_u32() }
+    return 0
+}
+
+/// The active uniform description passed to the parser (`gl.getActiveUniform`).
+pub struct ActiveUniformInfo {
+    pub name: str = ""
+    pub size: u64 = 1
+    pub type_: i32 = 0
+    pub addr: u64 = 0
+}
+
+/// A parsed uniform node. `kind`: 0 = single, 1 = pure array, 2 = structured.
+/// Structured nodes hold their children in `seq` with a name -> index `map`.
+pub struct UniformNode {
+    pub kind: u8 = 0
+    pub id: str = ""
+    pub addr: u64 = 0
+    pub type_: i32 = 0
+    pub size: u64 = 0
+    pub cache: Vec<f64> = Vec.new()
+    pub setter: UniformSetter = .None
+    pub seq: Vec<UniformNode> = Vec.new()
+    pub map: std.Map<str, u64> = std.Map.new()
+}
+
+pub fn UniformNode.single(id: str, type_: i32, size: u64, addr: u64) -> UniformNode {
+    return UniformNode {
+        kind: 0, id: id.clone(), addr: addr, type_: type_, size: size,
+        setter: getSingularSetter(type_),
+    }
+}
+
+pub fn UniformNode.pureArray(id: str, type_: i32, size: u64, addr: u64) -> UniformNode {
+    return UniformNode {
+        kind: 1, id: id.clone(), addr: addr, type_: type_, size: size,
+        setter: getPureArraySetter(type_),
+    }
+}
+
+pub fn UniformNode.structured(id: str) -> UniformNode {
+    return UniformNode { kind: 2, id: id.clone() }
+}
+
+pub fn UniformNode.addChild(mut container: UniformNode, node: UniformNode) {
+    let idx = container.seq.len()
+    let key = node.id.clone()
+    container.seq.push(node.clone())
+    container.map.insert(key, idx)
+}
+
+priv fn char_at(s: str, i: u64) -> str {
+    if i >= s.len() { return "" }
+    return s[i..i + 1u64].clone()
+}
+
+priv fn is_word_byte(s: str, i: u64) -> bool {
+    if i >= s.len() { return false }
+    let c = char_at(s, i)
+    let b = std.bytes.of_str(c)
+    if b.len() == 0 { return false }
+    let ch = b[0]
+    if ch >= 97u8 && ch <= 122u8 { return true }
+    if ch >= 65u8 && ch <= 90u8 { return true }
+    if ch >= 48u8 && ch <= 57u8 { return true }
+    if ch == 95u8 { return true }
+    return false
+}
+
+/// `parseUniform(activeInfo, addr, container)` — parses a GLSL uniform name such as
+/// `lights[0].color`, `boneMatrices[3]` or `foo` into single / pure-array /
+/// structured nodes attached to `container`.
+pub fn parseUniform(mut container: UniformNode, info: ActiveUniformInfo) {
+    parseUniformAt(info, mut container, 0u64)
+}
+
+priv fn parseUniformAt(info: ActiveUniformInfo, mut container: UniformNode, start_pos: u64) {
+    let path = info.name
+    let pathLength = path.len()
+    let pos = start_pos
+    while true {
+        // regex /(\w+)(\])?(\[|\.)?/g: skip to the next word
+        while pos < pathLength && !is_word_byte(path, pos) { pos += 1 }
+        if pos >= pathLength { break }
+        let wstart = pos
+        while pos < pathLength && is_word_byte(path, pos) { pos += 1 }
+        let id = path[wstart..pos].clone()
+        let idIsIndex = pos < pathLength && char_at(path, pos) == "]"
+        if idIsIndex { pos += 1 }
+        let subscript = ""
+        if pos < pathLength {
+            let c = char_at(path, pos)
+            if c == "[" || c == "." {
+                subscript = c
+                pos += 1
+            }
+        }
+        let matchEnd = pos
+        if idIsIndex {
+            // JS `id = id | 0` converts the index to an integer; canonicalize the name.
+            let n = try { std.text.parse_i64(id)? } catch { _ => 0i64 }
+            id = "${n}"
+        }
+        if subscript == "" || (subscript == "[" && matchEnd + 2u64 == pathLength) {
+            if subscript == "" {
+                container.addChild(UniformNode.single(id, info.type_, info.size, info.addr))
+            } else {
+                container.addChild(UniformNode.pureArray(id, info.type_, info.size, info.addr))
+            }
+            break
+        } else {
+            let idx: u64 = match container.map.lookup(id) {
+                .Some(i) => i
+                .None => {
+                    container.addChild(UniformNode.structured(id))
+                    container.map.get(id) ?? 0u64
+                }
+            }
+            parseUniformAt(info, mut container.seq[idx], matchEnd)
+            break
+        }
+    }
+}
+
+/// `setValue(gl, value, textures)` on a node, including the per-setter cache.
+pub fn UniformNode.setValue(mut n: UniformNode, move ctx: three.gl.GlContext, v: UniformInput, mut textures: TextureUnits) needs { three.gl.Gl } {
+    if n.kind == 2 {
+        // StructuredUniform: upload each child from the matching field.
+        for i in 0..n.seq.len() {
+            let id = n.seq[i].id.clone()
+            let found = false
+            for j in 0..v.field_ids.len() {
+                if v.field_ids[j] == id && j < v.fields.len() {
+                    n.seq[i].setValue(move ctx, v.fields[j], mut textures)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                n.seq[i].setValue(move ctx, UniformInput.missing(), mut textures)
+            }
+        }
+        return
+    }
+    applySetter(mut n, move ctx, v, mut textures)
+}
+
+priv fn applySetter(mut n: UniformNode, move ctx: three.gl.GlContext, v: UniformInput, mut textures: TextureUnits) needs { three.gl.Gl } {
+    match n.setter {
+        .None => {}
+        .V1f => {
+            let x = v.f
+            if n.cache.len() >= 1 && n.cache[0] == x { return }
+            three.gl.Gl.uniform1f(move ctx, n.addr, x)
+            set_cache(mut n, 0, x)
+        }
+        .V2f => {
+            if v.nums.len() >= 2 || v.kind == .F64Vec {
+                let x = f_at(v, 0)
+                let y = f_at(v, 1)
+                if n.cache.len() >= 2 && n.cache[0] == x && n.cache[1] == y { return }
+                three.gl.Gl.uniform2f(move ctx, n.addr, x, y)
+                set_cache(mut n, 0, x)
+                set_cache(mut n, 1, y)
+            } else {
+                let nums = flatten(v.nums, 1, 2)
+                if arraysEqual(n.cache, nums) { return }
+                three.gl.Gl.uniform2fv(move ctx, n.addr, to_f32(nums))
+                copyArray(mut n.cache, nums)
+            }
+        }
+        .V3f => {
+            let nums = flatten(v.nums, 1, 3)
+            if n.cache.len() >= 3 && n.cache[0] == nums[0] && n.cache[1] == nums[1] && n.cache[2] == nums[2] { return }
+            three.gl.Gl.uniform3f(move ctx, n.addr, nums[0], nums[1], nums[2])
+            set_cache(mut n, 0, nums[0])
+            set_cache(mut n, 1, nums[1])
+            set_cache(mut n, 2, nums[2])
+        }
+        .V4f => {
+            let nums = flatten(v.nums, 1, 4)
+            if n.cache.len() >= 4 && n.cache[0] == nums[0] && n.cache[1] == nums[1] && n.cache[2] == nums[2] && n.cache[3] == nums[3] { return }
+            three.gl.Gl.uniform4f(move ctx, n.addr, nums[0], nums[1], nums[2], nums[3])
+            set_cache(mut n, 0, nums[0])
+            set_cache(mut n, 1, nums[1])
+            set_cache(mut n, 2, nums[2])
+            set_cache(mut n, 3, nums[3])
+        }
+        .M2 => {
+            let elements = flatten(v.nums, 1, 4)
+            if arraysEqual(n.cache, elements) { return }
+            three.gl.Gl.uniformMatrix2fv(move ctx, n.addr, 0, to_f32(elements))
+            copyArray(mut n.cache, elements)
+        }
+        .M3 => {
+            let elements = flatten(v.nums, 1, 9)
+            if arraysEqual(n.cache, elements) { return }
+            three.gl.Gl.uniformMatrix3fv(move ctx, n.addr, 0, to_f32(elements))
+            copyArray(mut n.cache, elements)
+        }
+        .M4 => {
+            let elements = flatten(v.nums, 1, 16)
+            if arraysEqual(n.cache, elements) { return }
+            three.gl.Gl.uniformMatrix4fv(move ctx, n.addr, 0, to_f32(elements))
+            copyArray(mut n.cache, elements)
+        }
+        .V1i => {
+            let x = i_at(v, 0).to_f64()
+            if n.cache.len() >= 1 && n.cache[0] == x { return }
+            three.gl.Gl.uniform1i(move ctx, n.addr, x.to_i64().to_i32())
+            set_cache(mut n, 0, x)
+        }
+        .V2i => {
+            let x = i_at(v, 0)
+            let y = i_at(v, 1)
+            if n.cache.len() >= 2 && n.cache[0] == x.to_f64() && n.cache[1] == y.to_f64() { return }
+            three.gl.Gl.uniform2i(move ctx, n.addr, x.to_i32(), y.to_i32())
+            set_cache(mut n, 0, x.to_f64())
+            set_cache(mut n, 1, y.to_f64())
+        }
+        .V3i => {
+            let x = i_at(v, 0)
+            let y = i_at(v, 1)
+            let z = i_at(v, 2)
+            if n.cache.len() >= 3 && n.cache[0] == x.to_f64() && n.cache[1] == y.to_f64() && n.cache[2] == z.to_f64() { return }
+            three.gl.Gl.uniform3i(move ctx, n.addr, x.to_i32(), y.to_i32(), z.to_i32())
+            set_cache(mut n, 0, x.to_f64())
+            set_cache(mut n, 1, y.to_f64())
+            set_cache(mut n, 2, z.to_f64())
+        }
+        .V4i => {
+            let x = i_at(v, 0)
+            let y = i_at(v, 1)
+            let z = i_at(v, 2)
+            let w = i_at(v, 3)
+            if n.cache.len() >= 4 && n.cache[0] == x.to_f64() && n.cache[1] == y.to_f64() && n.cache[2] == z.to_f64() && n.cache[3] == w.to_f64() { return }
+            three.gl.Gl.uniform4i(move ctx, n.addr, x.to_i32(), y.to_i32(), z.to_i32(), w.to_i32())
+            set_cache(mut n, 0, x.to_f64())
+            set_cache(mut n, 1, y.to_f64())
+            set_cache(mut n, 2, z.to_f64())
+            set_cache(mut n, 3, w.to_f64())
+        }
+        .V1ui => {
+            let x = ui_at(v, 0)
+            if n.cache.len() >= 1 && n.cache[0] == x.to_f64() { return }
+            three.gl.Gl.uniform1ui(move ctx, n.addr, x)
+            set_cache(mut n, 0, x.to_f64())
+        }
+        .V2ui => {
+            let x = ui_at(v, 0)
+            let y = ui_at(v, 1)
+            if n.cache.len() >= 2 && n.cache[0] == x.to_f64() && n.cache[1] == y.to_f64() { return }
+            three.gl.Gl.uniform2ui(move ctx, n.addr, x, y)
+            set_cache(mut n, 0, x.to_f64())
+            set_cache(mut n, 1, y.to_f64())
+        }
+        .V3ui => {
+            let x = ui_at(v, 0)
+            let y = ui_at(v, 1)
+            let z = ui_at(v, 2)
+            if n.cache.len() >= 3 && n.cache[0] == x.to_f64() && n.cache[1] == y.to_f64() && n.cache[2] == z.to_f64() { return }
+            three.gl.Gl.uniform3ui(move ctx, n.addr, x, y, z)
+            set_cache(mut n, 0, x.to_f64())
+            set_cache(mut n, 1, y.to_f64())
+            set_cache(mut n, 2, z.to_f64())
+        }
+        .V4ui => {
+            let x = ui_at(v, 0)
+            let y = ui_at(v, 1)
+            let z = ui_at(v, 2)
+            let w = ui_at(v, 3)
+            if n.cache.len() >= 4 && n.cache[0] == x.to_f64() && n.cache[1] == y.to_f64() && n.cache[2] == z.to_f64() && n.cache[3] == w.to_f64() { return }
+            three.gl.Gl.uniform4ui(move ctx, n.addr, x, y, z, w)
+            set_cache(mut n, 0, x.to_f64())
+            set_cache(mut n, 1, y.to_f64())
+            set_cache(mut n, 2, z.to_f64())
+            set_cache(mut n, 3, w.to_f64())
+        }
+        .T1 => {
+            let unit = textures.allocateTextureUnit()
+            if n.cache.len() < 1 || n.cache[0] != unit.to_f64() {
+                three.gl.Gl.uniform1i(move ctx, n.addr, unit.to_i32())
+                set_cache(mut n, 0, unit.to_f64())
+            }
+            let empty2d = if n.type_ == U_GL_SAMPLER_2D_SHADOW { initShadowTexture(EMPTY_SHADOW_TEXTURE) } else { EMPTY_TEXTURE }
+            let tex = if v.tex != 0 { v.tex } else { empty2d }
+            textures.setTexture2D(tex, unit)
+        }
+        .T3D1 => {
+            let unit = textures.allocateTextureUnit()
+            if n.cache.len() < 1 || n.cache[0] != unit.to_f64() {
+                three.gl.Gl.uniform1i(move ctx, n.addr, unit.to_i32())
+                set_cache(mut n, 0, unit.to_f64())
+            }
+            let tex = if v.tex != 0 { v.tex } else { EMPTY_3D_TEXTURE }
+            textures.setTexture3D(tex, unit)
+        }
+        .T6 => {
+            let unit = textures.allocateTextureUnit()
+            if n.cache.len() < 1 || n.cache[0] != unit.to_f64() {
+                three.gl.Gl.uniform1i(move ctx, n.addr, unit.to_i32())
+                set_cache(mut n, 0, unit.to_f64())
+            }
+            let emptyCube = if n.type_ == U_GL_SAMPLER_CUBE_SHADOW { initShadowTexture(EMPTY_CUBE_SHADOW_TEXTURE) } else { EMPTY_CUBE_TEXTURE }
+            let tex = if v.tex != 0 { v.tex } else { emptyCube }
+            textures.setTextureCube(tex, unit)
+        }
+        .T2DArray1 => {
+            let unit = textures.allocateTextureUnit()
+            if n.cache.len() < 1 || n.cache[0] != unit.to_f64() {
+                three.gl.Gl.uniform1i(move ctx, n.addr, unit.to_i32())
+                set_cache(mut n, 0, unit.to_f64())
+            }
+            let tex = if v.tex != 0 { v.tex } else { EMPTY_ARRAY_TEXTURE }
+            textures.setTexture2DArray(tex, unit)
+        }
+        .V1fArray => {
+            three.gl.Gl.uniform1fv(move ctx, n.addr, to_f32(v.nums))
+        }
+        .V2fArray => {
+            three.gl.Gl.uniform2fv(move ctx, n.addr, to_f32(flatten(v.nums, n.size, 2)))
+        }
+        .V3fArray => {
+            three.gl.Gl.uniform3fv(move ctx, n.addr, to_f32(flatten(v.nums, n.size, 3)))
+        }
+        .V4fArray => {
+            three.gl.Gl.uniform4fv(move ctx, n.addr, to_f32(flatten(v.nums, n.size, 4)))
+        }
+        .M2Array => {
+            three.gl.Gl.uniformMatrix2fv(move ctx, n.addr, 0, to_f32(flatten(v.nums, n.size, 4)))
+        }
+        .M3Array => {
+            three.gl.Gl.uniformMatrix3fv(move ctx, n.addr, 0, to_f32(flatten(v.nums, n.size, 9)))
+        }
+        .M4Array => {
+            three.gl.Gl.uniformMatrix4fv(move ctx, n.addr, 0, to_f32(flatten(v.nums, n.size, 16)))
+        }
+        .V1iArray => {
+            three.gl.Gl.uniform1iv(move ctx, n.addr, to_i32_vec(v.ints))
+        }
+        .V2iArray => {
+            three.gl.Gl.uniform2iv(move ctx, n.addr, to_i32_vec(v.ints))
+        }
+        .V3iArray => {
+            three.gl.Gl.uniform3iv(move ctx, n.addr, to_i32_vec(v.ints))
+        }
+        .V4iArray => {
+            three.gl.Gl.uniform4iv(move ctx, n.addr, to_i32_vec(v.ints))
+        }
+        .V1uiArray => {
+            three.gl.Gl.uniform1uiv(move ctx, n.addr, to_u32_vec(v.uints))
+        }
+        .V2uiArray => {
+            three.gl.Gl.uniform2uiv(move ctx, n.addr, to_u32_vec(v.uints))
+        }
+        .V3uiArray => {
+            three.gl.Gl.uniform3uiv(move ctx, n.addr, to_u32_vec(v.uints))
+        }
+        .V4uiArray => {
+            three.gl.Gl.uniform4uiv(move ctx, n.addr, to_u32_vec(v.uints))
+        }
+        .T1Array => {
+            let count = v.texes.len()
+            let units = allocTexUnits(mut textures, count)
+            let unit_nums = to_f64_vec(units)
+            if !arraysEqual(n.cache, unit_nums) {
+                three.gl.Gl.uniform1iv(move ctx, n.addr, to_i32_vec(units_i64(units)))
+                copyArray(mut n.cache, unit_nums)
+            }
+            let empty2d = if n.type_ == U_GL_SAMPLER_2D_SHADOW { initShadowTexture(EMPTY_SHADOW_TEXTURE) } else { EMPTY_TEXTURE }
+            for i in 0..count {
+                let t = if v.texes[i] != 0 { v.texes[i] } else { empty2d }
+                textures.setTexture2D(t, units[i])
+            }
+        }
+        .T3DArray => {
+            let count = v.texes.len()
+            let units = allocTexUnits(mut textures, count)
+            let unit_nums = to_f64_vec(units)
+            if !arraysEqual(n.cache, unit_nums) {
+                three.gl.Gl.uniform1iv(move ctx, n.addr, to_i32_vec(units_i64(units)))
+                copyArray(mut n.cache, unit_nums)
+            }
+            for i in 0..count {
+                let t = if v.texes[i] != 0 { v.texes[i] } else { EMPTY_3D_TEXTURE }
+                textures.setTexture3D(t, units[i])
+            }
+        }
+        .T6Array => {
+            let count = v.texes.len()
+            let units = allocTexUnits(mut textures, count)
+            let unit_nums = to_f64_vec(units)
+            if !arraysEqual(n.cache, unit_nums) {
+                three.gl.Gl.uniform1iv(move ctx, n.addr, to_i32_vec(units_i64(units)))
+                copyArray(mut n.cache, unit_nums)
+            }
+            let emptyCube = if n.type_ == U_GL_SAMPLER_CUBE_SHADOW { initShadowTexture(EMPTY_CUBE_SHADOW_TEXTURE) } else { EMPTY_CUBE_TEXTURE }
+            for i in 0..count {
+                let t = if v.texes[i] != 0 { v.texes[i] } else { emptyCube }
+                textures.setTextureCube(t, units[i])
+            }
+        }
+        .T2DArrayArray => {
+            let count = v.texes.len()
+            let units = allocTexUnits(mut textures, count)
+            let unit_nums = to_f64_vec(units)
+            if !arraysEqual(n.cache, unit_nums) {
+                three.gl.Gl.uniform1iv(move ctx, n.addr, to_i32_vec(units_i64(units)))
+                copyArray(mut n.cache, unit_nums)
+            }
+            for i in 0..count {
+                let t = if v.texes[i] != 0 { v.texes[i] } else { EMPTY_ARRAY_TEXTURE }
+                textures.setTexture2DArray(t, units[i])
+            }
+        }
+    }
+}
+
+priv fn set_cache(mut n: UniformNode, i: u64, x: f64) {
+    while n.cache.len() <= i { n.cache.push(0.0) }
+    n.cache[i] = x
+}
+
+priv fn units_i64(units: Vec<u64>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for i in 0..units.len() { out.push(units[i].to_i64()) }
+    return out
+}
+
+/// `allocTexUnits(textures, n)`.
+pub fn allocTexUnits(mut textures: TextureUnits, n: u64) -> Vec<u64> {
+    let r = Vec.new<u64>()
+    for i in 0..n {
+        r.push(textures.allocateTextureUnit())
+    }
+    return r
+}
+
+/// The parsed active uniforms of a program.
+pub struct WebGLUniforms {
+    pub seq: Vec<UniformNode> = Vec.new()
+    pub map: std.Map<str, u64> = std.Map.new()
+}
+
+/// `new WebGLUniforms( gl, program )`.
+pub fn WebGLUniforms.new(move ctx: three.gl.GlContext, program: u64) -> WebGLUniforms needs { three.gl.Gl } {
+    let root = UniformNode.structured("")
+    let n = three.gl.Gl.getProgramParameter(move ctx, program, U_GL_ACTIVE_UNIFORMS)
+    let i: i64 = 0
+    while i < n {
+        let namebuf = [0u8; 256]
+        let info = three.gl.Gl.getActiveUniform(move ctx, program, i.to_i32(), mut namebuf)
+        let name_len = info.name_len.to_u64()
+        let len = if name_len < 256u64 { name_len } else { 256u64 }
+        let name = std.text.from_utf8_slice(namebuf[0..len]) ?? ""
+        let addr = three.gl.Gl.getUniformLocation(move ctx, program, name)
+        parseUniform(mut root, ActiveUniformInfo {
+            name: name.clone(),
+            size: info.size.to_u64(),
+            type_: info.kind,
+            addr: addr,
+        })
+        i += 1
+    }
+    // Shadow samplers first (three.js sorts them to the front of seq).
+    let shadow = Vec.new<UniformNode>()
+    let others = Vec.new<UniformNode>()
+    for j in 0..root.seq.len() {
+        let u = root.seq[j].clone()
+        if u.type_ == U_GL_SAMPLER_2D_SHADOW || u.type_ == U_GL_SAMPLER_CUBE_SHADOW || u.type_ == U_GL_SAMPLER_2D_ARRAY_SHADOW {
+            shadow.push(u)
+        } else {
+            others.push(u)
+        }
+    }
+    let seq = Vec.new<UniformNode>()
+    for j in 0..shadow.len() { seq.push(shadow[j].clone()) }
+    for j in 0..others.len() { seq.push(others[j].clone()) }
+    return WebGLUniforms { seq: seq, map: root.map.clone() }
+}
+
+/// `setValue( gl, name, value, textures )`.
+pub fn WebGLUniforms.setValue(mut u: WebGLUniforms, move ctx: three.gl.GlContext, name: str, v: UniformInput, mut textures: TextureUnits) needs { three.gl.Gl } {
+    let idx = match u.map.lookup(name) {
+        .Some(i) => i
+        .None => return
+    }
+    if idx < u.seq.len() {
+        u.seq[idx].setValue(move ctx, v, mut textures)
+    }
+}
+
+/// `setOptional( gl, object, name )`: `fields` stands in for the dynamic JS object.
+pub fn WebGLUniforms.setOptional(mut u: WebGLUniforms, move ctx: three.gl.GlContext, fields: std.Map<str, UniformInput>, name: str, mut textures: TextureUnits) needs { three.gl.Gl } {
+    match fields.lookup(name) {
+        .Some(v) => u.setValue(move ctx, name, v, mut textures)
+        .None => {}
+    }
+}
+
+/// `WebGLUniforms.upload( gl, seq, values, textures )`.
+pub fn WebGLUniforms.uploadNodes(move ctx: three.gl.GlContext, mut seq: Vec<UniformNode>, values: std.Map<str, three.core.Uniform>, mut textures: TextureUnits) needs { three.gl.Gl } {
+    for i in 0..seq.len() {
+        let id = seq[i].id.clone()
+        match values.lookup(id) {
+            .Some(v) => {
+                let input = UniformInput.from_uniform(v)
+                seq[i].setValue(move ctx, input, mut textures)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// `upload( gl, seq, values, textures )` on a parsed uniform set.
+pub fn WebGLUniforms.upload(mut u: WebGLUniforms, move ctx: three.gl.GlContext, values: std.Map<str, three.core.Uniform>, mut textures: TextureUnits) needs { three.gl.Gl } {
+    WebGLUniforms.uploadNodes(move ctx, mut u.seq, values, mut textures)
+}
+
+/// `WebGLUniforms.seqWithValue( seq, values )` — the nodes whose id is in `values`.
+pub fn WebGLUniforms.seqWithValue(seq: Vec<UniformNode>, values: std.Map<str, three.core.Uniform>) -> Vec<UniformNode> {
+    let r = Vec.new<UniformNode>()
+    for i in 0..seq.len() {
+        if values.contains(seq[i].id) {
+            r.push(seq[i].clone())
+        }
+    }
+    return r
+}

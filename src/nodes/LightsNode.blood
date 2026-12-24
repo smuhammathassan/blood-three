@@ -1,0 +1,368 @@
+/// Port of three/src/nodes/lighting/LightsNode.js (three.js r189dev).
+/// The lights node: holds the list of lights, sorts them by id, maps light objects to
+/// analytic light nodes, hashes the light/shadow/filter state for caching and runs the
+/// lighting model's `start` / `finish` stages around the outgoing-light accumulation.
+///
+/// Port notes / deviations:
+/// - `_lights` holds `LightRef` values: `.Handle(u64)` is a light object (the light id —
+///   `three.lights.Light` is a value type here) and `.Tsl(Node)` is a TSL node used
+///   directly as a light (`light.isNode` in three.js).
+/// - The module-level property nodes `totalDiffuse`, `totalSpecular`, `outgoingLight` are
+///   created fresh by `total_diffuse_property()` / ... (same name => same generated
+///   property; three.js shares one instance).
+/// - `customCacheKey()` needs light state that lives on the light objects in JS; it takes a
+///   `Vec<LightHashInfo>` snapshot instead (`lights_cache_key` is the pure part).
+/// - `_lightsNodeRef` (WeakMap light -> light node) and `_hashData` (module scratch array)
+///   are not kept as global state: the per-light node cache is passed in as
+///   `previous_light_nodes`, and the hash scratch array is a local `Vec<f64>`.
+/// - `builder.lightsNode` does not exist on the ported `NodeBuilder`, so `setup` takes the
+///   lighting context explicitly and does not swap `builder.lightsNode`.
+/// - The lighting-model stage calls (`lightingModel.start/finish/direct/directRectArea`)
+///   are JS function properties in three.js; `LightingModel` is a descriptor struct here
+///   and cannot store them. `setup_direct_light` / `setup_direct_rect_area_light` record
+///   the request on the context (`direct_light_count` / `direct_rect_area_light_count`).
+/// - `setup` / `setup_lights` / `get_light_nodes` state that three.js keeps in
+///   `builder.getDataFromNode( this )` (`lightNodes`, `lightNodesHash`) lives on the struct
+///   (`light_nodes`, `light_nodes_hash`).
+namespace three.nodes
+
+/// A light entry: a light handle (id) or a TSL node used as a light.
+pub enum LightRef {
+    Handle(u64)
+    Tsl(Node)
+}
+
+/// A resolved light node: a TSL node, or an analytic light node (`.light.id` matches the
+/// light handle it was created for).
+pub enum LightNodeRef {
+    Tsl(Node)
+    Analytic(AnalyticLightNode)
+}
+
+/// Per-light cache-key inputs read by `customCacheKey()`.
+@derive(Copy)
+pub struct LightHashInfo {
+    pub id: f64 = 0.0
+    pub cast_shadow: bool = false
+    pub light_version: f64 = 0.0
+    pub shadow_version: f64 = 0.0
+    pub filter_id: f64 = -1.0
+    pub is_spot_light: bool = false
+    pub map_id: f64 = -1.0
+    pub hash_color_node: f64 = -1.0
+}
+
+pub fn LightHashInfo.new(id: f64, cast_shadow: bool, light_version: f64, shadow_version: f64, filter_id: f64, is_spot_light: bool, map_id: f64, hash_color_node: f64) -> LightHashInfo {
+    return LightHashInfo {
+        id: id,
+        cast_shadow: cast_shadow,
+        light_version: light_version,
+        shadow_version: shadow_version,
+        filter_id: filter_id,
+        is_spot_light: is_spot_light,
+        map_id: map_id,
+        hash_color_node: hash_color_node
+    }
+}
+
+/// `totalDiffuse = property( 'vec3', 'totalDiffuse' )`.
+pub fn total_diffuse_property() -> Node { return property("vec3", "totalDiffuse", .None) }
+/// `totalSpecular = property( 'vec3', 'totalSpecular' )`.
+pub fn total_specular_property() -> Node { return property("vec3", "totalSpecular", .None) }
+/// `outgoingLight = property( 'vec3', 'outgoingLight' )`.
+pub fn outgoing_light_property() -> Node { return property("vec3", "outgoingLight", .None) }
+
+/// `light.id` of a `LightRef`.
+pub fn light_ref_id(light: LightRef) -> f64 {
+    match light {
+        .Handle(id) => return id.to_f64(),
+        .Tsl(n) => return n.id.to_f64()
+    }
+}
+
+/// `sortLights( lights )` — `lights.sort( ( a, b ) => a.id - b.id )`. JS `Array.sort` is
+/// stable; the stable insertion sort below matches it (no `sort_by` needed).
+pub fn sort_lights(lights: Vec<LightRef>) -> Vec<LightRef> {
+    let out: Vec<LightRef> = Vec.new<LightRef>()
+    let used: Vec<bool> = Vec.new<bool>()
+    let i0: u64 = 0
+    while i0 < lights.len() {
+        used.push(false)
+        i0 += 1u64
+    }
+    while out.len() < lights.len() {
+        let best: i64 = -1
+        let i: u64 = 0
+        while i < lights.len() {
+            if used[i] == false {
+                if best < 0 || light_ref_id(lights[i]) < light_ref_id(lights[best.to_u64()]) {
+                    best = i.to_i64()
+                }
+            }
+            i += 1u64
+        }
+        if best >= 0 {
+            let b = best.to_u64()
+            used[b] = true
+            out.push(lights[b].clone())
+        }
+    }
+    return out
+}
+
+/// `getLightNodeById( id, lightNodes )` — first analytic light node whose `light.id === id`.
+pub fn get_light_node_by_id(id: u64, light_nodes: Vec<LightNodeRef>) -> Option<AnalyticLightNode> {
+    for ln in light_nodes.clone() {
+        let item = ln.clone()
+        match item {
+            .Analytic(a) => {
+                if a.is_analytic_light_node && a.light == .Some(id) {
+                    return .Some(a)
+                }
+            },
+            .Tsl(_) => {}
+        }
+    }
+    return .None
+}
+
+/// The `_hashData` array built by `customCacheKey()` for the given lights, in push order.
+pub fn lights_hash_data(infos: Vec<LightHashInfo>) -> Vec<f64> {
+    let data: Vec<f64> = Vec.new<f64>()
+    for info in infos {
+        data.push(info.id)
+        data.push(if info.cast_shadow { 1.0 } else { 0.0 })
+        if info.cast_shadow == true {
+            data.push(info.light_version)
+            data.push(info.shadow_version)
+            data.push(info.filter_id)
+        }
+        if info.is_spot_light == true {
+            data.push(info.map_id)
+            data.push(info.hash_color_node)
+        }
+    }
+    return data
+}
+
+/// `hashArray( _hashData )` for the given lights.
+pub fn lights_cache_key(infos: Vec<LightHashInfo>) -> f64 {
+    let data = lights_hash_data(infos)
+    return hash_array(data.view_of())
+}
+
+/// `nodeData.lightNodesHash = 'lights-' + hash.join( ',' )`.
+pub fn lights_hash_string(hashes: Vec<f64>) -> str {
+    let out = "lights-"
+    let i: u64 = 0
+    while i < hashes.len() {
+        if i > 0u64 { out = "${out}," }
+        out = "${out}${hashes[i]}"
+        i += 1u64
+    }
+    return out
+}
+
+pub struct LightsNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec3")
+    pub totalDiffuseNode: Node = Node.new("vec3")
+    pub totalSpecularNode: Node = Node.new("vec3")
+    pub outgoingLightNode: Node = Node.new("vec3")
+    pub lights: Vec<LightRef> = Vec.new<LightRef>()
+    pub is_lighting_node: bool = true
+    // builder.getDataFromNode( this ) state
+    pub light_nodes: Vec<LightNodeRef> = Vec.new<LightNodeRef>()
+    pub light_nodes_hash: Option<str> = .None
+}
+
+/// `new LightsNode()` — `super( 'vec3' )`, global, property nodes, empty light list.
+pub fn LightsNode.new() -> LightsNode {
+    let node = Node.new("vec3")
+    node.global = true
+    return LightsNode {
+        node: node,
+        totalDiffuseNode: total_diffuse_property(),
+        totalSpecularNode: total_specular_property(),
+        outgoingLightNode: outgoing_light_property()
+    }
+}
+
+/// `static get type()`.
+pub fn LightsNode.type_name(l: LightsNode) -> str { return "LightsNode" }
+
+/// `isCacheable()` — false.
+pub fn LightsNode.is_cacheable(l: LightsNode) -> bool { return false }
+
+/// `customCacheKey()`.
+pub fn LightsNode.custom_cache_key(l: LightsNode, infos: Vec<LightHashInfo>) -> f64 {
+    let _ = l
+    return lights_cache_key(infos)
+}
+
+/// `getHash( builder )` — caches `'lights-' + lightNode.getHash().join( ',' )`; the caller
+/// supplies the per-light-node hashes (`lightNode.getHash()`, i.e. `light.uuid` for
+/// analytic light nodes).
+pub fn LightsNode.get_hash(mut l: LightsNode, hashes: Vec<f64>) -> str {
+    match l.light_nodes_hash {
+        .Some(h) => return h,
+        .None => {}
+    }
+    let h = lights_hash_string(hashes)
+    l.light_nodes_hash = .Some(h.clone())
+    return h
+}
+
+/// `setupLightsNode( builder )`:
+///   lights = sortLights( [ ...materialLightings, ...builtinLights ] )
+///   for each: `.Tsl` passes through; `.Handle` is looked up by id in the previous light
+///   nodes, else created with `make_light_node` (`new light._lightNode( light )`).
+/// Port note: when a handle has no previous node and no factory is given, the light is
+/// skipped (three.js warns "Light node not found").
+pub fn LightsNode.setup_lights_node(l: LightsNode, previous_light_nodes: Vec<LightNodeRef>, material_lightings: Vec<LightRef>, make_light_node: Option<fn(u64) -> AnalyticLightNode>) -> Vec<LightNodeRef> {
+    let combined: Vec<LightRef> = Vec.new<LightRef>()
+    for ml in material_lightings { combined.push(ml.clone()) }
+    for bl in l.get_builtin_lights() { combined.push(bl.clone()) }
+    let lights = sort_lights(combined)
+    let light_nodes: Vec<LightNodeRef> = Vec.new<LightNodeRef>()
+    for light in lights.clone() {
+        let item = light.clone()
+        match item {
+            .Tsl(n) => { light_nodes.push(.Tsl(n)) },
+            .Handle(id) => {
+                match get_light_node_by_id(id, previous_light_nodes.clone()) {
+                    .Some(a) => { light_nodes.push(.Analytic(a)) },
+                    .None => {
+                        match make_light_node {
+                            .Some(f) => { light_nodes.push(.Analytic(f(id))) },
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return light_nodes
+}
+
+/// `setupDirectLight( builder, lightNode, lightData )` — would call
+/// `lightingModel.direct( { ...lightData, lightNode, reflectedLight }, builder )`.
+/// Port note: LightingModel cannot hold the `direct` callback; recorded on the context.
+pub fn LightsNode.setup_direct_light(l: LightsNode, mut ctx: LightingContext, light_node: AnalyticLightNode, light_data: DirectLightData) {
+    let _ = l
+    let _ = light_node
+    let _ = light_data
+    match ctx.lighting_model {
+        .Some(_) => { ctx.direct_light_count += 1u64 },
+        .None => {}
+    }
+}
+
+/// `setupDirectRectAreaLight( builder, lightNode, lightData )` — would call
+/// `lightingModel.directRectArea( ... )`; recorded on the context (see above).
+pub fn LightsNode.setup_direct_rect_area_light(l: LightsNode, mut ctx: LightingContext, light_node: AnalyticLightNode, light_data: DirectRectAreaLightData) {
+    let _ = l
+    let _ = light_node
+    let _ = light_data
+    match ctx.lighting_model {
+        .Some(_) => { ctx.direct_rect_area_light_count += 1u64 },
+        .None => {}
+    }
+}
+
+/// `setupLights( builder, lightNodes )`:
+///   for ( const lightNode of lightNodes ) lightNode.build( builder );
+///   if ( builder.context.lightProbeIrradiance !== undefined )
+///       builder.context.irradiance.addAssign( builder.context.lightProbeIrradiance );
+/// Port note: `irradiance.addAssign( ... )` is not built (TSL operator layer); the
+/// `lightProbeIrradiance` node is returned so callers can wire it.
+pub fn LightsNode.setup_lights(l: LightsNode, mut builder: NodeBuilder, light_nodes: Vec<LightNodeRef>, ctx: LightingContext) -> Option<Node> {
+    let _ = l
+    for ln in light_nodes.clone() {
+        let item = ln.clone()
+        match item {
+            .Tsl(n) => { n.build(mut builder, "") },
+            .Analytic(a) => { a.node.build(mut builder, "") }
+        }
+    }
+    return ctx.light_probe_irradiance
+}
+
+/// `getLightNodes( builder )` — resolves and caches the light nodes of this lights node.
+pub fn LightsNode.get_light_nodes(mut l: LightsNode, previous_light_nodes: Vec<LightNodeRef>, material_lightings: Vec<LightRef>, make_light_node: Option<fn(u64) -> AnalyticLightNode>) -> Vec<LightNodeRef> {
+    if l.light_nodes.len() == 0u64 {
+        l.light_nodes = l.setup_lights_node(previous_light_nodes, material_lightings, make_light_node)
+    }
+    return l.light_nodes.clone()
+}
+
+/// `setup( builder )`:
+///   builder.lightsNode = this;
+///   if ( lightingModel ) {
+///       context.outgoingLight = outgoingLightNode;
+///       lightingModel.start( builder );
+///       totalDiffuse  = directDiffuse.add( indirectDiffuse )   // + backdrop / backdropAlpha mix
+///       totalSpecular = directSpecular.add( indirectSpecular );
+///       totalDiffuseNode.assign( totalDiffuse );
+///       totalSpecularNode.assign( totalSpecular );
+///       outgoingLightNode.assign( totalDiffuseNode.add( totalSpecularNode ) );
+///       lightingModel.finish( builder );
+///       outgoingLightNode = outgoingLightNode.bypass( builder.removeStack() );
+///   }
+///   builder.lightsNode = currentLightsNode;
+///   return outgoingLightNode;
+/// Port note: without the TSL operator layer the accumulators cannot be summed/assigned;
+/// the context wiring (`outgoing_light`) is done and the outgoing light node is returned.
+pub fn LightsNode.setup(l: LightsNode, mut ctx: LightingContext, builder: NodeBuilder) -> Node {
+    let _ = builder
+    let outgoing = l.outgoingLightNode.clone()
+    match ctx.lighting_model {
+        .Some(_model) => {
+            ctx.outgoing_light = .Some(outgoing.clone())
+            // lightingModel.start( builder ) / finish( builder ) are callbacks: not callable.
+            // totalDiffuseNode.assign( directDiffuse.add( indirectDiffuse ) )   -> not built
+            // totalSpecularNode.assign( directSpecular.add( indirectSpecular ) ) -> not built
+            // outgoingLightNode.assign( totalDiffuseNode.add( totalSpecularNode ) ) -> not built
+            // outgoingLightNode = outgoingLightNode.bypass( builder.removeStack() ) -> not built
+        },
+        .None => {}
+    }
+    return outgoing
+}
+
+/// `setLights( lights )` — returns the updated node (three.js returns `this`).
+pub fn LightsNode.set_lights(mut l: LightsNode, lights: Vec<LightRef>) -> LightsNode {
+    l.lights = lights.clone()
+    return l.clone()
+}
+
+/// `getLights()`.
+pub fn LightsNode.get_lights(l: LightsNode) -> Vec<LightRef> {
+    return l.lights.clone()
+}
+
+/// `getBuiltinLights()`.
+pub fn LightsNode.get_builtin_lights(l: LightsNode) -> Vec<LightRef> {
+    return l.lights.clone()
+}
+
+/// `get hasLights()`.
+pub fn LightsNode.has_lights(l: LightsNode) -> bool {
+    return l.lights.len() > 0u64
+}
+
+/// `build( builder, output )` — forwards to the embedded node.
+pub fn LightsNode.build(l: LightsNode, mut builder: NodeBuilder, output: str) -> str {
+    return l.node.build(mut builder, output)
+}
+
+/// `lights( lights = [] )` — `new LightsNode().setLights( lights )`.
+pub fn lights(lights: Vec<LightRef>) -> LightsNode {
+    let l = LightsNode.new()
+    l.lights = lights.clone()
+    return l
+}
+
+/// `lights()` — no arguments.
+pub fn lights_default() -> LightsNode {
+    return LightsNode.new()
+}

@@ -1,0 +1,1439 @@
+/// Port of three/examples/jsm/controls/OrbitControls.js (three.js r189dev).
+/// Orbit camera controls: rotate / dolly / pan a camera around a target using the
+/// same spherical math as three.js, driven by plain event-data structs instead of DOM events.
+///
+/// Port notes (design + deviations):
+/// - No DOM / no Web APIs. The host wires real DOM events to the `on_*` handler methods:
+///     pointerdown  -> on_pointer_down(PointerEvent.mouse(...) / PointerEvent.touch(...))
+///     pointermove  -> on_pointer_move(...)
+///     pointerup /
+///     pointercancel-> on_pointer_up(...)
+///     wheel        -> on_mouse_wheel(WheelEvent { client_x, client_y, delta_y, delta_mode, ctrl_key })
+///     keydown      -> on_key_down(KeyEvent { code: .ArrowUp, ctrl_key, meta_key, shift_key })
+///     contextmenu  -> on_context_menu()   (returns true when the host should preventDefault)
+///   The host must also:
+///     * keep `element_left/top/width/height` equal to `domElement.getBoundingClientRect()`
+///       (and clientWidth/clientHeight) via `set_element_rect(left, top, width, height)`;
+///     * when `on_pointer_down` returns true for the first pointer, call
+///       `domElement.setPointerCapture(event.pointerId)` and route the following
+///       pointermove / pointerup events to `on_pointer_move` / `on_pointer_up`
+///       (mirrors three's ownerDocument listeners; see `controls.listening` and
+///       `controls.pointer_capture_id`);
+///     * style the cursor: when `controls.grabbing` is true set `cursor: grabbing`,
+///       otherwise `cursor: controls.cursor_style` (cursorStyle setter equivalent);
+///     * call `controls.on_key_down` from `listenToKeyEvents(element)` targets, and
+///       `controls.set_control_active(true/false)` on keydown/keyup of the Control key
+///       (three's interceptControlDown / interceptControlUp).
+/// - No inheritance: the three.js `Controls` base class is reduced to `enabled`,
+///   `object`, `domElement` placeholder, `connect/disconnect/dispose`, `dispatcher`
+///   and the change/start/end event dispatch.
+/// - Camera: Blood value types cannot alias an external camera, so the controls own a
+///   `CameraState` value (`pub object`) holding the camera fields the controls read/write
+///   (position, quaternion, up, matrix, matrixWorld, zoom, fov/aspect/near/far,
+///   left/right/top/bottom, projectionMatrix, projectionMatrixInverse, is_perspective,
+///   is_orthographic). Build it with `CameraState.from_perspective(cam)` /
+///   `CameraState.from_orthographic(cam)` (or `OrbitControls.new_perspective(cam)` /
+///   `new_orthographic(cam)`) and write the result back with
+///   `controls.sync_to_perspective(mut cam)` / `sync_to_orthographic(mut cam)` after
+///   handling events (position, quaternion, zoom, projection matrix, matrixWorld).
+///   Camera parents and view offsets are not modelled in `CameraState`.
+/// - `Vector3.unproject` and `Raycaster.setFromCamera` are not ported in the math/core
+///   layers yet; local helpers `camera_unproject` / `ray_set_from_camera` implement the
+///   identical formulas against `CameraState`.
+/// - `domElement` is an `Option<str>` placeholder; `clientWidth/clientHeight` and
+///   `getBoundingClientRect()` become the `element_*` fields.
+/// - `console.warn` calls are omitted (no console); the behaviour (disabling the
+///   feature for unknown camera types) is kept.
+/// - Pointer positions use a `Vec<PointerRecord>` instead of a JS object keyed by id.
+/// - EventDispatcher listeners are `fn(three.core.Event)` pointers (see EventDispatcher.blood);
+///   dispatch `"change"` / `"start"` / `"end"` events as in three.js.
+/// - This source revision has no `reverseOrbit` flag and no `rotateRight`/`rotateDown`
+///   methods (it has `keyRotateSpeed`, `minTargetRadius`, `maxTargetRadius`, `cursor`
+///   and `cursorStyle` instead); the port follows the source.
+/// - MapControls (same package) is implemented as an embedded OrbitControls with
+///   `map_controls = true`, which switches `handle_mouse_down_pan` /
+///   `handle_mouse_move_pan` to the MapControls world-plane panning code.
+namespace three.examples.controls
+
+pub const STATE_NONE: i64 = -1
+pub const STATE_ROTATE: i64 = 0
+pub const STATE_DOLLY: i64 = 1
+pub const STATE_PAN: i64 = 2
+pub const STATE_TOUCH_ROTATE: i64 = 3
+pub const STATE_TOUCH_PAN: i64 = 4
+pub const STATE_TOUCH_DOLLY_PAN: i64 = 5
+pub const STATE_TOUCH_DOLLY_ROTATE: i64 = 6
+
+/// `_EPS = 0.000001`
+pub const CONTROLS_EPS: f64 = 0.000001
+/// `_twoPI = 2 * Math.PI`
+pub const TWO_PI: f64 = 2.0 * std.f64.PI
+/// `_TILT_LIMIT = Math.cos( 70 * MathUtils.DEG2RAD )`
+pub const TILT_LIMIT: f64 = 0.34202014332566871
+
+/// Keyboard codes the controls compare against `keys`.
+@derive(Copy, Eq)
+pub enum KeyCode {
+    ArrowLeft,
+    ArrowUp,
+    ArrowRight,
+    ArrowDown,
+    Other,
+}
+
+/// `this.keys = { LEFT: 'ArrowLeft', UP: 'ArrowUp', RIGHT: 'ArrowRight', BOTTOM: 'ArrowDown' }`.
+@derive(Copy)
+pub struct ControlKeys {
+    pub left: KeyCode = .ArrowLeft
+    pub up: KeyCode = .ArrowUp
+    pub right: KeyCode = .ArrowRight
+    pub bottom: KeyCode = .ArrowDown
+}
+
+/// `this.mouseButtons = { LEFT: MOUSE.ROTATE, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.PAN }`.
+/// Values are `three.constants.MOUSE_ROTATE` / `MOUSE_DOLLY` / `MOUSE_PAN` (or -1 for none).
+@derive(Copy)
+pub struct MouseButtons {
+    pub left: i64 = three.constants.MOUSE_ROTATE
+    pub middle: i64 = three.constants.MOUSE_DOLLY
+    pub right: i64 = three.constants.MOUSE_PAN
+}
+
+/// `this.touches = { ONE: TOUCH.ROTATE, TWO: TOUCH.DOLLY_PAN }`.
+@derive(Copy)
+pub struct ControlTouches {
+    pub one: i64 = three.constants.TOUCH_ROTATE
+    pub two: i64 = three.constants.TOUCH_DOLLY_PAN
+}
+
+/// Synthetic pointer event data (subset of DOM PointerEvent used by the controls).
+/// Mouse events use `client_x/client_y` (DOM clientX/clientY); touch events use
+/// `page_x/page_y` (DOM pageX/pageY) and `is_touch = true`.
+@derive(Copy)
+pub struct PointerEvent {
+    pub pointer_id: i64 = 0
+    pub client_x: f64 = 0.0
+    pub client_y: f64 = 0.0
+    pub page_x: f64 = 0.0
+    pub page_y: f64 = 0.0
+    pub button: i64 = 0
+    pub ctrl_key: bool = false
+    pub meta_key: bool = false
+    pub shift_key: bool = false
+    pub is_touch: bool = false
+}
+
+/// Mouse button codes matching DOM `MouseEvent.button`: 0 left, 1 middle, 2 right.
+pub fn PointerEvent.mouse(pointer_id: i64, client_x: f64, client_y: f64, button: i64, ctrl_key: bool, meta_key: bool, shift_key: bool) -> PointerEvent {
+    PointerEvent {
+        pointer_id: pointer_id,
+        client_x: client_x,
+        client_y: client_y,
+        page_x: client_x,
+        page_y: client_y,
+        button: button,
+        ctrl_key: ctrl_key,
+        meta_key: meta_key,
+        shift_key: shift_key,
+        is_touch: false
+    }
+}
+
+pub fn PointerEvent.touch(pointer_id: i64, page_x: f64, page_y: f64) -> PointerEvent {
+    PointerEvent {
+        pointer_id: pointer_id,
+        client_x: page_x,
+        client_y: page_y,
+        page_x: page_x,
+        page_y: page_y,
+        button: 0,
+        ctrl_key: false,
+        meta_key: false,
+        shift_key: false,
+        is_touch: true
+    }
+}
+
+/// Synthetic wheel event data (`delta_mode`: 0 pixel, 1 line, 2 page).
+@derive(Copy)
+pub struct WheelEvent {
+    pub client_x: f64 = 0.0
+    pub client_y: f64 = 0.0
+    pub delta_y: f64 = 0.0
+    pub delta_mode: i64 = 0
+    pub ctrl_key: bool = false
+}
+
+/// Synthetic keydown event data.
+@derive(Copy)
+pub struct KeyEvent {
+    pub code: KeyCode = .Other
+    pub ctrl_key: bool = false
+    pub meta_key: bool = false
+    pub shift_key: bool = false
+}
+
+/// Pointer id + page position record (`_pointerPositions[pointerId]`).
+@derive(Copy)
+pub struct PointerRecord {
+    pub id: i64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// Value copy of the camera state the controls operate on.
+@derive(Copy)
+pub struct CameraState {
+    pub position: three.math.Vector3 = three.math.Vector3.ZERO
+    pub quaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub up: three.math.Vector3 = three.math.Vector3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub projectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub projectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub zoom: f64 = 1.0
+    pub fov: f64 = 50.0
+    pub aspect: f64 = 1.0
+    pub near: f64 = 0.1
+    pub far: f64 = 2000.0
+    pub left: f64 = -1.0
+    pub right: f64 = 1.0
+    pub top: f64 = 1.0
+    pub bottom: f64 = -1.0
+    pub is_perspective: bool = true
+    pub is_orthographic: bool = false
+}
+
+pub fn CameraState.default() -> CameraState {
+    let s = CameraState {}
+    s.update_projection()
+    s
+}
+
+/// Capture the controls-relevant fields of a `three.cameras.PerspectiveCamera`.
+pub fn CameraState.from_perspective(cam: three.cameras.PerspectiveCamera) -> CameraState {
+    CameraState {
+        position: cam.object.position.clone(),
+        quaternion: cam.object.quaternion.clone(),
+        up: cam.object.up.clone(),
+        matrix: cam.object.matrix.clone(),
+        matrixWorld: cam.object.matrixWorld.clone(),
+        projectionMatrix: cam.projectionMatrix.clone(),
+        projectionMatrixInverse: cam.projectionMatrixInverse.clone(),
+        zoom: cam.zoom,
+        fov: cam.fov,
+        aspect: cam.aspect,
+        near: cam.near,
+        far: cam.far,
+        left: -1.0,
+        right: 1.0,
+        top: 1.0,
+        bottom: -1.0,
+        is_perspective: true,
+        is_orthographic: false
+    }
+}
+
+/// Capture the controls-relevant fields of a `three.cameras.OrthographicCamera`.
+pub fn CameraState.from_orthographic(cam: three.cameras.OrthographicCamera) -> CameraState {
+    CameraState {
+        position: cam.object.position.clone(),
+        quaternion: cam.object.quaternion.clone(),
+        up: cam.object.up.clone(),
+        matrix: cam.object.matrix.clone(),
+        matrixWorld: cam.object.matrixWorld.clone(),
+        projectionMatrix: cam.projectionMatrix.clone(),
+        projectionMatrixInverse: cam.projectionMatrixInverse.clone(),
+        zoom: cam.zoom,
+        fov: 50.0,
+        aspect: 1.0,
+        near: cam.near,
+        far: cam.far,
+        left: cam.left,
+        right: cam.right,
+        top: cam.top,
+        bottom: cam.bottom,
+        is_perspective: false,
+        is_orthographic: true
+    }
+}
+
+/// Refresh an existing CameraState from a PerspectiveCamera.
+pub fn CameraState.update_from_perspective(mut s: CameraState, cam: three.cameras.PerspectiveCamera) {
+    s.position.to_copy(cam.object.position)
+    s.quaternion.to_copy(cam.object.quaternion)
+    s.up.to_copy(cam.object.up)
+    s.matrix.to_copy(cam.object.matrix)
+    s.matrixWorld.to_copy(cam.object.matrixWorld)
+    s.projectionMatrix.to_copy(cam.projectionMatrix)
+    s.projectionMatrixInverse.to_copy(cam.projectionMatrixInverse)
+    s.zoom = cam.zoom
+    s.fov = cam.fov
+    s.aspect = cam.aspect
+    s.near = cam.near
+    s.far = cam.far
+    s.is_perspective = true
+    s.is_orthographic = false
+}
+
+/// Refresh an existing CameraState from an OrthographicCamera.
+pub fn CameraState.update_from_orthographic(mut s: CameraState, cam: three.cameras.OrthographicCamera) {
+    s.position.to_copy(cam.object.position)
+    s.quaternion.to_copy(cam.object.quaternion)
+    s.up.to_copy(cam.object.up)
+    s.matrix.to_copy(cam.object.matrix)
+    s.matrixWorld.to_copy(cam.object.matrixWorld)
+    s.projectionMatrix.to_copy(cam.projectionMatrix)
+    s.projectionMatrixInverse.to_copy(cam.projectionMatrixInverse)
+    s.zoom = cam.zoom
+    s.near = cam.near
+    s.far = cam.far
+    s.left = cam.left
+    s.right = cam.right
+    s.top = cam.top
+    s.bottom = cam.bottom
+    s.is_perspective = false
+    s.is_orthographic = true
+}
+
+/// Recompose `matrix` / `matrixWorld` from position/quaternion (scale 1, no parent),
+/// the effect of `object.updateMatrixWorld()` for a parentless camera.
+pub fn CameraState.update_matrix_world(mut s: CameraState) {
+    let scale = three.math.Vector3.ONE
+    s.matrix.compose(s.position, s.quaternion, scale)
+    s.matrixWorld.to_copy(s.matrix)
+}
+
+/// `object.updateProjectionMatrix()` on the camera state (view offset ignored).
+pub fn CameraState.update_projection(mut s: CameraState) {
+    if s.is_perspective {
+        let cam = three.cameras.PerspectiveCamera.new(s.fov, s.aspect, s.near, s.far)
+        cam.zoom = s.zoom
+        cam.updateProjectionMatrix()
+        s.projectionMatrix.to_copy(cam.projectionMatrix)
+        s.projectionMatrixInverse.to_copy(cam.projectionMatrixInverse)
+    } else if s.is_orthographic {
+        let cam = three.cameras.OrthographicCamera.new(s.left, s.right, s.top, s.bottom, s.near, s.far)
+        cam.zoom = s.zoom
+        cam.updateProjectionMatrix()
+        s.projectionMatrix.to_copy(cam.projectionMatrix)
+        s.projectionMatrixInverse.to_copy(cam.projectionMatrixInverse)
+    }
+}
+
+/// `object.lookAt(target)` for a camera (parentless): recomposes matrixWorld from
+/// the current transform, builds the look-at rotation and sets the quaternion
+/// (matrix stays stale until `update_matrix_world`, exactly like Object3D.lookAt).
+pub fn CameraState.look_at(mut s: CameraState, target: three.math.Vector3) {
+    let scale = three.math.Vector3.ONE
+    s.matrix.compose(s.position, s.quaternion, scale)
+    s.matrixWorld.to_copy(s.matrix)
+    let position = three.math.Vector3.ZERO
+    position.setFromMatrixPosition(s.matrixWorld)
+    let m1 = three.math.Matrix4.IDENTITY
+    m1.lookAt(position, target, s.up)
+    s.quaternion.setFromRotationMatrix(m1)
+}
+
+/// Local `Vector3.unproject(camera)` (Vector3.blood does not port it yet).
+pub fn camera_unproject(mut v: three.math.Vector3, cam: CameraState) {
+    v.applyMatrix4(cam.projectionMatrixInverse)
+    v.applyMatrix4(cam.matrixWorld)
+}
+
+/// Local `Raycaster.setFromCamera(coords, camera)` ray setup.
+pub fn ray_set_from_camera(mut ray: three.math.Ray, coords: three.math.Vector2, cam: CameraState) {
+    if cam.is_perspective {
+        ray.origin.setFromMatrixPosition(cam.matrixWorld)
+        ray.direction.set(coords.x, coords.y, 0.5)
+        camera_unproject(mut ray.direction, cam)
+        ray.direction.sub(ray.origin)
+        ray.direction.normalize()
+    } else if cam.is_orthographic {
+        ray.origin.set(coords.x, coords.y, cam.projectionMatrix.elements[14])
+        camera_unproject(mut ray.origin, cam)
+        ray.direction.set(0.0, 0.0, -1.0)
+        ray.direction.transformDirection(cam.matrixWorld)
+    }
+}
+
+pub struct OrbitControls {
+    pub dispatcher: three.core.EventDispatcher = three.core.EventDispatcher {}
+    /// Camera state value (see port notes).
+    pub object: CameraState = CameraState.default()
+    /// Placeholder for the DOM element (`domElement`); `Some` once `connect` was called.
+    pub dom_element: Option<str> = .None
+    /// `getBoundingClientRect()` + `clientWidth/clientHeight` of the element.
+    pub element_left: f64 = 0.0
+    pub element_top: f64 = 0.0
+    pub element_width: f64 = 1.0
+    pub element_height: f64 = 1.0
+    pub enabled: bool = true
+    pub state: i64 = STATE_NONE
+    pub target: three.math.Vector3 = three.math.Vector3.ZERO
+    pub cursor: three.math.Vector3 = three.math.Vector3.ZERO
+    pub minDistance: f64 = 0.0
+    pub maxDistance: f64 = std.f64.INFINITY
+    pub minZoom: f64 = 0.0
+    pub maxZoom: f64 = std.f64.INFINITY
+    pub minTargetRadius: f64 = 0.0
+    pub maxTargetRadius: f64 = std.f64.INFINITY
+    pub minPolarAngle: f64 = std.f64.PI
+    pub maxPolarAngle: f64 = std.f64.PI
+    pub minAzimuthAngle: f64 = -std.f64.INFINITY
+    pub maxAzimuthAngle: f64 = std.f64.INFINITY
+    pub enableDamping: bool = false
+    pub dampingFactor: f64 = 0.05
+    pub enableZoom: bool = true
+    pub zoomSpeed: f64 = 1.0
+    pub enableRotate: bool = true
+    pub rotateSpeed: f64 = 1.0
+    pub keyRotateSpeed: f64 = 1.0
+    pub enablePan: bool = true
+    pub panSpeed: f64 = 1.0
+    pub screenSpacePanning: bool = true
+    pub keyPanSpeed: f64 = 7.0
+    pub zoomToCursor: bool = false
+    pub autoRotate: bool = false
+    pub autoRotateSpeed: f64 = 2.0
+    pub keys: ControlKeys = ControlKeys {}
+    pub mouse_buttons: MouseButtons = MouseButtons {}
+    pub touches: ControlTouches = ControlTouches {}
+    pub target0: three.math.Vector3 = three.math.Vector3.ZERO
+    pub position0: three.math.Vector3 = three.math.Vector3.ZERO
+    pub zoom0: f64 = 1.0
+    /// `cursorStyle` getter/setter storage.
+    pub cursor_style: str = ""
+    /// Host-side state: element passed to `listenToKeyEvents` (null after stop).
+    pub key_events_element: Option<str> = .None
+    /// Host-side state: true while pointermove/pointerup listeners are attached
+    /// (three attaches them to ownerDocument on the first pointerdown).
+    pub listening: bool = false
+    /// Host-side state: pointer id currently captured (`setPointerCapture`), if any.
+    pub pointer_capture_id: Option<i64> = .None
+    /// Host-side state: true when the host should render the `grabbing` cursor.
+    pub grabbing: bool = false
+    /// True for MapControls (switches the pan handlers to world-plane panning).
+    pub map_controls: bool = false
+    pub map_pan_plane: three.math.Plane = three.math.Plane.default()
+    pub pan_world_start: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _lastPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _lastQuaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _lastTargetPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _quat: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _quatInverse: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _spherical: three.math.Spherical = three.math.Spherical.default()
+    pub _sphericalDelta: three.math.Spherical = three.math.Spherical.default()
+    pub _scale: f64 = 1.0
+    pub _panOffset: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _rotateStart: three.math.Vector2 = three.math.Vector2.zero()
+    pub _rotateEnd: three.math.Vector2 = three.math.Vector2.zero()
+    pub _rotateDelta: three.math.Vector2 = three.math.Vector2.zero()
+    pub _panStart: three.math.Vector2 = three.math.Vector2.zero()
+    pub _panEnd: three.math.Vector2 = three.math.Vector2.zero()
+    pub _panDelta: three.math.Vector2 = three.math.Vector2.zero()
+    pub _dollyStart: three.math.Vector2 = three.math.Vector2.zero()
+    pub _dollyEnd: three.math.Vector2 = three.math.Vector2.zero()
+    pub _dollyDelta: three.math.Vector2 = three.math.Vector2.zero()
+    pub _dollyDirection: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _mouse: three.math.Vector2 = three.math.Vector2.zero()
+    pub _performCursorZoom: bool = false
+    pub _pointers: Vec<i64> = Vec.new()
+    pub _pointerPositions: Vec<PointerRecord> = Vec.new()
+    pub _controlActive: bool = false
+}
+
+fn emit(mut c: OrbitControls, kind: str) {
+    c.dispatcher.dispatchEvent(three.core.Event { kind: kind.clone() })
+}
+
+/// JS `new OrbitControls(object, domElement = null)`.
+pub fn OrbitControls.new(object: CameraState, dom_element: Option<str>) -> OrbitControls {
+    let c = OrbitControls {}
+    c.object = object
+    c.dom_element = dom_element
+    c.target0 = object.position.clone()
+    c.position0 = object.position.clone()
+    c.zoom0 = object.zoom
+    c._lastPosition = object.position.clone()
+    c._lastQuaternion = object.quaternion.clone()
+    c._lastTargetPosition = three.math.Vector3.ZERO
+    // _quat = new Quaternion().setFromUnitVectors( object.up, new Vector3( 0, 1, 0 ) )
+    c._quat.setFromUnitVectors(c.object.up, three.math.Vector3.new(0.0, 1.0, 0.0))
+    c._quatInverse.to_copy(c._quat)
+    c._quatInverse.invert()
+    let _ = OrbitControls.update_default(mut c)
+    c
+}
+
+/// Convenience constructor from a PerspectiveCamera.
+pub fn OrbitControls.new_perspective(cam: three.cameras.PerspectiveCamera) -> OrbitControls {
+    OrbitControls.new(CameraState.from_perspective(cam), .None)
+}
+
+/// Convenience constructor from an OrthographicCamera.
+pub fn OrbitControls.new_orthographic(cam: three.cameras.OrthographicCamera) -> OrbitControls {
+    OrbitControls.new(CameraState.from_orthographic(cam), .None)
+}
+
+/// Write the controls' camera state back into a PerspectiveCamera
+/// (rotation, position, zoom, projection matrix and matrixWorld).
+pub fn OrbitControls.sync_to_perspective(c: OrbitControls, mut cam: three.cameras.PerspectiveCamera) {
+    three.core.Object3D.setRotationFromQuaternion(mut cam.object, c.object.quaternion)
+    cam.object.position.to_copy(c.object.position)
+    cam.zoom = c.object.zoom
+    cam.updateProjectionMatrix()
+    cam.updateMatrixWorld(true)
+}
+
+/// Write the controls' camera state back into an OrthographicCamera.
+pub fn OrbitControls.sync_to_orthographic(c: OrbitControls, mut cam: three.cameras.OrthographicCamera) {
+    three.core.Object3D.setRotationFromQuaternion(mut cam.object, c.object.quaternion)
+    cam.object.position.to_copy(c.object.position)
+    cam.zoom = c.object.zoom
+    cam.updateProjectionMatrix()
+    cam.updateMatrixWorld(true)
+}
+
+/// Set the element rect (`getBoundingClientRect()` / clientWidth / clientHeight).
+pub fn OrbitControls.set_element_rect(mut c: OrbitControls, left: f64, top: f64, width: f64, height: f64) {
+    c.element_left = left
+    c.element_top = top
+    c.element_width = width
+    c.element_height = height
+}
+
+/// `set cursorStyle(type)` (host applies `cursor_style` to the element style).
+pub fn OrbitControls.set_cursor_style(mut c: OrbitControls, kind: str) {
+    c.cursor_style = kind.clone()
+}
+
+/// EventDispatcher forwarding.
+pub fn OrbitControls.addEventListener(mut c: OrbitControls, kind: str, listener: fn(three.core.Event)) -> u64 {
+    c.dispatcher.addEventListener(kind, listener)
+}
+
+pub fn OrbitControls.removeEventListener(mut c: OrbitControls, kind: str, id: u64) {
+    c.dispatcher.removeEventListener(kind, id)
+}
+
+pub fn OrbitControls.dispatchEvent(mut c: OrbitControls, event: three.core.Event) {
+    c.dispatcher.dispatchEvent(event)
+}
+
+/// three.js `connect(element)`: wires DOM listeners (host-driven in Blood).
+pub fn OrbitControls.connect(mut c: OrbitControls, element: str) {
+    c.dom_element = .Some(element.clone())
+}
+
+/// three.js `disconnect()`.
+pub fn OrbitControls.disconnect(mut c: OrbitControls) {
+    c.state = STATE_NONE
+    OrbitControls.stopListenToKeyEvents(mut c)
+    c._controlActive = false
+    c._pointers = Vec.new()
+    c._pointerPositions = Vec.new()
+    c.listening = false
+    c.pointer_capture_id = .None
+    c.grabbing = false
+    c.dom_element = .None
+}
+
+/// three.js `dispose()`.
+pub fn OrbitControls.dispose(mut c: OrbitControls) {
+    OrbitControls.disconnect(mut c)
+}
+
+pub fn OrbitControls.getPolarAngle(c: OrbitControls) -> f64 {
+    c._spherical.phi
+}
+
+pub fn OrbitControls.getAzimuthalAngle(c: OrbitControls) -> f64 {
+    c._spherical.theta
+}
+
+pub fn OrbitControls.getDistance(c: OrbitControls) -> f64 {
+    c.object.position.distanceTo(c.target)
+}
+
+/// `listenToKeyEvents(domElement)` (host routes keydown to `on_key_down`).
+pub fn OrbitControls.listenToKeyEvents(mut c: OrbitControls, dom_element: str) {
+    c.key_events_element = .Some(dom_element.clone())
+}
+
+pub fn OrbitControls.stopListenToKeyEvents(mut c: OrbitControls) {
+    if c.key_events_element is .Some(_el) {
+        c.key_events_element = .None
+    }
+}
+
+pub fn OrbitControls.saveState(mut c: OrbitControls) {
+    c.target0.to_copy(c.target)
+    c.position0.to_copy(c.object.position)
+    c.zoom0 = c.object.zoom
+}
+
+pub fn OrbitControls.reset(mut c: OrbitControls) {
+    c.target.to_copy(c.target0)
+    c.object.position.to_copy(c.position0)
+    c.object.zoom = c.zoom0
+    c._sphericalDelta.set(0.0, 0.0, 0.0)
+    c._panOffset.set(0.0, 0.0, 0.0)
+    c.object.update_projection()
+    emit(mut c, "change")
+    let _ = OrbitControls.update_default(mut c)
+    c.state = STATE_NONE
+}
+
+pub fn OrbitControls.pan(mut c: OrbitControls, deltaX: f64, deltaY: f64) {
+    OrbitControls._pan(mut c, deltaX, deltaY)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls.dollyIn(mut c: OrbitControls, dollyScale: f64) {
+    OrbitControls._dollyIn(mut c, dollyScale)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls.dollyOut(mut c: OrbitControls, dollyScale: f64) {
+    OrbitControls._dollyOut(mut c, dollyScale)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls.rotateLeft(mut c: OrbitControls, angle: f64) {
+    OrbitControls._rotateLeft(mut c, angle)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls.rotateUp(mut c: OrbitControls, angle: f64) {
+    OrbitControls._rotateUp(mut c, angle)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+/// `update(deltaTime = null)`.
+pub fn OrbitControls.update_default(mut c: OrbitControls) -> bool {
+    OrbitControls.update(mut c, 0.0, false)
+}
+
+pub fn OrbitControls.update(mut c: OrbitControls, deltaTime: f64, hasDeltaTime: bool) -> bool {
+    let _v = c.object.position.clone()
+    _v.sub(c.target)
+    _v.applyQuaternion(c._quat)
+    c._spherical.setFromVector3(_v)
+
+    if c.autoRotate && c.state == STATE_NONE {
+        let angle = OrbitControls._getAutoRotationAngle(c, deltaTime, hasDeltaTime)
+        OrbitControls._rotateLeft(mut c, angle)
+    }
+
+    if c.enableDamping {
+        c._spherical.theta += c._sphericalDelta.theta * c.dampingFactor
+        c._spherical.phi += c._sphericalDelta.phi * c.dampingFactor
+    } else {
+        c._spherical.theta += c._sphericalDelta.theta
+        c._spherical.phi += c._sphericalDelta.phi
+    }
+
+    let min = c.minAzimuthAngle
+    let max = c.maxAzimuthAngle
+    if std.f64.is_finite(min) && std.f64.is_finite(max) {
+        if min < -std.f64.PI {
+            min += TWO_PI
+        } else if min > std.f64.PI {
+            min -= TWO_PI
+        }
+        if max < -std.f64.PI {
+            max += TWO_PI
+        } else if max > std.f64.PI {
+            max -= TWO_PI
+        }
+        if min <= max {
+            c._spherical.theta = std.f64.max(min, std.f64.min(max, c._spherical.theta))
+        } else {
+            if c._spherical.theta > (min + max) / 2.0 {
+                c._spherical.theta = std.f64.max(min, c._spherical.theta)
+            } else {
+                c._spherical.theta = std.f64.min(max, c._spherical.theta)
+            }
+        }
+    }
+
+    c._spherical.phi = std.f64.max(c.minPolarAngle, std.f64.min(c.maxPolarAngle, c._spherical.phi))
+    c._spherical.makeSafe()
+
+    if c.enableDamping == true {
+        c.target.addScaledVector(c._panOffset, c.dampingFactor)
+    } else {
+        c.target.add(c._panOffset)
+    }
+
+    c.target.sub(c.cursor)
+    c.target.clampLength(c.minTargetRadius, c.maxTargetRadius)
+    c.target.add(c.cursor)
+
+    let zoomChanged = false
+    if c.zoomToCursor && c._performCursorZoom || c.object.is_orthographic {
+        c._spherical.radius = OrbitControls._clampDistance(c, c._spherical.radius)
+    } else {
+        let prevRadius = c._spherical.radius
+        c._spherical.radius = OrbitControls._clampDistance(c, c._spherical.radius * c._scale)
+        zoomChanged = prevRadius != c._spherical.radius
+    }
+
+    _v.setFromSpherical(c._spherical)
+    _v.applyQuaternion(c._quatInverse)
+    c.object.position.to_copy(c.target)
+    c.object.position.add(_v)
+    c.object.look_at(c.target)
+
+    if c.enableDamping == true {
+        c._sphericalDelta.theta *= (1.0 - c.dampingFactor)
+        c._sphericalDelta.phi *= (1.0 - c.dampingFactor)
+        c._panOffset.multiplyScalar(1.0 - c.dampingFactor)
+    } else {
+        c._sphericalDelta.set(0.0, 0.0, 0.0)
+        c._panOffset.set(0.0, 0.0, 0.0)
+    }
+
+    if c.zoomToCursor && c._performCursorZoom {
+        let newRadius = 0.0
+        let hasNewRadius = false
+        if c.object.is_perspective {
+            let prevRadius = _v.length()
+            newRadius = OrbitControls._clampDistance(c, prevRadius * c._scale)
+            let radiusDelta = prevRadius - newRadius
+            c.object.position.addScaledVector(c._dollyDirection, radiusDelta)
+            c.object.update_matrix_world()
+            zoomChanged = radiusDelta != 0.0
+            hasNewRadius = true
+        } else if c.object.is_orthographic {
+            let mouseBefore = three.math.Vector3.new(c._mouse.x, c._mouse.y, 0.0)
+            camera_unproject(mut mouseBefore, c.object)
+            let prevZoom = c.object.zoom
+            c.object.zoom = std.f64.max(c.minZoom, std.f64.min(c.maxZoom, c.object.zoom / c._scale))
+            c.object.update_projection()
+            zoomChanged = prevZoom != c.object.zoom
+            let mouseAfter = three.math.Vector3.new(c._mouse.x, c._mouse.y, 0.0)
+            camera_unproject(mut mouseAfter, c.object)
+            c.object.position.sub(mouseAfter)
+            c.object.position.add(mouseBefore)
+            c.object.update_matrix_world()
+            newRadius = _v.length()
+            hasNewRadius = true
+        } else {
+            // three.js: console.warn( 'WARNING: OrbitControls.js encountered an unknown camera type - zoom to cursor disabled.' )
+            c.zoomToCursor = false
+        }
+        if hasNewRadius {
+            if c.screenSpacePanning {
+                c.target.set(0.0, 0.0, -1.0)
+                c.target.transformDirection(c.object.matrix)
+                c.target.multiplyScalar(newRadius)
+                c.target.add(c.object.position)
+            } else {
+                let _ray = three.math.Ray.new(c.object.position.clone(), three.math.Vector3.ZERO)
+                _ray.direction.set(0.0, 0.0, -1.0)
+                _ray.direction.transformDirection(c.object.matrix)
+                if c.object.up.dot(_ray.direction).abs() < std.f64.cos(70.0 * three.math.DEG2RAD) {
+                    c.object.look_at(c.target)
+                } else {
+                    let _plane = three.math.Plane.default()
+                    _plane.setFromNormalAndCoplanarPoint(c.object.up, c.target)
+                    match _ray.intersectPlane(_plane) {
+                        .Some(hit) => { c.target.to_copy(hit) }
+                        .None => ()
+                    }
+                }
+            }
+        }
+    } else if c.object.is_orthographic {
+        let prevZoom = c.object.zoom
+        c.object.zoom = std.f64.max(c.minZoom, std.f64.min(c.maxZoom, c.object.zoom / c._scale))
+        if prevZoom != c.object.zoom {
+            c.object.update_projection()
+            zoomChanged = true
+        }
+    }
+
+    c._scale = 1.0
+    c._performCursorZoom = false
+
+    if zoomChanged ||
+        c._lastPosition.distanceToSquared(c.object.position) > CONTROLS_EPS ||
+        8.0 * (1.0 - c._lastQuaternion.dot(c.object.quaternion)) > CONTROLS_EPS ||
+        c._lastTargetPosition.distanceToSquared(c.target) > CONTROLS_EPS {
+        emit(mut c, "change")
+        c._lastPosition.to_copy(c.object.position)
+        c._lastQuaternion.to_copy(c.object.quaternion)
+        c._lastTargetPosition.to_copy(c.target)
+        return true
+    }
+    return false
+}
+
+/// `_getAutoRotationAngle(deltaTime)` (`hasDeltaTime` = JS `deltaTime !== null`).
+pub fn OrbitControls._getAutoRotationAngle(c: OrbitControls, deltaTime: f64, hasDeltaTime: bool) -> f64 {
+    if hasDeltaTime {
+        return (TWO_PI / 60.0 * c.autoRotateSpeed) * deltaTime
+    } else {
+        return TWO_PI / 60.0 / 60.0 * c.autoRotateSpeed
+    }
+}
+
+/// `_getZoomScale(delta)`.
+pub fn OrbitControls._getZoomScale(c: OrbitControls, delta: f64) -> f64 {
+    let normalizedDelta = (delta * 0.01).abs()
+    return std.f64.pow(0.95, c.zoomSpeed * normalizedDelta)
+}
+
+pub fn OrbitControls._rotateLeft(mut c: OrbitControls, angle: f64) {
+    c._sphericalDelta.theta -= angle
+}
+
+pub fn OrbitControls._rotateUp(mut c: OrbitControls, angle: f64) {
+    c._sphericalDelta.phi -= angle
+}
+
+pub fn OrbitControls._panLeft(mut c: OrbitControls, distance: f64, objectMatrix: three.math.Matrix4) {
+    let _v = three.math.Vector3.ZERO
+    _v.setFromMatrixColumn(objectMatrix, 0)
+    _v.multiplyScalar(-distance)
+    c._panOffset.add(_v)
+}
+
+pub fn OrbitControls._panUp(mut c: OrbitControls, distance: f64, objectMatrix: three.math.Matrix4) {
+    let _v = three.math.Vector3.ZERO
+    if c.screenSpacePanning == true {
+        _v.setFromMatrixColumn(objectMatrix, 1)
+    } else {
+        _v.setFromMatrixColumn(objectMatrix, 0)
+        let up = c.object.up.clone()
+        _v.crossVectors(up, _v)
+    }
+    _v.multiplyScalar(distance)
+    c._panOffset.add(_v)
+}
+
+pub fn OrbitControls._pan(mut c: OrbitControls, deltaX: f64, deltaY: f64) {
+    if c.object.is_perspective {
+        let _v = c.object.position.clone()
+        _v.sub(c.target)
+        let targetDistance = _v.length()
+        targetDistance *= std.f64.tan((c.object.fov / 2.0) * std.f64.PI / 180.0)
+        OrbitControls._panLeft(mut c, 2.0 * deltaX * targetDistance / c.element_height, c.object.matrix)
+        OrbitControls._panUp(mut c, 2.0 * deltaY * targetDistance / c.element_height, c.object.matrix)
+    } else if c.object.is_orthographic {
+        OrbitControls._panLeft(mut c, deltaX * (c.object.right - c.object.left) / c.object.zoom / c.element_width, c.object.matrix)
+        OrbitControls._panUp(mut c, deltaY * (c.object.top - c.object.bottom) / c.object.zoom / c.element_height, c.object.matrix)
+    } else {
+        // three.js: console.warn( 'WARNING: OrbitControls.js encountered an unknown camera type - pan disabled.' )
+        c.enablePan = false
+    }
+}
+
+pub fn OrbitControls._dollyOut(mut c: OrbitControls, dollyScale: f64) {
+    if c.object.is_perspective || c.object.is_orthographic {
+        c._scale /= dollyScale
+    } else {
+        c.enableZoom = false
+    }
+}
+
+pub fn OrbitControls._dollyIn(mut c: OrbitControls, dollyScale: f64) {
+    if c.object.is_perspective || c.object.is_orthographic {
+        c._scale *= dollyScale
+    } else {
+        c.enableZoom = false
+    }
+}
+
+pub fn OrbitControls._updateZoomParameters(mut c: OrbitControls, x: f64, y: f64) {
+    if !c.zoomToCursor {
+        return
+    }
+    c._performCursorZoom = true
+    let dx = x - c.element_left
+    let dy = y - c.element_top
+    let w = c.element_width
+    let h = c.element_height
+    c._mouse.x = (dx / w) * 2.0 - 1.0
+    c._mouse.y = -(dy / h) * 2.0 + 1.0
+    c._dollyDirection.set(c._mouse.x, c._mouse.y, 1.0)
+    camera_unproject(mut c._dollyDirection, c.object)
+    c._dollyDirection.sub(c.object.position)
+    c._dollyDirection.normalize()
+}
+
+pub fn OrbitControls._clampDistance(c: OrbitControls, dist: f64) -> f64 {
+    std.f64.max(c.minDistance, std.f64.min(c.maxDistance, dist))
+}
+
+pub fn OrbitControls._handleMouseDownRotate(mut c: OrbitControls, event: PointerEvent) {
+    c._rotateStart.set(event.client_x, event.client_y)
+}
+
+pub fn OrbitControls._handleMouseDownDolly(mut c: OrbitControls, event: PointerEvent) {
+    OrbitControls._updateZoomParameters(mut c, event.client_x, event.client_y)
+    c._dollyStart.set(event.client_x, event.client_y)
+}
+
+pub fn OrbitControls._handleMouseDownPan(mut c: OrbitControls, event: PointerEvent) {
+    c._panStart.set(event.client_x, event.client_y)
+    if c.map_controls {
+        // MapControls._handleMouseDownPan (world-plane pan start)
+        c._panOffset.set(0.0, 0.0, 0.0)
+        if c.screenSpacePanning == true { return }
+        c.map_pan_plane.setFromNormalAndCoplanarPoint(c.object.up, c.target)
+        let _mouse = three.math.Vector2.zero()
+        _mouse.x = ((event.client_x - c.element_left) / c.element_width) * 2.0 - 1.0
+        _mouse.y = -((event.client_y - c.element_top) / c.element_height) * 2.0 + 1.0
+        let _raycaster = three.math.Ray.new(three.math.Vector3.ZERO, three.math.Vector3.new(0.0, 0.0, -1.0))
+        ray_set_from_camera(mut _raycaster, _mouse, c.object)
+        match _raycaster.intersectPlane(c.map_pan_plane) {
+            .Some(hit) => { c.pan_world_start.to_copy(hit) }
+            .None => ()
+        }
+    }
+}
+
+pub fn OrbitControls._handleMouseMoveRotate(mut c: OrbitControls, event: PointerEvent) {
+    c._rotateEnd.set(event.client_x, event.client_y)
+    c._rotateDelta.subVectors(c._rotateEnd, c._rotateStart)
+    c._rotateDelta.multiplyScalar(c.rotateSpeed)
+    OrbitControls._rotateLeft(mut c, TWO_PI * c._rotateDelta.x / c.element_height)
+    OrbitControls._rotateUp(mut c, TWO_PI * c._rotateDelta.y / c.element_height)
+    c._rotateStart.to_copy(c._rotateEnd)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls._handleMouseMoveDolly(mut c: OrbitControls, event: PointerEvent) {
+    c._dollyEnd.set(event.client_x, event.client_y)
+    c._dollyDelta.subVectors(c._dollyEnd, c._dollyStart)
+    if c._dollyDelta.y > 0.0 {
+        OrbitControls._dollyOut(mut c, OrbitControls._getZoomScale(c, c._dollyDelta.y))
+    } else if c._dollyDelta.y < 0.0 {
+        OrbitControls._dollyIn(mut c, OrbitControls._getZoomScale(c, c._dollyDelta.y))
+    }
+    c._dollyStart.to_copy(c._dollyEnd)
+    if c.zoomToCursor {
+        c._performCursorZoom = true
+        c._dollyDirection.set(c._mouse.x, c._mouse.y, 1.0)
+        camera_unproject(mut c._dollyDirection, c.object)
+        c._dollyDirection.sub(c.object.position)
+        c._dollyDirection.normalize()
+    }
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls._handleMouseMovePan(mut c: OrbitControls, event: PointerEvent) {
+    if c.map_controls && c.screenSpacePanning != true {
+        // MapControls._handleMouseMovePan (world-plane pan move)
+        let _mouse = three.math.Vector2.zero()
+        _mouse.x = ((event.client_x - c.element_left) / c.element_width) * 2.0 - 1.0
+        _mouse.y = -((event.client_y - c.element_top) / c.element_height) * 2.0 + 1.0
+        let _raycaster = three.math.Ray.new(three.math.Vector3.ZERO, three.math.Vector3.new(0.0, 0.0, -1.0))
+        ray_set_from_camera(mut _raycaster, _mouse, c.object)
+        match _raycaster.intersectPlane(c.map_pan_plane) {
+            .Some(hit) => {
+                let _panCurrent = hit
+                _panCurrent.sub(c.pan_world_start)
+                c._panOffset.to_copy(_panCurrent)
+                c._panOffset.negate()
+                let _ = OrbitControls.update_default(mut c)
+            }
+            .None => ()
+        }
+        return
+    }
+    c._panEnd.set(event.client_x, event.client_y)
+    c._panDelta.subVectors(c._panEnd, c._panStart)
+    c._panDelta.multiplyScalar(c.panSpeed)
+    OrbitControls._pan(mut c, c._panDelta.x, c._panDelta.y)
+    c._panStart.to_copy(c._panEnd)
+    let _ = OrbitControls.update_default(mut c)
+}
+
+pub fn OrbitControls._handleMouseWheel(mut c: OrbitControls, event: WheelEvent) {
+    OrbitControls._updateZoomParameters(mut c, event.client_x, event.client_y)
+    if event.delta_y < 0.0 {
+        OrbitControls._dollyIn(mut c, OrbitControls._getZoomScale(c, event.delta_y))
+    } else if event.delta_y > 0.0 {
+        OrbitControls._dollyOut(mut c, OrbitControls._getZoomScale(c, event.delta_y))
+    }
+    let _ = OrbitControls.update_default(mut c)
+}
+
+/// Returns true when three.js would call `event.preventDefault()`.
+pub fn OrbitControls._handleKeyDown(mut c: OrbitControls, event: KeyEvent) -> bool {
+    let needsUpdate = false
+    let key: KeyCode = .Other
+    if event.code == c.keys.up {
+        key = .ArrowUp
+    } else if event.code == c.keys.bottom {
+        key = .ArrowDown
+    } else if event.code == c.keys.left {
+        key = .ArrowLeft
+    } else if event.code == c.keys.right {
+        key = .ArrowRight
+    }
+    let rotateModifier = event.ctrl_key || event.meta_key || event.shift_key
+    match key {
+        .ArrowUp => {
+            if rotateModifier {
+                if c.enableRotate {
+                    OrbitControls._rotateUp(mut c, TWO_PI * c.keyRotateSpeed / c.element_height)
+                }
+            } else {
+                if c.enablePan {
+                    OrbitControls._pan(mut c, 0.0, c.keyPanSpeed)
+                }
+            }
+            needsUpdate = true
+        }
+        .ArrowDown => {
+            if rotateModifier {
+                if c.enableRotate {
+                    OrbitControls._rotateUp(mut c, -TWO_PI * c.keyRotateSpeed / c.element_height)
+                }
+            } else {
+                if c.enablePan {
+                    OrbitControls._pan(mut c, 0.0, -c.keyPanSpeed)
+                }
+            }
+            needsUpdate = true
+        }
+        .ArrowLeft => {
+            if rotateModifier {
+                if c.enableRotate {
+                    OrbitControls._rotateLeft(mut c, TWO_PI * c.keyRotateSpeed / c.element_height)
+                }
+            } else {
+                if c.enablePan {
+                    OrbitControls._pan(mut c, c.keyPanSpeed, 0.0)
+                }
+            }
+            needsUpdate = true
+        }
+        .ArrowRight => {
+            if rotateModifier {
+                if c.enableRotate {
+                    OrbitControls._rotateLeft(mut c, -TWO_PI * c.keyRotateSpeed / c.element_height)
+                }
+            } else {
+                if c.enablePan {
+                    OrbitControls._pan(mut c, -c.keyPanSpeed, 0.0)
+                }
+            }
+            needsUpdate = true
+        }
+        .Other => ()
+    }
+    if needsUpdate {
+        let _ = OrbitControls.update_default(mut c)
+    }
+    return needsUpdate
+}
+
+pub fn OrbitControls._handleTouchStartRotate(mut c: OrbitControls, event: PointerEvent) {
+    if c._pointers.len() == 1 {
+        c._rotateStart.set(event.page_x, event.page_y)
+    } else {
+        let position = OrbitControls._getSecondPointerPosition(c, event.pointer_id)
+        let x = 0.5 * (event.page_x + position.x)
+        let y = 0.5 * (event.page_y + position.y)
+        c._rotateStart.set(x, y)
+    }
+}
+
+pub fn OrbitControls._handleTouchStartPan(mut c: OrbitControls, event: PointerEvent) {
+    if c._pointers.len() == 1 {
+        c._panStart.set(event.page_x, event.page_y)
+    } else {
+        let position = OrbitControls._getSecondPointerPosition(c, event.pointer_id)
+        let x = 0.5 * (event.page_x + position.x)
+        let y = 0.5 * (event.page_y + position.y)
+        c._panStart.set(x, y)
+    }
+}
+
+pub fn OrbitControls._handleTouchStartDolly(mut c: OrbitControls, event: PointerEvent) {
+    let position = OrbitControls._getSecondPointerPosition(c, event.pointer_id)
+    let dx = event.page_x - position.x
+    let dy = event.page_y - position.y
+    let distance = std.f64.sqrt(dx * dx + dy * dy)
+    c._dollyStart.set(0.0, distance)
+}
+
+pub fn OrbitControls._handleTouchStartDollyPan(mut c: OrbitControls, event: PointerEvent) {
+    if c.enableZoom {
+        OrbitControls._handleTouchStartDolly(mut c, event)
+    }
+    if c.enablePan {
+        OrbitControls._handleTouchStartPan(mut c, event)
+    }
+}
+
+pub fn OrbitControls._handleTouchStartDollyRotate(mut c: OrbitControls, event: PointerEvent) {
+    if c.enableZoom {
+        OrbitControls._handleTouchStartDolly(mut c, event)
+    }
+    if c.enableRotate {
+        OrbitControls._handleTouchStartRotate(mut c, event)
+    }
+}
+
+pub fn OrbitControls._handleTouchMoveRotate(mut c: OrbitControls, event: PointerEvent) {
+    if c._pointers.len() == 1 {
+        c._rotateEnd.set(event.page_x, event.page_y)
+    } else {
+        let position = OrbitControls._getSecondPointerPosition(c, event.pointer_id)
+        let x = 0.5 * (event.page_x + position.x)
+        let y = 0.5 * (event.page_y + position.y)
+        c._rotateEnd.set(x, y)
+    }
+    c._rotateDelta.subVectors(c._rotateEnd, c._rotateStart)
+    c._rotateDelta.multiplyScalar(c.rotateSpeed)
+    OrbitControls._rotateLeft(mut c, TWO_PI * c._rotateDelta.x / c.element_height)
+    OrbitControls._rotateUp(mut c, TWO_PI * c._rotateDelta.y / c.element_height)
+    c._rotateStart.to_copy(c._rotateEnd)
+}
+
+pub fn OrbitControls._handleTouchMovePan(mut c: OrbitControls, event: PointerEvent) {
+    if c._pointers.len() == 1 {
+        c._panEnd.set(event.page_x, event.page_y)
+    } else {
+        let position = OrbitControls._getSecondPointerPosition(c, event.pointer_id)
+        let x = 0.5 * (event.page_x + position.x)
+        let y = 0.5 * (event.page_y + position.y)
+        c._panEnd.set(x, y)
+    }
+    c._panDelta.subVectors(c._panEnd, c._panStart)
+    c._panDelta.multiplyScalar(c.panSpeed)
+    OrbitControls._pan(mut c, c._panDelta.x, c._panDelta.y)
+    c._panStart.to_copy(c._panEnd)
+}
+
+pub fn OrbitControls._handleTouchMoveDolly(mut c: OrbitControls, event: PointerEvent) {
+    let position = OrbitControls._getSecondPointerPosition(c, event.pointer_id)
+    let dx = event.page_x - position.x
+    let dy = event.page_y - position.y
+    let distance = std.f64.sqrt(dx * dx + dy * dy)
+    c._dollyEnd.set(0.0, distance)
+    c._dollyDelta.set(0.0, std.f64.pow(c._dollyEnd.y / c._dollyStart.y, c.zoomSpeed))
+    OrbitControls._dollyOut(mut c, c._dollyDelta.y)
+    c._dollyStart.to_copy(c._dollyEnd)
+    let centerX = (event.page_x + position.x) * 0.5
+    let centerY = (event.page_y + position.y) * 0.5
+    OrbitControls._updateZoomParameters(mut c, centerX, centerY)
+}
+
+pub fn OrbitControls._handleTouchMoveDollyPan(mut c: OrbitControls, event: PointerEvent) {
+    if c.enableZoom {
+        OrbitControls._handleTouchMoveDolly(mut c, event)
+    }
+    if c.enablePan {
+        OrbitControls._handleTouchMovePan(mut c, event)
+    }
+}
+
+pub fn OrbitControls._handleTouchMoveDollyRotate(mut c: OrbitControls, event: PointerEvent) {
+    if c.enableZoom {
+        OrbitControls._handleTouchMoveDolly(mut c, event)
+    }
+    if c.enableRotate {
+        OrbitControls._handleTouchMoveRotate(mut c, event)
+    }
+}
+
+pub fn OrbitControls._addPointer(mut c: OrbitControls, event: PointerEvent) {
+    c._pointers.push(event.pointer_id)
+}
+
+pub fn OrbitControls._removePointer(mut c: OrbitControls, event: PointerEvent) {
+    // delete this._pointerPositions[ event.pointerId ]
+    let kept: Vec<PointerRecord> = Vec.new()
+    for i in 0..c._pointerPositions.len() {
+        if c._pointerPositions[i].id != event.pointer_id {
+            kept.push(c._pointerPositions[i].clone())
+        }
+    }
+    c._pointerPositions = move kept
+    let keptPointers: Vec<i64> = Vec.new()
+    for i in 0..c._pointers.len() {
+        if c._pointers[i] != event.pointer_id {
+            keptPointers.push(c._pointers[i])
+        }
+    }
+    c._pointers = move keptPointers
+}
+
+pub fn OrbitControls._isTrackingPointer(c: OrbitControls, event: PointerEvent) -> bool {
+    for i in 0..c._pointers.len() {
+        if c._pointers[i] == event.pointer_id {
+            return true
+        }
+    }
+    return false
+}
+
+fn pointer_position(c: OrbitControls, pointer_id: i64) -> Option<three.math.Vector2> {
+    for i in 0..c._pointerPositions.len() {
+        if c._pointerPositions[i].id == pointer_id {
+            return .Some(three.math.Vector2.new(c._pointerPositions[i].x, c._pointerPositions[i].y))
+        }
+    }
+    return .None
+}
+
+pub fn OrbitControls._trackPointer(mut c: OrbitControls, event: PointerEvent) {
+    for i in 0..c._pointerPositions.len() {
+        if c._pointerPositions[i].id == event.pointer_id {
+            c._pointerPositions[i].x = event.page_x
+            c._pointerPositions[i].y = event.page_y
+            return
+        }
+    }
+    c._pointerPositions.push(PointerRecord { id: event.pointer_id, x: event.page_x, y: event.page_y })
+}
+
+pub fn OrbitControls._getSecondPointerPosition(c: OrbitControls, pointer_id: i64) -> three.math.Vector2 {
+    let other = if pointer_id == c._pointers[0] { c._pointers[1] } else { c._pointers[0] }
+    return pointer_position(c, other) ?? three.math.Vector2.zero()
+}
+
+pub fn OrbitControls._customWheelEvent(c: OrbitControls, event: WheelEvent) -> WheelEvent {
+    let newEvent = WheelEvent {
+        client_x: event.client_x,
+        client_y: event.client_y,
+        delta_y: event.delta_y,
+        delta_mode: 0,
+        ctrl_key: event.ctrl_key
+    }
+    let mode = event.delta_mode
+    if mode == 1 {
+        newEvent.delta_y *= 16.0
+    } else if mode == 2 {
+        newEvent.delta_y *= 100.0
+    }
+    if event.ctrl_key && !c._controlActive {
+        newEvent.delta_y *= 10.0
+    }
+    return newEvent
+}
+
+/// Host hook for three's `interceptControlDown` / `interceptControlUp`
+/// (`event.key === 'Control'`).
+pub fn OrbitControls.set_control_active(mut c: OrbitControls, active: bool) {
+    c._controlActive = active
+}
+
+// ---------------------------------------------------------------------------
+// Event handlers (three.js module-level functions bound to `this`)
+// ---------------------------------------------------------------------------
+
+/// `onPointerDown`. Returns true when the host should call
+/// `setPointerCapture(event.pointerId)` (first active pointer).
+pub fn OrbitControls.on_pointer_down(mut c: OrbitControls, event: PointerEvent) -> bool {
+    if c.enabled == false { return false }
+    let capture = false
+    if c._pointers.len() == 0 {
+        // domElement.setPointerCapture( event.pointerId );
+        // ownerDocument.addEventListener( 'pointermove' / 'pointerup', ... )
+        c.listening = true
+        c.pointer_capture_id = .Some(event.pointer_id)
+        capture = true
+    }
+    if OrbitControls._isTrackingPointer(c, event) { return capture }
+    OrbitControls._addPointer(mut c, event)
+    if event.is_touch {
+        OrbitControls.on_touch_start(mut c, event)
+    } else {
+        OrbitControls.on_mouse_down(mut c, event)
+    }
+    if c.cursor_style == "grab" {
+        c.grabbing = true
+    }
+    return capture
+}
+
+pub fn OrbitControls.on_pointer_move(mut c: OrbitControls, event: PointerEvent) {
+    if c.enabled == false { return }
+    if event.is_touch {
+        OrbitControls.on_touch_move(mut c, event)
+    } else {
+        OrbitControls.on_mouse_move(mut c, event)
+    }
+}
+
+pub fn OrbitControls.on_pointer_up(mut c: OrbitControls, event: PointerEvent) {
+    OrbitControls._removePointer(mut c, event)
+    if c._pointers.len() == 0 {
+        // domElement.releasePointerCapture( event.pointerId ); ownerDocument.removeEventListener(...)
+        c.pointer_capture_id = .None
+        c.listening = false
+        emit(mut c, "end")
+        c.state = STATE_NONE
+        if c.cursor_style == "grab" {
+            c.grabbing = false
+        }
+    } else if c._pointers.len() == 1 {
+        let pointerId = c._pointers[0]
+        let position = pointer_position(c, pointerId) ?? three.math.Vector2.zero()
+        let synth = PointerEvent {
+            pointer_id: pointerId,
+            client_x: position.x,
+            client_y: position.y,
+            page_x: position.x,
+            page_y: position.y,
+            button: 0,
+            ctrl_key: false,
+            meta_key: false,
+            shift_key: false,
+            is_touch: true
+        }
+        OrbitControls.on_touch_start(mut c, synth)
+    }
+}
+
+pub fn OrbitControls.on_mouse_down(mut c: OrbitControls, event: PointerEvent) {
+    let mouseAction: i64 = -1
+    if event.button == 0 {
+        mouseAction = c.mouse_buttons.left
+    } else if event.button == 1 {
+        mouseAction = c.mouse_buttons.middle
+    } else if event.button == 2 {
+        mouseAction = c.mouse_buttons.right
+    } else {
+        mouseAction = -1
+    }
+    if mouseAction == three.constants.MOUSE_DOLLY {
+        if c.enableZoom == false { return }
+        OrbitControls._handleMouseDownDolly(mut c, event)
+        c.state = STATE_DOLLY
+    } else if mouseAction == three.constants.MOUSE_ROTATE {
+        if event.ctrl_key || event.meta_key || event.shift_key {
+            if c.enablePan == false { return }
+            OrbitControls._handleMouseDownPan(mut c, event)
+            c.state = STATE_PAN
+        } else {
+            if c.enableRotate == false { return }
+            OrbitControls._handleMouseDownRotate(mut c, event)
+            c.state = STATE_ROTATE
+        }
+    } else if mouseAction == three.constants.MOUSE_PAN {
+        if event.ctrl_key || event.meta_key || event.shift_key {
+            if c.enableRotate == false { return }
+            OrbitControls._handleMouseDownRotate(mut c, event)
+            c.state = STATE_ROTATE
+        } else {
+            if c.enablePan == false { return }
+            OrbitControls._handleMouseDownPan(mut c, event)
+            c.state = STATE_PAN
+        }
+    } else {
+        c.state = STATE_NONE
+    }
+    if c.state != STATE_NONE {
+        emit(mut c, "start")
+    }
+}
+
+pub fn OrbitControls.on_mouse_move(mut c: OrbitControls, event: PointerEvent) {
+    if c.state == STATE_ROTATE {
+        if c.enableRotate == false { return }
+        OrbitControls._handleMouseMoveRotate(mut c, event)
+    } else if c.state == STATE_DOLLY {
+        if c.enableZoom == false { return }
+        OrbitControls._handleMouseMoveDolly(mut c, event)
+    } else if c.state == STATE_PAN {
+        if c.enablePan == false { return }
+        OrbitControls._handleMouseMovePan(mut c, event)
+    }
+}
+
+/// `onMouseWheel`. Returns true when three.js would call `event.preventDefault()`.
+pub fn OrbitControls.on_mouse_wheel(mut c: OrbitControls, event: WheelEvent) -> bool {
+    if c.enabled == false || c.enableZoom == false || c.state != STATE_NONE { return false }
+    emit(mut c, "start")
+    let custom = OrbitControls._customWheelEvent(c, event)
+    OrbitControls._handleMouseWheel(mut c, custom)
+    emit(mut c, "end")
+    return true
+}
+
+/// `onKeyDown`. Returns true when three.js would call `event.preventDefault()`.
+pub fn OrbitControls.on_key_down(mut c: OrbitControls, event: KeyEvent) -> bool {
+    if c.enabled == false { return false }
+    return OrbitControls._handleKeyDown(mut c, event)
+}
+
+pub fn OrbitControls.on_touch_start(mut c: OrbitControls, event: PointerEvent) {
+    OrbitControls._trackPointer(mut c, event)
+    let n = c._pointers.len()
+    if n == 1 {
+        let one = c.touches.one
+        if one == three.constants.TOUCH_ROTATE {
+            if c.enableRotate == false {
+                c.state = STATE_NONE
+            } else {
+                OrbitControls._handleTouchStartRotate(mut c, event)
+                c.state = STATE_TOUCH_ROTATE
+            }
+        } else if one == three.constants.TOUCH_PAN {
+            if c.enablePan == false {
+                c.state = STATE_NONE
+            } else {
+                OrbitControls._handleTouchStartPan(mut c, event)
+                c.state = STATE_TOUCH_PAN
+            }
+        } else {
+            c.state = STATE_NONE
+        }
+    } else if n == 2 {
+        let two = c.touches.two
+        if two == three.constants.TOUCH_DOLLY_PAN {
+            if c.enableZoom == false && c.enablePan == false { return }
+            OrbitControls._handleTouchStartDollyPan(mut c, event)
+            c.state = STATE_TOUCH_DOLLY_PAN
+        } else if two == three.constants.TOUCH_DOLLY_ROTATE {
+            if c.enableZoom == false && c.enableRotate == false { return }
+            OrbitControls._handleTouchStartDollyRotate(mut c, event)
+            c.state = STATE_TOUCH_DOLLY_ROTATE
+        } else {
+            c.state = STATE_NONE
+        }
+    } else {
+        c.state = STATE_NONE
+    }
+    if c.state != STATE_NONE {
+        emit(mut c, "start")
+    }
+}
+
+pub fn OrbitControls.on_touch_move(mut c: OrbitControls, event: PointerEvent) {
+    OrbitControls._trackPointer(mut c, event)
+    if c.state == STATE_TOUCH_ROTATE {
+        if c.enableRotate == false { return }
+        OrbitControls._handleTouchMoveRotate(mut c, event)
+        let _ = OrbitControls.update_default(mut c)
+    } else if c.state == STATE_TOUCH_PAN {
+        if c.enablePan == false { return }
+        OrbitControls._handleTouchMovePan(mut c, event)
+        let _ = OrbitControls.update_default(mut c)
+    } else if c.state == STATE_TOUCH_DOLLY_PAN {
+        if c.enableZoom == false && c.enablePan == false { return }
+        OrbitControls._handleTouchMoveDollyPan(mut c, event)
+        let _ = OrbitControls.update_default(mut c)
+    } else if c.state == STATE_TOUCH_DOLLY_ROTATE {
+        if c.enableZoom == false && c.enableRotate == false { return }
+        OrbitControls._handleTouchMoveDollyRotate(mut c, event)
+        let _ = OrbitControls.update_default(mut c)
+    } else {
+        c.state = STATE_NONE
+    }
+}
+
+/// `onContextMenu`. Returns true when the host should call `event.preventDefault()`.
+pub fn OrbitControls.on_context_menu(c: OrbitControls) -> bool {
+    return c.enabled != false
+}

@@ -1,0 +1,1866 @@
+/// Port of three/examples/jsm/controls/TransformControls.js (three.js r188).
+/// Blender-style 3D transform gizmo: translate / rotate / scale state machine, world/local
+/// space, axis picking, snapping, bounds clamping, gizmo + plane helper math.
+///
+/// Port notes / deviations:
+/// - Namespace `three.examples.controls`. Blood has no inheritance: `TransformControls`
+///   embeds `pub controls: three.extras.Controls` for the event dispatcher / enabled flag /
+///   domElement. The JS `object` (which may be `undefined`) lives in `pub object:
+///   Option<three.core.Object3D>`; `Controls.object` is left unused.
+/// - No DOM: pointer handlers take plain data structs (`PointerData`, `PointerEventData`,
+///   `DomRectData`) instead of DOM events; `getPointer` maps client coordinates through a
+///   caller-supplied bounding rect (and optional `viewport` Vector4). `connect` /
+///   `disconnect` only record the element id (no `addEventListener` / pointer capture).
+/// - `camera` is a `TransformCamera` value (Object3D world matrix + projectionMatrixInverse
+///   + fov/zoom/top/bottom/near/far) built from a PerspectiveCamera or OrthographicCamera
+///   via `TransformCamera.from_perspective` / `from_orthographic`; `Raycaster.setFromCamera`
+///   is re-implemented inline (`tc_set_from_camera`) because three.core.Raycaster has no
+///   camera layer yet.
+/// - `defineProperty` getters/setters become plain public fields plus `set<Name>` methods
+///   that dispatch `"<prop>-changed"` and `"change"` events when the value changes (the
+///   Blood `Event` only carries `kind`, not the `value` payload). The gizmo/plane read the
+///   current values from the controls struct instead of holding synced copies.
+/// - Gizmo: the JS `Object3D` tree (`setupGizmo` maps of `[Mesh, pos, rot, scale, tag]`) is
+///   ported as flat `Vec<GizmoHandle>` lists (gizmo / picker / helper per mode). Each handle
+///   owns a pre-transformed geometry (the JS `geometry.applyMatrix4(object.matrix)` step),
+///   an `Object3D` for its live position/quaternion/scale/visible, and a `GizmoMat`
+///   (base material + color + color/opacity backups). Shared-material aliasing is modelled
+///   with `mat_key` + `GizmoMaterialLib` (setColors updates the lib; updateGizmo re-reads
+///   it), so `setColors` behaves like the JS shared-material mutation.
+/// - `TransformControlsPlane` owns a `Mesh` (PlaneGeometry 100000 x 100000, 2 x 2 segments,
+///   MeshBasicMaterial invisible/wireframe/DoubleSide/transparent 0.1) and updates its
+///   transform in `tc_update_plane`.
+/// - The root node is a plain `Object3D` (`type == "TransformControlsRoot"`, visible flag);
+///   the value scene graph cannot nest the gizmo/plane meshes inside it, so `getHelper()`
+///   returns the root descriptor only. `parent.updateMatrixWorld()` in `pointerDown` is
+///   replaced by `Object3D.parentWorld(object)` (matrixWorld * inverse(matrix)).
+/// - `Object3D.getWorldPosition` / `parent.worldToLocal` in snapping use the parent world
+///   matrix recovered by `Object3D.parentWorld`.
+/// - Not ported: DOM event registration / pointer capture / `touchAction` style writes,
+///   `console.error` for a detached object, `getHelper().traverse(dispose)` child disposal
+///   (the gizmo is not a child tree; `dispose` disposes the root).
+namespace three.examples.controls
+
+// ---------------------------------------------------------------------------
+// Pointer / DOM data structs (replace DOM events)
+// ---------------------------------------------------------------------------
+
+/// JS pointer `{ x, y, button }` in normalized device coordinates (`button == -1` = hover).
+@derive(Copy)
+pub struct PointerData {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub button: i64 = -1
+}
+
+/// Minimal subset of a DOM `PointerEvent` used by the handler methods.
+pub struct PointerEventData {
+    pub pointerType: str = "mouse"
+    pub clientX: f64 = 0.0
+    pub clientY: f64 = 0.0
+    pub button: i64 = 0
+    pub pointerId: i64 = 0
+}
+
+/// `domElement.getBoundingClientRect()` result.
+@derive(Copy)
+pub struct DomRectData {
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+}
+
+/// Camera view needed by the controls (stand-in for `three.cameras.Camera`).
+pub struct TransformCamera {
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub projectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub isOrthographicCamera: bool = false
+    pub fov: f64 = 50.0
+    pub zoom: f64 = 1.0
+    pub top: f64 = 1.0
+    pub bottom: f64 = -1.0
+    pub near: f64 = 0.1
+    pub far: f64 = 2000.0
+}
+
+pub fn TransformCamera.from_perspective(cam: three.cameras.PerspectiveCamera) -> TransformCamera {
+    return TransformCamera {
+        object: cam.object.clone(),
+        projectionMatrixInverse: cam.projectionMatrixInverse,
+        isOrthographicCamera: false,
+        fov: cam.fov,
+        zoom: cam.zoom,
+        top: 1.0,
+        bottom: -1.0,
+        near: cam.near,
+        far: cam.far
+    }
+}
+
+pub fn TransformCamera.from_orthographic(cam: three.cameras.OrthographicCamera) -> TransformCamera {
+    return TransformCamera {
+        object: cam.object.clone(),
+        projectionMatrixInverse: cam.projectionMatrixInverse,
+        isOrthographicCamera: true,
+        fov: 50.0,
+        zoom: cam.zoom,
+        top: cam.top,
+        bottom: cam.bottom,
+        near: cam.near,
+        far: cam.far
+    }
+}
+
+/// three.js `camera.updateMatrixWorld()`.
+pub fn TransformCamera.updateMatrixWorld(mut cam: TransformCamera) {
+    let o = cam.object
+    o.updateMatrixWorld(false)
+    cam.object = o
+}
+
+// ---------------------------------------------------------------------------
+// Unit vectors / scratch constants
+// ---------------------------------------------------------------------------
+
+fn tc_unit_x() -> three.math.Vector3 { three.math.Vector3.new(1.0, 0.0, 0.0) }
+fn tc_unit_y() -> three.math.Vector3 { three.math.Vector3.new(0.0, 1.0, 0.0) }
+fn tc_unit_z() -> three.math.Vector3 { three.math.Vector3.new(0.0, 0.0, 1.0) }
+fn tc_zero() -> three.math.Vector3 { three.math.Vector3.new(0.0, 0.0, 0.0) }
+
+/// JS `Math.round(x)` (ties toward +Infinity).
+fn tc_round(x: f64) -> f64 {
+    return std.f64.floor(x + 0.5)
+}
+
+fn tc_identity_quat() -> three.math.Quaternion {
+    return three.math.Quaternion.IDENTITY
+}
+
+fn tc_euler(x: f64, y: f64, z: f64) -> three.math.Euler {
+    return three.math.Euler { x: x, y: y, z: z, order: "XYZ" }
+}
+
+// ---------------------------------------------------------------------------
+// Gizmo materials
+// ---------------------------------------------------------------------------
+
+/// Gizmo material value: base material + its own color + backup color/opacity
+/// (three.js `material._color` / `material._opacity`).
+pub struct GizmoMat {
+    pub base: three.materials.Material = three.materials.Material.new()
+    pub color: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub color0: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub opacity0: f64 = 1.0
+    pub is_line: bool = false
+}
+
+fn tc_gizmo_base_material(is_line: bool) -> three.materials.Material {
+    let m = if is_line {
+        three.materials.LineBasicMaterial.new().material
+    } else {
+        three.materials.MeshBasicMaterial.new().material
+    }
+    m.depthTest = false
+    m.depthWrite = false
+    m.toneMapped = false
+    m.transparent = true
+    return m
+}
+
+/// Material key defaults: `xAxis`, `yAxis`, `zAxis`, `active`, `xAxisTransparent`,
+/// `yAxisTransparent`, `zAxisTransparent`, `activeTransparent`, `invisible`, `helper`,
+/// `gray`, `whiteTransparent`, `yellowTransparent`.
+pub fn tc_gizmo_key_color(key: str) -> three.math.Color {
+    let c = three.math.Color.new(1.0, 1.0, 1.0)
+    if key == "xAxis" || key == "xAxisTransparent" {
+        c.setHexSrgb(0xff0000)
+    } else if key == "yAxis" || key == "yAxisTransparent" {
+        c.setHexSrgb(0x00ff00)
+    } else if key == "zAxis" || key == "zAxisTransparent" {
+        c.setHexSrgb(0x0000ff)
+    } else if key == "active" || key == "activeTransparent" || key == "yellowTransparent" {
+        c.setHexSrgb(0xffff00)
+    } else if key == "gray" {
+        c.setHexSrgb(0x787878)
+    }
+    return c
+}
+
+pub fn tc_gizmo_key_opacity(key: str) -> f64 {
+    if key == "invisible" { return 0.15 }
+    if key == "helper" { return 0.5 }
+    if key == "whiteTransparent" || key == "yellowTransparent" { return 0.25 }
+    if key == "xAxisTransparent" || key == "yAxisTransparent" || key == "zAxisTransparent" || key == "activeTransparent" {
+        return 0.5
+    }
+    return 1.0
+}
+
+pub fn tc_gizmo_key_is_line(key: str) -> bool {
+    return key == "helper"
+}
+
+fn tc_gizmo_mat(key: str) -> GizmoMat {
+    let is_line = tc_gizmo_key_is_line(key)
+    let c = tc_gizmo_key_color(key)
+    let op = tc_gizmo_key_opacity(key)
+    let base = tc_gizmo_base_material(is_line)
+    base.opacity = op
+    return GizmoMat {
+        base: base,
+        color: c,
+        color0: c,
+        opacity0: op,
+        is_line: is_line
+    }
+}
+
+/// `this.materialLib` — shared gizmo materials updated by `setColors`.
+pub struct GizmoMaterialLib {
+    pub xAxis: GizmoMat = GizmoMat {}
+    pub yAxis: GizmoMat = GizmoMat {}
+    pub zAxis: GizmoMat = GizmoMat {}
+    pub active: GizmoMat = GizmoMat {}
+    pub xAxisTransparent: GizmoMat = GizmoMat {}
+    pub yAxisTransparent: GizmoMat = GizmoMat {}
+    pub zAxisTransparent: GizmoMat = GizmoMat {}
+    pub activeTransparent: GizmoMat = GizmoMat {}
+}
+
+pub fn GizmoMaterialLib.new() -> GizmoMaterialLib {
+    return GizmoMaterialLib {
+        xAxis: tc_gizmo_mat("xAxis"),
+        yAxis: tc_gizmo_mat("yAxis"),
+        zAxis: tc_gizmo_mat("zAxis"),
+        active: tc_gizmo_mat("active"),
+        xAxisTransparent: tc_gizmo_mat("xAxisTransparent"),
+        yAxisTransparent: tc_gizmo_mat("yAxisTransparent"),
+        zAxisTransparent: tc_gizmo_mat("zAxisTransparent"),
+        activeTransparent: tc_gizmo_mat("activeTransparent")
+    }
+}
+
+fn tc_lib_is_key(key: str) -> bool {
+    return key == "xAxis" || key == "yAxis" || key == "zAxis" || key == "active" || key == "xAxisTransparent" || key == "yAxisTransparent" || key == "zAxisTransparent" || key == "activeTransparent"
+}
+
+fn tc_lib_get(lib: GizmoMaterialLib, key: str) -> GizmoMat {
+    if key == "xAxis" { return lib.xAxis }
+    if key == "yAxis" { return lib.yAxis }
+    if key == "zAxis" { return lib.zAxis }
+    if key == "active" { return lib.active }
+    if key == "xAxisTransparent" { return lib.xAxisTransparent }
+    if key == "yAxisTransparent" { return lib.yAxisTransparent }
+    if key == "zAxisTransparent" { return lib.zAxisTransparent }
+    return lib.activeTransparent
+}
+
+/// three.js `setColors(xAxis, yAxis, zAxis, active)`.
+pub fn GizmoMaterialLib.setColors(
+    mut lib: GizmoMaterialLib,
+    xAxis: three.math.Color,
+    yAxis: three.math.Color,
+    zAxis: three.math.Color,
+    active: three.math.Color
+) {
+    lib.xAxis.color.copyFrom(xAxis)
+    lib.xAxis.color0.copyFrom(xAxis)
+    lib.yAxis.color.copyFrom(yAxis)
+    lib.yAxis.color0.copyFrom(yAxis)
+    lib.zAxis.color.copyFrom(zAxis)
+    lib.zAxis.color0.copyFrom(zAxis)
+    lib.active.color.copyFrom(active)
+    lib.active.color0.copyFrom(active)
+    lib.xAxisTransparent.color.copyFrom(xAxis)
+    lib.xAxisTransparent.color0.copyFrom(xAxis)
+    lib.yAxisTransparent.color.copyFrom(yAxis)
+    lib.yAxisTransparent.color0.copyFrom(yAxis)
+    lib.zAxisTransparent.color.copyFrom(zAxis)
+    lib.zAxisTransparent.color0.copyFrom(zAxis)
+    lib.activeTransparent.color.copyFrom(active)
+    lib.activeTransparent.color0.copyFrom(active)
+}
+
+// ---------------------------------------------------------------------------
+// Gizmo handle + builders
+// ---------------------------------------------------------------------------
+
+pub struct GizmoHandle {
+    pub name: str = ""
+    pub tag: str = ""
+    pub mat_key: str = ""
+    pub is_line: bool = false
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub mat: GizmoMat = GizmoMat {}
+}
+
+/// One entry of the JS `setupGizmo` map: `[object, position, rotation, scale, tag]`.
+struct GizmoEntry {
+    pub name: str = ""
+    pub tag: str = ""
+    pub key: str = ""
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub pos: three.math.Vector3 = three.math.Vector3.ZERO
+    pub rot: three.math.Vector3 = three.math.Vector3.ZERO
+    pub scale: three.math.Vector3 = three.math.Vector3.ONE
+}
+
+fn gze(name: str, key: str, geometry: three.core.BufferGeometry) -> GizmoEntry {
+    return GizmoEntry {
+        name: name,
+        key: key,
+        geometry: geometry,
+        pos: three.math.Vector3.ZERO,
+        rot: three.math.Vector3.ZERO,
+        scale: three.math.Vector3.ONE
+    }
+}
+
+fn gzep(name: str, key: str, geometry: three.core.BufferGeometry, px: f64, py: f64, pz: f64) -> GizmoEntry {
+    let e = gze(name, key, geometry)
+    e.pos = three.math.Vector3.new(px, py, pz)
+    return e
+}
+
+fn gzer(
+    name: str,
+    key: str,
+    geometry: three.core.BufferGeometry,
+    px: f64, py: f64, pz: f64,
+    rx: f64, ry: f64, rz: f64
+) -> GizmoEntry {
+    let e = gze(name, key, geometry)
+    e.pos = three.math.Vector3.new(px, py, pz)
+    e.rot = three.math.Vector3.new(rx, ry, rz)
+    return e
+}
+
+fn gzes(
+    name: str,
+    key: str,
+    geometry: three.core.BufferGeometry,
+    px: f64, py: f64, pz: f64,
+    rx: f64, ry: f64, rz: f64,
+    sx: f64, sy: f64, sz: f64
+) -> GizmoEntry {
+    let e = gzer(name, key, geometry, px, py, pz, rx, ry, rz)
+    e.scale = three.math.Vector3.new(sx, sy, sz)
+    return e
+}
+
+fn gz_arrow_geometry() -> three.core.BufferGeometry {
+    let g = three.geometries.CylinderGeometry.new(0.0, 0.04, 0.1, 12.0, 1.0, false, 0.0, std.f64.PI * 2.0).geometry
+    g.translate(0.0, 0.05, 0.0)
+    return g
+}
+
+fn gz_scale_handle_geometry() -> three.core.BufferGeometry {
+    let g = three.geometries.BoxGeometry.new(0.08, 0.08, 0.08, 1.0, 1.0, 1.0).geometry
+    g.translate(0.0, 0.04, 0.0)
+    return g
+}
+
+fn gz_line_geometry() -> three.core.BufferGeometry {
+    let g = three.core.BufferGeometry.new()
+    let attr = three.core.BufferAttribute.new(.F64([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 3u64, false)
+    g.setAttribute("position", move attr)
+    return g
+}
+
+fn gz_line_geometry2() -> three.core.BufferGeometry {
+    let g = three.geometries.CylinderGeometry.new(0.0075, 0.0075, 0.5, 3.0, 1.0, false, 0.0, std.f64.PI * 2.0).geometry
+    g.translate(0.0, 0.25, 0.0)
+    return g
+}
+
+/// JS `function CircleGeometry(radius, arc)` (TorusGeometry 0.0075 tube, 3 x 64).
+fn gz_circle_geometry(radius: f64, arc: f64) -> three.core.BufferGeometry {
+    let g = three.geometries.TorusGeometry.new(radius, 0.0075, 3.0, 64.0, arc * std.f64.PI * 2.0, 0.0, std.f64.PI * 2.0).geometry
+    g.rotateY(std.f64.PI / 2.0)
+    g.rotateX(std.f64.PI / 2.0)
+    return g
+}
+
+/// JS `function TranslateHelperGeometry()`.
+fn gz_translate_helper_geometry() -> three.core.BufferGeometry {
+    let g = three.core.BufferGeometry.new()
+    let attr = three.core.BufferAttribute.new(.F64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), 3u64, false)
+    g.setAttribute("position", move attr)
+    return g
+}
+
+fn gz_octahedron(radius: f64, detail: f64) -> three.core.BufferGeometry {
+    return three.geometries.OctahedronGeometry.new(radius, detail).geometry
+}
+
+fn gz_box(w: f64, h: f64, d: f64) -> three.core.BufferGeometry {
+    return three.geometries.BoxGeometry.new(w, h, d, 1.0, 1.0, 1.0).geometry
+}
+
+fn gz_sphere(r: f64, ws: f64, hs: f64) -> three.core.BufferGeometry {
+    return three.geometries.SphereGeometry.new(r, ws, hs, 0.0, std.f64.PI * 2.0, 0.0, std.f64.PI).geometry
+}
+
+fn gz_torus(r: f64, tube: f64, rs: f64, ts: f64) -> three.core.BufferGeometry {
+    return three.geometries.TorusGeometry.new(r, tube, rs, ts, std.f64.PI * 2.0, 0.0, std.f64.PI * 2.0).geometry
+}
+
+fn gz_cylinder(r: f64, height: f64) -> three.core.BufferGeometry {
+    return three.geometries.CylinderGeometry.new(r, 0.0, height, 4.0, 1.0, false, 0.0, std.f64.PI * 2.0).geometry
+}
+
+/// JS `setupGizmo(gizmoMap)`: clones each geometry, bakes the entry transform into it and
+/// resets the handle transform (matching the JS `updateMatrix` + `applyMatrix4` steps).
+fn gz_build(entries: Vec<GizmoEntry>) -> Vec<GizmoHandle> {
+    let out = Vec.new<GizmoHandle>()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let o = three.core.Object3D.new_default()
+        o.position = e.pos
+        o.rotation = tc_euler(e.rot.x, e.rot.y, e.rot.z)
+        o.scale = e.scale
+        o.updateMatrix()
+        let g = e.geometry
+        g.applyMatrix4(o.matrix)
+        let mat = tc_gizmo_mat(e.key)
+        let h = GizmoHandle {
+            name: e.name,
+            tag: e.tag,
+            mat_key: e.key,
+            is_line: tc_gizmo_key_is_line(e.key),
+            object: three.core.Object3D.new_default(),
+            geometry: g,
+            mat: mat
+        }
+        out.push(h)
+    }
+    return out
+}
+
+fn gz_translate_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    let arrow = gz_arrow_geometry()
+    let line2 = gz_line_geometry2()
+    // X
+    v.push(gzer("X", "xAxis", arrow, 0.5, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gzer("X", "xAxis", arrow, -0.5, 0.0, 0.0, 0.0, 0.0, hp))
+    v.push(gzer("X", "xAxis", line2, 0.0, 0.0, 0.0, 0.0, 0.0, -hp))
+    // Y
+    v.push(gzep("Y", "yAxis", arrow, 0.0, 0.5, 0.0))
+    v.push(gzer("Y", "yAxis", arrow, 0.0, -0.5, 0.0, std.f64.PI, 0.0, 0.0))
+    v.push(gze("Y", "yAxis", line2))
+    // Z
+    v.push(gzer("Z", "zAxis", arrow, 0.0, 0.0, 0.5, hp, 0.0, 0.0))
+    v.push(gzer("Z", "zAxis", arrow, 0.0, 0.0, -0.5, -hp, 0.0, 0.0))
+    v.push(gzer("Z", "zAxis", line2, 0.0, 0.0, 0.0, hp, 0.0, 0.0))
+    // XYZ / XY / YZ / XZ
+    v.push(gze("XYZ", "whiteTransparent", gz_octahedron(0.1, 0.0)))
+    v.push(gzep("XY", "zAxisTransparent", gz_box(0.15, 0.15, 0.01), 0.15, 0.15, 0.0))
+    v.push(gzer("YZ", "xAxisTransparent", gz_box(0.15, 0.15, 0.01), 0.0, 0.15, 0.15, 0.0, hp, 0.0))
+    v.push(gzer("XZ", "yAxisTransparent", gz_box(0.15, 0.15, 0.01), 0.15, 0.0, 0.15, -hp, 0.0, 0.0))
+    return v
+}
+
+fn gz_picker_translate_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    let cyl = gz_cylinder(0.2, 0.6)
+    // X
+    v.push(gzer("X", "invisible", cyl, 0.3, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gzer("X", "invisible", cyl, -0.3, 0.0, 0.0, 0.0, 0.0, hp))
+    // Y
+    v.push(gzep("Y", "invisible", cyl, 0.0, 0.3, 0.0))
+    v.push(gzer("Y", "invisible", cyl, 0.0, -0.3, 0.0, 0.0, 0.0, std.f64.PI))
+    // Z
+    v.push(gzer("Z", "invisible", cyl, 0.0, 0.0, 0.3, hp, 0.0, 0.0))
+    v.push(gzer("Z", "invisible", cyl, 0.0, 0.0, -0.3, -hp, 0.0, 0.0))
+    // XYZ / XY / YZ / XZ
+    v.push(gze("XYZ", "invisible", gz_octahedron(0.2, 0.0)))
+    v.push(gzep("XY", "invisible", gz_box(0.2, 0.2, 0.01), 0.15, 0.15, 0.0))
+    v.push(gzer("YZ", "invisible", gz_box(0.2, 0.2, 0.01), 0.0, 0.15, 0.15, 0.0, hp, 0.0))
+    v.push(gzer("XZ", "invisible", gz_box(0.2, 0.2, 0.01), 0.15, 0.0, 0.15, -hp, 0.0, 0.0))
+    return v
+}
+
+fn gz_helper_translate_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    let lg = gz_line_geometry()
+    let mut_start = gze("START", "helper", gz_octahedron(0.01, 2.0))
+    mut_start.tag = "helper"
+    v.push(mut_start)
+    let mut_end = gze("END", "helper", gz_octahedron(0.01, 2.0))
+    mut_end.tag = "helper"
+    v.push(mut_end)
+    let mut_delta = gze("DELTA", "helper", gz_translate_helper_geometry())
+    mut_delta.tag = "helper"
+    v.push(mut_delta)
+    let mut_x = gzes("X", "helper", lg, -1e3, 0.0, 0.0, 0.0, 0.0, 0.0, 1e6, 1.0, 1.0)
+    mut_x.tag = "helper"
+    v.push(mut_x)
+    let mut_y = gzes("Y", "helper", lg, 0.0, -1e3, 0.0, 0.0, 0.0, hp, 1e6, 1.0, 1.0)
+    mut_y.tag = "helper"
+    v.push(mut_y)
+    let mut_z = gzes("Z", "helper", lg, 0.0, 0.0, -1e3, 0.0, -hp, 0.0, 1e6, 1.0, 1.0)
+    mut_z.tag = "helper"
+    v.push(mut_z)
+    return v
+}
+
+fn gz_rotate_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    v.push(gzer("XYZE", "gray", gz_circle_geometry(0.5, 1.0), 0.0, 0.0, 0.0, 0.0, hp, 0.0))
+    v.push(gze("X", "xAxis", gz_circle_geometry(0.5, 0.5)))
+    v.push(gzer("Y", "yAxis", gz_circle_geometry(0.5, 0.5), 0.0, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gzer("Z", "zAxis", gz_circle_geometry(0.5, 0.5), 0.0, 0.0, 0.0, 0.0, hp, 0.0))
+    v.push(gzer("E", "yellowTransparent", gz_circle_geometry(0.75, 1.0), 0.0, 0.0, 0.0, 0.0, hp, 0.0))
+    return v
+}
+
+fn gz_helper_rotate_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let a = gzes("AXIS", "helper", gz_line_geometry(), -1e3, 0.0, 0.0, 0.0, 0.0, 0.0, 1e6, 1.0, 1.0)
+    a.tag = "helper"
+    v.push(a)
+    return v
+}
+
+fn gz_picker_rotate_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    v.push(gze("XYZE", "invisible", gz_sphere(0.25, 10.0, 8.0)))
+    v.push(gzer("X", "invisible", gz_torus(0.5, 0.1, 4.0, 24.0), 0.0, 0.0, 0.0, 0.0, -hp, -hp))
+    v.push(gzer("Y", "invisible", gz_torus(0.5, 0.1, 4.0, 24.0), 0.0, 0.0, 0.0, hp, 0.0, 0.0))
+    v.push(gzer("Z", "invisible", gz_torus(0.5, 0.1, 4.0, 24.0), 0.0, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gze("E", "invisible", gz_torus(0.75, 0.1, 2.0, 24.0)))
+    return v
+}
+
+fn gz_scale_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    let handle = gz_scale_handle_geometry()
+    let line2 = gz_line_geometry2()
+    // X
+    v.push(gzer("X", "xAxis", handle, 0.5, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gzer("X", "xAxis", line2, 0.0, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gzer("X", "xAxis", handle, -0.5, 0.0, 0.0, 0.0, 0.0, hp))
+    // Y
+    v.push(gzep("Y", "yAxis", handle, 0.0, 0.5, 0.0))
+    v.push(gze("Y", "yAxis", line2))
+    v.push(gzer("Y", "yAxis", handle, 0.0, -0.5, 0.0, 0.0, 0.0, std.f64.PI))
+    // Z
+    v.push(gzer("Z", "zAxis", handle, 0.0, 0.0, 0.5, hp, 0.0, 0.0))
+    v.push(gzer("Z", "zAxis", line2, 0.0, 0.0, 0.0, hp, 0.0, 0.0))
+    v.push(gzer("Z", "zAxis", handle, 0.0, 0.0, -0.5, -hp, 0.0, 0.0))
+    // planes / center
+    v.push(gzep("XY", "zAxisTransparent", gz_box(0.15, 0.15, 0.01), 0.15, 0.15, 0.0))
+    v.push(gzer("YZ", "xAxisTransparent", gz_box(0.15, 0.15, 0.01), 0.0, 0.15, 0.15, 0.0, hp, 0.0))
+    v.push(gzer("XZ", "yAxisTransparent", gz_box(0.15, 0.15, 0.01), 0.15, 0.0, 0.15, -hp, 0.0, 0.0))
+    v.push(gze("XYZ", "whiteTransparent", gz_box(0.1, 0.1, 0.1)))
+    return v
+}
+
+fn gz_picker_scale_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    let cyl = gz_cylinder(0.2, 0.6)
+    v.push(gzer("X", "invisible", cyl, 0.3, 0.0, 0.0, 0.0, 0.0, -hp))
+    v.push(gzer("X", "invisible", cyl, -0.3, 0.0, 0.0, 0.0, 0.0, hp))
+    v.push(gzep("Y", "invisible", cyl, 0.0, 0.3, 0.0))
+    v.push(gzer("Y", "invisible", cyl, 0.0, -0.3, 0.0, 0.0, 0.0, std.f64.PI))
+    v.push(gzer("Z", "invisible", cyl, 0.0, 0.0, 0.3, hp, 0.0, 0.0))
+    v.push(gzer("Z", "invisible", cyl, 0.0, 0.0, -0.3, -hp, 0.0, 0.0))
+    v.push(gzep("XY", "invisible", gz_box(0.2, 0.2, 0.01), 0.15, 0.15, 0.0))
+    v.push(gzer("YZ", "invisible", gz_box(0.2, 0.2, 0.01), 0.0, 0.15, 0.15, 0.0, hp, 0.0))
+    v.push(gzer("XZ", "invisible", gz_box(0.2, 0.2, 0.01), 0.15, 0.0, 0.15, -hp, 0.0, 0.0))
+    v.push(gzep("XYZ", "invisible", gz_box(0.2, 0.2, 0.2), 0.0, 0.0, 0.0))
+    return v
+}
+
+fn gz_helper_scale_entries() -> Vec<GizmoEntry> {
+    let v = Vec.new<GizmoEntry>()
+    let hp = std.f64.PI / 2.0
+    let lg = gz_line_geometry()
+    let x = gzes("X", "helper", lg, -1e3, 0.0, 0.0, 0.0, 0.0, 0.0, 1e6, 1.0, 1.0)
+    x.tag = "helper"
+    v.push(x)
+    let y = gzes("Y", "helper", lg, 0.0, -1e3, 0.0, 0.0, 0.0, hp, 1e6, 1.0, 1.0)
+    y.tag = "helper"
+    v.push(y)
+    let z = gzes("Z", "helper", lg, 0.0, 0.0, -1e3, 0.0, -hp, 0.0, 1e6, 1.0, 1.0)
+    z.tag = "helper"
+    v.push(z)
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// TransformControlsGizmo
+// ---------------------------------------------------------------------------
+
+pub struct TransformControlsGizmo {
+    pub type: str = "TransformControlsGizmo"
+    pub materialLib: GizmoMaterialLib = GizmoMaterialLib.new()
+    pub gizmo_translate: Vec<GizmoHandle> = Vec.new()
+    pub gizmo_rotate: Vec<GizmoHandle> = Vec.new()
+    pub gizmo_scale: Vec<GizmoHandle> = Vec.new()
+    pub picker_translate: Vec<GizmoHandle> = Vec.new()
+    pub picker_rotate: Vec<GizmoHandle> = Vec.new()
+    pub picker_scale: Vec<GizmoHandle> = Vec.new()
+    pub helper_translate: Vec<GizmoHandle> = Vec.new()
+    pub helper_rotate: Vec<GizmoHandle> = Vec.new()
+    pub helper_scale: Vec<GizmoHandle> = Vec.new()
+}
+
+/// `new TransformControlsGizmo()`.
+pub fn TransformControlsGizmo.new() -> TransformControlsGizmo {
+    return TransformControlsGizmo {
+        type: "TransformControlsGizmo",
+        materialLib: GizmoMaterialLib.new(),
+        gizmo_translate: gz_build(gz_translate_entries()),
+        gizmo_rotate: gz_build(gz_rotate_entries()),
+        gizmo_scale: gz_build(gz_scale_entries()),
+        picker_translate: gz_build(gz_picker_translate_entries()),
+        picker_rotate: gz_build(gz_picker_rotate_entries()),
+        picker_scale: gz_build(gz_picker_scale_entries()),
+        helper_translate: gz_build(gz_helper_translate_entries()),
+        helper_rotate: gz_build(gz_helper_rotate_entries()),
+        helper_scale: gz_build(gz_helper_scale_entries())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TransformControlsPlane
+// ---------------------------------------------------------------------------
+
+pub struct TransformControlsPlane {
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+}
+
+/// `new TransformControlsPlane()`: PlaneGeometry(100000, 100000, 2, 2) + invisible
+/// wireframe MeshBasicMaterial (visible false, DoubleSide, transparent, opacity 0.1).
+pub fn TransformControlsPlane.new() -> TransformControlsPlane {
+    let g = three.geometries.PlaneGeometry.new(100000.0, 100000.0, 2.0, 2.0).geometry
+    let mb = three.materials.MeshBasicMaterial.new()
+    mb.material.visible = false
+    mb.material.wireframe = true
+    mb.material.side = three.constants.DoubleSide
+    mb.material.transparent = true
+    mb.material.opacity = 0.1
+    mb.material.toneMapped = false
+    mb.wireframe = true
+    mb.fog = false
+    let mesh = three.objects.Mesh.new(move g, mb.material)
+    mesh.object.type = "TransformControlsPlane"
+    return TransformControlsPlane { mesh: mesh }
+}
+
+// ---------------------------------------------------------------------------
+// TransformControls
+// ---------------------------------------------------------------------------
+
+pub struct TransformControls {
+    pub controls: three.extras.Controls = three.extras.Controls.new_default()
+    pub camera: TransformCamera = TransformCamera {}
+    pub object: Option<three.core.Object3D> = .None
+    pub axis: Option<str> = .None
+    pub mode: str = "translate"
+    pub translationSnap: Option<f64> = .None
+    pub rotationSnap: Option<f64> = .None
+    pub scaleSnap: Option<f64> = .None
+    pub space: str = "world"
+    pub size: f64 = 1.0
+    pub viewport: Option<three.math.Vector4> = .None
+    pub dragging: bool = false
+    pub showX: bool = true
+    pub showY: bool = true
+    pub showZ: bool = true
+    pub showXY: bool = true
+    pub showYZ: bool = true
+    pub showXZ: bool = true
+    pub showXYZE: bool = true
+    pub showE: bool = true
+    pub minX: f64 = 0.0
+    pub maxX: f64 = 0.0
+    pub minY: f64 = 0.0
+    pub maxY: f64 = 0.0
+    pub minZ: f64 = 0.0
+    pub maxZ: f64 = 0.0
+    // defined properties shared with gizmo / plane
+    pub worldPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub worldPositionStart: three.math.Vector3 = three.math.Vector3.ZERO
+    pub worldQuaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub worldQuaternionStart: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub cameraPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub cameraQuaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub pointStart: three.math.Vector3 = three.math.Vector3.ZERO
+    pub pointEnd: three.math.Vector3 = three.math.Vector3.ZERO
+    pub rotationAxis: three.math.Vector3 = three.math.Vector3.ZERO
+    pub rotationAngle: f64 = 0.0
+    pub eye: three.math.Vector3 = three.math.Vector3.ZERO
+    // reusable utility variables
+    pub _offset: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _startNorm: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _endNorm: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _cameraScale: three.math.Vector3 = three.math.Vector3.ONE
+    pub _parentPosition: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _parentQuaternion: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _parentQuaternionInv: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _parentScale: three.math.Vector3 = three.math.Vector3.ONE
+    pub _worldScaleStart: three.math.Vector3 = three.math.Vector3.ONE
+    pub _worldQuaternionInv: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _worldScale: three.math.Vector3 = three.math.Vector3.ONE
+    pub _positionStart: three.math.Vector3 = three.math.Vector3.ZERO
+    pub _quaternionStart: three.math.Quaternion = three.math.Quaternion.IDENTITY
+    pub _scaleStart: three.math.Vector3 = three.math.Vector3.ONE
+    pub raycaster: three.core.Raycaster = three.core.Raycaster.new_default()
+    pub root: three.core.Object3D = three.core.Object3D.new_default()
+    pub gizmo: TransformControlsGizmo = TransformControlsGizmo.new()
+    pub plane: TransformControlsPlane = TransformControlsPlane.new()
+}
+
+/// `new TransformControls(camera, domElement = null)`.
+pub fn TransformControls.new(camera: TransformCamera, domElement: Option<str>) -> TransformControls {
+    let c = TransformControls { camera: camera }
+    c.minX = -std.f64.INFINITY
+    c.maxX = std.f64.INFINITY
+    c.minY = -std.f64.INFINITY
+    c.maxY = std.f64.INFINITY
+    c.minZ = -std.f64.INFINITY
+    c.maxZ = std.f64.INFINITY
+    c.controls.domElement = domElement.clone()
+    let root = three.core.Object3D.new_default()
+    root.type = "TransformControlsRoot"
+    root.visible = false
+    c.root = root
+    if domElement is .Some(_) {
+        c.connect(domElement ?? "")
+    }
+    return c
+}
+
+/// `new TransformControls(camera)` (domElement = null).
+pub fn TransformControls.new_default(camera: TransformCamera) -> TransformControls {
+    return TransformControls.new(camera, .None)
+}
+
+fn tc_dispatch(mut tc: TransformControls, kind: str) {
+    let ev = three.core.Event { kind: kind.clone() }
+    three.extras.Controls.dispatchEvent(mut tc.controls, ev)
+}
+
+fn tc_changed(mut tc: TransformControls, kind: str) {
+    tc_dispatch(mut tc, kind)
+    tc_dispatch(mut tc, "change")
+}
+
+fn tc_opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        .Some(x) => {
+            match b {
+                .Some(y) => return x == y,
+                .None => return false
+            }
+        }
+        .None => {
+            match b {
+                .Some(_) => return false,
+                .None => return true
+            }
+        }
+    }
+}
+
+fn tc_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => {
+            match b {
+                .Some(y) => return x == y,
+                .None => return false
+            }
+        }
+        .None => {
+            match b {
+                .Some(_) => return false,
+                .None => return true
+            }
+        }
+    }
+}
+
+// --- defined-property setters (dispatch "<prop>-changed" + "change") ---
+
+pub fn TransformControls.setCamera(mut tc: TransformControls, camera: TransformCamera) {
+    tc.camera = camera
+    tc_changed(mut tc, "camera-changed")
+}
+
+pub fn TransformControls.setEnabled(mut tc: TransformControls, enabled: bool) {
+    if tc.controls.enabled != enabled {
+        tc.controls.enabled = enabled
+        tc_changed(mut tc, "enabled-changed")
+    }
+}
+
+pub fn TransformControls.setAxis(mut tc: TransformControls, axis: Option<str>) {
+    if !tc_opt_str_eq(tc.axis, axis) {
+        tc.axis = axis.clone()
+        tc_changed(mut tc, "axis-changed")
+    }
+}
+
+pub fn TransformControls.setMode(mut tc: TransformControls, mode: str) {
+    if tc.mode != mode {
+        tc.mode = mode.clone()
+        tc_changed(mut tc, "mode-changed")
+    }
+}
+
+pub fn TransformControls.setTranslationSnap(mut tc: TransformControls, snap: Option<f64>) {
+    if !tc_opt_f64_eq(tc.translationSnap, snap) {
+        tc.translationSnap = snap
+        tc_changed(mut tc, "translationSnap-changed")
+    }
+}
+
+pub fn TransformControls.setRotationSnap(mut tc: TransformControls, snap: Option<f64>) {
+    if !tc_opt_f64_eq(tc.rotationSnap, snap) {
+        tc.rotationSnap = snap
+        tc_changed(mut tc, "rotationSnap-changed")
+    }
+}
+
+pub fn TransformControls.setScaleSnap(mut tc: TransformControls, snap: Option<f64>) {
+    if !tc_opt_f64_eq(tc.scaleSnap, snap) {
+        tc.scaleSnap = snap
+        tc_changed(mut tc, "scaleSnap-changed")
+    }
+}
+
+pub fn TransformControls.setSpace(mut tc: TransformControls, space: str) {
+    if tc.space != space {
+        tc.space = space.clone()
+        tc_changed(mut tc, "space-changed")
+    }
+}
+
+pub fn TransformControls.setSize(mut tc: TransformControls, size: f64) {
+    if tc.size != size {
+        tc.size = size
+        tc_changed(mut tc, "size-changed")
+    }
+}
+
+pub fn TransformControls.setDragging(mut tc: TransformControls, dragging: bool) {
+    if tc.dragging != dragging {
+        tc.dragging = dragging
+        tc_changed(mut tc, "dragging-changed")
+    }
+}
+
+pub fn TransformControls.setShowX(mut tc: TransformControls, value: bool) {
+    if tc.showX != value {
+        tc.showX = value
+        tc_changed(mut tc, "showX-changed")
+    }
+}
+
+pub fn TransformControls.setShowY(mut tc: TransformControls, value: bool) {
+    if tc.showY != value {
+        tc.showY = value
+        tc_changed(mut tc, "showY-changed")
+    }
+}
+
+pub fn TransformControls.setShowZ(mut tc: TransformControls, value: bool) {
+    if tc.showZ != value {
+        tc.showZ = value
+        tc_changed(mut tc, "showZ-changed")
+    }
+}
+
+pub fn TransformControls.setShowXY(mut tc: TransformControls, value: bool) {
+    if tc.showXY != value {
+        tc.showXY = value
+        tc_changed(mut tc, "showXY-changed")
+    }
+}
+
+pub fn TransformControls.setShowYZ(mut tc: TransformControls, value: bool) {
+    if tc.showYZ != value {
+        tc.showYZ = value
+        tc_changed(mut tc, "showYZ-changed")
+    }
+}
+
+pub fn TransformControls.setShowXZ(mut tc: TransformControls, value: bool) {
+    if tc.showXZ != value {
+        tc.showXZ = value
+        tc_changed(mut tc, "showXZ-changed")
+    }
+}
+
+pub fn TransformControls.setShowXYZE(mut tc: TransformControls, value: bool) {
+    if tc.showXYZE != value {
+        tc.showXYZE = value
+        tc_changed(mut tc, "showXYZE-changed")
+    }
+}
+
+pub fn TransformControls.setShowE(mut tc: TransformControls, value: bool) {
+    if tc.showE != value {
+        tc.showE = value
+        tc_changed(mut tc, "showE-changed")
+    }
+}
+
+pub fn TransformControls.setMinX(mut tc: TransformControls, value: f64) {
+    if tc.minX != value {
+        tc.minX = value
+        tc_changed(mut tc, "minX-changed")
+    }
+}
+
+pub fn TransformControls.setMaxX(mut tc: TransformControls, value: f64) {
+    if tc.maxX != value {
+        tc.maxX = value
+        tc_changed(mut tc, "maxX-changed")
+    }
+}
+
+pub fn TransformControls.setMinY(mut tc: TransformControls, value: f64) {
+    if tc.minY != value {
+        tc.minY = value
+        tc_changed(mut tc, "minY-changed")
+    }
+}
+
+pub fn TransformControls.setMaxY(mut tc: TransformControls, value: f64) {
+    if tc.maxY != value {
+        tc.maxY = value
+        tc_changed(mut tc, "maxY-changed")
+    }
+}
+
+pub fn TransformControls.setMinZ(mut tc: TransformControls, value: f64) {
+    if tc.minZ != value {
+        tc.minZ = value
+        tc_changed(mut tc, "minZ-changed")
+    }
+}
+
+pub fn TransformControls.setMaxZ(mut tc: TransformControls, value: f64) {
+    if tc.maxZ != value {
+        tc.maxZ = value
+        tc_changed(mut tc, "maxZ-changed")
+    }
+}
+
+// --- event forwarding ---
+
+pub fn TransformControls.addEventListener(mut tc: TransformControls, kind: str, listener: fn(three.core.Event)) -> u64 {
+    return three.extras.Controls.addEventListener(mut tc.controls, kind, listener)
+}
+
+pub fn TransformControls.hasEventListener(tc: TransformControls, kind: str, id: u64) -> bool {
+    return three.extras.Controls.hasEventListener(tc.controls, kind, id)
+}
+
+pub fn TransformControls.removeEventListener(mut tc: TransformControls, kind: str, id: u64) {
+    three.extras.Controls.removeEventListener(mut tc.controls, kind, id)
+}
+
+pub fn TransformControls.dispatchEvent(mut tc: TransformControls, event: three.core.Event) {
+    three.extras.Controls.dispatchEvent(mut tc.controls, event)
+}
+
+// --- connection ---
+
+/// `connect(element)`: records the element id (no DOM listeners in Blood).
+pub fn TransformControls.connect(mut tc: TransformControls, element: str) {
+    three.extras.Controls.connect(mut tc.controls, element)
+}
+
+/// `disconnect()`: clears the recorded element id.
+pub fn TransformControls.disconnect(mut tc: TransformControls) {
+    three.extras.Controls.disconnect(tc.controls)
+    tc.controls.domElement = .None
+}
+
+/// `getHelper()`: returns the root descriptor (type "TransformControlsRoot").
+pub fn TransformControls.getHelper(tc: TransformControls) -> three.core.Object3D {
+    return tc.root
+}
+
+/// `getRaycaster()`.
+pub fn TransformControls.getRaycaster(tc: TransformControls) -> three.core.Raycaster {
+    return tc.raycaster
+}
+
+/// `getMode()`.
+pub fn TransformControls.getMode(tc: TransformControls) -> str {
+    return tc.mode.clone()
+}
+
+/// `attach(object)`.
+pub fn TransformControls.attach(mut tc: TransformControls, object: three.core.Object3D) {
+    tc.object = .Some(object.clone())
+    tc.root.visible = true
+}
+
+/// `detach()`.
+pub fn TransformControls.detach(mut tc: TransformControls) {
+    tc.object = .None
+    tc.axis = .None
+    tc.root.visible = false
+}
+
+/// `reset()`.
+pub fn TransformControls.reset(mut tc: TransformControls) {
+    if !tc.controls.enabled { return }
+    if tc.dragging {
+        if tc.object is .Some(o0) {
+            let o = o0
+            o.position.to_copy(tc._positionStart)
+            o.quaternion.to_copy(tc._quaternionStart)
+            o.scale.to_copy(tc._scaleStart)
+            tc.object = .Some(o)
+            tc_dispatch(mut tc, "change")
+            tc_dispatch(mut tc, "objectChange")
+            tc.pointStart.to_copy(tc.pointEnd)
+        }
+    }
+}
+
+/// `setColors(xAxis, yAxis, zAxis, active)`.
+pub fn TransformControls.setColors(
+    mut tc: TransformControls,
+    xAxis: three.math.Color,
+    yAxis: three.math.Color,
+    zAxis: three.math.Color,
+    active: three.math.Color
+) {
+    tc.gizmo.materialLib.setColors(xAxis, yAxis, zAxis, active)
+}
+
+/// `dispose()`.
+pub fn TransformControls.dispose(mut tc: TransformControls) {
+    tc.disconnect()
+    tc.root.dispose()
+}
+
+// ---------------------------------------------------------------------------
+// Raycasting helpers
+// ---------------------------------------------------------------------------
+
+/// three.js `Raycaster.setFromCamera(coords, camera)` for a `TransformCamera`.
+fn tc_set_from_camera(mut r: three.core.Raycaster, coords: PointerData, cam: TransformCamera) {
+    let mw = cam.object.matrixWorld
+    if cam.isOrthographicCamera {
+        let z = (cam.near + cam.far) / (cam.far - cam.near) * -1.0
+        let origin = three.math.Vector3.new(coords.x, coords.y, z)
+        origin.applyMatrix4(cam.projectionMatrixInverse)
+        origin.applyMatrix4(mw)
+        let dir = three.math.Vector3.new(0.0, 0.0, -1.0)
+        dir.transformDirection(mw)
+        r.ray.origin = origin
+        r.ray.direction = dir
+    } else {
+        let origin = three.math.Vector3.ZERO
+        origin.setFromMatrixPosition(mw)
+        let dir = three.math.Vector3.new(coords.x, coords.y, 0.5)
+        dir.applyMatrix4(cam.projectionMatrixInverse)
+        dir.applyMatrix4(mw)
+        dir.sub(origin)
+        dir.normalize()
+        r.ray.origin = origin
+        r.ray.direction = dir
+    }
+}
+
+fn tc_mesh_from_handle(h: GizmoHandle) -> three.objects.Mesh {
+    let mb = three.materials.MeshBasicMaterial.new()
+    mb.material.to_copy(h.mat.base)
+    mb.fog = false
+    mb.color = h.mat.color
+    let mesh = three.objects.Mesh.new(h.geometry.clone(), mb.material)
+    let o = h.object.clone()
+    o.type = "Mesh"
+    o.updateMatrixWorld(false)
+    mesh.object = o
+    return mesh
+}
+
+fn tc_line_from_handle(h: GizmoHandle) -> three.objects.Line {
+    let lb = three.materials.LineBasicMaterial.new()
+    lb.material.to_copy(h.mat.base)
+    lb.fog = false
+    lb.color = h.mat.color
+    let line = three.objects.Line.new(h.geometry.clone(), lb.material)
+    let o = h.object.clone()
+    o.type = "Line"
+    o.updateMatrixWorld(false)
+    line.object = o
+    return line
+}
+
+/// `intersectObjectWithRay(object, raycaster, includeInvisible)`: nearest visible hit.
+fn tc_intersect_handle(h: GizmoHandle, raycaster: three.core.Raycaster, includeInvisible: bool) -> Option<three.core.Intersection> {
+    if !h.object.visible && !includeInvisible { return .None }
+    let hits = Vec.new<three.core.Intersection>()
+    if h.is_line {
+        let line = tc_line_from_handle(h)
+        three.objects.Line.raycast(line, raycaster, mut hits)
+    } else {
+        let mesh = tc_mesh_from_handle(h)
+        three.objects.Mesh.raycast(mesh, raycaster, mut hits)
+    }
+    if hits.len() == 0u64 { return .None }
+    let best = hits[0]
+    for i in 1..hits.len() {
+        if hits[i].distance < best.distance { best = hits[i] }
+    }
+    return .Some(best)
+}
+
+/// Nearest picker hit for the active mode (JS `intersectObjectWithRay(this._gizmo.picker[mode])`).
+fn tc_gizmo_pick(tc: TransformControls, raycaster: three.core.Raycaster) -> Option<str> {
+    let picker = if tc.mode == "rotate" {
+        tc.gizmo.picker_rotate.clone()
+    } else if tc.mode == "scale" {
+        tc.gizmo.picker_scale.clone()
+    } else {
+        tc.gizmo.picker_translate.clone()
+    }
+    let found = false
+    let best_dist = 0.0
+    let best_name = ""
+    for i in 0..picker.len() {
+        let hit = tc_intersect_handle(picker[i], raycaster, false)
+        if hit is .Some(h) {
+            if !found || h.distance < best_dist {
+                found = true
+                best_dist = h.distance
+                best_name = picker[i].name.clone()
+            }
+        }
+    }
+    if found { return .Some(best_name) }
+    return .None
+}
+
+/// Raycast the plane mesh (JS `intersectObjectWithRay(this._plane, _raycaster, true)`).
+fn tc_plane_pick(tc: TransformControls, raycaster: three.core.Raycaster) -> Option<three.core.Intersection> {
+    let hits = Vec.new<three.core.Intersection>()
+    let mesh = tc.plane.mesh.clone()
+    mesh.object.updateMatrixWorld(false)
+    three.objects.Mesh.raycast(mesh, raycaster, mut hits)
+    if hits.len() == 0u64 { return .None }
+    let best = hits[0]
+    for i in 1..hits.len() {
+        if hits[i].distance < best.distance { best = hits[i] }
+    }
+    return .Some(best)
+}
+
+// ---------------------------------------------------------------------------
+// Plane update (TransformControlsPlane.updateMatrixWorld)
+// ---------------------------------------------------------------------------
+
+fn tc_update_plane(mut tc: TransformControls) {
+    let space = if tc.mode == "scale" { "local".clone() } else { tc.space.clone() }
+    let mesh = tc.plane.mesh.clone()
+    mesh.object.position.to_copy(tc.worldPosition)
+    let q = if space == "local" { tc.worldQuaternion } else { tc_identity_quat() }
+    let v1 = tc_unit_x()
+    v1.applyQuaternion(q)
+    let v2 = tc_unit_y()
+    v2.applyQuaternion(q)
+    let v3 = tc_unit_z()
+    v3.applyQuaternion(q)
+    let align = v2
+    let dir = three.math.Vector3.ZERO
+    let handled = false
+    if tc.mode == "translate" || tc.mode == "scale" {
+        let axis = tc.axis.clone() ?? ""
+        if axis == "X" {
+            align.to_copy(tc.eye)
+            align.cross(v1)
+            dir.to_copy(v1)
+            dir.cross(align)
+        } else if axis == "Y" {
+            align.to_copy(tc.eye)
+            align.cross(v2)
+            dir.to_copy(v2)
+            dir.cross(align)
+        } else if axis == "Z" {
+            align.to_copy(tc.eye)
+            align.cross(v3)
+            dir.to_copy(v3)
+            dir.cross(align)
+        } else if axis == "XY" {
+            dir.to_copy(v3)
+        } else if axis == "YZ" {
+            dir.to_copy(v1)
+        } else if axis == "XZ" {
+            align.to_copy(v3)
+            dir.to_copy(v2)
+        } else if axis == "XYZ" || axis == "E" {
+            dir.set(0.0, 0.0, 0.0)
+        }
+        handled = true
+    }
+    if !handled {
+        // rotate / default
+        dir.set(0.0, 0.0, 0.0)
+    }
+    if dir.length() == 0.0 {
+        mesh.object.quaternion.to_copy(tc.cameraQuaternion)
+    } else {
+        let look = three.math.Matrix4.IDENTITY
+        look.lookAt(tc_zero(), dir, align)
+        mesh.object.quaternion.setFromRotationMatrix(look)
+    }
+    mesh.object.updateMatrixWorld(false)
+    tc.plane.mesh = mesh
+}
+
+// ---------------------------------------------------------------------------
+// Gizmo update (TransformControlsGizmo.updateMatrixWorld)
+// ---------------------------------------------------------------------------
+
+fn tc_handle_color_reset(tc: TransformControls, mut h: GizmoHandle) {
+    let m = h.mat
+    if tc_lib_is_key(h.mat_key) {
+        let lm = tc_lib_get(tc.gizmo.materialLib.clone(), h.mat_key)
+        m.color.copyFrom(lm.color)
+        m.color0.copyFrom(lm.color0)
+        m.opacity0 = lm.opacity0
+    }
+    m.base.opacity = m.opacity0
+    h.mat = m
+}
+
+fn tc_update_gizmo(mut tc: TransformControls) {
+    let space = if tc.mode == "scale" { "local".clone() } else { tc.space.clone() }
+    let quaternion = if space == "local" { tc.worldQuaternion } else { tc_identity_quat() }
+
+    let picker = Vec.new<GizmoHandle>()
+    let gizmo = Vec.new<GizmoHandle>()
+    let helper = Vec.new<GizmoHandle>()
+    if tc.mode == "rotate" {
+        picker = tc.gizmo.picker_rotate.clone()
+        gizmo = tc.gizmo.gizmo_rotate.clone()
+        helper = tc.gizmo.helper_rotate.clone()
+    } else if tc.mode == "scale" {
+        picker = tc.gizmo.picker_scale.clone()
+        gizmo = tc.gizmo.gizmo_scale.clone()
+        helper = tc.gizmo.helper_scale.clone()
+    } else {
+        picker = tc.gizmo.picker_translate.clone()
+        gizmo = tc.gizmo.gizmo_translate.clone()
+        helper = tc.gizmo.helper_translate.clone()
+    }
+    let n_picker = picker.len()
+    let n_gizmo = gizmo.len()
+    let n_helper = helper.len()
+
+    let handles = Vec.new<GizmoHandle>()
+    for i in 0..n_picker { handles.push(picker[i].clone()) }
+    for i in 0..n_gizmo { handles.push(gizmo[i].clone()) }
+    for i in 0..n_helper { handles.push(helper[i].clone()) }
+
+    for i in 0..handles.len() {
+        let handle = handles[i].clone()
+        let o = handle.object.clone()
+        o.visible = true
+        o.rotation = tc_euler(0.0, 0.0, 0.0)
+        o.position.to_copy(tc.worldPosition)
+        let factor = 0.0
+        if tc.camera.isOrthographicCamera {
+            factor = (tc.camera.top - tc.camera.bottom) / tc.camera.zoom
+        } else {
+            let t = 1.9 * std.f64.tan(std.f64.PI * tc.camera.fov / 360.0) / tc.camera.zoom
+            factor = tc.worldPosition.distanceTo(tc.cameraPosition) * std.f64.min(t, 7.0)
+        }
+        let sc = factor * tc.size / 4.0
+        o.scale.set(1.0, 1.0, 1.0)
+        o.scale.multiplyScalar(sc)
+
+        if handle.tag == "helper" {
+            o.visible = false
+            if handle.name == "AXIS" {
+                o.visible = tc.axis is .Some(_)
+                let axis = tc.axis.clone() ?? ""
+                if axis == "X" {
+                    let tq = tc_identity_quat()
+                    tq.setFromEuler(tc_euler(0.0, 0.0, 0.0))
+                    o.quaternion.to_copy(quaternion)
+                    o.quaternion.multiply(tq)
+                    let av = tc_unit_x()
+                    av.applyQuaternion(quaternion)
+                    if std.f64.abs(av.dot(tc.eye)) > 0.9 { o.visible = false }
+                }
+                if axis == "Y" {
+                    let tq = tc_identity_quat()
+                    tq.setFromEuler(tc_euler(0.0, 0.0, std.f64.PI / 2.0))
+                    o.quaternion.to_copy(quaternion)
+                    o.quaternion.multiply(tq)
+                    let av = tc_unit_y()
+                    av.applyQuaternion(quaternion)
+                    if std.f64.abs(av.dot(tc.eye)) > 0.9 { o.visible = false }
+                }
+                if axis == "Z" {
+                    let tq = tc_identity_quat()
+                    tq.setFromEuler(tc_euler(0.0, std.f64.PI / 2.0, 0.0))
+                    o.quaternion.to_copy(quaternion)
+                    o.quaternion.multiply(tq)
+                    let av = tc_unit_z()
+                    av.applyQuaternion(quaternion)
+                    if std.f64.abs(av.dot(tc.eye)) > 0.9 { o.visible = false }
+                }
+                if axis == "XYZE" {
+                    let tq = tc_identity_quat()
+                    tq.setFromEuler(tc_euler(0.0, std.f64.PI / 2.0, 0.0))
+                    let look = three.math.Matrix4.IDENTITY
+                    look.lookAt(tc_zero(), tc.rotationAxis, tc_unit_y())
+                    o.quaternion.setFromRotationMatrix(look)
+                    o.quaternion.multiply(tq)
+                    o.visible = tc.dragging
+                }
+                if axis == "E" { o.visible = false }
+            } else if handle.name == "START" {
+                o.position.to_copy(tc.worldPositionStart)
+                o.visible = tc.dragging
+            } else if handle.name == "END" {
+                o.position.to_copy(tc.worldPosition)
+                o.visible = tc.dragging
+            } else if handle.name == "DELTA" {
+                o.position.to_copy(tc.worldPositionStart)
+                o.quaternion.to_copy(tc.worldQuaternionStart)
+                let tv = three.math.Vector3.new(1e-10, 1e-10, 1e-10)
+                tv.add(tc.worldPositionStart)
+                tv.sub(tc.worldPosition)
+                tv.multiplyScalar(-1.0)
+                let inv = tc.worldQuaternionStart
+                inv.invert()
+                tv.applyQuaternion(inv)
+                o.scale.to_copy(tv)
+                o.visible = tc.dragging
+            } else {
+                o.quaternion.to_copy(quaternion)
+                if tc.dragging {
+                    o.position.to_copy(tc.worldPositionStart)
+                } else {
+                    o.position.to_copy(tc.worldPosition)
+                }
+                if tc.axis is .Some(a) {
+                    o.visible = a.contains(handle.name)
+                }
+            }
+            handle.object = o
+            tc_handle_color_reset(tc, handle)
+            handles[i] = handle
+            continue
+        }
+
+        o.quaternion.to_copy(quaternion)
+        if tc.mode == "translate" || tc.mode == "scale" {
+            let AXIS_HIDE_THRESHOLD = 0.99
+            let PLANE_HIDE_THRESHOLD = 0.2
+            if handle.name == "X" {
+                let av = tc_unit_x()
+                av.applyQuaternion(quaternion)
+                if std.f64.abs(av.dot(tc.eye)) > AXIS_HIDE_THRESHOLD {
+                    o.scale.set(1e-10, 1e-10, 1e-10)
+                    o.visible = false
+                }
+            }
+            if handle.name == "Y" {
+                let av = tc_unit_y()
+                av.applyQuaternion(quaternion)
+                if std.f64.abs(av.dot(tc.eye)) > AXIS_HIDE_THRESHOLD {
+                    o.scale.set(1e-10, 1e-10, 1e-10)
+                    o.visible = false
+                }
+            }
+            if handle.name == "Z" {
+                let av = tc_unit_z()
+                av.applyQuaternion(quaternion)
+                if std.f64.abs(av.dot(tc.eye)) > AXIS_HIDE_THRESHOLD {
+                    o.scale.set(1e-10, 1e-10, 1e-10)
+                    o.visible = false
+                }
+            }
+            if handle.name == "XY" {
+                let av = tc_unit_z()
+                av.applyQuaternion(quaternion)
+                if std.f64.abs(av.dot(tc.eye)) < PLANE_HIDE_THRESHOLD {
+                    o.scale.set(1e-10, 1e-10, 1e-10)
+                    o.visible = false
+                }
+            }
+            if handle.name == "YZ" {
+                let av = tc_unit_x()
+                av.applyQuaternion(quaternion)
+                if std.f64.abs(av.dot(tc.eye)) < PLANE_HIDE_THRESHOLD {
+                    o.scale.set(1e-10, 1e-10, 1e-10)
+                    o.visible = false
+                }
+            }
+            if handle.name == "XZ" {
+                let av = tc_unit_y()
+                av.applyQuaternion(quaternion)
+                if std.f64.abs(av.dot(tc.eye)) < PLANE_HIDE_THRESHOLD {
+                    o.scale.set(1e-10, 1e-10, 1e-10)
+                    o.visible = false
+                }
+            }
+        } else if tc.mode == "rotate" {
+            let tq2 = quaternion
+            let tq = quaternion
+            tq.invert()
+            let av = tc.eye
+            av.applyQuaternion(tq)
+            if handle.name.contains("E") {
+                let look = three.math.Matrix4.IDENTITY
+                look.lookAt(tc.eye, tc_zero(), tc_unit_y())
+                o.quaternion.setFromRotationMatrix(look)
+            }
+            if handle.name == "X" {
+                tq.setFromAxisAngle(tc_unit_x(), std.f64.atan2(-av.y, av.z))
+                tq.multiplyQuaternions(tq2, tq)
+                o.quaternion.to_copy(tq)
+            }
+            if handle.name == "Y" {
+                tq.setFromAxisAngle(tc_unit_y(), std.f64.atan2(av.x, av.z))
+                tq.multiplyQuaternions(tq2, tq)
+                o.quaternion.to_copy(tq)
+            }
+            if handle.name == "Z" {
+                tq.setFromAxisAngle(tc_unit_z(), std.f64.atan2(av.y, av.x))
+                tq.multiplyQuaternions(tq2, tq)
+                o.quaternion.to_copy(tq)
+            }
+        }
+
+        o.visible = o.visible && (!handle.name.contains("X") || tc.showX)
+        o.visible = o.visible && (!handle.name.contains("Y") || tc.showY)
+        o.visible = o.visible && (!handle.name.contains("Z") || tc.showZ)
+        o.visible = o.visible && (!handle.name.contains("E") || (tc.showX && tc.showY && tc.showZ))
+        o.visible = o.visible && (!handle.name.contains("XY") || tc.showXY)
+        o.visible = o.visible && (!handle.name.contains("YZ") || tc.showYZ)
+        o.visible = o.visible && (!handle.name.contains("XZ") || tc.showXZ)
+        o.visible = o.visible && (handle.name != "E" || tc.showE)
+        o.visible = o.visible && (handle.name != "XYZE" || tc.showXYZE)
+
+        handle.object = o
+        tc_handle_color_reset(tc, handle)
+        if tc.controls.enabled && tc.axis is .Some(a) {
+            let match_axis = handle.name == a
+            if !match_axis {
+                // JS: axis.split('').some(a => handle.name === a)
+                for k in 0..a.len() {
+                    if handle.name == a[k..k + 1u64] {
+                        match_axis = true
+                    }
+                }
+            }
+            if match_axis {
+                handle.mat.color.copyFrom(tc.gizmo.materialLib.active.color)
+                handle.mat.base.opacity = 1.0
+            }
+        }
+        handles[i] = handle
+    }
+
+    for i in 0..n_picker { picker[i] = handles[i] }
+    for i in 0..n_gizmo { gizmo[i] = handles[n_picker + i] }
+    for i in 0..n_helper { helper[i] = handles[n_picker + n_gizmo + i] }
+
+    if tc.mode == "rotate" {
+        tc.gizmo.picker_rotate = picker
+        tc.gizmo.gizmo_rotate = gizmo
+        tc.gizmo.helper_rotate = helper
+    } else if tc.mode == "scale" {
+        tc.gizmo.picker_scale = picker
+        tc.gizmo.gizmo_scale = gizmo
+        tc.gizmo.helper_scale = helper
+    } else {
+        tc.gizmo.picker_translate = picker
+        tc.gizmo.gizmo_translate = gizmo
+        tc.gizmo.helper_translate = helper
+    }
+}
+
+// ---------------------------------------------------------------------------
+// updateMatrixWorld (root + gizmo + plane)
+// ---------------------------------------------------------------------------
+
+/// three.js `TransformControlsRoot.updateMatrixWorld(force)` followed by the gizmo and
+/// plane updates (Blood cannot nest the gizmo/plane inside the root Object3D).
+pub fn TransformControls.updateMatrixWorld(mut tc: TransformControls, force: bool) {
+    if tc.object is .Some(o0) {
+        let o = o0
+        o.updateMatrixWorld(false)
+        if o.parent_id is .Some(_) {
+            let pw = three.core.Object3D.parentWorld(o)
+            let pp = tc._parentPosition
+            let pq = tc._parentQuaternion
+            let ps = tc._parentScale
+            pw.decompose(mut pp, mut pq, mut ps)
+            tc._parentPosition = pp
+            tc._parentQuaternion = pq
+            tc._parentScale = ps
+        }
+        let wp = tc.worldPosition
+        let wq = tc.worldQuaternion
+        let ws = tc._worldScale
+        o.matrixWorld.decompose(mut wp, mut wq, mut ws)
+        tc.worldPosition = wp
+        tc.worldQuaternion = wq
+        tc._worldScale = ws
+        tc.object = .Some(o)
+        tc._parentQuaternionInv.to_copy(tc._parentQuaternion)
+        tc._parentQuaternionInv.invert()
+        tc._worldQuaternionInv.to_copy(tc.worldQuaternion)
+        tc._worldQuaternionInv.invert()
+    }
+    let cam = tc.camera
+    cam.updateMatrixWorld()
+    tc.camera = cam
+    let cp = tc.cameraPosition
+    let cq = tc.cameraQuaternion
+    let cs = tc._cameraScale
+    tc.camera.object.matrixWorld.decompose(mut cp, mut cq, mut cs)
+    tc.cameraPosition = cp
+    tc.cameraQuaternion = cq
+    tc._cameraScale = cs
+    if tc.camera.isOrthographicCamera {
+        let co = tc.camera.object
+        let e = tc.eye
+        three.core.Object3D.getWorldDirection(mut co, mut e)
+        e.negate()
+        tc.camera.object = co
+        tc.eye = e
+    } else {
+        tc.eye.to_copy(tc.cameraPosition)
+        tc.eye.sub(tc.worldPosition)
+        tc.eye.normalize()
+    }
+    tc_update_gizmo(mut tc)
+    tc_update_plane(mut tc)
+    tc.root.updateMatrixWorld(force)
+}
+
+// ---------------------------------------------------------------------------
+// Pointer handling
+// ---------------------------------------------------------------------------
+
+/// `getPointer(event)`: maps a pointer event to NDC through `rect` and optional viewport.
+pub fn TransformControls.getPointer(tc: TransformControls, event: PointerEventData, rect: DomRectData, pointerLocked: bool) -> PointerData {
+    if pointerLocked {
+        return PointerData { x: 0.0, y: 0.0, button: event.button }
+    }
+    let originX = 0.0
+    let originY = 0.0
+    let regionWidth = rect.width
+    let regionHeight = rect.height
+    if tc.viewport is .Some(vp) {
+        originX = vp.x
+        originY = rect.height - vp.y - vp.w
+        regionWidth = vp.z
+        regionHeight = vp.w
+    }
+    return PointerData {
+        x: (event.clientX - rect.left - originX) / regionWidth * 2.0 - 1.0,
+        y: -(event.clientY - rect.top - originY) / regionHeight * 2.0 + 1.0,
+        button: event.button
+    }
+}
+
+/// `pointerHover(pointer)`.
+pub fn TransformControls.pointerHover(mut tc: TransformControls, pointer: Option<PointerData>) {
+    if tc.object is .None || tc.dragging { return }
+    if pointer is .Some(p) {
+        tc_set_from_camera(mut tc.raycaster, p, tc.camera)
+    }
+    let hit = tc_gizmo_pick(tc, tc.raycaster)
+    if hit is .Some(name) {
+        tc.setAxis(.Some(name))
+    } else {
+        tc.setAxis(.None)
+    }
+}
+
+/// `pointerDown(pointer)`.
+pub fn TransformControls.pointerDown(mut tc: TransformControls, pointer: Option<PointerData>) {
+    if tc.object is .None || tc.dragging { return }
+    if pointer is .Some(p) {
+        if p.button != 0 { return }
+    }
+    if tc.axis is .Some(_) {
+        if pointer is .Some(p) {
+            tc_set_from_camera(mut tc.raycaster, p, tc.camera)
+        }
+        tc_update_plane(mut tc)
+        let planeIntersect = tc_plane_pick(tc, tc.raycaster)
+        if planeIntersect is .Some(hit) {
+            let o = tc.object.clone() ?? return
+            o.updateMatrixWorld(false)
+            // JS: this.object.parent.updateMatrixWorld() — the parent is not reachable in
+            // the value model; parentWorld(object) recovers its world matrix.
+            tc._positionStart.to_copy(o.position)
+            tc._quaternionStart.to_copy(o.quaternion)
+            tc._scaleStart.to_copy(o.scale)
+            let wp = tc.worldPositionStart
+            let wq = tc.worldQuaternionStart
+            let ws = tc._worldScaleStart
+            o.matrixWorld.decompose(mut wp, mut wq, mut ws)
+            tc.worldPositionStart = wp
+            tc.worldQuaternionStart = wq
+            tc._worldScaleStart = ws
+            tc.pointStart.to_copy(hit.point)
+            tc.pointStart.sub(tc.worldPositionStart)
+            tc.object = .Some(o)
+        }
+        tc.setDragging(true)
+        tc_dispatch(mut tc, "mouseDown")
+    }
+}
+
+/// `pointerMove(pointer)`.
+pub fn TransformControls.pointerMove(mut tc: TransformControls, pointer: Option<PointerData>) {
+    let axis_opt = tc.axis.clone()
+    let axis = axis_opt ?? ""
+    let mode = tc.mode.clone()
+    let space = tc.space.clone()
+    if mode == "scale" {
+        space = "local".clone()
+    } else if axis == "E" || axis == "XYZE" || axis == "XYZ" {
+        space = "world".clone()
+    }
+    if tc.object is .None || axis_opt is .None || !tc.dragging { return }
+    if pointer is .Some(p) {
+        if p.button != -1 { return }
+    }
+    if pointer is .Some(p) {
+        tc_set_from_camera(mut tc.raycaster, p, tc.camera)
+    }
+    let planeIntersect = tc_plane_pick(tc, tc.raycaster)
+    if planeIntersect is .None { return }
+    let hit = planeIntersect ?? return
+    tc.pointEnd.to_copy(hit.point)
+    tc.pointEnd.sub(tc.worldPositionStart)
+
+    let o = (tc.object.clone() ?? return)
+
+    if mode == "translate" {
+        tc._offset.to_copy(tc.pointEnd)
+        tc._offset.sub(tc.pointStart)
+        if space == "local" && axis != "XYZ" {
+            tc._offset.applyQuaternion(tc._worldQuaternionInv)
+        }
+        if !axis.contains("X") { tc._offset.x = 0.0 }
+        if !axis.contains("Y") { tc._offset.y = 0.0 }
+        if !axis.contains("Z") { tc._offset.z = 0.0 }
+        if space == "local" && axis != "XYZ" {
+            tc._offset.applyQuaternion(tc._quaternionStart)
+            tc._offset.divide(tc._parentScale)
+        } else {
+            tc._offset.applyQuaternion(tc._parentQuaternionInv)
+            tc._offset.divide(tc._parentScale)
+        }
+        o.position.to_copy(tc._offset)
+        o.position.add(tc._positionStart)
+        if tc.translationSnap is .Some(snap) {
+            if snap != 0.0 {
+                if space == "local" {
+                    let tq = tc._quaternionStart
+                    tq.invert()
+                    o.position.applyQuaternion(tq)
+                    if axis.contains("X") {
+                        o.position.x = tc_round(o.position.x / snap) * snap
+                    }
+                    if axis.contains("Y") {
+                        o.position.y = tc_round(o.position.y / snap) * snap
+                    }
+                    if axis.contains("Z") {
+                        o.position.z = tc_round(o.position.z / snap) * snap
+                    }
+                    o.position.applyQuaternion(tc._quaternionStart)
+                }
+                if space == "world" {
+                    let tv = three.math.Vector3.ZERO
+                    o.getWorldPosition(mut tv)
+                    if axis.contains("X") {
+                        tv.x = tc_round(tv.x / snap) * snap
+                    }
+                    if axis.contains("Y") {
+                        tv.y = tc_round(tv.y / snap) * snap
+                    }
+                    if axis.contains("Z") {
+                        tv.z = tc_round(tv.z / snap) * snap
+                    }
+                    // object.position.copy(object.parent.worldToLocal(_tempVector))
+                    if o.parent_id is .Some(_) {
+                        let pw = three.core.Object3D.parentWorld(o)
+                        pw.invert()
+                        tv.applyMatrix4(pw)
+                    }
+                    o.position.to_copy(tv)
+                }
+            }
+        }
+        o.position.x = std.f64.max(tc.minX, std.f64.min(tc.maxX, o.position.x))
+        o.position.y = std.f64.max(tc.minY, std.f64.min(tc.maxY, o.position.y))
+        o.position.z = std.f64.max(tc.minZ, std.f64.min(tc.maxZ, o.position.z))
+    } else if mode == "scale" {
+        let tv2 = three.math.Vector3.ONE
+        if axis.contains("XYZ") {
+            let d = tc.pointEnd.length() / tc.pointStart.length()
+            if tc.pointEnd.dot(tc.pointStart) < 0.0 { d *= -1.0 }
+            tv2.set(d, d, d)
+        } else {
+            let tv = tc.pointStart
+            tv2.to_copy(tc.pointEnd)
+            tv.applyQuaternion(tc._worldQuaternionInv)
+            tv2.applyQuaternion(tc._worldQuaternionInv)
+            tv2.divide(tv)
+            if !axis.contains("X") { tv2.x = 1.0 }
+            if !axis.contains("Y") { tv2.y = 1.0 }
+            if !axis.contains("Z") { tv2.z = 1.0 }
+        }
+        o.scale.to_copy(tc._scaleStart)
+        o.scale.multiply(tv2)
+        if tc.scaleSnap is .Some(snap) {
+            if snap != 0.0 {
+                if axis.contains("X") {
+                    let v = tc_round(o.scale.x / snap) * snap
+                    o.scale.x = if v != 0.0 { v } else { snap }
+                }
+                if axis.contains("Y") {
+                    let v = tc_round(o.scale.y / snap) * snap
+                    o.scale.y = if v != 0.0 { v } else { snap }
+                }
+                if axis.contains("Z") {
+                    let v = tc_round(o.scale.z / snap) * snap
+                    o.scale.z = if v != 0.0 { v } else { snap }
+                }
+            }
+        }
+    } else if mode == "rotate" {
+        tc._offset.to_copy(tc.pointEnd)
+        tc._offset.sub(tc.pointStart)
+        let tv = three.math.Vector3.ZERO
+        tv.setFromMatrixPosition(tc.camera.object.matrixWorld)
+        let ROTATION_SPEED = 20.0 / tc.worldPosition.distanceTo(tv)
+        let inPlaneRotation = false
+        if axis == "XYZE" {
+            tc.rotationAxis.to_copy(tc._offset)
+            tc.rotationAxis.cross(tc.eye)
+            tc.rotationAxis.normalize()
+            let tv2 = tc.rotationAxis
+            tv2.cross(tc.eye)
+            tc.rotationAngle = tc._offset.dot(tv2) * ROTATION_SPEED
+        } else if axis == "X" || axis == "Y" || axis == "Z" {
+            let unit = if axis == "X" { tc_unit_x() } else if axis == "Y" { tc_unit_y() } else { tc_unit_z() }
+            tc.rotationAxis.to_copy(unit)
+            tv.to_copy(unit)
+            if space == "local" {
+                tv.applyQuaternion(tc.worldQuaternion)
+            }
+            tv.cross(tc.eye)
+            if tv.length() == 0.0 {
+                inPlaneRotation = true
+            } else {
+                tv.normalize()
+                tc.rotationAngle = tc._offset.dot(tv) * ROTATION_SPEED
+            }
+        }
+        if axis == "E" || inPlaneRotation {
+            tc.rotationAxis.to_copy(tc.eye)
+            tc.rotationAngle = tc.pointEnd.angleTo(tc.pointStart)
+            tc._startNorm.to_copy(tc.pointStart)
+            tc._startNorm.normalize()
+            tc._endNorm.to_copy(tc.pointEnd)
+            tc._endNorm.normalize()
+            let en = tc._endNorm
+            en.cross(tc._startNorm)
+            let sign = if en.dot(tc.eye) < 0.0 { 1.0 } else { -1.0 }
+            tc.rotationAngle *= sign
+        }
+        if tc.rotationSnap is .Some(snap) {
+            if snap != 0.0 {
+                tc.rotationAngle = tc_round(tc.rotationAngle / snap) * snap
+            }
+        }
+        if space == "local" && axis != "E" && axis != "XYZE" {
+            o.quaternion.to_copy(tc._quaternionStart)
+            let tq = tc_identity_quat()
+            tq.setFromAxisAngle(tc.rotationAxis, tc.rotationAngle)
+            o.quaternion.multiply(tq)
+            o.quaternion.normalize()
+        } else {
+            tc.rotationAxis.applyQuaternion(tc._parentQuaternionInv)
+            let tq = tc_identity_quat()
+            tq.setFromAxisAngle(tc.rotationAxis, tc.rotationAngle)
+            o.quaternion.to_copy(tq)
+            o.quaternion.multiply(tc._quaternionStart)
+            o.quaternion.normalize()
+        }
+    }
+
+    tc.object = .Some(o)
+    tc_dispatch(mut tc, "change")
+    tc_dispatch(mut tc, "objectChange")
+}
+
+/// `pointerUp(pointer)`.
+pub fn TransformControls.pointerUp(mut tc: TransformControls, pointer: Option<PointerData>) {
+    if pointer is .Some(p) {
+        if p.button != 0 { return }
+    }
+    if tc.dragging && tc.axis is .Some(_) {
+        tc_dispatch(mut tc, "mouseUp")
+    }
+    tc.setDragging(false)
+    tc.setAxis(.None)
+}
+
+// --- event-data handlers (replace onPointerHover / Down / Move / Up) ---
+
+/// `onPointerHover(event)`.
+pub fn TransformControls.onPointerHover(mut tc: TransformControls, event: PointerEventData, rect: DomRectData, pointerLocked: bool) {
+    if !tc.controls.enabled { return }
+    if event.pointerType == "mouse" || event.pointerType == "pen" {
+        let p = tc.getPointer(event, rect, pointerLocked)
+        tc.pointerHover(.Some(p))
+    }
+}
+
+/// `onPointerDown(event)`.
+pub fn TransformControls.onPointerDown(mut tc: TransformControls, event: PointerEventData, rect: DomRectData, pointerLocked: bool) {
+    if !tc.controls.enabled { return }
+    let p = tc.getPointer(event, rect, pointerLocked)
+    tc.pointerHover(.Some(p))
+    tc.pointerDown(.Some(p))
+}
+
+/// `onPointerMove(event)`.
+pub fn TransformControls.onPointerMove(mut tc: TransformControls, event: PointerEventData, rect: DomRectData, pointerLocked: bool) {
+    if !tc.controls.enabled { return }
+    let p = tc.getPointer(event, rect, pointerLocked)
+    tc.pointerMove(.Some(p))
+}
+
+/// `onPointerUp(event)`.
+pub fn TransformControls.onPointerUp(mut tc: TransformControls, event: PointerEventData, rect: DomRectData, pointerLocked: bool) {
+    if !tc.controls.enabled { return }
+    let p = tc.getPointer(event, rect, pointerLocked)
+    tc.pointerUp(.Some(p))
+}

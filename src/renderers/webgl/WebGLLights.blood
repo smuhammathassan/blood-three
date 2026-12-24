@@ -1,0 +1,677 @@
+/// Port of three/src/renderers/webgl/WebGLLights.js (three.js r189dev).
+/// Per-frame light data preparation: sorts the frame's lights, fills the per-type
+/// uniform structs, shadow uniform structs and the state hash used to detect layout
+/// changes, then computes view-space directions in `setupView`.
+///
+/// Port notes (no inheritance / no shared references in Blood):
+/// - three.js reads lights polymorphically (`light.isDirectionalLight`, `light.shadow`,
+///   `light.matrixWorld`, …). Blood light types are separate structs, so `setup` and
+///   `setupView` take `Vec<LightInput>`: a flat descriptor holding every field the JS
+///   reads, with one `LightInput.from*` builder per ported light type
+///   (AmbientLight, DirectionalLight, SpotLight, PointLight, RectAreaLight,
+///   HemisphereLight).
+/// - `LightInput.shadow` is an `Option<ShadowInput>` capturing the light's `LightShadow`
+///   values (intensity, bias, normalBias, radius, mapSize, matrix, camera near/far and
+///   the shadow-map texture id/format). three.js keeps live object references
+///   (`state.directionalShadow[i] = shadowUniforms`, `state.directionalShadowMatrix[i] =
+///   light.shadow.matrix`); here the values are copied into the state vectors, so callers
+///   re-run `setup` whenever a shadow changes.
+/// - Textures have no GL objects in Blood: shadow maps and `spotLightMap` entries are
+///   stored as opaque `Option<u64>` texture ids (the texture's `id` field).
+/// - `SunLight` (r189dev) is not ported in `three.lights`, so the `sun*` state arrays and
+///   hash fields are omitted. `LightProbe` is not handled by three.js `setup` either.
+/// - `UniformsCache` / `ShadowUniformsCache` are structs with `std.Map<u64, …>` keyed by
+///   `light.id`; `get` returns the cached value by copy (setup overwrites every field it
+///   uses) and inserts the default when absent.
+/// - `nextVersion` (a module-level counter in JS) is the `next_version` field of
+///   `WebGLLights`, incremented on each layout change.
+/// - `extensions.has(name)` is `extensions: Vec<str>` membership (the names are checked
+///   with a linear scan).
+/// - `rectAreaLTC1/2` hold the UniformsLib LTC table names ("LTC_FLOAT_1" / "LTC_HALF_1",
+///   …) as `Option<str>` because the LTC tables are not part of the Blood UniformsLib port.
+namespace three.webgl
+
+/// Light kinds handled by `setup` / `setupView` (three.js `is*Light` flags).
+@derive(Copy, Eq, Show)
+pub enum LightKind {
+    Ambient
+    Directional
+    Spot
+    Point
+    RectArea
+    Hemisphere
+}
+
+/// Shadow data read from `light.shadow` in `setup`.
+@derive(Copy)
+pub struct ShadowInput {
+    pub intensity: f64 = 1.0
+    pub bias: f64 = 0.0
+    pub normalBias: f64 = 0.0
+    pub radius: f64 = 1.0
+    pub mapSize: three.math.Vector2 = three.math.Vector2.new(512.0, 512.0)
+    pub matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub cameraNear: f64 = 0.5
+    pub cameraFar: f64 = 500.0
+    /// `shadow.map !== null` (a render target exists).
+    pub hasMap: bool = false
+    /// Texture id of `shadow.map.texture` (opaque handle).
+    pub mapTextureId: u64 = 0
+    /// `shadow.map.texture.format` (used to detect `RGFormat`).
+    pub mapFormat: i64 = three.constants.RGBAFormat
+    /// Texture id of `shadow.map.depthTexture`, if any.
+    pub depthTextureId: Option<u64> = .None
+}
+
+/// Flat per-light descriptor consumed by `WebGLLights.setup` / `setupView`.
+@derive(Copy)
+pub struct LightInput {
+    pub kind: LightKind = LightKind.Ambient
+    pub id: u64 = 0
+    pub color: three.math.Color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    /// Second color: HemisphereLight groundColor (unused by other kinds).
+    pub color2: three.math.Color = three.math.Color { r: 1.0, g: 1.0, b: 1.0 }
+    pub intensity: f64 = 1.0
+    pub distance: f64 = 0.0
+    pub decay: f64 = 2.0
+    pub angle: f64 = 0.0
+    pub penumbra: f64 = 0.0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub targetMatrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub castShadow: bool = false
+    pub shadow: Option<ShadowInput> = .None
+    /// `light.map` (spot light projection map) as an opaque texture id.
+    pub mapTextureId: Option<u64> = .None
+}
+
+/// `new AmbientLight`: only color and intensity are read.
+pub fn LightInput.ambient(color: three.math.Color, intensity: f64) -> LightInput {
+    LightInput { kind: .Ambient, color, intensity }
+}
+
+/// `DirectionalLight` descriptor. `targetMatrixWorld` is `light.target.matrixWorld`.
+pub fn LightInput.directional(
+    id: u64,
+    color: three.math.Color,
+    intensity: f64,
+    matrixWorld: three.math.Matrix4,
+    targetMatrixWorld: three.math.Matrix4,
+    castShadow: bool,
+    shadow: Option<ShadowInput>,
+) -> LightInput {
+    LightInput {
+        kind: .Directional,
+        id,
+        color,
+        intensity,
+        matrixWorld,
+        targetMatrixWorld,
+        castShadow,
+        shadow,
+    }
+}
+
+/// `SpotLight` descriptor (`matrixWorld` / target matrix, angle, penumbra, distance,
+/// decay, optional projection map id and shadow).
+pub fn LightInput.spot(
+    id: u64,
+    color: three.math.Color,
+    intensity: f64,
+    distance: f64,
+    decay: f64,
+    angle: f64,
+    penumbra: f64,
+    matrixWorld: three.math.Matrix4,
+    targetMatrixWorld: three.math.Matrix4,
+    castShadow: bool,
+    shadow: Option<ShadowInput>,
+    mapTextureId: Option<u64>,
+) -> LightInput {
+    LightInput {
+        kind: .Spot,
+        id,
+        color,
+        intensity,
+        distance,
+        decay,
+        angle,
+        penumbra,
+        matrixWorld,
+        targetMatrixWorld,
+        castShadow,
+        shadow,
+        mapTextureId,
+    }
+}
+
+/// `PointLight` descriptor.
+pub fn LightInput.point(
+    id: u64,
+    color: three.math.Color,
+    intensity: f64,
+    distance: f64,
+    decay: f64,
+    matrixWorld: three.math.Matrix4,
+    castShadow: bool,
+    shadow: Option<ShadowInput>,
+) -> LightInput {
+    LightInput {
+        kind: .Point,
+        id,
+        color,
+        intensity,
+        distance,
+        decay,
+        matrixWorld,
+        castShadow,
+        shadow,
+    }
+}
+
+/// `RectAreaLight` descriptor.
+pub fn LightInput.rectArea(
+    id: u64,
+    color: three.math.Color,
+    intensity: f64,
+    width: f64,
+    height: f64,
+    matrixWorld: three.math.Matrix4,
+) -> LightInput {
+    LightInput {
+        kind: .RectArea,
+        id,
+        color,
+        intensity,
+        width,
+        height,
+        matrixWorld,
+    }
+}
+
+/// `HemisphereLight` descriptor (groundColor is stored in `color2`).
+pub fn LightInput.hemisphere(
+    id: u64,
+    skyColor: three.math.Color,
+    groundColor: three.math.Color,
+    intensity: f64,
+    matrixWorld: three.math.Matrix4,
+) -> LightInput {
+    LightInput {
+        kind: .Hemisphere,
+        id,
+        color: skyColor,
+        color2: groundColor,
+        intensity,
+        matrixWorld,
+    }
+}
+
+/// `DirectionalLight` uniform values (`direction`, `color`).
+pub struct DirectionalLightUniforms {
+    pub direction: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub color: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+}
+
+/// `SpotLight` uniform values.
+pub struct SpotLightUniforms {
+    pub position: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub direction: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub color: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub distance: f64 = 0.0
+    pub coneCos: f64 = 0.0
+    pub penumbraCos: f64 = 0.0
+    pub decay: f64 = 0.0
+}
+
+/// `PointLight` uniform values.
+pub struct PointLightUniforms {
+    pub position: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub color: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub distance: f64 = 0.0
+    pub decay: f64 = 0.0
+}
+
+/// `HemisphereLight` uniform values.
+pub struct HemisphereLightUniforms {
+    pub direction: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub skyColor: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub groundColor: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+}
+
+/// `RectAreaLight` uniform values.
+pub struct RectAreaLightUniforms {
+    pub color: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub position: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub halfWidth: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    pub halfHeight: three.math.Vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+}
+
+/// Shadow uniform values shared by directional / spot / point shadows.
+pub struct ShadowUniforms {
+    pub shadowIntensity: f64 = 1.0
+    pub shadowBias: f64 = 0.0
+    pub shadowNormalBias: f64 = 0.0
+    pub shadowRadius: f64 = 1.0
+    pub shadowMapSize: three.math.Vector2 = three.math.Vector2.new(0.0, 0.0)
+    pub shadowCameraNear: f64 = 1.0
+    pub shadowCameraFar: f64 = 1000.0
+}
+
+/// Layout hash: any change bumps `state.version` (three.js `state.hash`).
+@derive(Copy)
+pub struct LightHash {
+    pub directionalLength: i64 = -1
+    pub pointLength: i64 = -1
+    pub spotLength: i64 = -1
+    pub rectAreaLength: i64 = -1
+    pub hemiLength: i64 = -1
+    pub numDirectionalShadows: i64 = -1
+    pub numPointShadows: i64 = -1
+    pub numSpotShadows: i64 = -1
+    pub numSpotMaps: i64 = -1
+}
+
+/// The `state` object returned by `WebGLLights`.
+pub struct LightState {
+    pub version: u64 = 0
+    pub hash: LightHash = LightHash {}
+    pub ambient: [f64; 3] = [0.0, 0.0, 0.0]
+    pub directional: Vec<DirectionalLightUniforms> = Vec.new()
+    pub directionalShadow: Vec<ShadowUniforms> = Vec.new()
+    pub directionalShadowMap: Vec<Option<u64>> = Vec.new()
+    pub directionalShadowMatrix: Vec<three.math.Matrix4> = Vec.new()
+    pub spot: Vec<SpotLightUniforms> = Vec.new()
+    pub spotLightMap: Vec<u64> = Vec.new()
+    pub spotShadow: Vec<ShadowUniforms> = Vec.new()
+    pub spotShadowMap: Vec<Option<u64>> = Vec.new()
+    pub spotLightMatrix: Vec<three.math.Matrix4> = Vec.new()
+    pub rectArea: Vec<RectAreaLightUniforms> = Vec.new()
+    pub rectAreaLTC1: Option<str> = .None
+    pub rectAreaLTC2: Option<str> = .None
+    pub point: Vec<PointLightUniforms> = Vec.new()
+    pub pointShadow: Vec<ShadowUniforms> = Vec.new()
+    pub pointShadowMap: Vec<Option<u64>> = Vec.new()
+    pub pointShadowMatrix: Vec<three.math.Matrix4> = Vec.new()
+    pub hemi: Vec<HemisphereLightUniforms> = Vec.new()
+    pub numSpotLightShadowsWithMaps: u64 = 0
+}
+
+/// Per-light-type uniform cache (three.js `UniformsCache`).
+pub struct UniformsCache {
+    pub directional: std.Map<u64, DirectionalLightUniforms> = std.Map.new()
+    pub spot: std.Map<u64, SpotLightUniforms> = std.Map.new()
+    pub point: std.Map<u64, PointLightUniforms> = std.Map.new()
+    pub hemisphere: std.Map<u64, HemisphereLightUniforms> = std.Map.new()
+    pub rectArea: std.Map<u64, RectAreaLightUniforms> = std.Map.new()
+}
+
+/// Per-light shadow uniform cache (three.js `ShadowUniformsCache`).
+pub struct ShadowUniformsCache {
+    pub lights: std.Map<u64, ShadowUniforms> = std.Map.new()
+}
+
+pub fn UniformsCache.new() -> UniformsCache {
+    UniformsCache {}
+}
+
+pub fn ShadowUniformsCache.new() -> ShadowUniformsCache {
+    ShadowUniformsCache {}
+}
+
+/// `cache.get(light)` for a directional light (also the JS `SunLight` branch).
+pub fn UniformsCache.getDirectional(mut c: UniformsCache, id: u64) -> DirectionalLightUniforms {
+    if c.directional.contains(id) {
+        return c.directional.get(id) ?? DirectionalLightUniforms {}
+    }
+    let u = DirectionalLightUniforms {}
+    c.directional.insert(id, u.clone())
+    return u
+}
+
+/// `cache.get(light)` for a spot light.
+pub fn UniformsCache.getSpot(mut c: UniformsCache, id: u64) -> SpotLightUniforms {
+    if c.spot.contains(id) {
+        return c.spot.get(id) ?? SpotLightUniforms {}
+    }
+    let u = SpotLightUniforms {}
+    c.spot.insert(id, u.clone())
+    return u
+}
+
+/// `cache.get(light)` for a point light.
+pub fn UniformsCache.getPoint(mut c: UniformsCache, id: u64) -> PointLightUniforms {
+    if c.point.contains(id) {
+        return c.point.get(id) ?? PointLightUniforms {}
+    }
+    let u = PointLightUniforms {}
+    c.point.insert(id, u.clone())
+    return u
+}
+
+/// `cache.get(light)` for a hemisphere light.
+pub fn UniformsCache.getHemisphere(mut c: UniformsCache, id: u64) -> HemisphereLightUniforms {
+    if c.hemisphere.contains(id) {
+        return c.hemisphere.get(id) ?? HemisphereLightUniforms {}
+    }
+    let u = HemisphereLightUniforms {}
+    c.hemisphere.insert(id, u.clone())
+    return u
+}
+
+/// `cache.get(light)` for a rect-area light.
+pub fn UniformsCache.getRectArea(mut c: UniformsCache, id: u64) -> RectAreaLightUniforms {
+    if c.rectArea.contains(id) {
+        return c.rectArea.get(id) ?? RectAreaLightUniforms {}
+    }
+    let u = RectAreaLightUniforms {}
+    c.rectArea.insert(id, u.clone())
+    return u
+}
+
+/// `shadowCache.get(light)` — same defaults for directional and spot lights; point
+/// lights additionally set `shadowCameraNear` / `shadowCameraFar` (defaults 1 / 1000).
+pub fn ShadowUniformsCache.get(mut c: ShadowUniformsCache, id: u64) -> ShadowUniforms {
+    if c.lights.contains(id) {
+        return c.lights.get(id) ?? ShadowUniforms {}
+    }
+    let u = ShadowUniforms {}
+    c.lights.insert(id, u.clone())
+    return u
+}
+
+/// `shadowCastingAndTexturingLightsFirst(lightA, lightB)`:
+/// shadow casters first (2), then lights with a map (1), descending.
+pub fn shadowCastingAndTexturingLightsFirst(a: LightInput, b: LightInput) -> std.Ordering {
+    let sa: i64 = if a.castShadow { 2 } else { 0 }
+    let sb: i64 = if b.castShadow { 2 } else { 0 }
+    let ma: i64 = if a.mapTextureId is .Some(_) { 1 } else { 0 }
+    let mb: i64 = if b.mapTextureId is .Some(_) { 1 } else { 0 }
+    let d: i64 = (sb - sa) + (mb - ma)
+    if d < 0 {
+        .Less
+    } else if d > 0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Shadow map texture id selected by `setup`:
+/// `RGFormat` -> `map.texture`, otherwise `depthTexture || map.texture`.
+pub fn ShadowInput.shadowMapTextureId(s: ShadowInput) -> Option<u64> {
+    if !s.hasMap {
+        return .None
+    }
+    if s.mapFormat == three.constants.RGFormat {
+        return .Some(s.mapTextureId)
+    }
+    match s.depthTextureId {
+        .Some(id) => .Some(id),
+        .None => .Some(s.mapTextureId),
+    }
+}
+
+pub struct WebGLLights {
+    pub cache: UniformsCache = UniformsCache {}
+    pub shadowCache: ShadowUniformsCache = ShadowUniformsCache {}
+    pub state: LightState = LightState {}
+    pub extensions: Vec<str> = Vec.new()
+    pub next_version: u64 = 0
+}
+
+/// `new WebGLLights(extensions)`; `extensions` are the extension names reported by
+/// `extensions.has(name)` (e.g. "OES_texture_float_linear").
+pub fn WebGLLights.new(extensions: Vec<str>) -> WebGLLights {
+    WebGLLights { extensions: extensions.clone() }
+}
+
+/// `extensions.has(name)`.
+pub fn WebGLLights.hasExtension(l: WebGLLights, name: str) -> bool {
+    for i in 0..l.extensions.len() {
+        if l.extensions[i] == name { return true }
+    }
+    return false
+}
+
+/// `setup(lights)`: fill `state` from the frame's lights.
+pub fn WebGLLights.setup(mut l: WebGLLights, mut lights: Vec<LightInput>) {
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    let directionalLength: u64 = 0
+    let pointLength: u64 = 0
+    let spotLength: u64 = 0
+    let rectAreaLength: u64 = 0
+    let hemiLength: u64 = 0
+    let numDirectionalShadows: u64 = 0
+    let numPointShadows: u64 = 0
+    let numSpotShadows: u64 = 0
+    let numSpotMaps: u64 = 0
+    let numSpotShadowsWithMaps: u64 = 0
+
+    lights.sort_by(|a: LightInput, b: LightInput| -> std.Ordering {
+        shadowCastingAndTexturingLightsFirst(a, b)
+    })
+
+    for i in 0..lights.len() {
+        let light = lights[i]
+        let color = light.color
+        let intensity = light.intensity
+        let distance = light.distance
+
+        if light.kind == .Ambient {
+            r += color.r * intensity
+            g += color.g * intensity
+            b += color.b * intensity
+        } else if light.kind == .Directional {
+            let u = l.cache.getDirectional(light.id)
+            u.color.copyFrom(light.color)
+            u.color.multiplyScalar(light.intensity)
+            if light.castShadow {
+                let shadow = light.shadow ?? ShadowInput {}
+                let su = l.shadowCache.get(light.id)
+                su.shadowIntensity = shadow.intensity
+                su.shadowBias = shadow.bias
+                su.shadowNormalBias = shadow.normalBias
+                su.shadowRadius = shadow.radius
+                su.shadowMapSize.to_copy(shadow.mapSize)
+                l.state.directionalShadow.push(su)
+                l.state.directionalShadowMap.push(shadow.shadowMapTextureId())
+                l.state.directionalShadowMatrix.push(shadow.matrix)
+                numDirectionalShadows += 1
+            }
+            l.state.directional.push(u)
+            directionalLength += 1
+        } else if light.kind == .Spot {
+            let u = l.cache.getSpot(light.id)
+            u.position.setFromMatrixPosition(light.matrixWorld)
+            u.color.copyFrom(color)
+            u.color.multiplyScalar(intensity)
+            u.distance = distance
+            u.coneCos = std.f64.cos(light.angle)
+            u.penumbraCos = std.f64.cos(light.angle * (1.0 - light.penumbra))
+            u.decay = light.decay
+            l.state.spot.push(u)
+            let shadow = light.shadow ?? ShadowInput {}
+            if light.mapTextureId is .Some(mapId) {
+                l.state.spotLightMap.push(mapId)
+                numSpotMaps += 1
+                // JS: shadow.updateMatrices( light ) — callers supply an up-to-date
+                // ShadowInput.matrix (see port notes).
+                if light.castShadow { numSpotShadowsWithMaps += 1 }
+            }
+            l.state.spotLightMatrix.push(shadow.matrix)
+            if light.castShadow {
+                let su = l.shadowCache.get(light.id)
+                su.shadowIntensity = shadow.intensity
+                su.shadowBias = shadow.bias
+                su.shadowNormalBias = shadow.normalBias
+                su.shadowRadius = shadow.radius
+                su.shadowMapSize.to_copy(shadow.mapSize)
+                l.state.spotShadow.push(su)
+                l.state.spotShadowMap.push(shadow.shadowMapTextureId())
+                numSpotShadows += 1
+            }
+            spotLength += 1
+        } else if light.kind == .RectArea {
+            let u = l.cache.getRectArea(light.id)
+            u.color.copyFrom(color)
+            u.color.multiplyScalar(intensity)
+            u.halfWidth.set(light.width * 0.5, 0.0, 0.0)
+            u.halfHeight.set(0.0, light.height * 0.5, 0.0)
+            l.state.rectArea.push(u)
+            rectAreaLength += 1
+        } else if light.kind == .Point {
+            let u = l.cache.getPoint(light.id)
+            u.color.copyFrom(light.color)
+            u.color.multiplyScalar(light.intensity)
+            u.distance = light.distance
+            u.decay = light.decay
+            if light.castShadow {
+                let shadow = light.shadow ?? ShadowInput {}
+                let su = l.shadowCache.get(light.id)
+                su.shadowIntensity = shadow.intensity
+                su.shadowBias = shadow.bias
+                su.shadowNormalBias = shadow.normalBias
+                su.shadowRadius = shadow.radius
+                su.shadowMapSize.to_copy(shadow.mapSize)
+                su.shadowCameraNear = shadow.cameraNear
+                su.shadowCameraFar = shadow.cameraFar
+                l.state.pointShadow.push(su)
+                l.state.pointShadowMap.push(shadow.shadowMapTextureId())
+                l.state.pointShadowMatrix.push(shadow.matrix)
+                numPointShadows += 1
+            }
+            l.state.point.push(u)
+            pointLength += 1
+        } else if light.kind == .Hemisphere {
+            let u = l.cache.getHemisphere(light.id)
+            u.skyColor.copyFrom(light.color)
+            u.skyColor.multiplyScalar(intensity)
+            u.groundColor.copyFrom(light.color2)
+            u.groundColor.multiplyScalar(intensity)
+            l.state.hemi.push(u)
+            hemiLength += 1
+        }
+    }
+
+    if rectAreaLength > 0 {
+        if l.hasExtension("OES_texture_float_linear") {
+            l.state.rectAreaLTC1 = .Some("LTC_FLOAT_1")
+            l.state.rectAreaLTC2 = .Some("LTC_FLOAT_2")
+        } else {
+            l.state.rectAreaLTC1 = .Some("LTC_HALF_1")
+            l.state.rectAreaLTC2 = .Some("LTC_HALF_2")
+        }
+    }
+
+    l.state.ambient[0] = r
+    l.state.ambient[1] = g
+    l.state.ambient[2] = b
+
+    let hash = l.state.hash
+    if hash.directionalLength != directionalLength.to_i64() ||
+        hash.pointLength != pointLength.to_i64() ||
+        hash.spotLength != spotLength.to_i64() ||
+        hash.rectAreaLength != rectAreaLength.to_i64() ||
+        hash.hemiLength != hemiLength.to_i64() ||
+        hash.numDirectionalShadows != numDirectionalShadows.to_i64() ||
+        hash.numPointShadows != numPointShadows.to_i64() ||
+        hash.numSpotShadows != numSpotShadows.to_i64() ||
+        hash.numSpotMaps != numSpotMaps.to_i64() {
+
+        l.state.directional.truncate(directionalLength)
+        l.state.spot.truncate(spotLength)
+        l.state.rectArea.truncate(rectAreaLength)
+        l.state.point.truncate(pointLength)
+        l.state.hemi.truncate(hemiLength)
+        l.state.directionalShadow.truncate(numDirectionalShadows)
+        l.state.directionalShadowMap.truncate(numDirectionalShadows)
+        l.state.directionalShadowMatrix.truncate(numDirectionalShadows)
+        l.state.pointShadow.truncate(numPointShadows)
+        l.state.pointShadowMap.truncate(numPointShadows)
+        l.state.pointShadowMatrix.truncate(numPointShadows)
+        l.state.spotShadow.truncate(numSpotShadows)
+        l.state.spotShadowMap.truncate(numSpotShadows)
+        let spotMatrices = numSpotShadows + numSpotMaps - numSpotShadowsWithMaps
+        l.state.spotLightMatrix.truncate(spotMatrices)
+        l.state.spotLightMap.truncate(numSpotMaps)
+        l.state.numSpotLightShadowsWithMaps = numSpotShadowsWithMaps
+
+        l.state.hash.directionalLength = directionalLength.to_i64()
+        l.state.hash.pointLength = pointLength.to_i64()
+        l.state.hash.spotLength = spotLength.to_i64()
+        l.state.hash.rectAreaLength = rectAreaLength.to_i64()
+        l.state.hash.hemiLength = hemiLength.to_i64()
+        l.state.hash.numDirectionalShadows = numDirectionalShadows.to_i64()
+        l.state.hash.numPointShadows = numPointShadows.to_i64()
+        l.state.hash.numSpotShadows = numSpotShadows.to_i64()
+        l.state.hash.numSpotMaps = numSpotMaps.to_i64()
+        l.state.version = l.next_version
+        l.next_version += 1
+    }
+}
+
+/// `setupView(lights, camera)`: fill view-space directions/positions. `viewMatrix` is
+/// `camera.matrixWorldInverse`.
+pub fn WebGLLights.setupView(mut l: WebGLLights, lights: Vec<LightInput>, viewMatrix: three.math.Matrix4) {
+    let directionalLength: u64 = 0
+    let pointLength: u64 = 0
+    let spotLength: u64 = 0
+    let rectAreaLength: u64 = 0
+    let hemiLength: u64 = 0
+    let vector3 = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let matrix4 = three.math.Matrix4.IDENTITY
+    let matrix42 = three.math.Matrix4.IDENTITY
+
+    for i in 0..lights.len() {
+        let light = lights[i]
+        if light.kind == .Directional {
+            let u = l.state.directional[directionalLength]
+            u.direction.setFromMatrixPosition(light.matrixWorld)
+            vector3.setFromMatrixPosition(light.targetMatrixWorld)
+            u.direction.sub(vector3)
+            u.direction.transformDirection(viewMatrix)
+            l.state.directional[directionalLength] = u
+            directionalLength += 1
+        } else if light.kind == .Spot {
+            let u = l.state.spot[spotLength]
+            u.position.setFromMatrixPosition(light.matrixWorld)
+            u.position.applyMatrix4(viewMatrix)
+            u.direction.setFromMatrixPosition(light.matrixWorld)
+            vector3.setFromMatrixPosition(light.targetMatrixWorld)
+            u.direction.sub(vector3)
+            u.direction.transformDirection(viewMatrix)
+            l.state.spot[spotLength] = u
+            spotLength += 1
+        } else if light.kind == .RectArea {
+            let u = l.state.rectArea[rectAreaLength]
+            u.position.setFromMatrixPosition(light.matrixWorld)
+            u.position.applyMatrix4(viewMatrix)
+            matrix42.identity()
+            matrix4.to_copy(light.matrixWorld)
+            matrix4.premultiply(viewMatrix)
+            matrix42.extractRotation(matrix4)
+            u.halfWidth.set(light.width * 0.5, 0.0, 0.0)
+            u.halfHeight.set(0.0, light.height * 0.5, 0.0)
+            u.halfWidth.applyMatrix4(matrix42)
+            u.halfHeight.applyMatrix4(matrix42)
+            l.state.rectArea[rectAreaLength] = u
+            rectAreaLength += 1
+        } else if light.kind == .Point {
+            let u = l.state.point[pointLength]
+            u.position.setFromMatrixPosition(light.matrixWorld)
+            u.position.applyMatrix4(viewMatrix)
+            l.state.point[pointLength] = u
+            pointLength += 1
+        } else if light.kind == .Hemisphere {
+            let u = l.state.hemi[hemiLength]
+            u.direction.setFromMatrixPosition(light.matrixWorld)
+            u.direction.transformDirection(viewMatrix)
+            l.state.hemi[hemiLength] = u
+            hemiLength += 1
+        }
+    }
+}

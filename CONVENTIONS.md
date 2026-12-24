@@ -178,3 +178,93 @@ ported from three.js's `test/unit/src/math/<File>.tests.js` where practical.
   as a method that dispatches the `'dispose'` event where three.js does).
 - Update `README.md` status table only if you finish a whole file (optional; the
   integrator does it).
+
+## Wave 3/4: `objects`, `cameras`, `scenes`, `lights`, `geometries`, `materials`, `textures`
+
+- Namespaces per directory: `three.objects`, `three.cameras`, `three.scenes`,
+  `three.lights`, `three.geometries`, `three.materials`, `three.textures`,
+  `three.animation`, `three.loaders`, `three.extras`, `three.helpers`,
+  `three.audio`, `three.renderers`. Tests stay in the same namespace as the file,
+  `src/<dir>/<Name>_tests.blood`.
+- Blood has no `use` imports: write cross-namespace names in full
+  (`three.math.Vector3`, `three.core.Object3D`, `three.constants.FrontSide`, …).
+- Blood has no class inheritance. A three.js subclass of `Object3D` (Mesh, Line,
+  LineSegments, LineLoop, Points, Sprite, Group, LOD, Camera, Light, Scene, …) is a
+  struct with an embedded `pub object: three.core.Object3D` field (its base object),
+  plus its own fields. Provide `new(...)` constructors that fill `object.type` with the
+  three.js type string (e.g. `"Mesh"`), and forward the common Object3D methods you
+  need as thin wrappers (`position()`, `add(...)`, `updateMatrixWorld()`, …) or let
+  callers use `mesh.object`. Document the choice in the file header.
+  Geometry-aware raycasting is a method on the subtype taking the subtype by value
+  (`pub fn Mesh.raycast(mesh: Mesh, raycaster: Raycaster, mut intersects: Vec<Intersection>)`)
+  because the `Object3D.raycast_fn` hook only receives the base object.
+- `three.core.BufferAttribute` wraps `array: AttributeArray` where
+  `AttributeArray` is `three.core.AttributeArray`? No: it is `three.core.AttributeArray`
+  with variants `.F64(Vec<f64>)`, `.U32(Vec<u32>)`, `.U16(Vec<u16>)`, `.U8(Vec<u8>)`,
+  `.I8(Vec<i8>)`, `.I16(Vec<i16>)`, `.I32(Vec<i32>)`. Build attributes with
+  `three.core.BufferAttribute.new(.F64(values), item_size, false)`.
+- `three.core.BufferGeometry` (being written in parallel by another agent) has:
+  `BufferGeometry.new()`/`default()`, `setAttribute(name: str, move attribute: BufferAttribute)`,
+  `getAttribute(name) -> Option<BufferAttribute>`, `deleteAttribute(name)`,
+  `index: Option<BufferAttribute>`, `setIndex(index: BufferAttribute)`,
+  `attributes: std.Map<str, BufferAttribute>`, `groups: Vec<GeometryGroup>`,
+  `drawRange`, `boundingBox`, `boundingSphere`, `computeBoundingBox()`,
+  `computeBoundingSphere()`, `computeVertexNormals()`, `setFromPoints(points)`,
+  `addGroup(start, count, materialIndex)`, `clearGroups()`. If the real method names
+  differ, use the real ones when you verify.
+- `three.textures.Texture`: a texture is an owned value (no shared references in
+  Blood). Materials store texture slots as `Option<three.textures.Texture>` (owned);
+  document that a texture assigned to a material is cloned/moved into the slot rather
+  than aliased, unlike three.js.
+- `three.materials.Material` is the base struct (id, uuid, name, type, blending, side,
+  transparent, opacity, alphaHash, alphaTest, depthFunc, depthTest, depthWrite,
+  stencilWrite, …, visible, toneMapped, userData skipped, version, needsUpdate(),
+  setValues? skipped, dispose(), to_copy()). Each material subtype is a struct that
+  embeds `pub material: three.materials.Material` plus its own fields (color:
+  `three.math.Color`, map: `Option<three.textures.Texture>`, roughness, metalness,
+  emissive: `Color`, emissiveIntensity, normalMap, normalScale: Vector2, …) following
+  three.js's exact field list and defaults.
+- `three.lights.Light` embeds `object: three.core.Object3D` + `color: Color`,
+  `intensity: f64`; subtypes add their fields (`groundColor`, `distance`, `decay`,
+  `angle`, `penumbra`, `width`, `height`, `power`, `shadow`, …).
+  `LightShadow` is a plain struct; `DirectionalLightShadow` etc. wrap it.
+- `three.cameras.Camera` embeds `object: Object3D` + `matrixWorldInverse`,
+  `projectionMatrix`, `projectionMatrixInverse`; `PerspectiveCamera` adds fov, zoom,
+  near, far, focus, aspect, view, filmGauge, filmOffset and `updateProjectionMatrix()`,
+  `setViewOffset`, `clearViewOffset`, `getEffectiveFOV`, `getFilmWidth`,
+  `getFilmHeight`; `OrthographicCamera` adds left/right/top/bottom/near/far/zoom and
+  `updateProjectionMatrix()`. `ArrayCamera`, `CubeCamera`, `StereoCamera` follow.
+- `three.scenes.Scene` embeds `object: Object3D` plus `background: Option<Color>`,
+  `environment: Option<three.textures.Texture>`, `fog: Option<Fog>` (a small enum
+  `SceneFog { Fog(Fog), FogExp2(FogExp2) }` is fine), `overrideMaterial:
+  Option<three.materials.Material>`, `backgroundBlurriness`, `backgroundIntensity`,
+  `backgroundRotation: Euler`, `environmentIntensity`, `environmentRotation: Euler`.
+  `Fog` / `FogExp2` are plain data structs (`color: Color`, `near`, `far` / `density`).
+- Geometry constructors follow three.js defaults exactly (BoxGeometry(width=1,
+  height=1, depth=1, widthSegments=1, heightSegments=1, depthSegments=1), …) — full
+  argument list on `new`, plus a `default()` for the no-argument JS constructor.
+- No `isX` flags, no `toJSON`/`fromJSON`, no DOM/Image/WebGL types: loader- and
+  renderer-specific fields become opaque ids / `Option<...>` with a port note.
+
+## Wave 5: `src/renderers/shaders` (GLSL chunk strings)
+
+- Namespace `three.shaders` for every file in `src/renderers/shaders/`.
+- `ShaderChunk.blood`: one `pub const <chunk_name>: str = r#"..."#` per
+  `src/renderers/shaders/ShaderChunk/<chunk_name>.glsl.js` file, holding the exact
+  GLSL template string (including `#include <...>` lines and `${...}` JS template
+  placeholders are kept verbatim — they are plain text, not Blood interpolation).
+  Use a raw string delimiter that cannot collide with the GLSL (`r##"..."##`).
+  Also expose `pub fn get(name: str) -> Option<str>`-style lookup only if cheap.
+- `ShaderLib.blood`: `pub struct ShaderDef { pub name: str, pub vertexShader: str,
+  pub fragmentShader: str }` (uniforms live in `UniformsLib.blood`), and one
+  `pub fn ShaderLib.<libName>() -> ShaderDef` per entry in
+  `src/renderers/shaders/ShaderLib/*.glsl.js`, whose vertex/fragment strings are
+  assembled by `push`-ing the `ShaderChunk` constants in the same order as the JS
+  file (resolve `#include <name>` by replacing it with the chunk text; keep other
+  text verbatim). Helper `priv fn include(...)`.
+- `UniformsLib.blood`: `pub fn UniformsLib.common() -> std.Map<str, three.core.Uniform>`
+  etc. (one function per entry in UniformsLib.js; values are `UniformValue` variants:
+  `.F64`, `.I64`, `.F64Vec(Vec<f64>)`, `.I64Vec(Vec<i64>)`, `.Bool`, `.Str`).
+  Color values become `.F64Vec([r,g,b])`.
+- `UniformsUtils.blood`: `cloneUniforms` (clone a uniforms map), `mergeUniforms`.
+- `DFGLUTData.blood`: the DFG LUT data table as a `pub const` array.

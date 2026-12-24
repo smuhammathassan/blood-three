@@ -1,0 +1,201 @@
+/// Port of three/src/renderers/common/Bindings.js (three.js r189dev).
+/// Per-render-object / per-compute-node bind group lifecycle: creates backend
+/// bindings, shares bind groups per render context, updates uniform/storage/texture
+/// bindings and destroys them when usage drops to zero.
+///
+/// Port notes / deviations:
+/// - three.js extends `DataMap` (`WeakMap<object, {initialized, bindGroup, usedTimes,
+///   textures, bindings, ...}>`), keeps `_sharedBindGroups: WeakMap<renderContext, Map>`,
+///   and calls into `backend`, `nodes`, `textures`, `attributes`, `pipelines`, `info`.
+///   Those subsystems are not ported and Blood has no weak maps, so this port keeps the
+///   bookkeeping tables keyed by `u64` ids:
+///   - `groups: std.Map<u64, BindGroupRecord>` keyed by bind group id
+///     (`usedTimes`, `initialized`, `cacheKey`, `renderContext_id`, `texture_ids`),
+///   - `objectBindings: std.Map<u64, ObjectBindingRecord>` keyed by render-object /
+///     compute-node id (`initialized`, `bindings_id`),
+///   - `sharedBindGroups: std.Map<u64, std.Map<str, u64>>` (render-context id → cache
+///     key → bind group id).
+/// - The backend/texture/attribute calls are not available; the methods port the cache
+///   and reference-count logic and return the ids the caller must pass to the backend.
+///   `getForRender` / `getForCompute` return the bindings id and record initialization.
+/// - `getSharedBindGroup(bindGroup_id, cacheKeyString, renderContext_id)`: the cache key
+///   is the hashed concatenation of binding node ids in three.js; `hashString` is not
+///   ported, so the cache key is the raw concatenated string (stable and unique).
+/// - `_update(...)` is reduced to `updateBindingState(...)`, which decrements/increments
+///   usage and records the cache key; backend `updateBindings` calls are the caller's.
+namespace three.renderers.common
+
+@derive(Copy)
+pub struct BindGroupRecord {
+    pub initialized: bool = false
+    pub usedTimes: u64 = 0
+    pub cacheKeyIndex: u64 = std.u64.MAX
+    pub renderContext_id: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct ObjectBindingRecord {
+    pub initialized: bool = false
+    pub bindings_id: u64 = 0
+}
+
+pub struct Bindings {
+    pub backend_id: u64 = 0
+    pub nodes_id: u64 = 0
+    pub textures_id: u64 = 0
+    pub attributes_id: u64 = 0
+    pub pipelines_id: u64 = 0
+    pub info_id: u64 = 0
+    pub groups: std.Map<u64, BindGroupRecord> = std.Map.new()
+    pub objectBindings: std.Map<u64, ObjectBindingRecord> = std.Map.new()
+    pub sharedBindGroups: std.Map<u64, std.Map<str, u64>> = std.Map.new()
+    pub cacheKeys: Vec<str> = Vec.new()
+}
+
+pub fn Bindings.new(backend_id: u64, nodes_id: u64, textures_id: u64, attributes_id: u64, pipelines_id: u64, info_id: u64) -> Bindings {
+    return Bindings {
+        backend_id: backend_id,
+        nodes_id: nodes_id,
+        textures_id: textures_id,
+        attributes_id: attributes_id,
+        pipelines_id: pipelines_id,
+        info_id: info_id
+    }
+}
+
+/// `getForRender(renderObject)`: returns the render object's bindings id, creating the
+/// binding groups on first use (`createBindings = true`).
+pub fn Bindings.getForRender(mut b: Bindings, render_object_id: u64, bindings_id: u64, mut bind_group_ids: Vec<u64>) -> bool {
+    let rec = b.objectBindings.get(render_object_id) ?? ObjectBindingRecord {}
+    if rec.initialized != true {
+        for i in 0..bind_group_ids.len() {
+            b._createBindings(bind_group_ids[i])
+        }
+        b.objectBindings.insert(render_object_id, ObjectBindingRecord { initialized: true, bindings_id: bindings_id })
+        return true
+    }
+    return false
+}
+
+/// `getForCompute(computeNode)`: returns whether the bindings were (re)created.
+pub fn Bindings.getForCompute(mut b: Bindings, compute_node_id: u64, bindings_id: u64, mut bind_group_ids: Vec<u64>) -> bool {
+    let rec = b.objectBindings.get(compute_node_id) ?? ObjectBindingRecord {}
+    if rec.initialized != true || rec.bindings_id != bindings_id {
+        if rec.initialized == true {
+            b._destroyBindings(bindings_id, rec.bindings_id)
+        }
+        for i in 0..bind_group_ids.len() {
+            b._createBindings(bind_group_ids[i])
+        }
+        b.objectBindings.insert(compute_node_id, ObjectBindingRecord { initialized: true, bindings_id: bindings_id })
+        return true
+    }
+    return false
+}
+
+fn bindings_create_group(mut b: Bindings, bind_group_id: u64) {
+    let rec = b.groups.get(bind_group_id) ?? BindGroupRecord {}
+    if rec.initialized == false {
+        b.groups.insert(bind_group_id, BindGroupRecord { initialized: true, usedTimes: 1, cacheKeyIndex: std.u64.MAX, renderContext_id: .None })
+    } else {
+        b.groups.insert(bind_group_id, BindGroupRecord { initialized: true, usedTimes: rec.usedTimes + 1u64, cacheKeyIndex: rec.cacheKeyIndex, renderContext_id: rec.renderContext_id })
+    }
+}
+
+fn bindings_destroy_group(mut b: Bindings, bind_group_id: u64) -> bool {
+    let rec = b.groups.get(bind_group_id) ?? BindGroupRecord {}
+    if rec.initialized == false { return false }
+    if rec.usedTimes > 1u64 {
+        b.groups.insert(bind_group_id, BindGroupRecord { initialized: true, usedTimes: rec.usedTimes - 1u64, cacheKeyIndex: rec.cacheKeyIndex, renderContext_id: rec.renderContext_id })
+        return false
+    }
+    b.groups.remove(bind_group_id)
+    return true
+}
+
+/// `_createBindings(bindings)`: create each group's backend bindings / bump usage.
+pub fn Bindings._createBindings(mut b: Bindings, mut bind_group_ids: Vec<u64>) {
+    for i in 0..bind_group_ids.len() {
+        bindings_create_group(mut b, bind_group_ids[i])
+    }
+}
+
+/// `_destroyBindings(bindings)`: decrement usage; groups reaching zero are removed and
+/// their shared-cache entry dropped. Returns the ids of groups that were destroyed.
+pub fn Bindings._destroyBindings(mut b: Bindings, mut bind_group_ids: Vec<u64>) -> Vec<u64> {
+    let destroyed = Vec.new<u64>()
+    for i in 0..bind_group_ids.len() {
+        let gid = bind_group_ids[i]
+        let rec = b.groups.get(gid) ?? BindGroupRecord {}
+        let zero = bindings_destroy_group(mut b, gid)
+        if zero == true {
+            if rec.cacheKeyIndex != std.u64.MAX && rec.cacheKeyIndex < b.cacheKeys.len() {
+                let ck = b.cacheKeys[rec.cacheKeyIndex].clone()
+                match rec.renderContext_id {
+                    .Some(rc) => {
+                        if b.sharedBindGroups.contains(rc) {
+                            let m = b.sharedBindGroups.get(rc) ?? std.Map.new<str, u64>()
+                            m.remove(ck.clone())
+                            b.sharedBindGroups.insert(rc, m)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            destroyed.push(gid)
+        }
+    }
+    return destroyed
+}
+
+/// `getSharedBindGroup(bindGroup, renderContext)`: returns the shared bind group id
+/// cached for `(renderContext_id, cacheKeyString)` (cloning the bind group on first
+/// share — here the same id is reused and the record is initialized).
+pub fn Bindings.getSharedBindGroup(mut b: Bindings, bind_group_id: u64, cacheKeyString: str, render_context_id: u64) -> u64 {
+    if b.sharedBindGroups.contains(render_context_id) == false {
+        b.sharedBindGroups.insert(render_context_id, std.Map.new<str, u64>())
+    }
+    let cache = b.sharedBindGroups.get(render_context_id) ?? std.Map.new<str, u64>()
+    if cache.contains(cacheKeyString.clone()) {
+        return cache.get(cacheKeyString) ?? bind_group_id
+    }
+    cache.insert(cacheKeyString.clone(), bind_group_id)
+    b.sharedBindGroups.insert(render_context_id, cache)
+    let rec = b.groups.get(bind_group_id) ?? BindGroupRecord {}
+    let keyIndex = b.cacheKeys.len()
+    b.cacheKeys.push(cacheKeyString.clone())
+    b.groups.insert(bind_group_id, BindGroupRecord {
+        initialized: rec.initialized,
+        usedTimes: rec.usedTimes,
+        cacheKeyIndex: keyIndex,
+        renderContext_id: .Some(render_context_id)
+    })
+    return bind_group_id
+}
+
+/// `updateForCompute` / `updateForRender` / `updateSharedForRender`: records the
+/// update pass (backend updates are the caller's responsibility).
+pub fn Bindings.updateForCompute(b: Bindings, compute_node_id: u64) {}
+pub fn Bindings.updateForRender(b: Bindings, render_object_id: u64) {}
+pub fn Bindings.updateSharedForRender(b: Bindings, render_object_id: u64) {}
+
+/// `deleteForCompute(computeNode)`: destroys and forgets the node's bindings.
+pub fn Bindings.deleteForCompute(mut b: Bindings, compute_node_id: u64, mut bind_group_ids: Vec<u64>) {
+    let rec = b.objectBindings.get(compute_node_id) ?? ObjectBindingRecord {}
+    let _d = b._destroyBindings(mut bind_group_ids)
+    let _was = rec.initialized
+    b.objectBindings.remove(compute_node_id)
+}
+
+/// `deleteForRender(renderObject)`.
+pub fn Bindings.deleteForRender(mut b: Bindings, render_object_id: u64, mut bind_group_ids: Vec<u64>) {
+    let _d = b._destroyBindings(mut bind_group_ids)
+    b.objectBindings.remove(render_object_id)
+}
+
+pub fn Bindings.dispose(mut b: Bindings) {
+    b.groups = std.Map.new()
+    b.objectBindings = std.Map.new()
+    b.sharedBindGroups = std.Map.new()
+    b.cacheKeys = Vec.new()
+}

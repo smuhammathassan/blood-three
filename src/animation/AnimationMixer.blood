@@ -1,0 +1,769 @@
+/// Port of three/src/animation/AnimationMixer.js (three.js r189dev).
+/// Owns the root Object3D, the action pool, the PropertyMixer pool and drives all
+/// active actions each `update(deltaTime)`.
+///
+/// Port notes / deviations (value semantics):
+/// - The mixer OWNS its root (`root: three.core.Object3D`), its actions
+///   (`actions: Vec<AnimationAction>`) and its property mixers
+///   (`bindings: Vec<PropertyMixer>`). `clipAction(clip, optionalRoot)` returns
+///   `Option<u64>`, an index into `mixer.actions`; `existingAction` returns the same.
+///   three.js's `_actionsByClip` / `_bindingsByRootAndName` Maps are replaced by linear
+///   scans of `actions` / `bindings` keyed by `(clipKey, rootKey)` and
+///   `(rootKey, track name)`. The active-region bookkeeping (`nActiveActions`,
+///   `nActiveBindings`, lend / take-back swaps, `cacheIndex`) is kept as in three.js.
+/// - Keys: clip key = `clip.uuid` when non-empty, else `"name:" + clip.name`
+///   (`AnimationClip.key`); root key = `root.uuid` when non-empty, else
+///   `"name:" + root.name` (`rootKeyOf`). This keeps clips / roots without generated
+///   UUIDs distinct.
+/// - `clipAction` takes a `AnimationClip` (the JS string-clip-name form is not
+///   supported). `clipAction(clip, optionalRoot)` uses `clip.blendMode`;
+///   `clipActionWithBlendMode(clip, optionalRoot, blendMode)` is the 3-argument form.
+/// - All AnimationAction methods that touch the mixer are methods here taking the
+///   action index and keeping the three.js names: `play(i)`, `stop(i)`, `reset(i)`,
+///   `startAt(i, t)`, `setLoop(i, mode, reps)`, `setEffectiveWeight(i, w)`,
+///   `getEffectiveWeight(i)`, `fadeIn(i, d)`, `fadeOut(i, d)`,
+///   `crossFadeFrom(i, j, d, warp)`, `crossFadeTo(i, j, d, warp)`, `stopFading(i)`,
+///   `setEffectiveTimeScale(i, ts)`, `getEffectiveTimeScale(i)`, `setDuration(i, d)`,
+///   `syncWith(i, j)`, `halt(i, d)`, `warp(i, s, e, d)`, `stopWarping(i)`,
+///   `isRunning(i)`, `isScheduled(i)`, `getClip(i)`, `getActionRoot(i)`.
+///   `updateAction(index, time, deltaTime, timeDirection, accuIndex)` is the JS
+///   `AnimationAction._update` (public for tests).
+/// - `localRoot`: an action created with `optionalRoot` owns that root in
+///   `action.localRoot`; its PropertyMixers record `localRootOf = Some(actionIndex)` and
+///   `update` / `saveOriginalState` / `restoreOriginalState` apply them to that local
+///   root instead of `mixer.root`. Use `mixer.getActionRoot(i)` to read the local root
+///   back (a copy).
+/// - Control interpolants: `_lendControlInterpolant` / `_takeBackControlInterpolant`
+///   are replaced by an owned `Option<three.math.Interpolant>` on the action that is
+///   dropped when fading/warping finishes; `controlInterpolants` (the pool) is unused
+///   and kept only for shape. `stats` objects are not ported.
+/// - Events: the mixer embeds a `three.core.EventDispatcher` and forwards
+///   `addEventListener` / `hasEventListener` / `removeEventListener` / `dispatchEvent` /
+///   `listenerCount`. `'finished'` and `'loop'` events are dispatched with
+///   `three.core.Event { kind: "finished" | "loop" }` — the `three.core.Event` struct
+///   only carries `kind` (no action / direction / loopDelta payload).
+/// - `uncacheClip` / `uncacheRoot` / `uncacheAction` mirror three.js.
+/// - `getRoot()` returns a copy of the root (three.js returns the reference).
+namespace three.animation
+
+pub struct AnimationMixer {
+    pub dispatcher: three.core.EventDispatcher = three.core.EventDispatcher.new()
+    pub root: three.core.Object3D = three.core.Object3D.default()
+    pub time: f64 = 0.0
+    pub timeScale: f64 = 1.0
+    /// Actions: active `[0 .. nActiveActions)` followed by inactive ones.
+    pub actions: Vec<AnimationAction> = Vec.new()
+    pub nActiveActions: u64 = 0
+    /// Property mixers: active `[0 .. nActiveBindings)` followed by inactive ones.
+    pub bindings: Vec<PropertyMixer> = Vec.new()
+    pub nActiveBindings: u64 = 0
+    /// Unused reuse pool (see file header): actions own their control interpolants.
+    pub controlInterpolants: Vec<three.math.Interpolant> = Vec.new()
+    pub accuIndex: u64 = 0
+}
+
+/// `new AnimationMixer(root)`.
+pub fn AnimationMixer.new(move root: three.core.Object3D) -> AnimationMixer {
+    let m = AnimationMixer {}
+    m.root = move root
+    m
+}
+
+pub fn AnimationMixer.default() -> AnimationMixer {
+    AnimationMixer {}
+}
+
+// ---------------------------------------------------------------------------
+// EventDispatcher forwarding
+// ---------------------------------------------------------------------------
+
+pub fn AnimationMixer.addEventListener(mut mixer: AnimationMixer, kind: str, listener: fn(three.core.Event)) -> u64 {
+    mixer.dispatcher.addEventListener(kind, listener)
+}
+
+pub fn AnimationMixer.hasEventListener(mixer: AnimationMixer, kind: str, id: u64) -> bool {
+    mixer.dispatcher.hasEventListener(kind, id)
+}
+
+pub fn AnimationMixer.removeEventListener(mut mixer: AnimationMixer, kind: str, id: u64) {
+    mixer.dispatcher.removeEventListener(kind, id)
+}
+
+pub fn AnimationMixer.dispatchEvent(mut mixer: AnimationMixer, event: three.core.Event) {
+    mixer.dispatcher.dispatchEvent(event)
+}
+
+pub fn AnimationMixer.listenerCount(mixer: AnimationMixer, kind: str) -> u64 {
+    mixer.dispatcher.listenerCount(kind)
+}
+
+// ---------------------------------------------------------------------------
+// Memory manager helpers
+// ---------------------------------------------------------------------------
+
+fn swapActions(mut mixer: AnimationMixer, i: u64, j: u64) {
+    if i == j { return }
+    // AnimationAction holds an optional Object3D (function pointers), so std.mem.replace
+    // is unavailable; clone-swap instead.
+    let a = mixer.actions[i].clone()
+    let b = mixer.actions[j].clone()
+    mixer.actions[i] = b
+    mixer.actions[j] = a
+    mixer.actions[i].cacheIndex = .Some(i)
+    mixer.actions[j].cacheIndex = .Some(j)
+}
+
+fn swapBindings(mut mixer: AnimationMixer, i: u64, j: u64) {
+    if i == j { return }
+    let a = std.mem.replace(mut mixer.bindings[i], move PropertyMixer.default())
+    let b = std.mem.replace(mut mixer.bindings[j], move a)
+    mixer.bindings[i] = move b
+    mixer.bindings[i].cacheIndex = .Some(i)
+    mixer.bindings[j].cacheIndex = .Some(j)
+}
+
+/// `_isActiveAction(action)`: the action at `index` lies in the active region.
+pub fn AnimationMixer.isActiveAction(mixer: AnimationMixer, index: u64) -> bool {
+    index < mixer.nActiveActions
+}
+
+fn findActionByClipRoot(mixer: AnimationMixer, ck: str, rk: str) -> Option<u64> {
+    let i = mixer.actions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if mixer.actions[i].clipKey == ck && mixer.actions[i].rootKey == rk {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn findFirstActionForClip(mixer: AnimationMixer, ck: str) -> Option<u64> {
+    for i in 0..mixer.actions.len() {
+        if mixer.actions[i].clipKey == ck {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn findBinding(mixer: AnimationMixer, rk: str, path: str) -> Option<u64> {
+    for b in 0..mixer.bindings.len() {
+        if mixer.bindings[b].rootKey == rk && mixer.bindings[b].binding.path == path {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+fn addInactiveAction(mut mixer: AnimationMixer, mut action: AnimationAction) {
+    let ck = action.clipKey.clone()
+    let byClip = 0u64
+    for i in 0..mixer.actions.len() {
+        if mixer.actions[i].clipKey == ck { byClip += 1u64 }
+    }
+    action.byClipCacheIndex = .Some(byClip)
+    action.cacheIndex = .Some(mixer.actions.len())
+    mixer.actions.push(move action)
+}
+
+fn addInactiveBinding(mut mixer: AnimationMixer, mut pm: PropertyMixer) -> u64 {
+    let idx = mixer.bindings.len()
+    pm.cacheIndex = .Some(idx)
+    mixer.bindings.push(move pm)
+    idx
+}
+
+/// `_removeInactiveAction(action)` for the action at `index` (must be in the inactive
+/// region). Also drops the action's references to its bindings
+/// (`_removeInactiveBindingsForAction`).
+fn removeInactiveAction(mut mixer: AnimationMixer, index: u64) {
+    let lastIndex = mixer.actions.len() - 1u64
+    if index != lastIndex {
+        swapActions(mut mixer, index, lastIndex)
+    }
+    let removedClipKey = mixer.actions[lastIndex].clipKey.clone()
+    let removedRootKey = mixer.actions[lastIndex].rootKey.clone()
+    let removedByClip = mixer.actions[lastIndex].byClipCacheIndex ?? 0u64
+    let trackNames: Vec<str> = Vec.new()
+    for k in 0..mixer.actions[lastIndex].clip.tracks.len() {
+        trackNames.push(mixer.actions[lastIndex].clip.tracks[k].name.clone())
+    }
+    mixer.actions = mixer.actions.slice(0u64, lastIndex)
+    if index < mixer.actions.len() {
+        mixer.actions[index].cacheIndex = .Some(index)
+    }
+    // knownActions swap-remove bookkeeping (byClipCacheIndex of the last action of the clip)
+    let bestIndex = 0u64
+    let bestByClip = 0u64
+    let hasBest = false
+    for i in 0..mixer.actions.len() {
+        if mixer.actions[i].clipKey == removedClipKey {
+            let bci = mixer.actions[i].byClipCacheIndex ?? 0u64
+            if !hasBest || bci > bestByClip {
+                bestByClip = bci
+                bestIndex = i
+                hasBest = true
+            }
+        }
+    }
+    if hasBest && bestByClip != removedByClip {
+        mixer.actions[bestIndex].byClipCacheIndex = .Some(removedByClip)
+    }
+    // _removeInactiveBindingsForAction
+    for k in 0..trackNames.len() {
+        let found = findBinding(mixer, removedRootKey, trackNames[k])
+        if found is .Some(bi) {
+            if mixer.bindings[bi].referenceCount > 0u64 {
+                mixer.bindings[bi].referenceCount -= 1u64
+            }
+            if mixer.bindings[bi].referenceCount == 0u64 {
+                removeInactiveBinding(mut mixer, bi)
+            }
+        }
+    }
+}
+
+fn removeInactiveBinding(mut mixer: AnimationMixer, index: u64) {
+    let lastIndex = mixer.bindings.len() - 1u64
+    if index != lastIndex {
+        swapBindings(mut mixer, index, lastIndex)
+    }
+    mixer.bindings = mixer.bindings.slice(0u64, lastIndex)
+    if index < mixer.bindings.len() {
+        mixer.bindings[index].cacheIndex = .Some(index)
+    }
+}
+
+/// `_lendAction(action)`.
+fn lendAction(mut mixer: AnimationMixer, index: u64) {
+    let lastActiveIndex = mixer.nActiveActions
+    mixer.nActiveActions += 1u64
+    swapActions(mut mixer, index, lastActiveIndex)
+}
+
+/// `_takeBackAction(action)`.
+fn takeBackAction(mut mixer: AnimationMixer, index: u64) {
+    mixer.nActiveActions -= 1u64
+    swapActions(mut mixer, index, mixer.nActiveActions)
+}
+
+/// `_lendBinding(binding)`.
+fn lendBinding(mut mixer: AnimationMixer, index: u64) {
+    let lastActiveIndex = mixer.nActiveBindings
+    mixer.nActiveBindings += 1u64
+    swapBindings(mut mixer, index, lastActiveIndex)
+}
+
+/// `_takeBackBinding(binding)`.
+fn takeBackBinding(mut mixer: AnimationMixer, index: u64) {
+    mixer.nActiveBindings -= 1u64
+    swapBindings(mut mixer, index, mixer.nActiveBindings)
+}
+
+// ---------------------------------------------------------------------------
+// Binding apply / save / restore (honours localRoot)
+// ---------------------------------------------------------------------------
+
+fn saveBinding(mut mixer: AnimationMixer, bi: u64) {
+    let owner = mixer.bindings[bi].localRootOf
+    if owner is .Some(ai) {
+        let lr = mixer.actions[ai].localRoot ?? three.core.Object3D.default()
+        PropertyMixer.saveOriginalState(mut mixer.bindings[bi], lr)
+        mixer.actions[ai].localRoot = .Some(lr)
+    } else {
+        PropertyMixer.saveOriginalState(mut mixer.bindings[bi], mixer.root)
+    }
+}
+
+fn restoreBinding(mut mixer: AnimationMixer, bi: u64) {
+    let owner = mixer.bindings[bi].localRootOf
+    if owner is .Some(ai) {
+        let lr = mixer.actions[ai].localRoot ?? three.core.Object3D.default()
+        PropertyMixer.restoreOriginalState(mut mixer.bindings[bi], mut lr)
+        mixer.actions[ai].localRoot = .Some(lr)
+    } else {
+        PropertyMixer.restoreOriginalState(mut mixer.bindings[bi], mut mixer.root)
+    }
+}
+
+fn applyBinding(mut mixer: AnimationMixer, bi: u64, accuIndex: u64) {
+    let owner = mixer.bindings[bi].localRootOf
+    if owner is .Some(ai) {
+        let lr = mixer.actions[ai].localRoot ?? three.core.Object3D.default()
+        PropertyMixer.apply(mut mixer.bindings[bi], mut lr, accuIndex)
+        mixer.actions[ai].localRoot = .Some(lr)
+    } else {
+        PropertyMixer.apply(mut mixer.bindings[bi], mut mixer.root, accuIndex)
+    }
+}
+
+/// `_bindAction(action, prototypeAction)`: creates / reuses one PropertyMixer per track
+/// of the action's clip, keyed by `(rootKey, track.name)`.
+fn bindAction(mut mixer: AnimationMixer, actionIndex: u64, prototypeIndex: Option<u64>) {
+    let rootKey = mixer.actions[actionIndex].rootKey.clone()
+    let hasLocalRoot = mixer.actions[actionIndex].localRoot.is_some()
+    let nTracks = mixer.actions[actionIndex].clip.tracks.len()
+    for i in 0..nTracks {
+        let trackName = mixer.actions[actionIndex].clip.tracks[i].name.clone()
+        let existing = findBinding(mixer, rootKey, trackName)
+        if existing is .Some(bi) {
+            mixer.bindings[bi].referenceCount += 1u64
+            continue
+        }
+        let ppOpt: Option<ParsedTrackName> = .None
+        if prototypeIndex is .Some(pi) {
+            let protoName = mixer.actions[pi].clip.tracks[i].name.clone()
+            let protoRoot = mixer.actions[pi].rootKey.clone()
+            let pbi = findBinding(mixer, protoRoot, protoName)
+            if pbi is .Some(pb) {
+                ppOpt = .Some(mixer.bindings[pb].binding.parsedPath.clone())
+            }
+        }
+        let binding = PropertyBinding.new(mixer.root, trackName, ppOpt)
+        binding.rootKey = rootKey.clone()
+        if hasLocalRoot {
+            let lr = mixer.actions[actionIndex].localRoot ?? three.core.Object3D.default()
+            PropertyBinding.bind(mut binding, lr)
+        } else {
+            PropertyBinding.bind(mut binding, mixer.root)
+        }
+        let vtn = mixer.actions[actionIndex].clip.tracks[i].valueTypeName.clone()
+        let vsize = mixer.actions[actionIndex].clip.tracks[i].getValueSize()
+        let isString = mixer.actions[actionIndex].clip.tracks[i].kind == .String
+        let pm = PropertyMixer.new(move binding, vtn, vsize)
+        pm.rootKey = rootKey.clone()
+        if hasLocalRoot { pm.localRootOf = .Some(actionIndex) }
+        if isString {
+            pm.stringValues = mixer.actions[actionIndex].clip.tracks[i].stringValues.clone()
+        }
+        pm.referenceCount = 1u64
+        addInactiveBinding(mut mixer, mut pm)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Activation
+// ---------------------------------------------------------------------------
+
+/// `_activateAction(action)`.
+pub fn AnimationMixer.activateAction(mut mixer: AnimationMixer, index: u64) {
+    if AnimationMixer.isActiveAction(mixer, index) { return }
+    let rk = mixer.actions[index].rootKey.clone()
+    let nTracks = mixer.actions[index].clip.tracks.len()
+    for k in 0..nTracks {
+        let name = mixer.actions[index].clip.tracks[k].name.clone()
+        let found = findBinding(mixer, rk, name)
+        if found is .Some(bi) {
+            let first = mixer.bindings[bi].useCount == 0u64
+            mixer.bindings[bi].useCount += 1u64
+            if first {
+                // _lendBinding: move the binding into the active region, then save its
+                // original state (the binding now sits at lastActiveIndex).
+                let lastActiveIndex = mixer.nActiveBindings
+                mixer.nActiveBindings += 1u64
+                swapBindings(mut mixer, bi, lastActiveIndex)
+                saveBinding(mut mixer, lastActiveIndex)
+            }
+        }
+    }
+    lendAction(mut mixer, index)
+}
+
+/// `_deactivateAction(action)`.
+pub fn AnimationMixer.deactivateAction(mut mixer: AnimationMixer, index: u64) {
+    if !AnimationMixer.isActiveAction(mixer, index) { return }
+    let rk = mixer.actions[index].rootKey.clone()
+    let nTracks = mixer.actions[index].clip.tracks.len()
+    for k in 0..nTracks {
+        let name = mixer.actions[index].clip.tracks[k].name.clone()
+        let found = findBinding(mixer, rk, name)
+        if found is .Some(bi) {
+            if mixer.bindings[bi].useCount > 0u64 {
+                mixer.bindings[bi].useCount -= 1u64
+                if mixer.bindings[bi].useCount == 0u64 {
+                    restoreBinding(mut mixer, bi)
+                    takeBackBinding(mut mixer, bi)
+                }
+            }
+        }
+    }
+    takeBackAction(mut mixer, index)
+}
+
+// ---------------------------------------------------------------------------
+// clipAction / existingAction / update / setTime / getRoot / uncache
+// ---------------------------------------------------------------------------
+
+/// `clipAction(clip, optionalRoot)`: returns the index of the (possibly new) action
+/// for `clip` on `optionalRoot` (or the mixer root), using `clip.blendMode`.
+pub fn AnimationMixer.clipAction(
+    mut mixer: AnimationMixer,
+    clip: AnimationClip,
+    optionalRoot: Option<three.core.Object3D>
+) -> Option<u64> {
+    let blendMode = clip.blendMode
+    AnimationMixer.clipActionWithBlendMode(mut mixer, clip, optionalRoot, blendMode)
+}
+
+/// `clipAction(clip, optionalRoot, blendMode)` (explicit blend mode).
+pub fn AnimationMixer.clipActionWithBlendMode(
+    mut mixer: AnimationMixer,
+    clip: AnimationClip,
+    optionalRoot: Option<three.core.Object3D>,
+    blendMode: i64
+) -> Option<u64> {
+    let localRoot: Option<three.core.Object3D> = .None
+    let rootKey = rootKeyOf(mixer.root)
+    if optionalRoot is .Some(r) {
+        rootKey = rootKeyOf(r)
+        localRoot = .Some(r)
+    }
+    let ck = AnimationClip.key(clip)
+    let existing = findActionByClipRoot(mixer, ck, rootKey)
+    if existing is .Some(idx) {
+        if mixer.actions[idx].blendMode == blendMode {
+            return .Some(idx)
+        }
+    }
+    let prototypeIndex = findFirstActionForClip(mixer, ck)
+    let newAction = AnimationAction.new(clip, move localRoot, blendMode)
+    newAction.clipKey = ck
+    newAction.rootKey = rootKey
+    addInactiveAction(mut mixer, mut newAction)
+    let idx = mixer.actions.len() - 1u64
+    bindAction(mut mixer, idx, prototypeIndex)
+    .Some(idx)
+}
+
+/// `existingAction(clip, optionalRoot)`.
+pub fn AnimationMixer.existingAction(
+    mixer: AnimationMixer,
+    clip: AnimationClip,
+    optionalRoot: Option<three.core.Object3D>
+) -> Option<u64> {
+    let rootKey = rootKeyOf(mixer.root)
+    if optionalRoot is .Some(r) {
+        rootKey = rootKeyOf(r)
+    }
+    let ck = AnimationClip.key(clip)
+    findActionByClipRoot(mixer, ck, rootKey)
+}
+
+/// `stopAllAction()`.
+pub fn AnimationMixer.stopAllAction(mut mixer: AnimationMixer) {
+    let i = mixer.nActiveActions
+    while i > 0u64 {
+        i -= 1u64
+        AnimationMixer.stop(mut mixer, i)
+    }
+}
+
+/// `_update(time, deltaTime, timeDirection, accuIndex)` for the action at `index`:
+/// schedules start time, advances time scale / time / weight, evaluates interpolants
+/// into the property mixers and accumulates them (normal or additive).
+pub fn AnimationMixer.updateAction(
+    mut mixer: AnimationMixer,
+    index: u64,
+    time: f64,
+    deltaTimeIn: f64,
+    timeDirection: i64,
+    accuIndex: u64
+) {
+    let deltaTime = deltaTimeIn
+    if !mixer.actions[index].enabled {
+        AnimationAction.updateWeight(mut mixer.actions[index], time)
+        return
+    }
+    let startTime = mixer.actions[index].startTime
+    if startTime is .Some(st) {
+        let timeRunning = (time - st) * timeDirection.to_f64()
+        if timeRunning < 0.0 || timeDirection == 0i64 {
+            deltaTime = 0.0
+        } else {
+            mixer.actions[index].startTime = .None
+            deltaTime = timeDirection.to_f64() * timeRunning
+        }
+    }
+    let ts = AnimationAction.updateTimeScale(mut mixer.actions[index], time)
+    deltaTime *= ts
+    let tu = AnimationAction.updateTime(mut mixer.actions[index], deltaTime)
+    let clipTime = tu.clipTime
+    if tu.event == .Finished {
+        mixer.dispatcher.dispatchEvent(three.core.Event { kind: "finished" })
+    } else if tu.event == .Loop {
+        mixer.dispatcher.dispatchEvent(three.core.Event { kind: "loop" })
+    }
+    let weight = AnimationAction.updateWeight(mut mixer.actions[index], time)
+    if weight > 0.0 {
+        let blendMode = mixer.actions[index].blendMode
+        let additive = blendMode == three.constants.AdditiveAnimationBlendMode
+        let rk = mixer.actions[index].rootKey.clone()
+        let nTracks = mixer.actions[index].clip.tracks.len()
+        for j in 0..nTracks {
+            let name = mixer.actions[index].clip.tracks[j].name.clone()
+            let found = findBinding(mixer, rk, name)
+            if found is .Some(bi) {
+                mixer.actions[index].interpolants[j].evaluate(clipTime)
+                let res = mixer.actions[index].interpolants[j].resultBuffer.clone()
+                PropertyMixer.setValueFromResult(mut mixer.bindings[bi], res)
+                if additive {
+                    PropertyMixer.accumulateAdditive(mut mixer.bindings[bi], weight)
+                } else {
+                    PropertyMixer.accumulate(mut mixer.bindings[bi], accuIndex, weight)
+                }
+            }
+        }
+    }
+}
+
+/// `update(deltaTime)`: advances the mixer time and all active actions, then applies
+/// the active property mixers to the root.
+pub fn AnimationMixer.update(mut mixer: AnimationMixer, deltaTimeIn: f64) {
+    let deltaTime = deltaTimeIn * mixer.timeScale
+    mixer.time += deltaTime
+    let time = mixer.time
+    let timeDirection = 0i64
+    if deltaTime > 0.0 { timeDirection = 1i64 }
+    else if deltaTime < 0.0 { timeDirection = -1i64 }
+    mixer.accuIndex = mixer.accuIndex ^ 1u64
+    let accuIndex = mixer.accuIndex
+    let nActions = mixer.nActiveActions
+    for i in 0..nActions {
+        AnimationMixer.updateAction(mut mixer, i, time, deltaTime, timeDirection, accuIndex)
+    }
+    let nBindings = mixer.nActiveBindings
+    for i in 0..nBindings {
+        applyBinding(mut mixer, i, accuIndex)
+    }
+}
+
+/// `setTime(time)`: resets the mixer and every action to time 0, then updates to `time`.
+pub fn AnimationMixer.setTime(mut mixer: AnimationMixer, time: f64) {
+    mixer.time = 0.0
+    for i in 0..mixer.actions.len() {
+        mixer.actions[i].time = 0.0
+        mixer.actions[i].loopCount = -1i64
+    }
+    AnimationMixer.update(mut mixer, time)
+}
+
+/// `getRoot()` -> copy of the mixer root.
+pub fn AnimationMixer.getRoot(mixer: AnimationMixer) -> three.core.Object3D {
+    mixer.root.clone()
+}
+
+/// `uncacheClip(clip)`.
+pub fn AnimationMixer.uncacheClip(mut mixer: AnimationMixer, clip: AnimationClip) {
+    let ck = AnimationClip.key(clip)
+    while true {
+        let found = findFirstActionForClip(mixer, ck)
+        if found is .None { break }
+        let idx = found ?? 0u64
+        let wasActive = idx < mixer.nActiveActions
+        AnimationMixer.deactivateAction(mut mixer, idx)
+        let ci = if wasActive { mixer.nActiveActions } else { idx }
+        removeInactiveAction(mut mixer, ci)
+    }
+}
+
+/// `uncacheRoot(root)`.
+pub fn AnimationMixer.uncacheRoot(mut mixer: AnimationMixer, root: three.core.Object3D) {
+    let rk = rootKeyOf(root)
+    while true {
+        let found: Option<u64> = .None
+        for i in 0..mixer.actions.len() {
+            if mixer.actions[i].rootKey == rk {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .None { break }
+        let idx = found ?? 0u64
+        let wasActive = idx < mixer.nActiveActions
+        AnimationMixer.deactivateAction(mut mixer, idx)
+        let ci = if wasActive { mixer.nActiveActions } else { idx }
+        removeInactiveAction(mut mixer, ci)
+    }
+    while true {
+        let found: Option<u64> = .None
+        for b in 0..mixer.bindings.len() {
+            if mixer.bindings[b].rootKey == rk {
+                found = .Some(b)
+                break
+            }
+        }
+        if found is .None { break }
+        let bi = found ?? 0u64
+        restoreBinding(mut mixer, bi)
+        removeInactiveBinding(mut mixer, bi)
+    }
+}
+
+/// `uncacheAction(clip, optionalRoot)`.
+pub fn AnimationMixer.uncacheAction(
+    mut mixer: AnimationMixer,
+    clip: AnimationClip,
+    optionalRoot: Option<three.core.Object3D>
+) {
+    let existing = AnimationMixer.existingAction(mixer, clip, optionalRoot)
+    if existing is .Some(idx) {
+        let wasActive = idx < mixer.nActiveActions
+        AnimationMixer.deactivateAction(mut mixer, idx)
+        let ci = if wasActive { mixer.nActiveActions } else { idx }
+        removeInactiveAction(mut mixer, ci)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AnimationAction operations (three.js `action.method(...)`, here `mixer.method(i, ...)`)
+// ---------------------------------------------------------------------------
+
+/// `action.play()`: activates the action (schedules it for `update`).
+pub fn AnimationMixer.play(mut mixer: AnimationMixer, index: u64) {
+    AnimationMixer.activateAction(mut mixer, index)
+}
+
+/// `action.stop()`: deactivates the action and resets it.
+pub fn AnimationMixer.stop(mut mixer: AnimationMixer, index: u64) {
+    AnimationMixer.deactivateAction(mut mixer, index)
+    mixer.actions[index].reset()
+}
+
+/// `action.reset()`.
+pub fn AnimationMixer.reset(mut mixer: AnimationMixer, index: u64) {
+    mixer.actions[index].reset()
+}
+
+/// `action.startAt(time)`.
+pub fn AnimationMixer.startAt(mut mixer: AnimationMixer, index: u64, time: f64) {
+    mixer.actions[index].startAt(time)
+}
+
+/// `action.setLoop(mode, repetitions)`.
+pub fn AnimationMixer.setLoop(mut mixer: AnimationMixer, index: u64, mode: i64, repetitions: f64) {
+    mixer.actions[index].setLoop(mode, repetitions)
+}
+
+/// `action.setEffectiveWeight(weight)`.
+pub fn AnimationMixer.setEffectiveWeight(mut mixer: AnimationMixer, index: u64, weight: f64) {
+    mixer.actions[index].setEffectiveWeight(weight)
+}
+
+/// `action.getEffectiveWeight()`.
+pub fn AnimationMixer.getEffectiveWeight(mixer: AnimationMixer, index: u64) -> f64 {
+    mixer.actions[index].getEffectiveWeight()
+}
+
+/// `action.fadeIn(duration)`.
+pub fn AnimationMixer.fadeIn(mut mixer: AnimationMixer, index: u64, duration: f64) {
+    let now = mixer.time
+    mixer.actions[index].fadeIn(now, duration)
+}
+
+/// `action.fadeOut(duration)`.
+pub fn AnimationMixer.fadeOut(mut mixer: AnimationMixer, index: u64, duration: f64) {
+    let now = mixer.time
+    mixer.actions[index].fadeOut(now, duration)
+}
+
+/// `action.crossFadeFrom(fadeOutAction, duration, warp)`.
+pub fn AnimationMixer.crossFadeFrom(
+    mut mixer: AnimationMixer,
+    index: u64,
+    fadeOutIndex: u64,
+    duration: f64,
+    warp: bool
+) {
+    if index == fadeOutIndex { return }
+    let now = mixer.time
+    AnimationAction.crossFadeFrom(mut mixer.actions[index], now, mut mixer.actions[fadeOutIndex], duration, warp)
+}
+
+/// `action.crossFadeTo(fadeInAction, duration, warp)`.
+pub fn AnimationMixer.crossFadeTo(
+    mut mixer: AnimationMixer,
+    index: u64,
+    fadeInIndex: u64,
+    duration: f64,
+    warp: bool
+) {
+    if index == fadeInIndex { return }
+    let now = mixer.time
+    AnimationAction.crossFadeTo(mixer.actions[index], now, mut mixer.actions[fadeInIndex], duration, warp)
+}
+
+/// `action.stopFading()`.
+pub fn AnimationMixer.stopFading(mut mixer: AnimationMixer, index: u64) {
+    mixer.actions[index].stopFading()
+}
+
+/// `action.setEffectiveTimeScale(timeScale)`.
+pub fn AnimationMixer.setEffectiveTimeScale(mut mixer: AnimationMixer, index: u64, timeScale: f64) {
+    mixer.actions[index].setEffectiveTimeScale(timeScale)
+}
+
+/// `action.getEffectiveTimeScale()`.
+pub fn AnimationMixer.getEffectiveTimeScale(mixer: AnimationMixer, index: u64) -> f64 {
+    mixer.actions[index].getEffectiveTimeScale()
+}
+
+/// `action.setDuration(duration)`.
+pub fn AnimationMixer.setDuration(mut mixer: AnimationMixer, index: u64, duration: f64) {
+    mixer.actions[index].setDuration(duration)
+}
+
+/// `action.syncWith(action)`.
+pub fn AnimationMixer.syncWith(mut mixer: AnimationMixer, index: u64, otherIndex: u64) {
+    let other = mixer.actions[otherIndex].clone()
+    mixer.actions[index].syncWith(other)
+}
+
+/// `action.halt(duration)`.
+pub fn AnimationMixer.halt(mut mixer: AnimationMixer, index: u64, duration: f64) {
+    let now = mixer.time
+    mixer.actions[index].halt(now, duration)
+}
+
+/// `action.warp(startTimeScale, endTimeScale, duration)`.
+pub fn AnimationMixer.warp(
+    mut mixer: AnimationMixer,
+    index: u64,
+    startTimeScale: f64,
+    endTimeScale: f64,
+    duration: f64
+) {
+    let now = mixer.time
+    mixer.actions[index].warp(now, startTimeScale, endTimeScale, duration)
+}
+
+/// `action.stopWarping()`.
+pub fn AnimationMixer.stopWarping(mut mixer: AnimationMixer, index: u64) {
+    mixer.actions[index].stopWarping()
+}
+
+/// `action.isRunning()`.
+pub fn AnimationMixer.isRunning(mixer: AnimationMixer, index: u64) -> bool {
+    let active = AnimationMixer.isActiveAction(mixer, index)
+    mixer.actions[index].isRunning(active)
+}
+
+/// `action.isScheduled()`.
+pub fn AnimationMixer.isScheduled(mixer: AnimationMixer, index: u64) -> bool {
+    AnimationMixer.isActiveAction(mixer, index)
+}
+
+/// `action.getClip()` -> copy of the action's clip.
+pub fn AnimationMixer.getClip(mixer: AnimationMixer, index: u64) -> AnimationClip {
+    mixer.actions[index].getClip()
+}
+
+/// `action.getRoot()`: the action's local root when set, otherwise the mixer root
+/// (a copy; local roots are written back by `update`).
+pub fn AnimationMixer.getActionRoot(mixer: AnimationMixer, index: u64) -> three.core.Object3D {
+    let lr = mixer.actions[index].localRoot.clone()
+    if lr is .Some(r) {
+        return r
+    }
+    mixer.root.clone()
+}

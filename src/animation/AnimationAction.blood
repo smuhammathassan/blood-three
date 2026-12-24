@@ -1,0 +1,481 @@
+/// Port of three/src/animation/AnimationAction.js (three.js r189dev).
+/// Per-clip playback state: time, loop mode, weight/time-scale fading & warping,
+/// interpolants and bindings.
+///
+/// Port notes / deviations (value semantics):
+/// - three.js `AnimationAction` holds a reference to its `AnimationMixer`, its
+///   PropertyMixers and its PropertyBindings. In Blood the mixer owns its actions
+///   (`mixer.actions: Vec<AnimationAction>`) and its mixers (`mixer.bindings`); an action
+///   stores the `clipKey` / `rootKey` cache keys and the mixer resolves the PropertyMixer
+///   of track j by `(rootKey, track.name)` (three.js holds `_propertyBindings` references;
+///   storing indices would go stale when the mixer's binding array is swapped).
+///   Everything that needs the mixer's pools or other actions lives on
+///   `AnimationMixer` taking an action index: `mixer.play(i)`, `mixer.stop(i)`,
+///   `mixer.reset(i)`, `mixer.fadeIn(i, d)`, `mixer.fadeOut(i, d)`,
+///   `mixer.crossFadeFrom(i, j, d, warp)`, `mixer.crossFadeTo(i, j, d, warp)`,
+///   `mixer.setLoop(i, mode, reps)`, `mixer.setEffectiveWeight(i, w)`,
+///   `mixer.setEffectiveTimeScale(i, ts)`, `mixer.setDuration(i, d)`,
+///   `mixer.syncWith(i, j)`, `mixer.halt(i, d)`, `mixer.warp(i, s, e, d)`,
+///   `mixer.stopFading(i)`, `mixer.stopWarping(i)`, `mixer.startAt(i, t)`,
+///   `mixer.isRunning(i)`, `mixer.isScheduled(i)`, `mixer.getEffectiveWeight(i)`,
+///   `mixer.getEffectiveTimeScale(i)`, `mixer.getClip(i)`, `mixer.getActionRoot(i)`.
+/// - The same operations exist as methods here on a *detached* action value, taking
+///   `now` (the mixer time) where three.js reads `this._mixer.time`: `reset`, `stopFading`,
+///   `stopWarping`, `setEffectiveWeight`, `setEffectiveTimeScale`, `setDuration`,
+///   `syncWith`, `scheduleFading`, `fadeIn`, `fadeOut`, `warp`, `halt`, `crossFadeFrom`,
+///   `crossFadeTo`, `updateWeight`, `updateTimeScale`, `updateTime`, `setEndings`.
+///   `_update` (evaluating interpolants, accumulating into property mixers and
+///   dispatching 'finished'/'loop') is `AnimationMixer.updateAction`.
+/// - Control interpolants (`_weightInterpolant`, `_timeScaleInterpolant`) are owned by
+///   the action (`Option<three.math.Interpolant>`) and *dropped* when fading/warping
+///   ends instead of being returned to the mixer's lend/take-back pool. Behaviour is
+///   identical; only the recycling pool (and its `stats.controlInterpolants`) is gone.
+/// - `interpolantSettings` is shared by reference with every interpolant in three.js;
+///   here `setEndings`/`setEndings` copies it into each interpolant's `settings`.
+/// - `_updateTime` returns a `TimeUpdate` (clip time + `ActionEvent` Finished/Loop +
+///   direction/loopDelta) instead of dispatching `EventDispatcher` events itself, because
+///   the `three.core.Event` struct only carries `kind`; `AnimationMixer` dispatches the
+///   event after updating the action.
+/// - `getMixer()` is not available (the action has no mixer reference); `getClip()`
+///   returns a copy; `getRoot()` is `AnimationMixer.getActionRoot(i)`.
+/// - `clipTime` getter does not exist in this r189dev source; the clip time is the
+///   `clipTime` field of the update result / `_updateTime` return value.
+namespace three.animation
+
+@derive(Copy, Eq)
+pub enum ActionEvent { None, Finished, Loop }
+
+/// Result of `AnimationAction.updateTime` (the JS `_updateTime` return value plus the
+/// event it would dispatch).
+@derive(Copy)
+pub struct TimeUpdate {
+    pub clipTime: f64 = 0.0
+    pub event: ActionEvent = .None
+    pub direction: i64 = 0
+    pub loopDelta: f64 = 0.0
+}
+
+pub struct AnimationAction {
+    pub clip: AnimationClip = AnimationClip.default()
+    /// three.js `_localRoot` (optional alternative root owned by the action).
+    pub localRoot: Option<three.core.Object3D> = .None
+    pub blendMode: i64 = three.constants.NormalAnimationBlendMode
+    pub interpolantSettings: three.math.InterpolantSettings = three.math.InterpolantSettings.default()
+    pub interpolants: Vec<three.math.Interpolant> = Vec.new()
+    /// Memory-manager cache index in `mixer.actions` (three.js `_cacheIndex`).
+    pub cacheIndex: Option<u64> = .None
+    pub byClipCacheIndex: Option<u64> = .None
+    pub weightInterpolant: Option<three.math.Interpolant> = .None
+    pub timeScaleInterpolant: Option<three.math.Interpolant> = .None
+    pub restoreTimeScale: Option<f64> = .None
+    pub loopMode: i64 = three.constants.LoopRepeat
+    pub loopCount: i64 = -1i64
+    pub startTime: Option<f64> = .None
+    pub time: f64 = 0.0
+    pub timeScale: f64 = 1.0
+    pub effectiveTimeScale: f64 = 1.0
+    pub weight: f64 = 1.0
+    pub effectiveWeight: f64 = 1.0
+    pub repetitions: f64 = std.f64.INFINITY
+    pub paused: bool = false
+    pub enabled: bool = true
+    pub clampWhenFinished: bool = false
+    pub zeroSlopeAtStart: bool = true
+    pub zeroSlopeAtEnd: bool = true
+    /// Mixer cache keys (see AnimationMixer.blood).
+    pub clipKey: str = ""
+    pub rootKey: str = ""
+}
+
+pub fn AnimationAction.default() -> AnimationAction {
+    AnimationAction {}
+}
+
+/// Builds an action for `clip`: creates the interpolants (`track.createInterpolant`)
+/// with `ZeroCurvatureEnding` settings. `localRoot` None -> the mixer root.
+pub fn AnimationAction.new(
+    clip: AnimationClip,
+    move localRoot: Option<three.core.Object3D>,
+    blendMode: i64
+) -> AnimationAction {
+    let a = AnimationAction {}
+    a.clip = clip.clone()
+    a.clipKey = AnimationClip.key(clip)
+    a.blendMode = blendMode
+    match localRoot {
+        .Some(r) => {
+            a.rootKey = rootKeyOf(r)
+            a.localRoot = .Some(r)
+        }
+        .None => {
+            a.localRoot = .None
+            a.rootKey = ""
+        }
+    }
+    for i in 0..a.clip.tracks.len() {
+        let it = KeyframeTrack.createInterpolant(a.clip.tracks[i])
+        it.settings = a.interpolantSettings
+        a.interpolants.push(move it)
+    }
+    a
+}
+
+/// `setLoop(mode, repetitions)`.
+pub fn AnimationAction.setLoop(mut a: AnimationAction, mode: i64, repetitions: f64) {
+    a.loopMode = mode
+    a.repetitions = repetitions
+}
+
+/// `startAt(time)`.
+pub fn AnimationAction.startAt(mut a: AnimationAction, time: f64) {
+    a.startTime = .Some(time)
+}
+
+/// `getEffectiveWeight()`.
+pub fn AnimationAction.getEffectiveWeight(a: AnimationAction) -> f64 {
+    a.effectiveWeight
+}
+
+/// `getEffectiveTimeScale()`.
+pub fn AnimationAction.getEffectiveTimeScale(a: AnimationAction) -> f64 {
+    a.effectiveTimeScale
+}
+
+/// `getClip()` -> copy of the clip.
+pub fn AnimationAction.getClip(a: AnimationAction) -> AnimationClip {
+    a.clip.clone()
+}
+
+/// `isRunning()` without the mixer: `isActive` stands in for
+/// `mixer._isActiveAction(action)`.
+pub fn AnimationAction.isRunning(a: AnimationAction, isActive: bool) -> bool {
+    a.enabled && !a.paused && a.timeScale != 0.0 && a.startTime.is_none() && isActive
+}
+
+/// `stopFading()`: drops the weight interpolant (three.js returns it to the mixer pool).
+pub fn AnimationAction.stopFading(mut a: AnimationAction) {
+    if a.weightInterpolant.is_some() {
+        a.weightInterpolant = .None
+    }
+}
+
+/// `stopWarping()`: drops the time-scale interpolant and the saved time scale.
+pub fn AnimationAction.stopWarping(mut a: AnimationAction) {
+    if a.timeScaleInterpolant.is_some() {
+        a.timeScaleInterpolant = .None
+    }
+    a.restoreTimeScale = .None
+}
+
+/// `setEffectiveWeight(weight)`.
+pub fn AnimationAction.setEffectiveWeight(mut a: AnimationAction, weight: f64) {
+    a.weight = weight
+    a.effectiveWeight = if a.enabled { weight } else { 0.0 }
+    a.stopFading()
+}
+
+/// `setEffectiveTimeScale(timeScale)`.
+pub fn AnimationAction.setEffectiveTimeScale(mut a: AnimationAction, timeScale: f64) {
+    a.timeScale = timeScale
+    a.effectiveTimeScale = if a.paused { 0.0 } else { timeScale }
+    a.stopWarping()
+}
+
+/// `setDuration(duration)`.
+pub fn AnimationAction.setDuration(mut a: AnimationAction, duration: f64) {
+    a.timeScale = a.clip.duration / duration
+    a.stopWarping()
+}
+
+/// `syncWith(action)`.
+pub fn AnimationAction.syncWith(mut a: AnimationAction, other: AnimationAction) {
+    a.time = other.time
+    a.timeScale = other.timeScale
+    a.stopWarping()
+}
+
+/// `reset()`: paused=false, enabled=true, time=0, forget loops/schedule/fades/warps.
+pub fn AnimationAction.reset(mut a: AnimationAction) {
+    a.paused = false
+    a.enabled = true
+    a.time = 0.0
+    a.loopCount = -1i64
+    a.startTime = .None
+    a.stopFading()
+    a.stopWarping()
+}
+
+/// `_scheduleFading(duration, weightNow, weightThen)` with `now` = mixer time.
+pub fn AnimationAction.scheduleFading(
+    mut a: AnimationAction,
+    now: f64,
+    duration: f64,
+    weightNow: f64,
+    weightThen: f64
+) {
+    if a.weightInterpolant.is_none() {
+        let pp: Vec<f64> = [0.0, 0.0]
+        let sv: Vec<f64> = [0.0, 0.0]
+        a.weightInterpolant = .Some(three.math.Interpolant.new(.Linear, move pp, move sv, 1u64))
+    }
+    let taken = std.mem.replace(mut a.weightInterpolant, move .None)
+    if taken is .Some(it) {
+        it.parameterPositions[0u64] = now
+        it.parameterPositions[1u64] = now + duration
+        it.sampleValues[0u64] = weightNow
+        it.sampleValues[1u64] = weightThen
+        a.weightInterpolant = .Some(it)
+    }
+}
+
+/// `fadeIn(duration)` (from 0 to 1).
+pub fn AnimationAction.fadeIn(mut a: AnimationAction, now: f64, duration: f64) {
+    a.scheduleFading(now, duration, 0.0, 1.0)
+}
+
+/// `fadeOut(duration)` (from 1 to 0).
+pub fn AnimationAction.fadeOut(mut a: AnimationAction, now: f64, duration: f64) {
+    a.scheduleFading(now, duration, 1.0, 0.0)
+}
+
+/// `warp(startTimeScale, endTimeScale, duration)` with `now` = mixer time.
+pub fn AnimationAction.warp(
+    mut a: AnimationAction,
+    now: f64,
+    startTimeScale: f64,
+    endTimeScale: f64,
+    duration: f64
+) {
+    let timeScale = a.timeScale
+    if a.timeScaleInterpolant.is_none() {
+        let pp: Vec<f64> = [0.0, 0.0]
+        let sv: Vec<f64> = [0.0, 0.0]
+        a.timeScaleInterpolant = .Some(three.math.Interpolant.new(.Linear, move pp, move sv, 1u64))
+    }
+    let taken = std.mem.replace(mut a.timeScaleInterpolant, move .None)
+    if taken is .Some(it) {
+        it.parameterPositions[0u64] = now
+        it.parameterPositions[1u64] = now + duration
+        it.sampleValues[0u64] = startTimeScale / timeScale
+        it.sampleValues[1u64] = endTimeScale / timeScale
+        a.timeScaleInterpolant = .Some(it)
+    }
+}
+
+/// `halt(duration)`.
+pub fn AnimationAction.halt(mut a: AnimationAction, now: f64, duration: f64) {
+    a.warp(now, a.effectiveTimeScale, 0.0, duration)
+}
+
+/// `crossFadeFrom(fadeOutAction, duration, warp)` with `now` = mixer time.
+pub fn AnimationAction.crossFadeFrom(
+    mut a: AnimationAction,
+    now: f64,
+    mut fadeOutAction: AnimationAction,
+    duration: f64,
+    warp: bool
+) {
+    fadeOutAction.fadeOut(now, duration)
+    a.fadeIn(now, duration)
+    if warp {
+        let fadeInDuration = a.clip.duration
+        let fadeOutDuration = fadeOutAction.clip.duration
+        let startEndRatio = fadeOutDuration / fadeInDuration
+        let endStartRatio = fadeInDuration / fadeOutDuration
+        fadeOutAction.restoreTimeScale = .Some(fadeOutAction.timeScale)
+        a.restoreTimeScale = .Some(a.timeScale)
+        fadeOutAction.warp(now, 1.0, startEndRatio, duration)
+        a.warp(now, endStartRatio, 1.0, duration)
+    }
+}
+
+/// `crossFadeTo(fadeInAction, duration, warp)`: `fadeInAction.crossFadeFrom(this, ...)`.
+pub fn AnimationAction.crossFadeTo(
+    a: AnimationAction,
+    now: f64,
+    mut fadeInAction: AnimationAction,
+    duration: f64,
+    warp: bool
+) {
+    fadeInAction.crossFadeFrom(now, a, duration, warp)
+}
+
+/// `_updateWeight(time)`: current weight (multiplied by the fade interpolant). When
+/// the fade has finished the interpolant is dropped and `enabled` is cleared if the
+/// fade ended at weight 0.
+pub fn AnimationAction.updateWeight(mut a: AnimationAction, time: f64) -> f64 {
+    let weight = 0.0
+    if a.enabled {
+        weight = a.weight
+        if a.weightInterpolant.is_some() {
+            let taken = std.mem.replace(mut a.weightInterpolant, move .None)
+            if taken is .Some(it) {
+                it.evaluate(time)
+                let interpolantValue = it.resultBuffer[0u64]
+                weight *= interpolantValue
+                if time > it.parameterPositions[1u64] {
+                    // stopFading(): interpolant dropped
+                    if interpolantValue == 0.0 {
+                        a.enabled = false
+                    }
+                } else {
+                    a.weightInterpolant = .Some(it)
+                }
+            }
+        }
+    }
+    a.effectiveWeight = weight
+    weight
+}
+
+/// `_updateTimeScale(time)`: current time scale (multiplied by the warp interpolant).
+pub fn AnimationAction.updateTimeScale(mut a: AnimationAction, time: f64) -> f64 {
+    let timeScale = 0.0
+    if !a.paused {
+        timeScale = a.timeScale
+        if a.timeScaleInterpolant.is_some() {
+            let taken = std.mem.replace(mut a.timeScaleInterpolant, move .None)
+            if taken is .Some(it) {
+                it.evaluate(time)
+                let interpolantValue = it.resultBuffer[0u64]
+                timeScale *= interpolantValue
+                if time > it.parameterPositions[1u64] {
+                    if timeScale == 0.0 {
+                        a.paused = true
+                    } else {
+                        if a.restoreTimeScale is .Some(rts) {
+                            timeScale = rts
+                        }
+                        a.timeScale = timeScale
+                    }
+                    a.restoreTimeScale = .None
+                } else {
+                    a.timeScaleInterpolant = .Some(it)
+                }
+            }
+        }
+    }
+    a.effectiveTimeScale = timeScale
+    timeScale
+}
+
+/// `_setEndings(atStart, atEnd, pingPong)`: updates the shared interpolant settings
+/// (copied into every interpolant) and resets their cached key indices on change.
+pub fn AnimationAction.setEndings(mut a: AnimationAction, atStart: bool, atEnd: bool, pingPong: bool) {
+    let settings = a.interpolantSettings
+    let endingStart = settings.endingStart
+    let endingEnd = settings.endingEnd
+    let s = settings
+    if pingPong {
+        s.endingStart = three.constants.ZeroSlopeEnding
+        s.endingEnd = three.constants.ZeroSlopeEnding
+    } else {
+        if atStart {
+            s.endingStart = if a.zeroSlopeAtStart { three.constants.ZeroSlopeEnding } else { three.constants.ZeroCurvatureEnding }
+        } else {
+            s.endingStart = three.constants.WrapAroundEnding
+        }
+        if atEnd {
+            s.endingEnd = if a.zeroSlopeAtEnd { three.constants.ZeroSlopeEnding } else { three.constants.ZeroCurvatureEnding }
+        } else {
+            s.endingEnd = three.constants.WrapAroundEnding
+        }
+    }
+    a.interpolantSettings = s
+    let changed = s.endingStart != endingStart || s.endingEnd != endingEnd
+    for i in 0..a.interpolants.len() {
+        a.interpolants[i].settings = s
+        if changed {
+            a.interpolants[i].cachedIndex = 0u64
+        }
+    }
+}
+
+/// `_updateTime(deltaTime)`: advances `time`/`loopCount`, applies loop mode and
+/// endings, and reports the clip time and the event three.js would dispatch.
+pub fn AnimationAction.updateTime(mut a: AnimationAction, deltaTime: f64) -> TimeUpdate {
+    let duration = a.clip.duration
+    let loopMode = a.loopMode
+    let time = a.time + deltaTime
+    let loopCount = a.loopCount
+    let pingPong = loopMode == three.constants.LoopPingPong
+    let out = TimeUpdate {}
+    if deltaTime == 0.0 {
+        if loopCount == -1i64 {
+            out.clipTime = time
+            return out
+        }
+        if pingPong && (loopCount & 1i64) == 1i64 {
+            out.clipTime = duration - time
+        } else {
+            out.clipTime = time
+        }
+        return out
+    }
+    if loopMode == three.constants.LoopOnce {
+        if loopCount == -1i64 {
+            a.loopCount = 0i64
+            a.setEndings(true, true, false)
+        }
+        let stop = false
+        if time >= duration {
+            time = duration
+            stop = true
+        } else if time < 0.0 {
+            time = 0.0
+            stop = true
+        }
+        if stop {
+            if a.clampWhenFinished { a.paused = true } else { a.enabled = false }
+            a.time = time
+            out.event = .Finished
+            out.direction = if deltaTime < 0.0 { -1i64 } else { 1i64 }
+        } else {
+            a.time = time
+        }
+        out.clipTime = time
+        return out
+    }
+    // repetitive: LoopRepeat or LoopPingPong
+    if loopCount == -1i64 {
+        if deltaTime >= 0.0 {
+            loopCount = 0i64
+            a.setEndings(true, a.repetitions == 0.0, pingPong)
+        } else {
+            a.setEndings(a.repetitions == 0.0, true, pingPong)
+        }
+    }
+    if time >= duration || time < 0.0 {
+        let loopDelta = std.f64.floor(time / duration)
+        time -= duration * loopDelta
+        loopCount += std.f64.abs(loopDelta).to_i64()
+        let pending = a.repetitions - loopCount.to_f64()
+        if pending <= 0.0 {
+            if a.clampWhenFinished { a.paused = true } else { a.enabled = false }
+            time = if deltaTime > 0.0 { duration } else { 0.0 }
+            a.time = time
+            out.event = .Finished
+            out.direction = if deltaTime > 0.0 { 1i64 } else { -1i64 }
+        } else {
+            if pending == 1.0 {
+                let atStart = deltaTime < 0.0
+                a.setEndings(atStart, !atStart, pingPong)
+            } else {
+                a.setEndings(false, false, pingPong)
+            }
+            a.loopCount = loopCount
+            a.time = time
+            out.event = .Loop
+            out.loopDelta = loopDelta
+        }
+    } else {
+        a.loopCount = loopCount
+        a.time = time
+    }
+    if pingPong && (loopCount & 1i64) == 1i64 {
+        out.clipTime = duration - time
+    } else {
+        out.clipTime = time
+    }
+    out
+}

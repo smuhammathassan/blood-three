@@ -1,0 +1,261 @@
+/// Port of three/src/renderers/common/Pipelines.js (three.js r189dev).
+/// Cache of compiled render/pipelines and shader programs, reference-counted by usage
+/// (`usedTimes`), with three.js's cache-key formulas.
+///
+/// Port notes / deviations:
+/// - three.js extends `DataMap` (`WeakMap<renderObject/computeNode, {pipeline,
+///   version}>`) and calls into `backend`, `nodes`, `info`, creating
+///   `RenderObjectPipeline` / `ComputePipeline` / `ProgrammableStage` objects. Those
+///   subsystems are not ported and Blood has no weak maps, so:
+///   - per-object records live in `objectData: std.Map<u64, PipelineObjectData>`
+///     (`pipeline_id`, `version`), keyed by render-object / compute-node id;
+///   - `caches: std.Map<str, u64>` maps cache key → pipeline id (ids from
+///     `nextPipelineId`);
+///   - `programsVertex/Fragment/Compute: std.Map<str, u64>` map shader code → program
+///     (stage) id (ids from `nextProgramId`);
+///   - `pipelineRecords` / `programRecords` store the ref-count data; strings are kept
+///     in `cacheKeys` / `programCodes` vectors (records stay `Copy` for `std.Map.get`).
+/// - Backend calls (`createProgram`, `createRenderPipeline`, `createComputePipeline`,
+///   `destroyPipeline`, `destroyProgram`, `needsRenderUpdate`, `getRenderCacheKey`) are
+///   not available; the methods port the cache/refcount logic and return ids; the
+///   caller performs the backend call when `created == true`.
+/// - `_getComputeCacheKey(computeNode, stageCompute)` is
+///   `"<computeNode.id>,<stageCompute.id>"`; `_getRenderCacheKey` is
+///   `"<stageVertex.id>,<stageFragment.id>,<backendCacheKey>"`, as in three.js.
+/// - `delete(object)` drops an object's record and decrements refs (returns whether a
+///   record existed).
+namespace three.renderers.common
+
+@derive(Copy)
+pub struct PipelineObjectData {
+    pub hasPipeline: bool = false
+    pub pipeline_id: u64 = 0
+    pub version: u64 = 0
+}
+
+@derive(Copy)
+pub struct PipelineRecord {
+    pub cacheKeyIndex: u64 = 0
+    pub isCompute: bool = false
+    pub usedTimes: u64 = 0
+    pub vertexProgram_id: u64 = 0
+    pub fragmentProgram_id: u64 = 0
+    pub computeProgram_id: u64 = 0
+}
+
+@derive(Copy)
+pub struct ProgramRecord {
+    pub codeIndex: u64 = 0
+    pub stage: i64 = 0
+    pub usedTimes: u64 = 0
+    pub id: u64 = 0
+}
+
+@derive(Copy)
+pub struct PipelineLookup {
+    pub id: u64 = 0
+    pub created: bool = false
+}
+
+pub struct Pipelines {
+    pub backend_id: u64 = 0
+    pub nodes_id: u64 = 0
+    pub info_id: u64 = 0
+    pub bindings_id: Option<u64> = .None
+    pub caches: std.Map<str, u64> = std.Map.new()
+    pub programsVertex: std.Map<str, u64> = std.Map.new()
+    pub programsFragment: std.Map<str, u64> = std.Map.new()
+    pub programsCompute: std.Map<str, u64> = std.Map.new()
+    pub objectData: std.Map<u64, PipelineObjectData> = std.Map.new()
+    pub pipelineRecords: std.Map<u64, PipelineRecord> = std.Map.new()
+    pub programRecords: std.Map<u64, ProgramRecord> = std.Map.new()
+    pub cacheKeys: Vec<str> = Vec.new()
+    pub programCodes: Vec<str> = Vec.new()
+    pub nextPipelineId: u64 = 1
+    pub nextProgramId: u64 = 1
+}
+
+pub fn Pipelines.new(backend_id: u64, nodes_id: u64, info_id: u64) -> Pipelines {
+    return Pipelines { backend_id: backend_id, nodes_id: nodes_id, info_id: info_id }
+}
+
+/// `_getComputeCacheKey(computeNode, stageCompute)`.
+pub fn Pipelines._getComputeCacheKey(p: Pipelines, compute_node_id: u64, stage_compute_id: u64) -> str {
+    return "${compute_node_id},${stage_compute_id}"
+}
+
+/// `_getRenderCacheKey(renderObject, stageVertex, stageFragment)`:
+/// `"<stageVertex.id>,<stageFragment.id>,<backend.getRenderCacheKey(renderObject)>"`.
+pub fn Pipelines._getRenderCacheKey(p: Pipelines, stage_vertex_id: u64, stage_fragment_id: u64, backend_cache_key: str) -> str {
+    return "${stage_vertex_id},${stage_fragment_id},${backend_cache_key}"
+}
+
+fn pipelines_get_or_create_program(mut p: Pipelines, stage: i64, code: str) -> u64 {
+    let existing = std.u64.MAX
+    if stage == 0i64 && p.programsVertex.contains(code.clone()) { existing = p.programsVertex.get(code) ?? std.u64.MAX }
+    else if stage == 1i64 && p.programsFragment.contains(code.clone()) { existing = p.programsFragment.get(code) ?? std.u64.MAX }
+    else if stage == 2i64 && p.programsCompute.contains(code.clone()) { existing = p.programsCompute.get(code) ?? std.u64.MAX }
+    if existing != std.u64.MAX { return existing }
+    let id = p.nextProgramId
+    p.nextProgramId += 1u64
+    let codeIndex = p.programCodes.len()
+    p.programCodes.push(code.clone())
+    if stage == 0i64 { p.programsVertex.insert(code.clone(), id) }
+    else if stage == 1i64 { p.programsFragment.insert(code.clone(), id) }
+    else { p.programsCompute.insert(code.clone(), id) }
+    p.programRecords.insert(id, ProgramRecord { codeIndex: codeIndex, stage: stage, usedTimes: 0, id: id })
+    return id
+}
+
+fn pipelines_inc_program(mut p: Pipelines, program_id: u64) {
+    let rec = p.programRecords.get(program_id) ?? ProgramRecord {}
+    p.programRecords.insert(program_id, ProgramRecord { codeIndex: rec.codeIndex, stage: rec.stage, usedTimes: rec.usedTimes + 1u64, id: rec.id })
+}
+
+fn pipelines_dec_program(mut p: Pipelines, program_id: u64) -> bool {
+    let rec = p.programRecords.get(program_id) ?? ProgramRecord {}
+    if rec.usedTimes > 1u64 {
+        p.programRecords.insert(program_id, ProgramRecord { codeIndex: rec.codeIndex, stage: rec.stage, usedTimes: rec.usedTimes - 1u64, id: rec.id })
+        return false
+    }
+    if rec.codeIndex < p.programCodes.len() {
+        let code = p.programCodes[rec.codeIndex].clone()
+        if rec.stage == 0i64 { p.programsVertex.remove(code) }
+        else if rec.stage == 1i64 { p.programsFragment.remove(code) }
+        else { p.programsCompute.remove(code) }
+    }
+    p.programRecords.remove(program_id)
+    return true
+}
+
+fn pipelines_inc_pipeline(mut p: Pipelines, pipeline_id: u64) {
+    let rec = p.pipelineRecords.get(pipeline_id) ?? PipelineRecord {}
+    p.pipelineRecords.insert(pipeline_id, PipelineRecord { cacheKeyIndex: rec.cacheKeyIndex, isCompute: rec.isCompute, usedTimes: rec.usedTimes + 1u64, vertexProgram_id: rec.vertexProgram_id, fragmentProgram_id: rec.fragmentProgram_id, computeProgram_id: rec.computeProgram_id })
+}
+
+fn pipelines_release_ref(mut p: Pipelines, pipeline_id: u64) {
+    let rec = p.pipelineRecords.get(pipeline_id) ?? PipelineRecord {}
+    // three.js always decrements the pipeline's programs, even when the pipeline itself
+    // survives (usedTimes > 1).
+    if rec.isCompute {
+        let _ = pipelines_dec_program(mut p, rec.computeProgram_id)
+    } else {
+        let _ = pipelines_dec_program(mut p, rec.vertexProgram_id)
+        let _ = pipelines_dec_program(mut p, rec.fragmentProgram_id)
+    }
+    if rec.usedTimes > 1u64 {
+        p.pipelineRecords.insert(pipeline_id, PipelineRecord { cacheKeyIndex: rec.cacheKeyIndex, isCompute: rec.isCompute, usedTimes: rec.usedTimes - 1u64, vertexProgram_id: rec.vertexProgram_id, fragmentProgram_id: rec.fragmentProgram_id, computeProgram_id: rec.computeProgram_id })
+        return
+    }
+    if rec.cacheKeyIndex < p.cacheKeys.len() {
+        p.caches.remove(p.cacheKeys[rec.cacheKeyIndex].clone())
+    }
+    let _removed = p.pipelineRecords.remove(pipeline_id)
+}
+
+/// `getForCompute(computeNode, bindings, promises)`: returns the pipeline id for a
+/// compute node (creating and caching it when absent or when the node version changed).
+/// `created == true` means the caller must call
+/// `backend.createComputePipeline(pipeline_id, bindings_id)`.
+pub fn Pipelines.getForCompute(mut p: Pipelines, compute_node_id: u64, node_version: u64, stage_code: str, stage_name: str, bindings_id: u64, backend_needs_update: bool) -> PipelineLookup {
+    let data = p.objectData.get(compute_node_id) ?? PipelineObjectData {}
+    let needsUpdate = data.hasPipeline == false || data.version != node_version || backend_needs_update
+    if needsUpdate == false {
+        return PipelineLookup { id: data.pipeline_id, created: false }
+    }
+    let previousId = data.pipeline_id
+    let hasPrevious = data.hasPipeline
+    if hasPrevious { pipelines_release_ref(mut p, previousId) }
+    let stageId = pipelines_get_or_create_program(mut p, 2i64, stage_code)
+    let cacheKey = p._getComputeCacheKey(compute_node_id, stageId)
+    let pipelineId: u64 = 0u64
+    let created: bool = false
+    if p.caches.contains(cacheKey.clone()) {
+        pipelineId = p.caches.get(cacheKey) ?? 0u64
+        created = false
+    } else {
+        pipelineId = p.nextPipelineId
+        p.nextPipelineId += 1u64
+        let keyIndex = p.cacheKeys.len()
+        p.cacheKeys.push(cacheKey.clone())
+        p.caches.insert(cacheKey, pipelineId)
+        p.pipelineRecords.insert(pipelineId, PipelineRecord { cacheKeyIndex: keyIndex, isCompute: true, usedTimes: 0, vertexProgram_id: 0, fragmentProgram_id: 0, computeProgram_id: stageId })
+        created = true
+    }
+    pipelines_inc_pipeline(mut p, pipelineId)
+    pipelines_inc_program(mut p, stageId)
+    let _ = stage_name
+    let _ = bindings_id
+    p.objectData.insert(compute_node_id, PipelineObjectData { hasPipeline: true, pipeline_id: pipelineId, version: node_version })
+    return PipelineLookup { id: pipelineId, created: created }
+}
+
+/// `getForRender(renderObject, promises)`: returns the pipeline id for a render object.
+/// `backend_cache_key` is `backend.getRenderCacheKey(renderObject)`;
+/// `backend_needs_update` is `backend.needsRenderUpdate(renderObject)`. `created == true`
+/// means the caller must call `backend.createRenderPipeline(render_object_id)`.
+pub fn Pipelines.getForRender(mut p: Pipelines, render_object_id: u64, vertex_code: str, fragment_code: str, material_name: str, backend_cache_key: str, backend_needs_update: bool) -> PipelineLookup {
+    let data = p.objectData.get(render_object_id) ?? PipelineObjectData {}
+    let needsUpdate = backend_needs_update == true || data.hasPipeline == false
+    if needsUpdate == false {
+        return PipelineLookup { id: data.pipeline_id, created: false }
+    }
+    let previousId = data.pipeline_id
+    let hasPrevious = data.hasPipeline
+    if hasPrevious { pipelines_release_ref(mut p, previousId) }
+    let vertexStageId = pipelines_get_or_create_program(mut p, 0i64, vertex_code)
+    let fragmentStageId = pipelines_get_or_create_program(mut p, 1i64, fragment_code)
+    let _ = material_name
+    let cacheKey = p._getRenderCacheKey(vertexStageId, fragmentStageId, backend_cache_key)
+    let pipelineId: u64 = 0u64
+    let created: bool = false
+    if p.caches.contains(cacheKey.clone()) {
+        pipelineId = p.caches.get(cacheKey) ?? 0u64
+        created = false
+    } else {
+        pipelineId = p.nextPipelineId
+        p.nextPipelineId += 1u64
+        let keyIndex = p.cacheKeys.len()
+        p.cacheKeys.push(cacheKey.clone())
+        p.caches.insert(cacheKey, pipelineId)
+        p.pipelineRecords.insert(pipelineId, PipelineRecord { cacheKeyIndex: keyIndex, isCompute: false, usedTimes: 0, vertexProgram_id: vertexStageId, fragmentProgram_id: fragmentStageId, computeProgram_id: 0 })
+        created = true
+    }
+    pipelines_inc_pipeline(mut p, pipelineId)
+    pipelines_inc_program(mut p, vertexStageId)
+    pipelines_inc_program(mut p, fragmentStageId)
+    p.objectData.insert(render_object_id, PipelineObjectData { hasPipeline: true, pipeline_id: pipelineId, version: data.version })
+    return PipelineLookup { id: pipelineId, created: created }
+}
+
+/// `isReady(renderObject)`: the base surface reports readiness as "a pipeline exists".
+pub fn Pipelines.isReady(p: Pipelines, render_object_id: u64) -> bool {
+    let data = p.objectData.get(render_object_id) ?? PipelineObjectData {}
+    return data.hasPipeline == true
+}
+
+/// `delete(object)`: drops the object's pipeline record, releasing refs.
+pub fn Pipelines.delete(mut p: Pipelines, object_id: u64) -> bool {
+    if p.objectData.contains(object_id) == false { return false }
+    let data = p.objectData.remove(object_id) ?? PipelineObjectData {}
+    if data.hasPipeline {
+        pipelines_release_ref(mut p, data.pipeline_id)
+    }
+    return true
+}
+
+pub fn Pipelines.dispose(mut p: Pipelines) {
+    p.caches = std.Map.new()
+    p.programsVertex = std.Map.new()
+    p.programsFragment = std.Map.new()
+    p.programsCompute = std.Map.new()
+    p.objectData = std.Map.new()
+    p.pipelineRecords = std.Map.new()
+    p.programRecords = std.Map.new()
+    p.cacheKeys = Vec.new()
+    p.programCodes = Vec.new()
+}
+
+pub fn Pipelines.updateForRender(mut p: Pipelines, render_object_id: u64, vertex_code: str, fragment_code: str, backend_cache_key: str) {
+    let _ = p.getForRender(render_object_id, vertex_code, fragment_code, "", backend_cache_key, false)
+}
