@@ -1,546 +1,93 @@
 /// Port of three/examples/jsm/postprocessing/EffectComposer.js (three.js r189dev).
 /// Runs a chain of postprocessing passes over ping-pong render targets.
 ///
-/// Port notes (heterogeneous pass list):
-/// - Blood has no inheritance and no `instanceof`, so `passes` is `Vec<ComposerPass>` where
-///   `ComposerPass { pass: Pass, data: PassData }` and `PassData` is an enum with one
-///   variant per concrete pass type (payload = the concrete pass struct, which embeds its
-///   own `Pass`). Build entries with `ComposerPass.from_render(...)`,
-///   `ComposerPass.from_shader(...)`, … or `ComposerPass.wrap(data)`.
-/// - The `ComposerPass.pass` field is the authoritative base `Pass` state inside the
-///   composer (`enabled`, `needsSwap`, `clear`, `renderToScreen`); the composer copies it
-///   into the payload before dispatching a call. To change pass-specific fields (e.g.
-///   `UnrealBloomPass.strength`), match on `data` (`ComposerPass.data(p)` returns a copy;
-///   write back with `ComposerPass.set_data(mut p, data)`), or mutate through the typed
-///   helper: `composer.passes[i]` is a `ComposerPass` value.
-/// - `MaskPass` / `ClearMaskPass` detection (`instanceof`) becomes a `PassData` tag test
-///   (`is_mask_pass` / `is_clear_mask_pass`).
-/// - `renderer.state.buffers.stencil.setFunc(...)` for the maskActive copy goes through
-///   `state_hooks` (`StateHooks`, see Pass.blood); unset hooks are no-ops.
-/// - `render(deltaTime)` with an optional deltaTime: `render(mut c, mut rng)` uses the
-///   composer timer's delta (three.js `deltaTime === undefined`), `render_dt(mut c,
-///   deltaTime, mut rng)` uses the given delta. The `rng` parameter exists because
-///   `GlitchPass.render` needs random numbers in this port.
-/// - `renderTarget.texture.name = 'EffectComposer.rt1'` / `'rt2'`: names are not stored on
-///   `RenderTarget` textures (opaque ids); skipped.
-/// - `removePass(pass)` (indexOf an object) becomes `removePass(index: u64)`.
-/// - `new EffectComposer(renderer, renderTarget = undefined)`: the render target is
-///   `Option<WebGLRenderTarget>`.
-/// - The renderer field is stored by value. `EffectComposer.new` takes the renderer and
-///   returns the composer holding it (Blood values are owned; three.js keeps the reference).
+/// Port notes (heterogeneous pass list without inheritance):
+/// - Blood has no inheritance / `instanceof` / dynamic dispatch. Each concrete pass type is
+///   stored in its own typed vector on the composer (`render_passes`, `shader_passes`,
+///   `bloom_passes`, …) and `passes: Vec<ComposerPass>` records the execution order:
+///   `ComposerPass { pass: Pass, kind: PassKind, index: u64 }` is a small Copy record that
+///   points at the payload (`kind` selects the vector, `index` the element). `pass` is the
+///   authoritative base `Pass` state inside the composer (`enabled`, `needsSwap`, `clear`,
+///   `renderToScreen`).
+/// - Add passes with the typed helpers: `add_render_pass(move rp)`, `add_shader_pass(move sp)`,
+///   `add_mask_pass`, `add_clear_mask_pass`, `add_clear_pass`, `add_texture_pass`,
+///   `add_output_pass`, `add_fxaa_pass`, `add_lut_pass`, `add_afterimage_pass`,
+///   `add_film_pass`, `add_dot_screen_pass`, `add_halftone_pass`, `add_glitch_pass`,
+///   `add_cube_texture_pass`, `add_bokeh_pass`, `add_bloom_pass`,
+///   `add_unreal_bloom_pass`, `add_smaa_pass`, `add_ssaa_pass`, `add_pixelated_pass`,
+///   `add_transition_pass`, `add_outline_pass`. Each appends to `passes`, assigns the index
+///   and calls the pass's `setSize(_width * _pixelRatio, _height * _pixelRatio)` like
+///   three.js `addPass`. Pass-specific fields are edited directly on the typed vector, e.g.
+///   `composer.unreal_bloom_passes[0].strength = 2.0`.
+/// - `renderer`: three.js keeps `this.renderer`; here the renderer is a parameter of
+///   `render` / `render_dt` / `reset` (it is not stored in the composer), so pass dispatch
+///   can mutably borrow the pass vector and the renderer at once.
+/// - `render(deltaTime)` with `deltaTime === undefined`: `render(mut c, mut renderer, mut rng)`
+///   uses the timer delta; `render_dt(mut c, deltaTime, mut renderer, mut rng)` uses the
+///   given delta. `rng` exists because `GlitchPass.render` needs random numbers.
+/// - `MaskPass` / `ClearMaskPass` detection (`instanceof`) becomes `PassKind` tests
+///   (`is_mask_pass` / `is_clear_mask_pass`). The stencil `setFunc` calls for the maskActive
+///   copy go through `state_hooks` (`StateHooks`, see Pass.blood); unset hooks are no-ops.
+/// - `renderTarget.texture.name = 'EffectComposer.rt1' / 'rt2'`: texture names are not
+///   stored on `RenderTarget` textures (opaque ids); skipped.
+/// - `removePass(pass)` (indexOf on object identity) becomes `removePass(index)`; it drops
+///   the order record only (the typed payload stays in its vector, indices stay valid).
+/// - `new EffectComposer(renderer, renderTarget = undefined)`: render target is
+///   `Option<WebGLRenderTarget>`; the composer copies the renderer's size / pixel ratio at
+///   construction (and in `reset`).
+/// - The internal `copyPass` (CopyShader) is stored as a one-element `copy_passes` vector so
+///   it can be taken out, rendered and put back without borrowing the composer twice.
 namespace three.examples.postprocessing
 
-/// One variant per concrete pass type (three.js's heterogeneous `passes` array).
-pub enum PassData {
+@derive(Copy)
+pub enum PassKind {
     Custom
-    RenderPass(RenderPass)
-    ShaderPass(ShaderPass)
-    MaskPass(MaskPass)
-    ClearMaskPass(ClearMaskPass)
-    ClearPass(ClearPass)
-    TexturePass(TexturePass)
-    OutputPass(OutputPass)
-    FXAAPass(FXAAPass)
-    LUTPass(LUTPass)
-    AfterimagePass(AfterimagePass)
-    FilmPass(FilmPass)
-    DotScreenPass(DotScreenPass)
-    HalftonePass(HalftonePass)
-    GlitchPass(GlitchPass)
-    CubeTexturePass(CubeTexturePass)
-    BokehPass(BokehPass)
-    BloomPass(BloomPass)
-    UnrealBloomPass(UnrealBloomPass)
-    SMAAPass(SMAAPass)
-    SSAARenderPass(SSAARenderPass)
-    RenderPixelatedPass(RenderPixelatedPass)
-    RenderTransitionPass(RenderTransitionPass)
-    OutlinePass(OutlinePass)
+    RenderPass
+    ShaderPass
+    MaskPass
+    ClearMaskPass
+    ClearPass
+    TexturePass
+    OutputPass
+    FXAAPass
+    LUTPass
+    AfterimagePass
+    FilmPass
+    DotScreenPass
+    HalftonePass
+    GlitchPass
+    CubeTexturePass
+    BokehPass
+    BloomPass
+    UnrealBloomPass
+    SMAAPass
+    SSAARenderPass
+    RenderPixelatedPass
+    RenderTransitionPass
+    OutlinePass
 }
 
+/// Order record for one entry in `EffectComposer.passes` (Copy).
+@derive(Copy)
 pub struct ComposerPass {
     pub pass: Pass = Pass.new(),
-    pub data: PassData = .Custom,
+    pub kind: PassKind = .Custom,
+    pub index: u64 = 0u64,
 }
 
-/// Base `Pass` state of a `PassData` payload.
-pub fn pass_of_data(data: PassData) -> Pass {
-    match data {
-        .Custom => return Pass.new()
-        .RenderPass(x) => return x.pass
-        .ShaderPass(x) => return x.pass
-        .MaskPass(x) => return x.pass
-        .ClearMaskPass(x) => return x.pass
-        .ClearPass(x) => return x.pass
-        .TexturePass(x) => return x.pass
-        .OutputPass(x) => return x.pass
-        .FXAAPass(x) => return x.sp.pass
-        .LUTPass(x) => return x.sp.pass
-        .AfterimagePass(x) => return x.pass
-        .FilmPass(x) => return x.pass
-        .DotScreenPass(x) => return x.pass
-        .HalftonePass(x) => return x.pass
-        .GlitchPass(x) => return x.pass
-        .CubeTexturePass(x) => return x.pass
-        .BokehPass(x) => return x.pass
-        .BloomPass(x) => return x.pass
-        .UnrealBloomPass(x) => return x.pass
-        .SMAAPass(x) => return x.pass
-        .SSAARenderPass(x) => return x.pass
-        .RenderPixelatedPass(x) => return x.pass
-        .RenderTransitionPass(x) => return x.pass
-        .OutlinePass(x) => return x.pass
-        // Fallback arm: the exhaustiveness checker does not cover 20+ variant enums whose
-        // payloads are large structs; every variant above is listed explicitly.
-        _ => return Pass.new()
-    }
-}
-
-/// Wrap a payload, taking its base `Pass` state.
-pub fn ComposerPass.wrap(move data: PassData) -> ComposerPass {
-    let p = pass_of_data(data.clone())
-    return ComposerPass { pass: p, data: data }
-}
-
-pub fn ComposerPass.from_render(move x: RenderPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .RenderPass(x) } }
-pub fn ComposerPass.from_shader(move x: ShaderPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .ShaderPass(x) } }
-pub fn ComposerPass.from_mask(move x: MaskPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .MaskPass(x) } }
-pub fn ComposerPass.from_clear_mask(move x: ClearMaskPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .ClearMaskPass(x) } }
-pub fn ComposerPass.from_clear(move x: ClearPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .ClearPass(x) } }
-pub fn ComposerPass.from_texture(move x: TexturePass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .TexturePass(x) } }
-pub fn ComposerPass.from_output(move x: OutputPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .OutputPass(x) } }
-pub fn ComposerPass.from_fxaa(move x: FXAAPass) -> ComposerPass { return ComposerPass { pass: x.sp.pass, data: .FXAAPass(x) } }
-pub fn ComposerPass.from_lut(move x: LUTPass) -> ComposerPass { return ComposerPass { pass: x.sp.pass, data: .LUTPass(x) } }
-pub fn ComposerPass.from_afterimage(move x: AfterimagePass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .AfterimagePass(x) } }
-pub fn ComposerPass.from_film(move x: FilmPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .FilmPass(x) } }
-pub fn ComposerPass.from_dot_screen(move x: DotScreenPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .DotScreenPass(x) } }
-pub fn ComposerPass.from_halftone(move x: HalftonePass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .HalftonePass(x) } }
-pub fn ComposerPass.from_glitch(move x: GlitchPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .GlitchPass(x) } }
-pub fn ComposerPass.from_cube_texture(move x: CubeTexturePass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .CubeTexturePass(x) } }
-pub fn ComposerPass.from_bokeh(move x: BokehPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .BokehPass(x) } }
-pub fn ComposerPass.from_bloom(move x: BloomPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .BloomPass(x) } }
-pub fn ComposerPass.from_unreal_bloom(move x: UnrealBloomPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .UnrealBloomPass(x) } }
-pub fn ComposerPass.from_smaa(move x: SMAAPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .SMAAPass(x) } }
-pub fn ComposerPass.from_ssaa(move x: SSAARenderPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .SSAARenderPass(x) } }
-pub fn ComposerPass.from_pixelated(move x: RenderPixelatedPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .RenderPixelatedPass(x) } }
-pub fn ComposerPass.from_transition(move x: RenderTransitionPass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .RenderTransitionPass(x) } }
-pub fn ComposerPass.from_outline(move x: OutlinePass) -> ComposerPass { return ComposerPass { pass: x.pass, data: .OutlinePass(x) } }
-
-/// `PassData` payload (copy of the value).
-pub fn ComposerPass.data(move p: ComposerPass) -> PassData {
-    return p.data
-}
-
-/// Replace the `PassData` payload (keeps `p.pass`).
-pub fn ComposerPass.set_data(mut p: ComposerPass, move data: PassData) {
-    p.data = data
+pub fn ComposerPass.new(pass: Pass, kind: PassKind, index: u64) -> ComposerPass {
+    return ComposerPass { pass: pass, kind: kind, index: index }
 }
 
 pub fn ComposerPass.is_mask_pass(p: ComposerPass) -> bool {
-    return p.data is .MaskPass(_)
+    return p.kind == .MaskPass
 }
 
 pub fn ComposerPass.is_clear_mask_pass(p: ComposerPass) -> bool {
-    return p.data is .ClearMaskPass(_)
-}
-
-/// `pass.setSize(width, height)` payload transform (returns the updated payload).
-pub fn composer_pass_set_size(data: PassData, width: f64, height: f64) -> PassData {
-    match data {
-        .Custom => return .Custom
-        .RenderPass(x) => {
-            let mut_x = x.clone()
-            RenderPass.setSize(mut_x, width, height)
-            return .RenderPass(mut_x)
-        }
-        .ShaderPass(x) => {
-            let mut_x = x.clone()
-            ShaderPass.setSize(mut_x, width, height)
-            return .ShaderPass(mut_x)
-        }
-        .MaskPass(x) => {
-            let mut_x = x.clone()
-            MaskPass.setSize(mut_x, width, height)
-            return .MaskPass(mut_x)
-        }
-        .ClearMaskPass(x) => {
-            let mut_x = x.clone()
-            ClearMaskPass.setSize(mut_x, width, height)
-            return .ClearMaskPass(mut_x)
-        }
-        .ClearPass(x) => {
-            let mut_x = x.clone()
-            ClearPass.setSize(mut_x, width, height)
-            return .ClearPass(mut_x)
-        }
-        .TexturePass(x) => {
-            let mut_x = x.clone()
-            TexturePass.setSize(mut_x, width, height)
-            return .TexturePass(mut_x)
-        }
-        .OutputPass(x) => {
-            let mut_x = x.clone()
-            OutputPass.setSize(mut_x, width, height)
-            return .OutputPass(mut_x)
-        }
-        .FXAAPass(x) => {
-            let mut_x = x.clone()
-            FXAAPass.setSize(mut mut_x, width, height)
-            return .FXAAPass(mut_x)
-        }
-        .LUTPass(x) => {
-            let mut_x = x.sp.clone()
-            LUTPass.setSize(mut_x, width, height)
-            return .LUTPass(mut_x)
-        }
-        .AfterimagePass(x) => {
-            let mut_x = x.clone()
-            AfterimagePass.setSize(mut mut_x, width, height)
-            return .AfterimagePass(mut_x)
-        }
-        .FilmPass(x) => {
-            let mut_x = x.clone()
-            FilmPass.setSize(mut_x, width, height)
-            return .FilmPass(mut_x)
-        }
-        .DotScreenPass(x) => {
-            let mut_x = x.clone()
-            DotScreenPass.setSize(mut_x, width, height)
-            return .DotScreenPass(mut_x)
-        }
-        .HalftonePass(x) => {
-            let mut_x = x.clone()
-            HalftonePass.setSize(mut mut_x, width, height)
-            return .HalftonePass(mut_x)
-        }
-        .GlitchPass(x) => {
-            let mut_x = x.clone()
-            GlitchPass.setSize(mut_x, width, height)
-            return .GlitchPass(mut_x)
-        }
-        .CubeTexturePass(x) => {
-            let mut_x = x.clone()
-            CubeTexturePass.setSize(mut_x, width, height)
-            return .CubeTexturePass(mut_x)
-        }
-        .BokehPass(x) => {
-            let mut_x = x.clone()
-            BokehPass.setSize(mut mut_x, width, height)
-            return .BokehPass(mut_x)
-        }
-        .BloomPass(x) => {
-            let mut_x = x.clone()
-            BloomPass.setSize(mut mut_x, width, height)
-            return .BloomPass(mut_x)
-        }
-        .UnrealBloomPass(x) => {
-            let mut_x = x.clone()
-            UnrealBloomPass.setSize(mut mut_x, width, height)
-            return .UnrealBloomPass(mut_x)
-        }
-        .SMAAPass(x) => {
-            let mut_x = x.clone()
-            SMAAPass.setSize(mut mut_x, width, height)
-            return .SMAAPass(mut_x)
-        }
-        .SSAARenderPass(x) => {
-            let mut_x = x.clone()
-            SSAARenderPass.setSize(mut mut_x, width, height)
-            return .SSAARenderPass(mut_x)
-        }
-        .RenderPixelatedPass(x) => {
-            let mut_x = x.clone()
-            RenderPixelatedPass.setSize(mut mut_x, width, height)
-            return .RenderPixelatedPass(mut_x)
-        }
-        .RenderTransitionPass(x) => {
-            let mut_x = x.clone()
-            RenderTransitionPass.setSize(mut mut_x, width, height)
-            return .RenderTransitionPass(mut_x)
-        }
-        .OutlinePass(x) => {
-            let mut_x = x.clone()
-            OutlinePass.setSize(mut mut_x, width, height)
-            return .OutlinePass(mut_x)
-        }
-        _ => return .Custom
-    }
-}
-
-/// `pass.setSize(width, height)`.
-pub fn ComposerPass.setSize(mut p: ComposerPass, width: f64, height: f64) {
-    let nd = composer_pass_set_size(p.data, width, height)
-    p.data = nd
-}
-
-/// `pass.render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)` payload transform.
-/// `base` is the authoritative base `Pass` state from `ComposerPass.pass`.
-pub fn composer_pass_render(data: PassData, base: Pass, mut renderer: three.renderers.WebGLRenderer, writeBuffer: three.renderers.WebGLRenderTarget, readBuffer: three.renderers.WebGLRenderTarget, deltaTime: f64, mut rng: std.rand.Rng, maskActive: bool) -> PassData needs { three.gl.Gl } {
-    match data {
-        .Custom => return .Custom
-        .RenderPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            RenderPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .RenderPass(mut_x)
-        }
-        .ShaderPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            ShaderPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .ShaderPass(mut_x)
-        }
-        .MaskPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            MaskPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .MaskPass(mut_x)
-        }
-        .ClearMaskPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            ClearMaskPass.render(mut_x, mut renderer)
-            return .ClearMaskPass(mut_x)
-        }
-        .ClearPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            ClearPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .ClearPass(mut_x)
-        }
-        .TexturePass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            TexturePass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .TexturePass(mut_x)
-        }
-        .OutputPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            OutputPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .OutputPass(mut_x)
-        }
-        .FXAAPass(x) => {
-            let mut_x = x.clone()
-            mut_x.sp.pass = base
-            FXAAPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .FXAAPass(mut_x)
-        }
-        .LUTPass(x) => {
-            let mut_x = x.clone()
-            mut_x.sp.pass = base
-            LUTPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .LUTPass(mut_x)
-        }
-        .AfterimagePass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            AfterimagePass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .AfterimagePass(mut_x)
-        }
-        .FilmPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            FilmPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer, deltaTime)
-            return .FilmPass(mut_x)
-        }
-        .DotScreenPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            DotScreenPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .DotScreenPass(mut_x)
-        }
-        .HalftonePass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            HalftonePass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .HalftonePass(mut_x)
-        }
-        .GlitchPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            GlitchPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer, mut rng)
-            return .GlitchPass(mut_x)
-        }
-        .CubeTexturePass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            CubeTexturePass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .CubeTexturePass(mut_x)
-        }
-        .BokehPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            BokehPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .BokehPass(mut_x)
-        }
-        .BloomPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            BloomPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer, maskActive)
-            return .BloomPass(mut_x)
-        }
-        .UnrealBloomPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            UnrealBloomPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer, maskActive)
-            return .UnrealBloomPass(mut_x)
-        }
-        .SMAAPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            SMAAPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .SMAAPass(mut_x)
-        }
-        .SSAARenderPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            SSAARenderPass.render(mut mut_x, mut renderer, writeBuffer, readBuffer)
-            return .SSAARenderPass(mut_x)
-        }
-        .RenderPixelatedPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            RenderPixelatedPass.render(mut mut_x, mut renderer, writeBuffer)
-            return .RenderPixelatedPass(mut_x)
-        }
-        .RenderTransitionPass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            RenderTransitionPass.render(mut mut_x, mut renderer, writeBuffer)
-            return .RenderTransitionPass(mut_x)
-        }
-        .OutlinePass(x) => {
-            let mut_x = x.clone()
-            mut_x.pass = base
-            OutlinePass.render(mut mut_x, mut renderer, writeBuffer, readBuffer, maskActive)
-            return .OutlinePass(mut_x)
-        }
-        _ => return .Custom
-    }
-}
-
-/// `pass.render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)`.
-pub fn ComposerPass.render(mut p: ComposerPass, mut renderer: three.renderers.WebGLRenderer, writeBuffer: three.renderers.WebGLRenderTarget, readBuffer: three.renderers.WebGLRenderTarget, deltaTime: f64, mut rng: std.rand.Rng, maskActive: bool) needs { three.gl.Gl } {
-    let nd = composer_pass_render(p.data, p.pass, mut renderer, writeBuffer, readBuffer, deltaTime, mut rng, maskActive)
-    p.data = nd
-}
-
-/// `pass.dispose()` payload transform.
-pub fn composer_pass_dispose(data: PassData) -> PassData {
-    match data {
-        .Custom => return .Custom
-        .RenderPass(x) => return .RenderPass(x)
-        .ShaderPass(x) => {
-            let mut_x = x.clone()
-            ShaderPass.dispose(mut mut_x)
-            return .ShaderPass(mut_x)
-        }
-        .MaskPass(x) => return .MaskPass(x)
-        .ClearMaskPass(x) => return .ClearMaskPass(x)
-        .ClearPass(x) => return .ClearPass(x)
-        .TexturePass(x) => {
-            let mut_x = x.clone()
-            TexturePass.dispose(mut mut_x)
-            return .TexturePass(mut_x)
-        }
-        .OutputPass(x) => {
-            let mut_x = x.clone()
-            OutputPass.dispose(mut mut_x)
-            return .OutputPass(mut_x)
-        }
-        .FXAAPass(x) => {
-            let mut_x = x.clone()
-            FXAAPass.dispose(mut mut_x)
-            return .FXAAPass(mut_x)
-        }
-        .LUTPass(x) => {
-            let mut_x = x.clone()
-            LUTPass.dispose(mut mut_x)
-            return .LUTPass(mut_x)
-        }
-        .AfterimagePass(x) => {
-            let mut_x = x.clone()
-            AfterimagePass.dispose(mut mut_x)
-            return .AfterimagePass(mut_x)
-        }
-        .FilmPass(x) => {
-            let mut_x = x.clone()
-            FilmPass.dispose(mut mut_x)
-            return .FilmPass(mut_x)
-        }
-        .DotScreenPass(x) => {
-            let mut_x = x.clone()
-            DotScreenPass.dispose(mut mut_x)
-            return .DotScreenPass(mut_x)
-        }
-        .HalftonePass(x) => {
-            let mut_x = x.clone()
-            HalftonePass.dispose(mut mut_x)
-            return .HalftonePass(mut_x)
-        }
-        .GlitchPass(x) => {
-            let mut_x = x.clone()
-            GlitchPass.dispose(mut mut_x)
-            return .GlitchPass(mut_x)
-        }
-        .CubeTexturePass(x) => {
-            let mut_x = x.clone()
-            CubeTexturePass.dispose(mut mut_x)
-            return .CubeTexturePass(mut_x)
-        }
-        .BokehPass(x) => {
-            let mut_x = x.clone()
-            BokehPass.dispose(mut mut_x)
-            return .BokehPass(mut_x)
-        }
-        .BloomPass(x) => {
-            let mut_x = x.clone()
-            BloomPass.dispose(mut mut_x)
-            return .BloomPass(mut_x)
-        }
-        .UnrealBloomPass(x) => {
-            let mut_x = x.clone()
-            UnrealBloomPass.dispose(mut mut_x)
-            return .UnrealBloomPass(mut_x)
-        }
-        .SMAAPass(x) => {
-            let mut_x = x.clone()
-            SMAAPass.dispose(mut mut_x)
-            return .SMAAPass(mut_x)
-        }
-        .SSAARenderPass(x) => {
-            let mut_x = x.clone()
-            SSAARenderPass.dispose(mut mut_x)
-            return .SSAARenderPass(mut_x)
-        }
-        .RenderPixelatedPass(x) => {
-            let mut_x = x.clone()
-            RenderPixelatedPass.dispose(mut mut_x)
-            return .RenderPixelatedPass(mut_x)
-        }
-        .RenderTransitionPass(x) => {
-            let mut_x = x.clone()
-            RenderTransitionPass.dispose(mut mut_x)
-            return .RenderTransitionPass(mut_x)
-        }
-        .OutlinePass(x) => {
-            let mut_x = x.clone()
-            OutlinePass.dispose(mut mut_x)
-            return .OutlinePass(mut_x)
-        }
-        _ => return .Custom
-    }
-}
-
-/// `pass.dispose()`.
-pub fn ComposerPass.dispose(mut p: ComposerPass) {
-    let nd = composer_pass_dispose(p.data)
-    p.data = nd
+    return p.kind == .ClearMaskPass
 }
 
 pub struct EffectComposer {
-    pub renderer: three.renderers.WebGLRenderer = three.renderers.WebGLRenderer {},
     pub _pixelRatio: f64 = 1.0,
     pub _width: f64 = 0.0,
     pub _height: f64 = 0.0,
@@ -550,13 +97,36 @@ pub struct EffectComposer {
     pub readBuffer: three.renderers.WebGLRenderTarget = three.renderers.WebGLRenderTarget.new_default(),
     pub renderToScreen: bool = true,
     pub passes: Vec<ComposerPass> = Vec.new(),
-    pub copyPass: ShaderPass = ShaderPass.default(),
+    pub copy_passes: Vec<ShaderPass> = Vec.new(),
     pub timer: three.core.Timer = three.core.Timer.new(),
     pub state_hooks: StateHooks = StateHooks.new(),
+    pub render_passes: Vec<RenderPass> = Vec.new(),
+    pub shader_passes: Vec<ShaderPass> = Vec.new(),
+    pub mask_passes: Vec<MaskPass> = Vec.new(),
+    pub clear_mask_passes: Vec<ClearMaskPass> = Vec.new(),
+    pub clear_passes: Vec<ClearPass> = Vec.new(),
+    pub texture_passes: Vec<TexturePass> = Vec.new(),
+    pub output_passes: Vec<OutputPass> = Vec.new(),
+    pub fxaa_passes: Vec<FXAAPass> = Vec.new(),
+    pub lut_passes: Vec<LUTPass> = Vec.new(),
+    pub afterimage_passes: Vec<AfterimagePass> = Vec.new(),
+    pub film_passes: Vec<FilmPass> = Vec.new(),
+    pub dot_screen_passes: Vec<DotScreenPass> = Vec.new(),
+    pub halftone_passes: Vec<HalftonePass> = Vec.new(),
+    pub glitch_passes: Vec<GlitchPass> = Vec.new(),
+    pub cube_texture_passes: Vec<CubeTexturePass> = Vec.new(),
+    pub bokeh_passes: Vec<BokehPass> = Vec.new(),
+    pub bloom_passes: Vec<BloomPass> = Vec.new(),
+    pub unreal_bloom_passes: Vec<UnrealBloomPass> = Vec.new(),
+    pub smaa_passes: Vec<SMAAPass> = Vec.new(),
+    pub ssaa_passes: Vec<SSAARenderPass> = Vec.new(),
+    pub pixelated_passes: Vec<RenderPixelatedPass> = Vec.new(),
+    pub transition_passes: Vec<RenderTransitionPass> = Vec.new(),
+    pub outline_passes: Vec<OutlinePass> = Vec.new(),
 }
 
 /// `new EffectComposer(renderer, renderTarget = undefined)`.
-pub fn EffectComposer.new(move renderer: three.renderers.WebGLRenderer, renderTarget: Option<three.renderers.WebGLRenderTarget>) -> EffectComposer {
+pub fn EffectComposer.new(renderer: three.renderers.WebGLRenderer, renderTarget: Option<three.renderers.WebGLRenderTarget>) -> EffectComposer {
     let pixelRatio = renderer.getPixelRatio()
     let mut_size = three.math.Vector2.new(0.0, 0.0)
     let size = renderer.getSize(mut mut_size)
@@ -579,7 +149,6 @@ pub fn EffectComposer.new(move renderer: three.renderers.WebGLRenderer, renderTa
     let copyPass = ShaderPass.new_from_spec(spec)
     copyPass.material.material.blending = three.constants.NoBlending
     let c = EffectComposer {
-        renderer: renderer,
         _pixelRatio: pixelRatio,
         _width: width[0],
         _height: height[0],
@@ -589,10 +158,11 @@ pub fn EffectComposer.new(move renderer: three.renderers.WebGLRenderer, renderTa
         readBuffer: rb,
         renderToScreen: true,
         passes: Vec.new(),
-        copyPass: copyPass,
+        copy_passes: Vec.new(),
         timer: three.core.Timer.new(),
         state_hooks: StateHooks.new()
     }
+    c.copy_passes.push(copyPass)
     return c
 }
 
@@ -603,35 +173,278 @@ pub fn EffectComposer.swapBuffers(mut c: EffectComposer) {
     c.readBuffer = t_write
     c.writeBuffer = t_read
 }
-
-/// `addPass(pass)`.
-pub fn EffectComposer.addPass(mut c: EffectComposer, move pass: ComposerPass) {
-    c.passes.push(move pass)
-    let i = c.passes.len() - 1u64
-    let mut_p = c.passes[i].clone()
-    ComposerPass.setSize(mut mut_p, c._width * c._pixelRatio, c._height * c._pixelRatio)
-    c.passes[i] = mut_p
+/// `addPass(pass)`: append a `RenderPass` to the chain and size it.
+pub fn EffectComposer.add_render_pass(mut c: EffectComposer, move pass: RenderPass) {
+    let idx = c.render_passes.len()
+    let base = pass.pass
+    c.render_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .RenderPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    RenderPass.setSize(c.render_passes[idx], w, h)
 }
 
-/// `insertPass(pass, index)`.
-pub fn EffectComposer.insertPass(mut c: EffectComposer, move pass: ComposerPass, index: u64) {
+/// `addPass(pass)`: append a `ShaderPass` to the chain and size it.
+pub fn EffectComposer.add_shader_pass(mut c: EffectComposer, move pass: ShaderPass) {
+    let idx = c.shader_passes.len()
+    let base = pass.pass
+    c.shader_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .ShaderPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    ShaderPass.setSize(c.shader_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `MaskPass` to the chain and size it.
+pub fn EffectComposer.add_mask_pass(mut c: EffectComposer, move pass: MaskPass) {
+    let idx = c.mask_passes.len()
+    let base = pass.pass
+    c.mask_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .MaskPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    MaskPass.setSize(c.mask_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `ClearMaskPass` to the chain and size it.
+pub fn EffectComposer.add_clear_mask_pass(mut c: EffectComposer, move pass: ClearMaskPass) {
+    let idx = c.clear_mask_passes.len()
+    let base = pass.pass
+    c.clear_mask_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .ClearMaskPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    ClearMaskPass.setSize(c.clear_mask_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `ClearPass` to the chain and size it.
+pub fn EffectComposer.add_clear_pass(mut c: EffectComposer, move pass: ClearPass) {
+    let idx = c.clear_passes.len()
+    let base = pass.pass
+    c.clear_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .ClearPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    ClearPass.setSize(c.clear_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `TexturePass` to the chain and size it.
+pub fn EffectComposer.add_texture_pass(mut c: EffectComposer, move pass: TexturePass) {
+    let idx = c.texture_passes.len()
+    let base = pass.pass
+    c.texture_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .TexturePass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    TexturePass.setSize(c.texture_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `OutputPass` to the chain and size it.
+pub fn EffectComposer.add_output_pass(mut c: EffectComposer, move pass: OutputPass) {
+    let idx = c.output_passes.len()
+    let base = pass.pass
+    c.output_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .OutputPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    OutputPass.setSize(c.output_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `FXAAPass` to the chain and size it.
+pub fn EffectComposer.add_fxaa_pass(mut c: EffectComposer, move pass: FXAAPass) {
+    let idx = c.fxaa_passes.len()
+    let base = pass.sp.pass
+    c.fxaa_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .FXAAPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    FXAAPass.setSize(mut c.fxaa_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `LUTPass` to the chain and size it.
+pub fn EffectComposer.add_lut_pass(mut c: EffectComposer, move pass: LUTPass) {
+    let idx = c.lut_passes.len()
+    let base = pass.sp.pass
+    c.lut_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .LUTPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    LUTPass.setSize(c.lut_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `AfterimagePass` to the chain and size it.
+pub fn EffectComposer.add_afterimage_pass(mut c: EffectComposer, move pass: AfterimagePass) {
+    let idx = c.afterimage_passes.len()
+    let base = pass.pass
+    c.afterimage_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .AfterimagePass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    AfterimagePass.setSize(mut c.afterimage_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `FilmPass` to the chain and size it.
+pub fn EffectComposer.add_film_pass(mut c: EffectComposer, move pass: FilmPass) {
+    let idx = c.film_passes.len()
+    let base = pass.pass
+    c.film_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .FilmPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    FilmPass.setSize(c.film_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `DotScreenPass` to the chain and size it.
+pub fn EffectComposer.add_dot_screen_pass(mut c: EffectComposer, move pass: DotScreenPass) {
+    let idx = c.dot_screen_passes.len()
+    let base = pass.pass
+    c.dot_screen_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .DotScreenPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    DotScreenPass.setSize(c.dot_screen_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `HalftonePass` to the chain and size it.
+pub fn EffectComposer.add_halftone_pass(mut c: EffectComposer, move pass: HalftonePass) {
+    let idx = c.halftone_passes.len()
+    let base = pass.pass
+    c.halftone_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .HalftonePass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    HalftonePass.setSize(mut c.halftone_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `GlitchPass` to the chain and size it.
+pub fn EffectComposer.add_glitch_pass(mut c: EffectComposer, move pass: GlitchPass) {
+    let idx = c.glitch_passes.len()
+    let base = pass.pass
+    c.glitch_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .GlitchPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    GlitchPass.setSize(c.glitch_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `CubeTexturePass` to the chain and size it.
+pub fn EffectComposer.add_cube_texture_pass(mut c: EffectComposer, move pass: CubeTexturePass) {
+    let idx = c.cube_texture_passes.len()
+    let base = pass.pass
+    c.cube_texture_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .CubeTexturePass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    CubeTexturePass.setSize(c.cube_texture_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `BokehPass` to the chain and size it.
+pub fn EffectComposer.add_bokeh_pass(mut c: EffectComposer, move pass: BokehPass) {
+    let idx = c.bokeh_passes.len()
+    let base = pass.pass
+    c.bokeh_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .BokehPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    BokehPass.setSize(mut c.bokeh_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `BloomPass` to the chain and size it.
+pub fn EffectComposer.add_bloom_pass(mut c: EffectComposer, move pass: BloomPass) {
+    let idx = c.bloom_passes.len()
+    let base = pass.pass
+    c.bloom_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .BloomPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    BloomPass.setSize(mut c.bloom_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `UnrealBloomPass` to the chain and size it.
+pub fn EffectComposer.add_unreal_bloom_pass(mut c: EffectComposer, move pass: UnrealBloomPass) {
+    let idx = c.unreal_bloom_passes.len()
+    let base = pass.pass
+    c.unreal_bloom_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .UnrealBloomPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    UnrealBloomPass.setSize(mut c.unreal_bloom_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `SMAAPass` to the chain and size it.
+pub fn EffectComposer.add_smaa_pass(mut c: EffectComposer, move pass: SMAAPass) {
+    let idx = c.smaa_passes.len()
+    let base = pass.pass
+    c.smaa_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .SMAAPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    SMAAPass.setSize(mut c.smaa_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `SSAARenderPass` to the chain and size it.
+pub fn EffectComposer.add_ssaa_pass(mut c: EffectComposer, move pass: SSAARenderPass) {
+    let idx = c.ssaa_passes.len()
+    let base = pass.pass
+    c.ssaa_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .SSAARenderPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    SSAARenderPass.setSize(mut c.ssaa_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `RenderPixelatedPass` to the chain and size it.
+pub fn EffectComposer.add_pixelated_pass(mut c: EffectComposer, move pass: RenderPixelatedPass) {
+    let idx = c.pixelated_passes.len()
+    let base = pass.pass
+    c.pixelated_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .RenderPixelatedPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    RenderPixelatedPass.setSize(mut c.pixelated_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `RenderTransitionPass` to the chain and size it.
+pub fn EffectComposer.add_transition_pass(mut c: EffectComposer, move pass: RenderTransitionPass) {
+    let idx = c.transition_passes.len()
+    let base = pass.pass
+    c.transition_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .RenderTransitionPass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    RenderTransitionPass.setSize(mut c.transition_passes[idx], w, h)
+}
+
+/// `addPass(pass)`: append a `OutlinePass` to the chain and size it.
+pub fn EffectComposer.add_outline_pass(mut c: EffectComposer, move pass: OutlinePass) {
+    let idx = c.outline_passes.len()
+    let base = pass.pass
+    c.outline_passes.push(move pass)
+    c.passes.push(ComposerPass.new(base, .OutlinePass, idx))
+    let w = c._width * c._pixelRatio
+    let h = c._height * c._pixelRatio
+    OutlinePass.setSize(mut c.outline_passes[idx], w, h)
+}
+
+
+/// `insertPass(pass, index)`: insert an existing order record at `index` (three.js splices
+/// the pass into `passes`).
+pub fn EffectComposer.insertPass(mut c: EffectComposer, pass: ComposerPass, index: u64) {
     let out = Vec.new<ComposerPass>()
     let n = c.passes.len()
     let at = if index > n { n } else { index }
-    let mut_p = pass
-    ComposerPass.setSize(mut mut_p, c._width * c._pixelRatio, c._height * c._pixelRatio)
     for i in 0..n {
-        if i == at { out.push(mut_p) }
-        out.push(c.passes[i].clone())
+        if i == at { out.push(pass) }
+        out.push(c.passes[i])
     }
-    if at >= n { out.push(mut_p) }
+    if at >= n { out.push(pass) }
     c.passes = out
 }
 
-/// `removePass(pass)` (by index; three.js uses `indexOf(pass)` on object identity).
+/// `removePass(pass)` (by order index; three.js uses `indexOf(pass)`).
 pub fn EffectComposer.removePass(mut c: EffectComposer, index: u64) {
     if index < c.passes.len() {
-        let _ = try { c.passes.remove(index)? } catch { _ => ComposerPass {} }
+        let _ = try { c.passes.remove(index)? } catch { _ => ComposerPass.new(Pass.new(), .Custom, 0u64) }
     }
 }
 
@@ -645,51 +458,80 @@ pub fn EffectComposer.isLastEnabledPass(c: EffectComposer, passIndex: u64) -> bo
     return true
 }
 
-/// `render(deltaTime)` with `deltaTime === undefined` (uses the timer's delta).
-pub fn EffectComposer.render(mut c: EffectComposer, mut rng: std.rand.Rng) needs { three.gl.Gl } {
+/// `render(deltaTime)` with `deltaTime === undefined` (uses the timer delta).
+pub fn EffectComposer.render(mut c: EffectComposer, mut renderer: three.renderers.WebGLRenderer, mut rng: std.rand.Rng) needs { three.gl.Gl } {
     c.timer.update(.None)
     let dt = c.timer.getDelta()
-    EffectComposer.render_dt(mut c, dt, mut rng)
+    EffectComposer.render_dt(mut c, dt, mut renderer, mut rng)
 }
 
 /// `render(deltaTime)` with an explicit delta time.
-pub fn EffectComposer.render_dt(mut c: EffectComposer, deltaTime: f64, mut rng: std.rand.Rng) needs { three.gl.Gl } {
-    let currentRenderTarget = c.renderer.getRenderTarget()
-    let mut_mask = Vec.new<bool>()
-    mut_mask.push(false)
+pub fn EffectComposer.render_dt(mut c: EffectComposer, deltaTime: f64, mut renderer: three.renderers.WebGLRenderer, mut rng: std.rand.Rng) needs { three.gl.Gl } {
+    let currentRenderTarget = renderer.getRenderTarget()
+    let maskActive = Vec.new<bool>()
+    maskActive.push(false)
     for i in 0..c.passes.len() {
-        let mut_pass = c.passes[i].clone()
-        if mut_pass.pass.enabled == false { continue }
-        mut_pass.pass.renderToScreen = c.renderToScreen && EffectComposer.isLastEnabledPass(c, i)
-        ComposerPass.render(mut mut_pass, mut c.renderer, c.writeBuffer, c.readBuffer, deltaTime, mut rng, mut_mask[0])
-        if mut_pass.pass.needsSwap {
-            if mut_mask[0] {
-                c.state_hooks.stencil_func(mut c.renderer, GL_NOTEQUAL, 1, STENCIL_MASK_ALL)
-                let mut_copy = c.copyPass.clone()
-                ShaderPass.render(mut mut_copy, mut c.renderer, c.writeBuffer, c.readBuffer)
-                c.copyPass = mut_copy
-                c.state_hooks.stencil_func(mut c.renderer, GL_EQUAL, 1, STENCIL_MASK_ALL)
+        let cp = c.passes[i]
+        if cp.pass.enabled == false { continue }
+        let mut_cp = cp
+        mut_cp.pass.renderToScreen = c.renderToScreen && EffectComposer.isLastEnabledPass(c, i)
+        let wb = clone_rt(c.writeBuffer)
+        let rb = clone_rt(c.readBuffer)
+        match cp.kind {
+            .Custom => {}
+            .RenderPass => { RenderPass.render(c.render_passes[cp.index], mut renderer, wb, rb) }
+            .ShaderPass => { ShaderPass.render(c.shader_passes[cp.index], mut renderer, wb, rb) }
+            .MaskPass => { MaskPass.render(c.mask_passes[cp.index], mut renderer, wb, rb) }
+            .ClearMaskPass => { ClearMaskPass.render(c.clear_mask_passes[cp.index], mut renderer) }
+            .ClearPass => { ClearPass.render(c.clear_passes[cp.index], mut renderer, wb, rb) }
+            .TexturePass => { TexturePass.render(c.texture_passes[cp.index], mut renderer, wb, rb) }
+            .OutputPass => { OutputPass.render(c.output_passes[cp.index], mut renderer, wb, rb) }
+            .FXAAPass => { FXAAPass.render(mut c.fxaa_passes[cp.index], mut renderer, wb, rb) }
+            .LUTPass => { LUTPass.render(c.lut_passes[cp.index], mut renderer, wb, rb) }
+            .AfterimagePass => { AfterimagePass.render(mut c.afterimage_passes[cp.index], mut renderer, wb, rb) }
+            .FilmPass => { FilmPass.render(c.film_passes[cp.index], mut renderer, wb, rb, deltaTime) }
+            .DotScreenPass => { DotScreenPass.render(c.dot_screen_passes[cp.index], mut renderer, wb, rb) }
+            .HalftonePass => { HalftonePass.render(mut c.halftone_passes[cp.index], mut renderer, wb, rb) }
+            .GlitchPass => { GlitchPass.render(c.glitch_passes[cp.index], mut renderer, wb, rb, mut rng) }
+            .CubeTexturePass => { CubeTexturePass.render(c.cube_texture_passes[cp.index], mut renderer, wb, rb) }
+            .BokehPass => { BokehPass.render(mut c.bokeh_passes[cp.index], mut renderer, wb, rb) }
+            .BloomPass => { BloomPass.render(mut c.bloom_passes[cp.index], mut renderer, wb, rb, maskActive[0]) }
+            .UnrealBloomPass => { UnrealBloomPass.render(mut c.unreal_bloom_passes[cp.index], mut renderer, wb, rb, maskActive[0]) }
+            .SMAAPass => { SMAAPass.render(mut c.smaa_passes[cp.index], mut renderer, wb, rb) }
+            .SSAARenderPass => { SSAARenderPass.render(mut c.ssaa_passes[cp.index], mut renderer, wb, rb) }
+            .RenderPixelatedPass => { RenderPixelatedPass.render(mut c.pixelated_passes[cp.index], mut renderer, wb) }
+            .RenderTransitionPass => { RenderTransitionPass.render(mut c.transition_passes[cp.index], mut renderer, wb) }
+            .OutlinePass => { OutlinePass.render(mut c.outline_passes[cp.index], mut renderer, wb, rb, maskActive[0]) }
+            _ => {}
+        }
+        if cp.pass.needsSwap {
+            if maskActive[0] {
+                c.state_hooks.stencil_func(mut renderer, GL_NOTEQUAL, 1, STENCIL_MASK_ALL)
+                let mut_sp = try { c.copy_passes.remove(0u64)? } catch { _ => ShaderPass.default() }
+                ShaderPass.render(mut mut_sp, mut renderer, wb, rb)
+                c.copy_passes.push(mut_sp)
+                c.state_hooks.stencil_func(mut renderer, GL_EQUAL, 1, STENCIL_MASK_ALL)
             }
-            c.swapBuffers()
+            EffectComposer.swapBuffers(mut c)
         }
-        if ComposerPass.is_mask_pass(mut_pass) {
-            mut_mask[0] = true
-        } else if ComposerPass.is_clear_mask_pass(mut_pass) {
-            mut_mask[0] = false
+        if cp.kind == .MaskPass {
+            maskActive[0] = true
+        } else if cp.kind == .ClearMaskPass {
+            maskActive[0] = false
         }
-        c.passes[i] = mut_pass
+        c.passes[i] = mut_cp
     }
-    c.renderer.setRenderTarget1(currentRenderTarget)
+    renderer.setRenderTarget1(currentRenderTarget)
 }
 
 /// `reset(renderTarget = undefined)`.
-pub fn EffectComposer.reset(mut c: EffectComposer, renderTarget: Option<three.renderers.WebGLRenderTarget>) {
+pub fn EffectComposer.reset(mut c: EffectComposer, renderer: three.renderers.WebGLRenderer, renderTarget: Option<three.renderers.WebGLRenderTarget>) {
     let new_rt = if renderTarget is .Some(r) {
         clone_rt(r)
     } else {
         let mut_size = three.math.Vector2.new(0.0, 0.0)
-        let size = c.renderer.getSize(mut mut_size)
-        c._pixelRatio = c.renderer.getPixelRatio()
+        let size = renderer.getSize(mut mut_size)
+        c._pixelRatio = renderer.getPixelRatio()
         c._width = size.x
         c._height = size.y
         let r = clone_rt(c.renderTarget1)
@@ -716,9 +558,34 @@ pub fn EffectComposer.setSize(mut c: EffectComposer, width: f64, height: f64) {
     c.renderTarget1.setSize2(effectiveWidth, effectiveHeight)
     c.renderTarget2.setSize2(effectiveWidth, effectiveHeight)
     for i in 0..c.passes.len() {
-        let mut_pass = c.passes[i].clone()
-        ComposerPass.setSize(mut mut_pass, effectiveWidth, effectiveHeight)
-        c.passes[i] = mut_pass
+        let cp = c.passes[i]
+        match cp.kind {
+            .Custom => {}
+            .RenderPass => { RenderPass.setSize(c.render_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .ShaderPass => { ShaderPass.setSize(c.shader_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .MaskPass => { MaskPass.setSize(c.mask_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .ClearMaskPass => { ClearMaskPass.setSize(c.clear_mask_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .ClearPass => { ClearPass.setSize(c.clear_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .TexturePass => { TexturePass.setSize(c.texture_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .OutputPass => { OutputPass.setSize(c.output_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .FXAAPass => { FXAAPass.setSize(mut c.fxaa_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .LUTPass => { LUTPass.setSize(c.lut_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .AfterimagePass => { AfterimagePass.setSize(mut c.afterimage_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .FilmPass => { FilmPass.setSize(c.film_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .DotScreenPass => { DotScreenPass.setSize(c.dot_screen_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .HalftonePass => { HalftonePass.setSize(mut c.halftone_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .GlitchPass => { GlitchPass.setSize(c.glitch_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .CubeTexturePass => { CubeTexturePass.setSize(c.cube_texture_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .BokehPass => { BokehPass.setSize(mut c.bokeh_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .BloomPass => { BloomPass.setSize(mut c.bloom_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .UnrealBloomPass => { UnrealBloomPass.setSize(mut c.unreal_bloom_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .SMAAPass => { SMAAPass.setSize(mut c.smaa_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .SSAARenderPass => { SSAARenderPass.setSize(mut c.ssaa_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .RenderPixelatedPass => { RenderPixelatedPass.setSize(mut c.pixelated_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .RenderTransitionPass => { RenderTransitionPass.setSize(mut c.transition_passes[cp.index], effectiveWidth, effectiveHeight) }
+            .OutlinePass => { OutlinePass.setSize(mut c.outline_passes[cp.index], effectiveWidth, effectiveHeight) }
+            _ => {}
+        }
     }
 }
 
@@ -732,5 +599,25 @@ pub fn EffectComposer.setPixelRatio(mut c: EffectComposer, pixelRatio: f64) {
 pub fn EffectComposer.dispose(mut c: EffectComposer) {
     c.renderTarget1.dispose()
     c.renderTarget2.dispose()
-    c.copyPass.dispose()
+    let sp = try { c.copy_passes.remove(0u64)? } catch { _ => ShaderPass.default() }
+    sp.dispose()
+    for i in 0..c.shader_passes.len() { c.shader_passes[i].dispose() }
+    for i in 0..c.texture_passes.len() { c.texture_passes[i].dispose() }
+    for i in 0..c.output_passes.len() { c.output_passes[i].dispose() }
+    for i in 0..c.fxaa_passes.len() { c.fxaa_passes[i].dispose() }
+    for i in 0..c.lut_passes.len() { c.lut_passes[i].dispose() }
+    for i in 0..c.afterimage_passes.len() { c.afterimage_passes[i].dispose() }
+    for i in 0..c.film_passes.len() { c.film_passes[i].dispose() }
+    for i in 0..c.dot_screen_passes.len() { c.dot_screen_passes[i].dispose() }
+    for i in 0..c.halftone_passes.len() { c.halftone_passes[i].dispose() }
+    for i in 0..c.glitch_passes.len() { c.glitch_passes[i].dispose() }
+    for i in 0..c.cube_texture_passes.len() { c.cube_texture_passes[i].dispose() }
+    for i in 0..c.bokeh_passes.len() { c.bokeh_passes[i].dispose() }
+    for i in 0..c.bloom_passes.len() { c.bloom_passes[i].dispose() }
+    for i in 0..c.unreal_bloom_passes.len() { c.unreal_bloom_passes[i].dispose() }
+    for i in 0..c.smaa_passes.len() { c.smaa_passes[i].dispose() }
+    for i in 0..c.ssaa_passes.len() { c.ssaa_passes[i].dispose() }
+    for i in 0..c.pixelated_passes.len() { c.pixelated_passes[i].dispose() }
+    for i in 0..c.transition_passes.len() { c.transition_passes[i].dispose() }
+    for i in 0..c.outline_passes.len() { c.outline_passes[i].dispose() }
 }

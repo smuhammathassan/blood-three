@@ -1,0 +1,812 @@
+/// Port of three/examples/jsm/inspector/ui/Profiler.js (three.js r189dev).
+/// Inspector profiler shell: tab registry, active tab, panel position/size state,
+/// maximize, detached-tab layout restore, widget alignment, layout persistence and
+/// the window-resize / orientation / drag-resize handlers.
+///
+/// Port notes / deviations:
+/// - Blood has no DOM. The shell (`setupShell`), drag-and-drop (`setupTabDragAndDrop`,
+///   `setupDetachedWindowDrag`, `setupDetachedWindowResize`, `createPreviewWindow`),
+///   CSS class toggling and style writes are reduced to state fields the host
+///   renderer reads: `position`, `panel_visible`, `maximized`, `panel_width`,
+///   `panel_height`, `hide_position_toggle`, `no_tabs`, `widget_toggle_left`,
+///   `widget_toggle_bottom`, `detachedWindows`, and per-tab flags on `Tab`.
+///   Pointer input is fed in through `resizeStart` / `resizeMove` / `resizeEnd`,
+///   `detachTab`, `reattachTab` and `bringWindowToFront`.
+/// - Tabs are owned by the Profiler (`tabs: Vec<Tab>`) in insertion order instead of
+///   the JS `tabs` object; look them up with `tabIndex( id )`.
+/// - The profiler has its own `u64` handle (`id`) so tabs can store `profiler_id`
+///   without a closure. `tab.onVisibilityChange` is not installed (Blood function
+///   pointers cannot capture the profiler); the host calls
+///   `Profiler.onTabVisibilityChange( p )` after `Tab.show()/hide()`.
+/// - Layout persistence uses `three.examples.inspector.InspectorStorage` (Storage.blood): `saveLayout` and
+///   `loadLayout` take `currentUrl` / `revision` and the layout is serialised to the
+///   same JSON shape as three.js (`layoutToJson` / `layoutFromJson`).
+/// - `window.innerWidth/innerHeight` are fields `window_width` / `window_height`,
+///   updated by the host through `onWindowResize` / `setWindowSize`.
+/// - `isMobile` / `isSmallScreen` are fields maintained by `onWindowResize`; the
+///   UA/touch detection lives in the pure `detectMobile( userAgent, maxTouchPoints,
+///   smallScreen )`.
+namespace three.examples.inspector.ui
+
+pub struct DetachedTabLayout {
+    pub tabId: str = ""
+    pub originalIndex: i64 = 0i64
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub struct DetachedWindow {
+    pub tabId: str = ""
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub width: f64 = 300.0
+    pub height: f64 = 200.0
+    pub zIndex: f64 = 1002.0
+    pub visible: bool = true
+}
+
+pub struct LayoutState {
+    pub position: str = "bottom"
+    pub lastHeightBottom: f64 = 350.0
+    pub lastWidthRight: f64 = 450.0
+    pub activeTabId: str = ""
+    pub detachedTabs: Vec<DetachedTabLayout> = Vec.new()
+    pub isVisible: bool = false
+}
+
+pub struct Profiler {
+    pub id: u64 = 0u64
+    pub dispatcher: three.core.EventDispatcher = three.core.EventDispatcher {}
+    pub inspector_id: Option<u64> = .None
+    pub nonce: Option<str> = .None
+    pub tabs: Vec<Tab> = Vec.new()
+    pub activeTabId: Option<str> = .None
+    pub isResizing: bool = false
+    pub lastHeightBottom: f64 = 350.0
+    pub lastWidthRight: f64 = 450.0
+    pub position: str = "bottom"
+    pub detachedWindows: Vec<DetachedWindow> = Vec.new()
+    pub maxZIndex: f64 = 1002.0
+    pub nextTabOriginalIndex: u64 = 0u64
+    pub horizontalAlign: str = "right"
+    pub verticalAlign: str = "top"
+    // shell state
+    pub panel_visible: bool = false
+    pub maximized: bool = false
+    pub no_tabs: bool = false
+    pub hide_position_toggle: bool = false
+    pub panel_width: f64 = 0.0
+    pub panel_height: f64 = 0.0
+    pub window_width: f64 = 1280.0
+    pub window_height: f64 = 720.0
+    pub isSmallScreen: bool = false
+    pub isMobile: bool = false
+    pub widget_toggle_left: bool = false
+    pub widget_toggle_bottom: bool = false
+    pub isLoadingLayout: bool = false
+    pub pendingDetachedTabs: Vec<DetachedTabLayout> = Vec.new()
+    pub toggleGraph: Graph = Graph.new_default()
+    pub storage: three.examples.inspector.InspectorStorage = three.examples.inspector.InspectorStorage {}
+    // drag-resize session
+    pub resize_start_w: f64 = 0.0
+    pub resize_start_h: f64 = 0.0
+    // builtin mini panel state
+    pub mini_panel_visible: bool = false
+    pub active_mini_tab: str = ""
+}
+
+pub fn Profiler.new(id: u64, inspector_id: Option<u64>, nonce: Option<str>) -> Profiler {
+    let p = Profiler { id, inspector_id, nonce }
+    p.toggleGraph = Graph.new(80u64)
+    p.toggleGraph.addLine("fps", "#4c4c6bff")
+    return p
+}
+
+// --- pure helpers ---
+
+/// `detectMobile()`: mobile UA regex or (touch device and small screen).
+pub fn detectMobile(userAgent: str, maxTouchPoints: u64, smallScreen: bool) -> bool {
+    let ua = three.examples.loaders.to_lower(userAgent)
+    if ua.contains("android") || ua.contains("webos") || ua.contains("iphone") || ua.contains("ipad") || ua.contains("ipod") || ua.contains("blackberry") || ua.contains("iemobile") || ua.contains("opera mini") {
+        return true
+    }
+    return maxTouchPoints > 0u64 && smallScreen
+}
+
+/// `constrainWindowToBounds`: lets a detached window extend up to half its size
+/// outside the viewport. Returns the constrained `(left, top)`.
+pub fn constrainWindowToBounds(left: f64, top: f64, panelWidth: f64, panelHeight: f64, windowWidth: f64, windowHeight: f64) -> (f64, f64) {
+    let mut_l = left
+    let mut_t = top
+    let halfWidth = panelWidth / 2.0
+    let halfHeight = panelHeight / 2.0
+    if mut_l + panelWidth > windowWidth + halfWidth { mut_l = windowWidth + halfWidth - panelWidth }
+    if mut_l < -halfWidth { mut_l = -halfWidth }
+    if mut_t + panelHeight > windowHeight + halfHeight { mut_t = windowHeight + halfHeight - panelHeight }
+    if mut_t < -halfHeight { mut_t = -halfHeight }
+    return (mut_l, mut_t)
+}
+
+/// The detached-tab clamp applied inside `loadLayout` (width/height margins then
+/// position clamp). Returns the adjusted `DetachedTabLayout`.
+pub fn constrainDetachedTab(d: DetachedTabLayout, windowWidth: f64, windowHeight: f64) -> DetachedTabLayout {
+    let mut_w = d.width
+    let mut_h = d.height
+    if mut_w > windowWidth { mut_w = windowWidth - 100.0 }
+    if mut_h > windowHeight { mut_h = windowHeight - 100.0 }
+    let (l, t) = constrainWindowToBounds(d.left, d.top, mut_w, mut_h, windowWidth, windowHeight)
+    return DetachedTabLayout { tabId: d.tabId.clone(), originalIndex: d.originalIndex, left: l, top: t, width: mut_w, height: mut_h }
+}
+
+// --- layout JSON ---
+
+pub fn layoutToJson(l: LayoutState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"position\":\"")
+    b.push_str(l.position.clone())
+    b.push_str("\",\"lastHeightBottom\":")
+    b.push_str(formatNumber(l.lastHeightBottom))
+    b.push_str(",\"lastWidthRight\":")
+    b.push_str(formatNumber(l.lastWidthRight))
+    b.push_str(",\"activeTabId\":")
+    if l.activeTabId == "" {
+        b.push_str("null")
+    } else {
+        b.push_str("\"")
+        b.push_str(l.activeTabId.clone())
+        b.push_str("\"")
+    }
+    b.push_str(",\"detachedTabs\":[")
+    for i in 0..l.detachedTabs.len() {
+        let d = l.detachedTabs[i]
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"tabId\":\"")
+        b.push_str(d.tabId.clone())
+        b.push_str("\",\"originalIndex\":")
+        b.push_str(formatNumber(d.originalIndex.to_f64()))
+        b.push_str(",\"left\":")
+        b.push_str(formatNumber(d.left))
+        b.push_str(",\"top\":")
+        b.push_str(formatNumber(d.top))
+        b.push_str(",\"width\":")
+        b.push_str(formatNumber(d.width))
+        b.push_str(",\"height\":")
+        b.push_str(formatNumber(d.height))
+        b.push_str("}")
+    }
+    b.push_str("],\"isVisible\":")
+    b.push_str(if l.isVisible { "true" } else { "false" })
+    b.push_str("}")
+    return b.to_str()
+}
+
+/// Finds `"key":` in raw JSON and returns the index just after the colon, or
+/// `std.u64.MAX` when absent.
+fn jsonValueStart(raw: str, key: str) -> u64 {
+    let needle = "\"${key}\":"
+    let n = raw.len()
+    let k = needle.len()
+    if k > n { return std.u64.MAX }
+    let mut_i: u64 = 0u64
+    while mut_i + k <= n {
+        let mut_ok = true
+        for j in 0..k {
+            if raw.byte(mut_i + j) != needle.byte(j) { mut_ok = false; break }
+        }
+        if mut_ok { return mut_i + k }
+        mut_i += 1u64
+    }
+    return std.u64.MAX
+}
+
+fn jsonStringValue(raw: str, key: str) -> Option<str> {
+    let start = jsonValueStart(raw, key)
+    if start == std.u64.MAX || start >= raw.len() { return .None }
+    if raw.byte(start) != 34u8 { return .None }
+    let b = std.text.Builder.new()
+    let i = start + 1u64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 34u8 { return .Some(b.to_str()) }
+        if c == 92u8 && i + 1u64 < raw.len() {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(raw.byte(i + 1u64))
+            b.push_str(one.to_str() ?? "")
+            i += 2u64
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(c)
+            b.push_str(one.to_str() ?? "")
+            i += 1u64
+        }
+    }
+    return .None
+}
+
+fn jsonNumberValue(raw: str, key: str) -> Option<f64> {
+    let start = jsonValueStart(raw, key)
+    if start == std.u64.MAX || start >= raw.len() { return .None }
+    let mut_i = start
+    while mut_i < raw.len() {
+        let c = raw.byte(mut_i)
+        if (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8 { mut_i += 1u64 } else { break }
+    }
+    if mut_i == start { return .None }
+    return .Some(three.examples.loaders.parse_float(raw[start..mut_i]))
+}
+
+fn jsonBoolValue(raw: str, key: str) -> Option<bool> {
+    let start = jsonValueStart(raw, key)
+    if start == std.u64.MAX || start + 4u64 > raw.len() { return .None }
+    if raw.byte(start) == 116u8 { return .Some(true) }
+    if raw.byte(start) == 102u8 { return .Some(false) }
+    return .None
+}
+
+/// Parses the `layout` blob produced by `layoutToJson` (or three.js `saveLayout`).
+pub fn layoutFromJson(raw: str) -> LayoutState {
+    let l = LayoutState {}
+    let pos = jsonStringValue(raw, "position") ?? "".clone()
+    if pos != "" { l.position = pos }
+    let h = jsonNumberValue(raw, "lastHeightBottom") ?? -1.0
+    if h >= 0.0 { l.lastHeightBottom = h }
+    let w = jsonNumberValue(raw, "lastWidthRight") ?? -1.0
+    if w >= 0.0 { l.lastWidthRight = w }
+    let a = jsonStringValue(raw, "activeTabId") ?? "".clone()
+    if a != "" { l.activeTabId = a }
+    match jsonBoolValue(raw, "isVisible") {
+        .Some(v) => { l.isVisible = v }
+        .None => {}
+    }
+    // detachedTabs: scan the array for objects
+    let arr_start = jsonValueStart(raw, "detachedTabs")
+    if arr_start != std.u64.MAX && arr_start < raw.len() && raw.byte(arr_start) == 91u8 {
+        let mut_i = arr_start + 1u64
+        while mut_i < raw.len() {
+            let c = raw.byte(mut_i)
+            if c == 123u8 {
+                // object extent
+                let obj_start = mut_i
+                let depth: i64 = 0i64
+                let mut_j = mut_i
+                while mut_j < raw.len() {
+                    let d = raw.byte(mut_j)
+                    if d == 123u8 { depth += 1i64 }
+                    else if d == 125u8 {
+                        depth -= 1i64
+                        if depth == 0i64 { break }
+                    }
+                    mut_j += 1u64
+                }
+                let obj = raw[obj_start..mut_j + 1u64]
+                let d = DetachedTabLayout {}
+                d.tabId = jsonStringValue(obj, "tabId") ?? "".clone()
+                d.originalIndex = (jsonNumberValue(obj, "originalIndex") ?? 0.0).to_i64()
+                d.left = jsonNumberValue(obj, "left") ?? 0.0
+                d.top = jsonNumberValue(obj, "top") ?? 0.0
+                d.width = jsonNumberValue(obj, "width") ?? 0.0
+                d.height = jsonNumberValue(obj, "height") ?? 0.0
+                l.detachedTabs.push(d)
+                mut_i = mut_j + 1u64
+                continue
+            }
+            if c == 93u8 { break }
+            mut_i += 1u64
+        }
+    }
+    return l
+}
+
+// --- tab registry ---
+
+pub fn Profiler.tabIndex(p: Profiler, id: str) -> Option<u64> {
+    for i in 0..p.tabs.len() {
+        if p.tabs[i].id == id { return .Some(i) }
+    }
+    return .None
+}
+
+pub fn Profiler.hasVisibleTabs(p: Profiler) -> bool {
+    for i in 0..p.tabs.len() {
+        if p.tabs[i].isDetached == false && p.tabs[i].isVisible { return true }
+    }
+    return false
+}
+
+/// `getSize()`: returns `(width, height)`; only the dimension along the panel side
+/// is non-zero (and both are 0 while hidden / with no visible tabs).
+pub fn Profiler.getSize(p: Profiler) -> (f64, f64) {
+    if p.panel_visible == false || p.no_tabs { return (0.0, 0.0) }
+    if p.position == "right" { return (p.panel_width, 0.0) }
+    return (0.0, p.panel_height)
+}
+
+/// `updatePanelSize()`: toggles the `no-tabs` state from the visible tabs.
+pub fn Profiler.updatePanelSize(mut p: Profiler) {
+    p.no_tabs = Profiler.hasVisibleTabs(p) == false
+}
+
+/// `addTab( tab )`
+pub fn Profiler.addTab(mut p: Profiler, mut tab: Tab) {
+    let existing = Profiler.tabIndex(p, tab.id)
+    tab.originalIndex = p.nextTabOriginalIndex.to_i64()
+    p.nextTabOriginalIndex += 1u64
+    tab.profiler_id = .Some(p.id)
+    tab.onVisibilityChange = .None
+    // builtin tabs get a builtin button + mini content in the toggle button
+    if tab.builtin {
+        tab.builtin_button_visible = tab.isVisible
+        tab.mini_content_visible = false
+        tab.mini_content_has_children = false
+        tab.builtin_container_visible = true
+    }
+    match existing {
+        .Some(i) => { p.tabs[i] = move tab }
+        .None => { p.tabs.push(move tab) }
+    }
+    Profiler.updatePanelSize(mut p)
+    let id = if existing is .Some(i) { p.tabs[i].id.clone() } else { p.tabs[p.tabs.len() - 1u64].id.clone() }
+    if p.activeTabId is .Some(active) {
+        if active == id { Profiler.setActiveTab(mut p, id) }
+    }
+}
+
+/// `addBuiltinTab( tab )` is folded into `addTab` (see header notes).
+pub fn Profiler.removeTab(mut p: Profiler, id: str) {
+    let idx = match Profiler.tabIndex(p, id) {
+        .Some(i) => i
+        .None => { return }
+    }
+    let wasActive = p.activeTabId is .Some(active) && active == id
+    // drop any detached window for this tab
+    let out = Vec.new<DetachedWindow>()
+    for i in 0..p.detachedWindows.len() {
+        if p.detachedWindows[i].tabId != id { out.push(p.detachedWindows[i].clone()) }
+    }
+    p.detachedWindows = move out
+    let _ = p.tabs.remove(idx) ?? Tab {}
+    if wasActive {
+        p.activeTabId = .None
+        // activate the first remaining visible, non-detached tab
+        for i in 0..p.tabs.len() {
+            if p.tabs[i].isDetached == false && p.tabs[i].isVisible {
+                let next_id = p.tabs[i].id.clone()
+                Profiler.setActiveTab(mut p, next_id)
+                break
+            }
+        }
+        if p.activeTabId is .None { Profiler.updatePanelSize(mut p) }
+    } else {
+        Profiler.updatePanelSize(mut p)
+    }
+}
+
+/// `onVisibilityChange` hook: the host calls this after `Tab.show()` / `Tab.hide()`
+/// (three.js sets `tab.onVisibilityChange = () => this.updatePanelSize()`).
+pub fn Profiler.onTabVisibilityChange(mut p: Profiler) {
+    Profiler.updatePanelSize(mut p)
+}
+
+/// `setActiveTab( id )`
+pub fn Profiler.setActiveTab(mut p: Profiler, id: str) {
+    if p.activeTabId is .Some(old) {
+        match Profiler.tabIndex(p, old) {
+            .Some(oi) => { if p.tabs[oi].isDetached == false { p.tabs[oi].setActive(false) } }
+            .None => {}
+        }
+    }
+    p.activeTabId = .Some(id.clone())
+    match Profiler.tabIndex(p, id) {
+        .Some(idx) => {
+            if p.tabs[idx].isVisible == false { p.tabs[idx].show() }
+            p.tabs[idx].setActive(true)
+        }
+        .None => {}
+    }
+    Profiler.saveLayout(mut p)
+}
+
+// --- panel visibility / position ---
+
+/// `togglePanel()`
+pub fn Profiler.togglePanel(mut p: Profiler) {
+    p.panel_visible = !p.panel_visible
+    if p.panel_visible && p.activeTabId is .Some(active) {
+        match Profiler.tabIndex(p, active) {
+            .Some(idx) => { p.tabs[idx].setActive(true) }
+            .None => {}
+        }
+    }
+    Profiler.updateWidgetPosition(mut p)
+    p.dispatcher.dispatchEvent(three.core.Event { kind: "resize" })
+    Profiler.saveLayout(mut p)
+}
+
+/// `toggleMaximize()`
+pub fn Profiler.toggleMaximize(mut p: Profiler) {
+    if p.maximized {
+        p.maximized = false
+        if p.position == "bottom" {
+            p.panel_height = p.lastHeightBottom
+            p.panel_width = p.window_width
+        } else if p.position == "right" {
+            p.panel_height = p.window_height
+            p.panel_width = p.lastWidthRight
+        }
+    } else {
+        if p.position == "bottom" {
+            p.lastHeightBottom = p.panel_height
+        } else if p.position == "right" {
+            p.lastWidthRight = p.panel_width
+        }
+        p.maximized = true
+        p.panel_height = p.window_height
+        p.panel_width = p.window_width
+    }
+    Profiler.updateWidgetPosition(mut p)
+    p.dispatcher.dispatchEvent(three.core.Event { kind: "resize" })
+}
+
+/// `togglePosition()`
+pub fn Profiler.togglePosition(mut p: Profiler) {
+    let newPosition = if p.position == "bottom" { "right".clone() } else { "bottom".clone() }
+    Profiler.setPosition(mut p, newPosition)
+}
+
+/// `setPosition( targetPosition )`
+pub fn Profiler.setPosition(mut p: Profiler, targetPosition: str) {
+    if p.position == targetPosition { return }
+    if targetPosition == "right" {
+        p.position = "right".clone()
+        if p.maximized {
+            p.panel_width = p.window_width
+            p.panel_height = p.window_height
+        } else {
+            p.panel_width = p.lastWidthRight
+            p.panel_height = p.window_height
+        }
+    } else {
+        p.position = "bottom".clone()
+        if p.maximized {
+            p.panel_width = p.window_width
+            p.panel_height = p.window_height
+        } else {
+            p.panel_width = p.window_width
+            p.panel_height = p.lastHeightBottom
+        }
+    }
+    Profiler.updateWidgetPosition(mut p)
+    Profiler.updatePanelSize(mut p)
+    Profiler.saveLayout(mut p)
+}
+
+/// `setHorizontalAlign( value )`
+pub fn Profiler.setHorizontalAlign(mut p: Profiler, value: str) {
+    p.horizontalAlign = value.clone()
+    Profiler.updateWidgetPosition(mut p)
+}
+
+/// `setVerticalAlign( value )`
+pub fn Profiler.setVerticalAlign(mut p: Profiler, value: str) {
+    p.verticalAlign = value.clone()
+    Profiler.updateWidgetPosition(mut p)
+}
+
+/// `isVertical()`
+pub fn Profiler.isVertical(p: Profiler) -> bool {
+    return p.position == "left" || p.position == "right"
+}
+
+/// `updateWidgetPosition()`: computes the toggle/mini-panel alignment classes.
+pub fn Profiler.updateWidgetPosition(mut p: Profiler) {
+    let mut_horizontal = p.horizontalAlign.clone()
+    let mut_vertical = p.verticalAlign.clone()
+    if p.panel_visible {
+        if p.position == "right" {
+            if p.horizontalAlign == "right" { mut_horizontal = "left".clone() }
+        } else {
+            if p.maximized == false {
+                if p.verticalAlign == "bottom" { mut_vertical = "top".clone() }
+            } else {
+                mut_vertical = if p.verticalAlign == "top" { "bottom".clone() } else { "top".clone() }
+            }
+        }
+    }
+    p.widget_toggle_left = mut_horizontal == "left"
+    p.widget_toggle_bottom = mut_vertical == "bottom"
+    Profiler.notifyLayoutChange(mut p)
+}
+
+/// `notifyLayoutChange()`
+pub fn Profiler.notifyLayoutChange(mut p: Profiler) {
+    p.dispatcher.dispatchEvent(three.core.Event { kind: "orientationchange" })
+    p.dispatcher.dispatchEvent(three.core.Event { kind: "layoutchange" })
+}
+
+// --- layout persistence ---
+
+/// `saveLayout()`
+pub fn Profiler.saveLayout(mut p: Profiler, currentUrl: str, revision: str) {
+    if p.isLoadingLayout { return }
+    let layout = LayoutState {
+        position: p.position.clone(),
+        lastHeightBottom: p.lastHeightBottom,
+        lastWidthRight: p.lastWidthRight,
+        activeTabId: if p.activeTabId is .Some(a) { a.clone() } else { "".clone() },
+        isVisible: p.panel_visible
+    }
+    for i in 0..p.detachedWindows.len() {
+        let w = p.detachedWindows[i]
+        let oi: i64 = match Profiler.tabIndex(p, w.tabId) {
+            .Some(ti) => if p.tabs[ti].originalIndex >= 0i64 { p.tabs[ti].originalIndex } else { 0i64 }
+            .None => 0i64
+        }
+        layout.detachedTabs.push(DetachedTabLayout {
+            tabId: w.tabId.clone(),
+            originalIndex: oi,
+            left: w.left,
+            top: w.top,
+            width: w.width,
+            height: w.height
+        })
+    }
+    three.examples.inspector.setItem(mut p.storage, "layout", .Some(layoutToJson(layout)), currentUrl, revision)
+}
+
+/// `loadLayout()`
+pub fn Profiler.loadLayout(mut p: Profiler, currentUrl: str, revision: str) {
+    p.isLoadingLayout = true
+    let raw = three.examples.inspector.getItem(p.storage, "layout", currentUrl, revision)
+    if raw == "{}" || raw == "" {
+        p.isLoadingLayout = false
+        return
+    }
+    let layout = layoutFromJson(raw)
+    // constrain detached tabs to the current screen bounds
+    for i in 0..layout.detachedTabs.len() {
+        let d = constrainDetachedTab(layout.detachedTabs[i], p.window_width, p.window_height)
+        layout.detachedTabs[i] = move d
+    }
+    if layout.position != "" { p.position = layout.position.clone() }
+    if layout.lastHeightBottom != 0.0 { p.lastHeightBottom = layout.lastHeightBottom }
+    if layout.lastWidthRight != 0.0 { p.lastWidthRight = layout.lastWidthRight }
+    if p.lastHeightBottom > p.window_height - 50.0 { p.lastHeightBottom = p.window_height - 50.0 }
+    if p.lastWidthRight > p.window_width - 50.0 { p.lastWidthRight = p.window_width - 50.0 }
+    if p.position == "right" {
+        p.panel_width = p.lastWidthRight
+        p.panel_height = p.window_height
+    } else {
+        p.panel_width = p.window_width
+        p.panel_height = p.lastHeightBottom
+    }
+    if layout.isVisible { p.panel_visible = true }
+    if layout.activeTabId != "" {
+        let active = layout.activeTabId.clone()
+        Profiler.setActiveTab(mut p, active)
+    }
+    if layout.detachedTabs.len() > 0u64 {
+        p.pendingDetachedTabs = layout.detachedTabs.clone()
+        Profiler.restoreDetachedTabs(mut p)
+    }
+    Profiler.updatePanelSize(mut p)
+    Profiler.updateWidgetPosition(mut p)
+    p.isLoadingLayout = false
+}
+
+/// `restoreDetachedTabs()`: re-creates the saved detached windows for tabs that are
+/// registered and not already detached, then picks an active tab if needed.
+pub fn Profiler.restoreDetachedTabs(mut p: Profiler) {
+    if p.pendingDetachedTabs.len() == 0u64 { return }
+    for i in 0..p.pendingDetachedTabs.len() {
+        let d = p.pendingDetachedTabs[i]
+        let ti = match Profiler.tabIndex(p, d.tabId) {
+            .Some(ti) => ti
+            .None => { continue }
+        }
+        if p.tabs[ti].isDetached { continue }
+        if d.originalIndex >= 0i64 { p.tabs[ti].originalIndex = d.originalIndex }
+        let w = DetachedWindow {
+            tabId: d.tabId.clone(),
+            left: d.left,
+            top: d.top,
+            width: d.width,
+            height: d.height,
+            zIndex: p.maxZIndex + 1.0,
+            visible: true
+        }
+        p.maxZIndex += 1.0
+        p.detachedWindows.push(move w)
+        p.tabs[ti].isDetached = true
+        p.tabs[ti].detached_panel_visible = true
+    }
+    p.pendingDetachedTabs = Vec.new()
+    // maxZIndex is higher than every restored window (JS reads computed z-index)
+    for i in 0..p.detachedWindows.len() {
+        if p.detachedWindows[i].zIndex > p.maxZIndex { p.maxZIndex = p.detachedWindows[i].zIndex }
+    }
+    let needsNewActiveTab = p.activeTabId is .None || (match p.activeTabId {
+        .Some(a) => match Profiler.tabIndex(p, a) {
+            .None => true
+            .Some(ti) => p.tabs[ti].isDetached || p.tabs[ti].isVisible == false
+        }
+        .None => true
+    })
+    if needsNewActiveTab {
+        let mut_picked: Option<str> = .None
+        for i in 0..p.tabs.len() {
+            if p.tabs[i].isDetached == false && p.tabs[i].isVisible {
+                mut_picked = .Some(p.tabs[i].id.clone())
+                break
+            }
+        }
+        match mut_picked {
+            .Some(id) => { Profiler.setActiveTab(mut p, id) }
+            .None => { p.activeTabId = .None }
+        }
+    }
+    Profiler.updatePanelSize(mut p)
+}
+
+// --- detached windows ---
+
+/// Model part of `detachTab( tab, x, y )`: moves a tab into a detached window.
+pub fn Profiler.detachTab(mut p: Profiler, id: str, x: f64, y: f64) {
+    let ti = match Profiler.tabIndex(p, id) {
+        .Some(ti) => ti
+        .None => { return }
+    }
+    if p.tabs[ti].isDetached { return }
+    p.tabs[ti].isDetached = true
+    p.tabs[ti].detached_panel_visible = true
+    p.maxZIndex += 1.0
+    let w = DetachedWindow { tabId: id.clone(), left: x, top: y, width: 300.0, height: 200.0, zIndex: p.maxZIndex, visible: true }
+    p.detachedWindows.push(move w)
+    if p.activeTabId is .Some(a) && a == id {
+        p.tabs[ti].setActive(false)
+        p.activeTabId = .None
+        for i in 0..p.tabs.len() {
+            if p.tabs[i].isDetached == false && p.tabs[i].isVisible {
+                let next_id = p.tabs[i].id.clone()
+                Profiler.setActiveTab(mut p, next_id)
+                break
+            }
+        }
+    }
+    Profiler.updatePanelSize(mut p)
+    Profiler.saveLayout(mut p, "", "")
+}
+
+/// Model part of `reattachTab( tab )`: closes the detached window and puts the tab
+/// back in the panel order at its original index.
+pub fn Profiler.reattachTab(mut p: Profiler, id: str) {
+    let mut_idx = std.u64.MAX
+    for i in 0..p.detachedWindows.len() {
+        if p.detachedWindows[i].tabId == id { mut_idx = i; break }
+    }
+    if mut_idx == std.u64.MAX { return }
+    let _ = p.detachedWindows.remove(mut_idx) ?? DetachedWindow {}
+    match Profiler.tabIndex(p, id) {
+        .Some(ti) => {
+            p.tabs[ti].isDetached = false
+            p.tabs[ti].detached_panel_visible = true
+            p.tabs[ti].show()
+        }
+        .None => {}
+    }
+    Profiler.updatePanelSize(mut p)
+}
+
+/// `bringWindowToFront( windowPanel )`
+pub fn Profiler.bringWindowToFront(mut p: Profiler, windowIndex: u64) {
+    if windowIndex >= p.detachedWindows.len() { return }
+    p.maxZIndex += 1.0
+    p.detachedWindows[windowIndex].zIndex = p.maxZIndex
+}
+
+// --- window resize / orientation / drag-resize handlers ---
+
+/// Window resize handler body: updates mobile flags, constrains detached windows
+/// and the main panel (unless maximized), then notifies a layout change.
+pub fn Profiler.onWindowResize(mut p: Profiler, windowWidth: f64, windowHeight: f64, isMobile: bool) {
+    p.window_width = windowWidth
+    p.window_height = windowHeight
+    p.isSmallScreen = windowWidth <= 768.0
+    p.isMobile = isMobile
+    p.hide_position_toggle = p.isSmallScreen
+    for i in 0..p.detachedWindows.len() {
+        let (l, t) = constrainWindowToBounds(p.detachedWindows[i].left, p.detachedWindows[i].top, p.detachedWindows[i].width, p.detachedWindows[i].height, windowWidth, windowHeight)
+        p.detachedWindows[i].left = l
+        p.detachedWindows[i].top = t
+    }
+    if p.maximized == false {
+        if p.position == "bottom" {
+            let maxHeight = windowHeight - 50.0
+            if p.panel_height > maxHeight {
+                p.panel_height = maxHeight
+                p.lastHeightBottom = maxHeight
+            }
+        } else if p.position == "right" {
+            let maxWidth = windowWidth - 50.0
+            if p.panel_width > maxWidth {
+                p.panel_width = maxWidth
+                p.lastWidthRight = maxWidth
+            }
+        }
+    }
+    Profiler.notifyLayoutChange(mut p)
+}
+
+/// Orientation handler body: on mobile, landscape uses `right`, portrait `bottom`.
+pub fn Profiler.handleOrientationChange(mut p: Profiler, windowWidth: f64, windowHeight: f64) {
+    if p.isMobile == false { return }
+    let targetPosition = if windowWidth > windowHeight { "right".clone() } else { "bottom".clone() }
+    if p.position != targetPosition { Profiler.setPosition(mut p, targetPosition) }
+}
+
+/// Resizer pointerdown: captures the starting panel size.
+pub fn Profiler.resizeStart(mut p: Profiler, startWidth: f64, startHeight: f64) {
+    p.isResizing = true
+    p.resize_start_w = startWidth
+    p.resize_start_h = startHeight
+}
+
+/// Resizer pointermove: `dx`/`dy` are `current - start` in client pixels.
+pub fn Profiler.resizeMove(mut p: Profiler, dx: f64, dy: f64) {
+    if p.isResizing == false { return }
+    if p.position == "bottom" {
+        let newHeight = p.resize_start_h - dy
+        if newHeight > 100.0 && newHeight < p.window_height - 50.0 { p.panel_height = newHeight }
+    } else if p.position == "right" {
+        let newWidth = p.resize_start_w - dx
+        if newWidth > 200.0 && newWidth < p.window_width - 50.0 { p.panel_width = newWidth }
+    }
+    p.dispatcher.dispatchEvent(three.core.Event { kind: "resize" })
+}
+
+/// Resizer pointerup: stores the final dimension and saves the layout.
+pub fn Profiler.resizeEnd(mut p: Profiler, currentUrl: str, revision: str) {
+    p.isResizing = false
+    if p.maximized == false {
+        if p.position == "bottom" { p.lastHeightBottom = p.panel_height }
+        else if p.position == "right" { p.lastWidthRight = p.panel_width }
+        Profiler.saveLayout(mut p, currentUrl, revision)
+    }
+}
+
+/// `hide()` for the builtin mini-panel (toggle-button dropdown).
+pub fn Profiler.hide(mut p: Profiler) {
+    p.mini_panel_visible = false
+    p.active_mini_tab = ""
+    for i in 0..p.tabs.len() {
+        if p.tabs[i].builtin {
+            p.tabs[i].mini_content_visible = false
+            p.tabs[i].builtin_button_active = false
+        }
+    }
+}
+
+/// `show( tab )` for the builtin mini-panel: hides the others and shows `id`.
+pub fn Profiler.show(mut p: Profiler, id: str) {
+    Profiler.hide(mut p)
+    match Profiler.tabIndex(p, id) {
+        .Some(ti) => {
+            p.tabs[ti].builtin_button_active = true
+            p.tabs[ti].mini_content_visible = true
+            p.tabs[ti].mini_content_has_children = true
+            p.active_mini_tab = id.clone()
+            p.mini_panel_visible = true
+        }
+        .None => {}
+    }
+}
+
+/// `dispose()`
+pub fn Profiler.dispose(mut p: Profiler) {
+    for i in 0..p.tabs.len() {
+        p.tabs[i].dispose()
+    }
+    p.detachedWindows = Vec.new()
+    p.toggleGraph.dispose()
+}

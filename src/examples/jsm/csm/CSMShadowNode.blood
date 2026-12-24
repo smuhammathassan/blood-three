@@ -1,0 +1,309 @@
+/// Port of three/examples/jsm/csm/CSMShadowNode.js (three.js r189dev).
+/// WebGPU/TSL cascaded shadow node: builds one lightweight shadow-casting light per
+/// cascade, splits the camera frustum, fits each cascade's orthographic shadow camera and
+/// snaps the cascade lights to texels. The node-graph methods (`setup`, `_setupFade`,
+/// `_setupStandard`, `build`) return TSL node graphs in three.js; Blood has no TSL graph
+/// builder in this layer, so their CPU-evaluable math is ported as value functions
+/// (`evaluateCascadeFade`, `selectCascade`) and the graph construction is documented.
+///
+/// Port notes:
+/// - Blood has no inheritance: embeds `pub base: three.nodes.ShadowBaseNode`
+///   (`ShadowBaseNode.new(light, shadow)`), whose `light` / `shadow` are opaque `u64`
+///   handles as in the ShadowBaseNode port.
+/// - `LwLight` is a struct with `object: Object3D`, `target: Object3D` and the cloned
+///   `shadow: three.lights.LightShadow` (three.js assigns `lwLight.shadow = lShadow`).
+/// - `_init({ camera, renderer })` becomes `_init(camera, coordinateSystem, reversedDepth)`;
+///   `renderer.coordinateSystem === WebGLCoordinateSystem` is checked by the caller value.
+/// - `shadow( lwLight, lShadow )` TSL nodes (`_shadowNodes`) are opaque ids (`u64`); the
+///   port records one id per cascade (0 = not built) and the host wires real shadow nodes.
+/// - `this.shadow.clone()` is `LightShadow.to_copy`.
+/// - `_setupFade()`'s per-cascade loop is mirrored by `evaluateCascadeFade(cascades,
+///   linearDepth, lastCascade)` returning the cascade ratio (0.0 when not in range) so the
+///   fade math can be unit-tested without a renderer; `_setupStandard()` by
+///   `selectCascade(cascades, linearDepth)`.
+/// - `updateBefore()` is `updateBefore()` (no frame argument is used by the JS body).
+/// - No `console.error`; a missing custom split callback leaves `breaks` unchanged.
+namespace three.examples.csm
+
+/// Constructor data object for `new CSMShadowNode(light, data)`.
+pub struct CSMShadowNodeData {
+    pub cascades: u64 = 3
+    pub maxFar: f64 = 100000.0
+    pub mode: str = "practical"
+    pub lightMargin: f64 = 200.0
+    pub customSplitsCallback: Option<fn(u64, f64, f64, mut Vec<f64>)> = .None
+}
+
+pub fn CSMShadowNodeData.default() -> CSMShadowNodeData {
+    return CSMShadowNodeData {}
+}
+
+/// `class LwLight extends Object3D { target = new Object3D() }` + its cloned shadow.
+pub struct LwLight {
+    pub object: three.core.Object3D = three.core.Object3D.default()
+    pub target: three.core.Object3D = three.core.Object3D.default()
+    pub shadow: three.lights.LightShadow = three.lights.LightShadow.default()
+}
+
+pub fn LwLight.new() -> LwLight {
+    return LwLight {}
+}
+
+pub struct CSMShadowNode {
+    pub base: three.nodes.ShadowBaseNode = three.nodes.ShadowBaseNode.new(.None, .None)
+    pub has_camera: bool = false
+    pub camera: three.cameras.PerspectiveCamera = three.cameras.PerspectiveCamera.default()
+    pub cascades: u64 = 3
+    pub maxFar: f64 = 100000.0
+    pub mode: str = "practical"
+    pub lightMargin: f64 = 200.0
+    pub customSplitsCallback: Option<fn(u64, f64, f64, mut Vec<f64>)> = .None
+    pub fade: bool = false
+    pub breaks: Vec<f64> = Vec.new()
+    pub _cascades: Vec<three.math.Vector2> = Vec.new()
+    pub has_main_frustum: bool = false
+    pub mainFrustum: CSMFrustum = CSMFrustum.default()
+    pub frustums: Vec<CSMFrustum> = Vec.new()
+    pub lights: Vec<LwLight> = Vec.new()
+    /// Opaque handles of the TSL `shadow( lwLight, lShadow )` nodes (0 = not built).
+    pub _shadowNodes: Vec<u64> = Vec.new()
+    /// Template shadow cloned per cascade in `_init` (three.js `this.shadow`).
+    pub shadow: three.lights.LightShadow = three.lights.LightShadow.default()
+    /// `this.light.position` / `this.light.target.position` (three.js reads them from the
+    /// light; the port keeps a copy so the node is self-contained).
+    pub light_position: three.math.Vector3 = three.math.Vector3.ZERO
+    pub light_target_position: three.math.Vector3 = three.math.Vector3.ZERO
+    /// `light.parent` (three.js adds the cascade lights to it in `updateBefore`).
+    pub parent: Option<three.core.Object3D> = .None
+}
+
+/// `new CSMShadowNode(light, data = {})`.
+pub fn CSMShadowNode.new(light: Option<u64>, shadow: Option<u64>, data: CSMShadowNodeData) -> CSMShadowNode {
+    return CSMShadowNode {
+        base: three.nodes.ShadowBaseNode.new(light, shadow),
+        cascades: data.cascades,
+        maxFar: data.maxFar,
+        mode: data.mode.clone(),
+        lightMargin: data.lightMargin,
+        customSplitsCallback: data.customSplitsCallback,
+        fade: false
+    }
+}
+
+/// `_init({ camera, renderer })`: store the camera, build the main frustum with the
+/// renderer's coordinate system / reversed-depth flags, clone the template shadow per
+/// cascade (bias scaled by `i + 1`) and create the cascade lights; then `updateFrustums()`.
+pub fn CSMShadowNode._init(mut n: CSMShadowNode, camera: three.cameras.PerspectiveCamera, coordinateSystem: i64, reversedDepth: bool) {
+    n.camera = camera
+    n.has_camera = true
+    let isWebGL = coordinateSystem == three.constants.WebGLCoordinateSystem
+    n.mainFrustum = CSMFrustum.new(CSMFrustumData { webGL: isWebGL, reversedDepth: reversedDepth, ..CSMFrustumData.default() })
+    n.has_main_frustum = true
+    for i in 0..n.cascades {
+        let lwLight = LwLight.new()
+        lwLight.object.castShadow = true
+        let lShadow = three.lights.LightShadow.default()
+        lShadow.to_copy(n.shadow)
+        lShadow.bias = lShadow.bias * (i.to_f64() + 1.0)
+        lwLight.shadow = lShadow
+        n.lights.push(lwLight)
+        n._shadowNodes.push(0u64)
+        n._cascades.push(three.math.Vector2.new(0.0, 0.0))
+    }
+    n.updateFrustums()
+}
+
+/// `_initCascades()`: update the projection, rebuild the main frustum and split it.
+pub fn CSMShadowNode._initCascades(mut n: CSMShadowNode) {
+    n.camera.updateProjectionMatrix()
+    n.mainFrustum.setFromProjectionMatrix(n.camera.projectionMatrix, n.maxFar)
+    n.mainFrustum.split(n.breaks, mut n.frustums)
+}
+
+/// `_getBreaks()`: fill `breaks` from `mode` over `[camera.near, min(camera.far, maxFar)]`.
+pub fn CSMShadowNode._getBreaks(mut n: CSMShadowNode) {
+    let far = std.f64.min(n.camera.far, n.maxFar)
+    n.breaks.clear()
+    if n.mode == "uniform" {
+        uniformSplit(n.cascades, n.camera.near, far, mut n.breaks)
+    } else if n.mode == "logarithmic" {
+        logarithmicSplit(n.cascades, n.camera.near, far, mut n.breaks)
+    } else if n.mode == "practical" {
+        practicalSplit(n.cascades, n.camera.near, far, 0.5, mut n.breaks)
+    } else if n.mode == "custom" {
+        match n.customSplitsCallback {
+            .Some(f) => { f(n.cascades, n.camera.near, far, mut n.breaks) }
+            .None => {}
+        }
+    }
+}
+
+/// `_setLightBreaks()`: `_cascades[i] = Vector2(prev, amount)`.
+pub fn CSMShadowNode._setLightBreaks(mut n: CSMShadowNode) {
+    for i in 0..n.cascades {
+        let amount = n.breaks[i]
+        let prev = if i > 0u64 { n.breaks[i - 1u64] } else { 0.0 }
+        n._cascades[i].set(prev, amount)
+    }
+}
+
+/// `_updateShadowBounds()`: fit each cascade shadow camera around its frustum slice.
+pub fn CSMShadowNode._updateShadowBounds(mut n: CSMShadowNode) {
+    for i in 0..n.frustums.len() {
+        let frustum = n.frustums[i]
+        let nearVerts = frustum.vertices.near
+        let farVerts = frustum.vertices.far
+        let point1 = farVerts[0]
+        let point2 = if point1.distanceTo(farVerts[2]) > point1.distanceTo(nearVerts[2]) { farVerts[2] } else { nearVerts[2] }
+        let squaredBBWidth0 = point1.distanceTo(point2)
+        let squaredBBWidth = if n.fade {
+            let far = std.f64.min(n.camera.far, n.maxFar)
+            let linearDepth = frustum.vertices.far[0].z / (far - n.camera.near)
+            let margin = 0.25 * std.f64.pow(linearDepth, 2.0) * (far - n.camera.near)
+            squaredBBWidth0 + margin
+        } else {
+            squaredBBWidth0
+        }
+        n.lights[i].shadow.camera.orthographic.left = -squaredBBWidth / 2.0
+        n.lights[i].shadow.camera.orthographic.right = squaredBBWidth / 2.0
+        n.lights[i].shadow.camera.orthographic.top = squaredBBWidth / 2.0
+        n.lights[i].shadow.camera.orthographic.bottom = -squaredBBWidth / 2.0
+        n.lights[i].shadow.camera.orthographic.updateProjectionMatrix()
+    }
+}
+
+/// `updateFrustums()`: no-op until `_init` has created `mainFrustum`.
+pub fn CSMShadowNode.updateFrustums(mut n: CSMShadowNode) {
+    if !n.has_main_frustum { return }
+    n._getBreaks()
+    n._initCascades()
+    n._updateShadowBounds()
+    n._setLightBreaks()
+}
+
+/// CPU mirror of the `_setupFade()` per-cascade test: returns the fade ratio (0.0..1.0)
+/// for the cascade containing `linearDepth`, or 0.0 when no cascade is in range.
+/// (`closestEdge`, `margin = 0.25 * closestEdge^2`, `csmX/csmY`, `dist / margin` clamped,
+/// first cascade forced to 1 when `linearDepth > cascadeCenter`.)
+pub fn evaluateCascadeFade(cascades: [three.math.Vector2], linearDepth: f64, lastCascade: u64) -> f64 {
+    for i in 0..cascades.len() {
+        let cascade = cascades[i]
+        let cascadeCenter = (cascade.x + cascade.y) / 2.0
+        let closestEdge = if linearDepth < cascadeCenter { cascade.x } else { cascade.y }
+        let margin = 0.25 * std.f64.pow(closestEdge, 2.0)
+        let csmX = cascade.x - margin / 2.0
+        let csmY = if i == lastCascade { cascade.y } else { cascade.y + margin / 2.0 }
+        let inRange = linearDepth >= csmX && linearDepth <= csmY
+        if inRange {
+            let dist = std.f64.min(linearDepth - csmX, csmY - linearDepth)
+            let ratio0 = std.f64.clamp(dist / margin, 0.0, 1.0)
+            let ratio = if i == 0u64 {
+                if linearDepth > cascadeCenter { ratio0 } else { 1.0 }
+            } else {
+                ratio0
+            }
+            return ratio
+        }
+    }
+    return 0.0
+}
+
+/// CPU mirror of `_setupStandard()`: index of the cascade whose `[x, y]` range contains
+/// `linearDepth` (the last matching cascade wins, like the JS `If` chain), or `.None`.
+pub fn selectCascade(cascades: [three.math.Vector2], linearDepth: f64) -> Option<u64> {
+    let result: Option<u64> = .None
+    for i in 0..cascades.len() {
+        let c = cascades[i]
+        if linearDepth >= c.x && linearDepth <= c.y {
+            result = .Some(i)
+        }
+    }
+    return result
+}
+
+/// `_setupFade()` / `_setupStandard()` (TSL graph builders): not representable in this
+/// layer. The port returns `.None`; use `evaluateCascadeFade` / `selectCascade` for the
+/// CPU-evaluable logic. A host with TSL nodes builds the graph with:
+///   cameraNear = reference('camera.near','float',this), cascades = reference('_cascades',
+///   'vec2',this), shadowFar = uniform('float').onRenderUpdate(min(maxFar, camera.far)),
+///   linearDepth = viewZToOrthographicDepth(positionView.z, cameraNear, shadowFar),
+///   then the per-cascade If() chain above combining `_shadowNodes[i]`.
+pub fn CSMShadowNode.setup(n: CSMShadowNode) -> Option<three.nodes.Node> {
+    let _ = n
+    return .None
+}
+
+/// `build(builder)`: would append the node sequentially; returns `.None` (no builder layer).
+pub fn CSMShadowNode.build(n: CSMShadowNode) -> Option<three.nodes.Node> {
+    let _ = n
+    return .None
+}
+
+/// `updateBefore()`: add the cascade lights to `parent` if missing, orient them from the
+/// main light's position -> target direction, and place each one at the texel-snapped
+/// center of its cascade's light-space bounding box (target one `_lightDirection` further).
+pub fn CSMShadowNode.updateBefore(mut n: CSMShadowNode) {
+    let up = three.math.Vector3.new(0.0, 1.0, 0.0)
+    for i in 0..n.lights.len() {
+        if n.lights[i].object.parent_id == .None {
+            let par0 = n.parent.clone()
+            match par0 {
+                .Some(par) => {
+                    par.add(n.lights[i].target.clone())
+                    par.add(n.lights[i].object.clone())
+                    n.parent = .Some(par)
+                }
+                .None => {}
+            }
+        }
+    }
+    let lightDirection = three.math.Vector3.ZERO
+    lightDirection.subVectors(n.light_target_position, n.light_position)
+    lightDirection.normalize()
+    let lightOrientationMatrix = three.math.Matrix4.IDENTITY
+    lightOrientationMatrix.lookAt(n.light_position, n.light_target_position, up)
+    let lightOrientationMatrixInverse = lightOrientationMatrix.clone()
+    lightOrientationMatrixInverse.invert()
+    for i in 0..n.frustums.len() {
+        let shadowCam = n.lights[i].shadow.camera.orthographic
+        let texelWidth = (shadowCam.right - shadowCam.left) / n.lights[i].shadow.mapSize.x
+        let texelHeight = (shadowCam.top - shadowCam.bottom) / n.lights[i].shadow.mapSize.y
+        let cameraToLightMatrix = three.math.Matrix4.IDENTITY
+        cameraToLightMatrix.multiplyMatrices(lightOrientationMatrixInverse, n.camera.object.matrixWorld)
+        let lightSpaceFrustum = CSMFrustum.default()
+        n.frustums[i].toSpace(cameraToLightMatrix, mut lightSpaceFrustum)
+        let nearVerts = lightSpaceFrustum.vertices.near
+        let farVerts = lightSpaceFrustum.vertices.far
+        let bbox = three.math.Box3.empty()
+        for j in 0..4u64 {
+            bbox.expandByPoint(nearVerts[j])
+            bbox.expandByPoint(farVerts[j])
+        }
+        let center = three.math.Vector3.ZERO
+        bbox.getCenter(mut center)
+        center.z = bbox.max.z + n.lightMargin
+        center.x = std.f64.floor(center.x / texelWidth) * texelWidth
+        center.y = std.f64.floor(center.y / texelHeight) * texelHeight
+        center.applyMatrix4(lightOrientationMatrix)
+        n.lights[i].object.position.to_copy(center)
+        n.lights[i].target.position.to_copy(center)
+        n.lights[i].target.position.add(lightDirection)
+        n.lights[i].object.updateMatrixWorld(false)
+        n.lights[i].target.updateMatrixWorld(true)
+    }
+}
+
+/// `dispose()`: remove the cascade lights (and targets) from `parent` if present.
+pub fn CSMShadowNode.dispose(mut n: CSMShadowNode) {
+    for i in 0..n.lights.len() {
+        let par0 = n.parent.clone()
+        match par0 {
+            .Some(par) => {
+                par.remove(n.lights[i].target.id)
+                par.remove(n.lights[i].object.id)
+                n.parent = .Some(par)
+            }
+            .None => {}
+        }
+    }
+}
