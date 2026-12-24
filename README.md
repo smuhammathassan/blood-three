@@ -9,7 +9,7 @@ doubles.
 
 ## Status
 
-**Milestone 1 — `src/math` — ported, 214 tests passing, `blood check` clean.**
+**Milestone 1 — `src/math` — ported (223 tests). Milestone 2 — `src/core` — in progress.**
 
 | three.js file | Blood file |
 |---|---|
@@ -21,7 +21,7 @@ doubles.
 | `Ray.js`, `Line3.js`, `Triangle.js`, `Frustum.js` | `src/math/Ray.blood`, `Line3.blood`, `Triangle.blood`, `Frustum.blood` |
 | `Spherical.js`, `Cylindrical.js`, `SphericalHarmonics3.js` | `src/math/Spherical.blood`, `Cylindrical.blood`, `SphericalHarmonics3.blood` |
 | `Color.js`, `ColorManagement.js` | `src/math/Color.blood`, `ColorManagement.blood` |
-| `Interpolant.js`, `interpolants/*` | not started (needs `BufferAttribute`) |
+| `Interpolant.js`, `interpolants/*` | `src/math/Interpolant.blood` (Discrete, Linear, Cubic, QuaternionLinear, Bezier) |
 | `FrustumArray.js` | not started |
 
 Known deviations from three.js r188 in this module (all documented in each file's
