@@ -1,0 +1,560 @@
+/// Port of three/examples/jsm/inspector/Inspector.js (three.js r189dev).
+/// Top-level inspector: owns the profiler shell, creates the built-in tabs,
+/// resolves console messages, frame statistics, display cycles and the
+/// renderer binding (console hook, init banner, DOM attach).
+///
+/// Port notes / deviations:
+/// - Blood has no DOM and no inheritance. `Inspector extends RendererInspector` is
+///   an embedded `base: RendererInspector`; the forwarded methods are wrapped here.
+/// - The built-in tabs (`tabs/Parameters.js`, `Viewer.js`, `Performance.js`,
+///   `Memory.js`, `Timeline.js`, `Console.js`, `Settings.js`) are separate files
+///   outside this port's scope. `Inspector` registers plain `Tab` placeholders with
+///   the same ids ("parameters", "viewer", "performance", "memory", "timeline",
+///   "console", "settings") and drives their text/graph updates through
+///   `hooks` function pointers (`performance_update_text(frameIdx)`,
+///   `performance_update_graph(frameIdx)`, `memory_update_text()`,
+///   `memory_update_graph()`, `console_add_message(kind, message)`).
+/// - `Parameters` is replaced by `parameter_groups: Vec<str>` (createParameters
+///   pushes a group name and returns its index); `getParametersURL` returns the
+///   host-provided `share_url`.
+/// - `Settings.extensions` is modelled as `extensions: Vec<ExtensionState>` plus
+///   `extension_listeners` for `onExtension` (fn(str) callbacks receive the tab id).
+/// - `console.log/warn/error` and the console tab are replaced by
+///   `console_messages` + the `on_log(kind, message)` hook. The three.js
+///   `setConsoleFunction` swap is tracked with `console_function_installed` and
+///   `previous_console_function`; the host installs/uninstalls the hook.
+/// - `setRenderer( renderer )`: the renderer is an opaque `u64` id. The async
+///   `init()` (await renderer.init(), feature check, banner, DOM attach) is folded
+///   into `setRenderer( id, backendKind, hasTimestampQuery, now )`; DOM attach and
+///   timeline binding are host hooks (`on_attach_dom`, `timeline_set_renderer`).
+///   Passing `.None` restores the console hook, disposes the profiler, clears
+///   `statsData` and disposes the base inspector, like three.js.
+/// - `displayCycle` is three `DisplayCycle` fields (`textCycle`, `graphCycle`,
+///   `toggleGraphCycle`); `nodeFrame.deltaTime` is passed to `updateCycles`.
+/// - `resolveFrame` calls `updateCycle` on all three cycles, refreshes the FPS
+///   text (`fps_text`), updates the toggle graph and invokes the tab hooks exactly
+///   where three.js calls `performance/memory.updateText/updateGraph` and
+///   `profiler.toggleGraph.addPoint/update`.
+namespace three.examples.inspector
+
+pub struct DisplayCycle {
+    pub needsUpdate: bool = false
+    pub duration: f64 = 0.0
+    pub time: f64 = 0.0
+}
+
+pub struct ConsoleMessage {
+    pub kind: str = ""
+    pub message: str = ""
+}
+
+pub struct StatsData {
+    pub cid: str = ""
+    pub cpu: f64 = 0.0
+    pub gpu: f64 = 0.0
+    pub cpuOffset: f64 = 0.0
+    pub gpuOffset: Option<f64> = .None
+    pub stats: Vec<u64> = Vec.new()
+    pub initialized: bool = false
+}
+
+pub struct ExtensionState {
+    pub name: str = ""
+    pub loaded: bool = false
+    pub active: bool = false
+    pub tab_id: str = ""
+}
+
+pub struct ExtensionListener {
+    pub name: str = ""
+    pub callback: Option<fn(str)> = .None
+}
+
+pub struct InspectorHooks {
+    pub performance_update_text: Option<fn(u64)> = .None
+    pub performance_update_graph: Option<fn(u64)> = .None
+    pub memory_update_text: Option<fn()> = .None
+    pub memory_update_graph: Option<fn()> = .None
+    pub console_add_message: Option<fn(str, str)> = .None
+    pub on_log: Option<fn(str, str)> = .None
+    pub timeline_set_renderer: Option<fn(u64)> = .None
+    pub on_attach_dom: Option<fn()> = .None
+}
+
+pub struct InspectorOptions {
+    pub nonce: Option<str> = .None
+}
+
+pub struct Inspector {
+    pub id: u64 = 0u64
+    pub base: RendererInspector = RendererInspector {}
+    pub profiler: three.examples.inspector.ui.Profiler = three.examples.inspector.ui.Profiler {}
+    pub nonce: Option<str> = .None
+    pub revision: str = "189dev"
+    pub hooks: InspectorHooks = InspectorHooks {}
+    // built-in tab ids (see header)
+    pub parameters_tab_id: str = "parameters"
+    pub viewer_tab_id: str = "viewer"
+    pub performance_tab_id: str = "performance"
+    pub memory_tab_id: str = "memory"
+    pub timeline_tab_id: str = "timeline"
+    pub console_tab_id: str = "console"
+    pub settings_tab_id: str = "settings"
+    pub tabs_initialized: Vec<str> = Vec.new()
+    pub statsData: Vec<StatsData> = Vec.new()
+    pub console_messages: Vec<ConsoleMessage> = Vec.new()
+    pub once: Vec<str> = Vec.new()
+    pub extensions: Vec<ExtensionState> = Vec.new()
+    pub extension_listeners: Vec<ExtensionListener> = Vec.new()
+    pub parameter_groups: Vec<str> = Vec.new()
+    pub share_url: str = ""
+    pub previousConsoleFunction: Option<fn(str, str, str)> = .None
+    pub console_function_installed: bool = false
+    pub visible: bool = true
+    pub fps_text: str = "-"
+    pub sign: str = ""
+    pub textCycle: DisplayCycle = DisplayCycle { needsUpdate: false, duration: 0.25, time: 0.0 }
+    pub graphCycle: DisplayCycle = DisplayCycle { needsUpdate: false, duration: 0.02, time: 0.0 }
+    pub toggleGraphCycle: DisplayCycle = DisplayCycle { needsUpdate: false, duration: 0.02, time: 0.0 }
+    pub dom_attached: bool = false
+}
+
+/// `new Inspector( options = { nonce: null } )`: builds the profiler shell and adds
+/// the seven built-in tabs in the three.js order. The tabs are created hidden for
+/// Parameters/Viewer and added to the profiler; `profiler.loadLayout()` then makes
+/// "performance" the active tab when the saved layout has none.
+pub fn Inspector.new(id: u64, options: InspectorOptions) -> Inspector {
+    let i = Inspector { id, nonce: options.nonce.clone() }
+    i.profiler = three.examples.inspector.ui.Profiler.new(id + 1u64, .Some(id), options.nonce.clone())
+    // built-in tabs (placeholders for tabs/*.js, see header notes)
+    let ptab = three.examples.inspector.ui.Tab.new("Parameters", three.examples.inspector.ui.TabOptions { allowDetach: true, builtin: true, icon: .None })
+    ptab.hide()
+    i.profiler.addTab(ptab)
+    let vtab = three.examples.inspector.ui.Tab.new("Viewer", three.examples.inspector.ui.TabOptions { allowDetach: true, builtin: false, icon: .None })
+    vtab.hide()
+    i.profiler.addTab(vtab)
+    i.profiler.addTab(three.examples.inspector.ui.Tab.new_default("Performance"))
+    i.profiler.addTab(three.examples.inspector.ui.Tab.new_default("Memory"))
+    i.profiler.addTab(three.examples.inspector.ui.Tab.new_default("Timeline"))
+    i.profiler.addTab(three.examples.inspector.ui.Tab.new_default("Console"))
+    i.profiler.addTab(three.examples.inspector.ui.Tab.new_default("Settings"))
+    i.profiler.loadLayout()
+    if i.profiler.activeTabId is .None {
+        i.profiler.setActiveTab("performance")
+    }
+    return i
+}
+
+// --- forwarded RendererInspector lifecycle ---
+
+pub fn Inspector.begin(mut i: Inspector, now: f64, frameId: u64) {
+    RendererInspector.begin(mut i.base, now, frameId)
+}
+
+/// `finish()`: closes the frame, runs `updateTabs()` and resolves the frame
+/// (three.js `addFrame` calls `this.updateTabs()` then `_resolveFrameIfComplete`).
+pub fn Inspector.finish(mut i: Inspector, now: f64) {
+    RendererInspector.finish(mut i.base, now)
+    if RendererInspector.isAvailable(i.base) {
+        Inspector.updateTabs(mut i)
+        match i.base.lastFrame {
+            .Some(idx) => {
+                match RendererInspector.resolveFrameIfComplete(mut i.base, idx) {
+                    .Some(resolved) => { Inspector.resolveFrame(mut i, resolved) }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn Inspector.beginRender(mut i: Inspector, desc: RenderDesc, now: f64, callId: u64, timerHandle: Option<u64>) {
+    RendererInspector.beginRender(mut i.base, desc, now, callId, timerHandle)
+}
+
+pub fn Inspector.finishRender(mut i: Inspector, now: f64, renderTargetIsNull: bool) {
+    RendererInspector.finishRender(mut i.base, now, renderTargetIsNull)
+}
+
+pub fn Inspector.beginCompute(mut i: Inspector, desc: ComputeDesc, now: f64, callId: u64, timerHandle: Option<u64>) {
+    RendererInspector.beginCompute(mut i.base, desc, now, callId, timerHandle)
+}
+
+pub fn Inspector.finishCompute(mut i: Inspector, now: f64) {
+    RendererInspector.finishCompute(mut i.base, now)
+}
+
+pub fn Inspector.inspect(mut i: Inspector, nodeId: u64) {
+    RendererInspector.inspect(mut i.base, nodeId)
+}
+
+/// GPU timer completion: resolves the frame when complete and runs `resolveFrame`.
+pub fn Inspector.completeTimer(mut i: Inspector, frameIdx: u64, statsId: u64, gpuAvailable: bool, delta: f64, start: f64, end: f64) {
+    match RendererInspector.completeTimer(mut i.base, frameIdx, statsId, gpuAvailable, delta, start, end) {
+        .Some(resolved) => { Inspector.resolveFrame(mut i, resolved) }
+        .None => {}
+    }
+}
+
+pub fn Inspector.isVertical(i: Inspector) -> bool {
+    return three.examples.inspector.ui.Profiler.isVertical(i.profiler)
+}
+
+pub fn Inspector.hide(mut i: Inspector) {
+    three.examples.inspector.ui.Profiler.hide(mut i.profiler)
+}
+
+pub fn Inspector.show(mut i: Inspector) {
+    // Profiler.show( tab ) needs a tab id; the inspector's show() toggles the panel
+    // open state via the profiler shell instead.
+    if i.profiler.panel_visible == false { three.examples.inspector.ui.Profiler.togglePanel(mut i.profiler) }
+}
+
+/// `setVisible( value )`
+pub fn Inspector.setVisible(mut i: Inspector, value: bool) {
+    i.visible = value
+}
+
+/// `getVisible()`
+pub fn Inspector.getVisible(i: Inspector) -> bool {
+    return i.visible
+}
+
+/// `getSize()`
+pub fn Inspector.getSize(i: Inspector) -> (f64, f64) {
+    return three.examples.inspector.ui.Profiler.getSize(i.profiler)
+}
+
+/// `setActiveTab( tab )` (takes the tab id)
+pub fn Inspector.setActiveTab(mut i: Inspector, tabId: str) {
+    three.examples.inspector.ui.Profiler.setActiveTab(mut i.profiler, tabId)
+}
+
+/// `setHorizontalAlign( value )`
+pub fn Inspector.setHorizontalAlign(mut i: Inspector, value: str) {
+    three.examples.inspector.ui.Profiler.setHorizontalAlign(mut i.profiler, value)
+}
+
+/// `setVerticalAlign( value )`
+pub fn Inspector.setVerticalAlign(mut i: Inspector, value: str) {
+    three.examples.inspector.ui.Profiler.setVerticalAlign(mut i.profiler, value)
+}
+
+/// `addTab( tab )`
+pub fn Inspector.addTab(mut i: Inspector, move tab: three.examples.inspector.ui.Tab) {
+    three.examples.inspector.ui.Profiler.addTab(mut i.profiler, move tab)
+}
+
+/// `removeTab( tab )`: three.js calls `tab.dispose()` then `profiler.removeTab( tab )`.
+pub fn Inspector.removeTab(mut i: Inspector, tabId: str) {
+    match three.examples.inspector.ui.Profiler.tabIndex(i.profiler, tabId) {
+        .Some(ti) => { i.profiler.tabs[ti].dispose() }
+        .None => {}
+    }
+    three.examples.inspector.ui.Profiler.removeTab(mut i.profiler, tabId)
+}
+
+/// `setActiveExtension( name, value )`
+pub fn Inspector.setActiveExtension(mut i: Inspector, name: str, value: bool) {
+    for e in 0..i.extensions.len() {
+        if i.extensions[e].name == name {
+            i.extensions[e].active = value
+            return
+        }
+    }
+    i.extensions.push(ExtensionState { name: name.clone(), loaded: false, active: value, tab_id: "" })
+}
+
+/// Marks an extension as loaded and notifies pending `onExtension` listeners.
+pub fn Inspector.notifyExtensionAdded(mut i: Inspector, name: str, tabId: str) {
+    let mut_found = false
+    for e in 0..i.extensions.len() {
+        if i.extensions[e].name == name {
+            i.extensions[e].loaded = true
+            i.extensions[e].tab_id = tabId.clone()
+            mut_found = true
+        }
+    }
+    if mut_found == false {
+        i.extensions.push(ExtensionState { name: name.clone(), loaded: true, active: false, tab_id: tabId.clone() })
+    }
+    let remaining = Vec.new<ExtensionListener>()
+    for li in 0..i.extension_listeners.len() {
+        if i.extension_listeners[li].name == name {
+            if i.extension_listeners[li].callback is .Some(f) { f(tabId.clone()) }
+        } else {
+            remaining.push(i.extension_listeners[li].clone())
+        }
+    }
+    i.extension_listeners = move remaining
+}
+
+/// `onExtension( name, callback )`: invokes `callback( tabId )` immediately when the
+/// extension is already loaded, otherwise once it is added.
+pub fn Inspector.onExtension(mut i: Inspector, name: str, callback: Option<fn(str)>) {
+    for e in 0..i.extensions.len() {
+        if i.extensions[e].name == name && i.extensions[e].loaded {
+            if callback is .Some(f) { f(i.extensions[e].tab_id.clone()) }
+            return
+        }
+    }
+    i.extension_listeners.push(ExtensionListener { name: name.clone(), callback })
+}
+
+/// `resolveConsoleOnce( type, message )`: logs once per `type + message`.
+pub fn Inspector.resolveConsoleOnce(mut i: Inspector, kind: str, message: str) {
+    let key = "${kind}${message}"
+    for k in 0..i.once.len() {
+        if i.once[k] == key { return }
+    }
+    i.once.push(key)
+    Inspector.resolveConsole(mut i, kind, message)
+}
+
+/// `resolveConsole( type, message, stackTrace = null )`: maps 'log' to 'info',
+/// records the message on the console model and forwards to the host sink.
+pub fn Inspector.resolveConsole(mut i: Inspector, kind: str, message: str) {
+    let mut_mapped = "".clone()
+    if kind == "log" { mut_mapped = "info".clone() }
+    else if kind == "warn" { mut_mapped = "warn".clone() }
+    else if kind == "error" { mut_mapped = "error".clone() }
+    else { return }
+    i.console_messages.push(ConsoleMessage { kind: mut_mapped.clone(), message: message.clone() })
+    if i.hooks.console_add_message is .Some(f) { f(mut_mapped.clone(), message.clone()) }
+    if i.hooks.on_log is .Some(f) { f(mut_mapped.clone(), message.clone()) }
+}
+
+/// `setRenderer( renderer )`: `rendererId = None` mirrors `setRenderer( null )`.
+/// `backendKind` is `"webgpu"`, `"webgl"` or anything else; `hasTimestampQuery`
+/// mirrors `renderer.hasFeature( 'timestamp-query' )`.
+pub fn Inspector.setRenderer(mut i: Inspector, rendererId: Option<u64>, backendKind: str, hasTimestampQuery: bool, now: f64) {
+    RendererInspector.setRenderer(mut i.base, rendererId)
+    match rendererId {
+        .Some(rid) => {
+            i.console_function_installed = true
+            if RendererInspector.isAvailable(i.base) {
+                if hasTimestampQuery == false {
+                    Inspector.resolveConsole(mut i, "warn", "THREE.Inspector: GPU Timestamp Queries not available.")
+                }
+                let b = std.text.Builder.new()
+                b.push_str("THREE.WebGPURenderer: ")
+                b.push_str(i.revision.clone())
+                b.push_str(" [ \"")
+                if backendKind == "webgpu" { b.push_str("WebGPU") }
+                else if backendKind == "webgl" { b.push_str("WebGL2") }
+                b.push_str("\" ]")
+                i.sign = b.to_str()
+                Inspector.resolveConsole(mut i, "log", i.sign.clone())
+                if i.dom_attached == false {
+                    i.dom_attached = true
+                    if i.hooks.on_attach_dom is .Some(f) { f() }
+                }
+                if i.hooks.timeline_set_renderer is .Some(f) { f(rid) }
+            }
+        }
+        .None => {
+            if i.previousConsoleFunction is .Some(_) {
+                i.console_function_installed = false
+                i.previousConsoleFunction = .None
+            }
+            i.dom_attached = false
+            three.examples.inspector.ui.Profiler.dispose(mut i.profiler)
+            i.statsData = Vec.new()
+            RendererInspector.dispose(mut i.base)
+        }
+    }
+}
+
+/// `createParameters( name )`: shows the parameters tab when hidden and creates a
+/// parameter group. Returns the group index (the Parameters tab is out of scope).
+pub fn Inspector.createParameters(mut i: Inspector, name: str) -> u64 {
+    match three.examples.inspector.ui.Profiler.tabIndex(i.profiler, i.parameters_tab_id) {
+        .Some(ti) => { if i.profiler.tabs[ti].isVisible == false { i.profiler.tabs[ti].show() } }
+        .None => {}
+    }
+    let idx = i.parameter_groups.len()
+    i.parameter_groups.push(name.clone())
+    return idx
+}
+
+/// `getParametersURL()`: returns the share URL supplied by the host (the
+/// Parameters tab is out of scope).
+pub fn Inspector.getParametersURL(i: Inspector) -> str {
+    return i.share_url.clone()
+}
+
+/// `getStatsData( cid )`: returns the index of the stats accumulator for `cid`,
+/// creating it when missing.
+pub fn Inspector.getStatsData(mut i: Inspector, cid: str) -> u64 {
+    for k in 0..i.statsData.len() {
+        if i.statsData[k].cid == cid { return k }
+    }
+    let idx = i.statsData.len()
+    i.statsData.push(StatsData { cid: cid.clone() })
+    return idx
+}
+
+/// `getAverageDeltaTime( statsData, property, frames = this.fps )` over the stats
+/// ids stored in `data.stats`, reading the values from the base arena.
+pub fn Inspector.getAverageDeltaTime(i: Inspector, dataIdx: u64, property: str, frames: f64) -> f64 {
+    let ids = i.statsData[dataIdx].stats
+    let mut_sum: f64 = 0.0
+    let mut_count: f64 = 0.0
+    let mut_k = ids.len()
+    while mut_k > 0u64 && mut_count < frames {
+        mut_k -= 1u64
+        let st = i.base.stats[ids[mut_k]]
+        let mut_value: f64 = 0.0
+        if property == "cpu" { mut_value = st.cpu }
+        else if property == "gpu" { mut_value = st.gpu }
+        else if property == "cpuOffset" { mut_value = st.cpuOffset }
+        else if property == "gpuOffset" { mut_value = st.gpuOffset }
+        if mut_value >= 0.0 && (property != "gpu" || st.gpuNotAvailable == false) {
+            mut_sum += mut_value
+            mut_count += 1.0
+        }
+    }
+    return if mut_count > 0.0 { mut_sum / mut_count } else { 0.0 }
+}
+
+/// `resolveStats( stats )`: accumulates the rolling stats window for a call and
+/// computes the averages (including nested children).
+pub fn Inspector.resolveStats(mut i: Inspector, statsId: u64) {
+    let cid = i.base.stats[statsId].cid.clone()
+    let dataIdx = Inspector.getStatsData(mut i, cid)
+    if i.statsData[dataIdx].initialized == false {
+        i.statsData[dataIdx].cpu = i.base.stats[statsId].cpu
+        i.statsData[dataIdx].gpu = i.base.stats[statsId].gpu
+        i.statsData[dataIdx].stats = Vec.new()
+        i.statsData[dataIdx].initialized = true
+    }
+    if i.statsData[dataIdx].stats.len() > i.base.maxFrames {
+        let _ = i.statsData[dataIdx].stats.remove(0u64) ?? 0u64
+    }
+    i.statsData[dataIdx].stats.push(statsId)
+    let fps = i.base.fps
+    let cpu = Inspector.getAverageDeltaTime(i, dataIdx, "cpu", fps)
+    let gpu = Inspector.getAverageDeltaTime(i, dataIdx, "gpu", fps)
+    let cpuOffset = Inspector.getAverageDeltaTime(i, dataIdx, "cpuOffset", fps)
+    let gpuOffset = Inspector.getAverageDeltaTime(i, dataIdx, "gpuOffset", fps)
+    i.statsData[dataIdx].cpu = cpu
+    i.statsData[dataIdx].gpu = gpu
+    i.statsData[dataIdx].cpuOffset = cpuOffset
+    if i.base.stats[statsId].gpuOffset >= 0.0 {
+        i.statsData[dataIdx].gpuOffset = .Some(gpuOffset)
+    } else {
+        i.statsData[dataIdx].gpuOffset = .None
+    }
+    let children = i.base.stats[statsId].children.clone()
+    for c in 0..children.len() {
+        Inspector.resolveStats(mut i, children[c])
+    }
+}
+
+/// `getNodes()`
+pub fn Inspector.getNodes(i: Inspector) -> Option<Vec<u64>> {
+    return i.base.currentNodes.clone()
+}
+
+/// `updateTabs()`: `init( this )` once per tab, then `update( this )` on every tab.
+pub fn Inspector.updateTabs(mut i: Inspector) {
+    for ti in 0..i.profiler.tabs.len() {
+        let id = i.profiler.tabs[ti].id.clone()
+        let mut_inited = false
+        for k in 0..i.tabs_initialized.len() {
+            if i.tabs_initialized[k] == id { mut_inited = true }
+        }
+        if mut_inited == false {
+            i.profiler.tabs[ti].init()
+            i.tabs_initialized.push(id)
+        }
+        i.profiler.tabs[ti].update()
+    }
+}
+
+/// `updateCycle( cycle )`: accumulates `deltaTime` and flags `needsUpdate` when the
+/// cycle duration elapsed.
+pub fn updateCycle(mut c: DisplayCycle, deltaTime: f64) {
+    c.time += deltaTime
+    if c.time >= c.duration {
+        c.needsUpdate = true
+        c.time = 0.0
+    }
+}
+
+/// `resolveFrame( frame )`: computes frame CPU/GPU/total/miscellaneous times and
+/// runs the display-cycle updates (FPS text, toggle graph, tab text/graph hooks).
+pub fn Inspector.resolveFrame(mut i: Inspector, frameIdx: u64) {
+    let frameId = i.base.frames[frameIdx].frameId
+    if frameId == 0u64 { return }
+    let prev = RendererInspector.getFrameById(i.base, frameId - 1u64)
+    if prev is .None { return }
+    let mut_cpu: f64 = 0.0
+    let children = i.base.frames[frameIdx].children.clone()
+    for c in 0..children.len() {
+        Inspector.resolveStats(mut i, children[c])
+        let cid = i.base.stats[children[c]].cid.clone()
+        let dataIdx = Inspector.getStatsData(mut i, cid)
+        mut_cpu += i.statsData[dataIdx].cpu
+    }
+    i.base.frames[frameIdx].cpu = mut_cpu
+    // frames with a gpu span and children, frameId <= frame.frameId, last ceil(fps) of them
+    let limit = std.f64.ceil(i.base.fps).to_u64()
+    let take = if limit < 1u64 { 1u64 } else { limit }
+    let mut_sum: f64 = 0.0
+    let mut_count: u64 = 0u64
+    let mut_k = i.base.frames.len()
+    while mut_k > 0u64 && mut_count < take {
+        mut_k -= 1u64
+        let f = i.base.frames[mut_k]
+        if f.frameId <= frameId && f.gpuSpanTime is .Some(span) && f.children.len() > 0u64 {
+            mut_sum += span
+            mut_count += 1u64
+        }
+    }
+    let mut_gpu: f64 = if mut_count > 0u64 { mut_sum / mut_count.to_f64() } else { 0.0 }
+    i.base.frames[frameIdx].gpu = mut_gpu
+    let total = mut_cpu + mut_gpu
+    i.base.frames[frameIdx].total = total
+    let mut_misc = i.base.frames[frameIdx].deltaTime - total
+    if mut_misc < 0.0 { mut_misc = 0.0 }
+    i.base.frames[frameIdx].miscellaneous = mut_misc
+
+    let deltaTime = i.base.frames[frameIdx].deltaTime
+    updateCycle(mut i.textCycle, deltaTime)
+    updateCycle(mut i.graphCycle, deltaTime)
+    updateCycle(mut i.toggleGraphCycle, deltaTime)
+
+    if i.textCycle.needsUpdate {
+        let b = std.text.Builder.new()
+        b.push_i64(std.f64.floor(i.base.fps + 0.5).to_i64())
+        i.fps_text = b.to_str()
+        if i.hooks.performance_update_text is .Some(f) { f(frameIdx) }
+        if i.hooks.memory_update_text is .Some(f) { f() }
+    }
+    if i.toggleGraphCycle.needsUpdate {
+        three.examples.inspector.ui.Graph.addPoint(mut i.profiler.toggleGraph, "fps", i.base.fps)
+        let _ = three.examples.inspector.ui.Graph.draw(mut i.profiler.toggleGraph)
+    }
+    if i.graphCycle.needsUpdate {
+        if i.hooks.performance_update_graph is .Some(f) { f(frameIdx) }
+        if i.hooks.memory_update_graph is .Some(f) { f() }
+    }
+    i.textCycle.needsUpdate = false
+    i.graphCycle.needsUpdate = false
+    i.toggleGraphCycle.needsUpdate = false
+}
+
+/// `updateCycle( cycle )` for the three display cycles, using `nodeFrame.deltaTime`.
+pub fn Inspector.updateCycles(mut i: Inspector, deltaTime: f64) {
+    updateCycle(mut i.textCycle, deltaTime)
+    updateCycle(mut i.graphCycle, deltaTime)
+    updateCycle(mut i.toggleGraphCycle, deltaTime)
+}
+
+/// `dispose()`
+pub fn Inspector.dispose(mut i: Inspector) {
+    RendererInspector.dispose(mut i.base)
+    Inspector.setRenderer(mut i, .None, "", false, 0.0)
+}
