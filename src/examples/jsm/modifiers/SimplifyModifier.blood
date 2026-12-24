@@ -1,0 +1,396 @@
+/// Port of three/examples/jsm/modifiers/SimplifyModifier.js (three.js r189dev).
+/// Reduces a mesh's triangle count by collapsing edges chosen with a quadric-error
+/// metric (Garland–Heckbert), then compacts the surviving vertices and rebuilds every
+/// vertex attribute.
+///
+/// Port notes:
+/// - The r189dev JS file delegates to `MeshoptSimplifier` (a WASM module from
+///   `examples/jsm/libs/meshopt_simplifier.module.js`). WASM is out of scope for Blood,
+///   so this port implements the classic self-contained QEM edge-collapse simplifier
+///   that SimplifyModifier originally shipped with, keeping the same API and target
+///   formula: `modify(geometry, count)` returns a BufferGeometry whose index count is
+///   `targetIndexCount = max(3, floor(index.count * ratio / 3) * 3)` with
+///   `ratio = min(1, max(0, 1 - count / position.count))`.
+/// - Collapses place the surviving vertex at the edge midpoint and accumulate the
+///   quadric into it; edges are ordered in a binary min-heap with lazy invalidation
+///   (union-find representative + removed flags) instead of a re-sorted edge list.
+/// - Non-indexed input is welded with `three.examples.utils.mergeVerticesDefault`
+///   (tolerance 1e-4) like the JS `mergeVertices(geometry)`.
+/// - Attribute arrays keep their `AttributeArray` variant (values are copied through
+///   `get_f64` / `set_f64`); the new index is `.U32`.
+namespace three.examples.modifiers
+
+pub struct SimpTri {
+    pub a: u64 = 0u64
+    pub b: u64 = 0u64
+    pub c: u64 = 0u64
+    pub removed: bool = false
+}
+
+pub struct SimpEdge {
+    pub cost: f64 = 0.0
+    pub u: u64 = 0u64
+    pub v: u64 = 0u64
+}
+
+pub struct SimpHeap {
+    pub data: Vec<SimpEdge> = Vec.new<SimpEdge>()
+    pub size: u64 = 0u64
+}
+
+pub struct SimplifyModifier {
+    pub name: str = "SimplifyModifier"
+}
+
+pub fn SimplifyModifier.new() -> SimplifyModifier {
+    SimplifyModifier {}
+}
+
+fn simp_heap_push(mut h: SimpHeap, e: SimpEdge) {
+    if h.size < h.data.len() {
+        h.data[h.size] = e
+    } else {
+        h.data.push(e)
+    }
+    let i = h.size
+    h.size += 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if h.data[i].cost < h.data[p].cost {
+            let tmp = h.data[p]
+            h.data[p] = h.data[i]
+            h.data[i] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn simp_heap_pop(mut h: SimpHeap) -> Option<SimpEdge> {
+    if h.size == 0u64 { return .None }
+    let top = h.data[0]
+    h.size -= 1u64
+    if h.size > 0u64 {
+        h.data[0] = h.data[h.size]
+        let n = h.size
+        let i: u64 = 0u64
+        while true {
+            let l = 2u64 * i + 1u64
+            let r = 2u64 * i + 2u64
+            let s = i
+            if l < n && h.data[l].cost < h.data[s].cost { s = l }
+            if r < n && h.data[r].cost < h.data[s].cost { s = r }
+            if s == i { break }
+            let tmp = h.data[s]
+            h.data[s] = h.data[i]
+            h.data[i] = tmp
+            i = s
+        }
+    }
+    return .Some(top)
+}
+
+/// Quadric `[xx, xy, xz, xw, yy, yz, yw, zz, zw, ww]`.
+fn simp_quadric_add_face(mut q: [f64; 10], nx: f64, ny: f64, nz: f64, d: f64) {
+    q[0] += nx * nx
+    q[1] += nx * ny
+    q[2] += nx * nz
+    q[3] += nx * d
+    q[4] += ny * ny
+    q[5] += ny * nz
+    q[6] += ny * d
+    q[7] += nz * nz
+    q[8] += nz * d
+    q[9] += d * d
+}
+
+fn simp_quadric_add(mut a: [f64; 10], b: [f64; 10]) -> [f64; 10] {
+    let i: u64 = 0u64
+    while i < 10u64 {
+        a[i] += b[i]
+        i += 1u64
+    }
+    return a
+}
+
+fn simp_quadric_eval(q: [f64; 10], x: f64, y: f64, z: f64) -> f64 {
+    return q[0] * x * x + 2.0 * q[1] * x * y + 2.0 * q[2] * x * z + 2.0 * q[3] * x
+        + q[4] * y * y + 2.0 * q[5] * y * z + 2.0 * q[6] * y
+        + q[7] * z * z + 2.0 * q[8] * z + q[9]
+}
+
+fn simp_find(parent: [u64], mut x: u64) -> u64 {
+    let root = x
+    while parent[root] != root {
+        root = parent[root]
+    }
+    let cur = x
+    while parent[cur] != root {
+        let next = parent[cur]
+        cur = next
+    }
+    return root
+}
+
+/// Copy `itemSize` components of vertex `src` of `attr` into `newCount`-vertex array of
+/// the same `AttributeArray` variant at vertex `dst`.
+fn simp_attr_set_vertex(mut out: three.core.AttributeArray, dst: u64, srcAttr: three.core.BufferAttribute, src: u64, itemSize: u64) {
+    let k: u64 = 0u64
+    while k < itemSize {
+        let v = three.core.AttributeArray.get_f64(srcAttr.array, src * itemSize + k)
+        three.core.AttributeArray.set_f64(mut out, dst * itemSize + k, v)
+        k += 1u64
+    }
+}
+
+fn simp_attr_alloc(attr: three.core.BufferAttribute, newCount: u64) -> three.core.AttributeArray {
+    let len = newCount * attr.itemSize
+    match attr.array {
+        .F64(_) => { return .F64(Vec.filled<f64>(len, 0.0)) }
+        .U32(_) => { return .U32(Vec.filled<u32>(len, 0u32)) }
+        .U16(_) => { return .U16(Vec.filled<u16>(len, 0u16)) }
+        .U8(_) => { return .U8(Vec.filled<u8>(len, 0u8)) }
+        .I8(_) => { return .I8(Vec.filled<i8>(len, 0i8)) }
+        .I16(_) => { return .I16(Vec.filled<i16>(len, 0i16)) }
+        .I32(_) => { return .I32(Vec.filled<i32>(len, 0i32)) }
+    }
+}
+
+/// `modify(geometry, count)`: remove about `count` vertices worth of triangles.
+pub fn SimplifyModifier.modify(
+    modifier: SimplifyModifier,
+    geometry: three.core.BufferGeometry,
+    count: f64
+) -> three.core.BufferGeometry {
+    let g = geometry
+    if g.index is .None {
+        g = three.examples.utils.mergeVerticesDefault(g)
+    }
+    let indexAttr = g.index ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+    let positionAttr = g.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let vertexCount = positionAttr.count
+
+    let ratio = std.f64.min(1.0, std.f64.max(0.0, 1.0 - count / vertexCount.to_f64()))
+    let targetIndexCount = std.f64.max(3.0, std.f64.floor(indexAttr.count.to_f64() * ratio / 3.0) * 3.0).to_u64()
+    let targetTris = targetIndexCount / 3u64
+
+    // Vertex positions + quadrics.
+    let positions = Vec.filled<f64>(vertexCount * 3u64, 0.0)
+    let quadrics = Vec.filled<[f64; 10]>([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], vertexCount)
+    let parent = Vec.filled<u64>(vertexCount, 0u64)
+    let vi: u64 = 0u64
+    while vi < vertexCount {
+        positions[vi * 3u64] = positionAttr.getX(vi)
+        positions[vi * 3u64 + 1u64] = positionAttr.getY(vi)
+        positions[vi * 3u64 + 2u64] = positionAttr.getZ(vi)
+        parent[vi] = vi
+        vi += 1u64
+    }
+
+    // Triangles (only full, non-degenerate-index triples).
+    let tris = Vec.new<SimpTri>()
+    let ti: u64 = 0u64
+    let indexCount = indexAttr.count
+    while ti + 2u64 < indexCount {
+        let a = indexAttr.getX(ti).to_u64()
+        let b = indexAttr.getX(ti + 1u64).to_u64()
+        let c = indexAttr.getX(ti + 2u64).to_u64()
+        if a < vertexCount && b < vertexCount && c < vertexCount {
+            tris.push(SimpTri { a, b, c, removed: false })
+        } else {
+            tris.push(SimpTri { a: 0u64, b: 0u64, c: 0u64, removed: true })
+        }
+        ti += 3u64
+    }
+    let triCount: u64 = 0u64
+    let tcount: u64 = 0u64
+    while tcount < tris.len() {
+        if tris[tcount].removed == false { triCount += 1u64 }
+        tcount += 1u64
+    }
+
+    // Face quadrics.
+    let ft: u64 = 0u64
+    while ft < tris.len() {
+        if tris[ft].removed == false {
+            let a = tris[ft].a
+            let b = tris[ft].b
+            let c = tris[ft].c
+            let ax = positions[a * 3u64]
+            let ay = positions[a * 3u64 + 1u64]
+            let az = positions[a * 3u64 + 2u64]
+            let bx = positions[b * 3u64]
+            let by = positions[b * 3u64 + 1u64]
+            let bz = positions[b * 3u64 + 2u64]
+            let cx = positions[c * 3u64]
+            let cy = positions[c * 3u64 + 1u64]
+            let cz = positions[c * 3u64 + 2u64]
+            // normal = (c - b) x (a - b), normalized (same winding as EdgeSplitModifier).
+            let ux = cx - bx
+            let uy = cy - by
+            let uz = cz - bz
+            let vx = ax - bx
+            let vy = ay - by
+            let vz = az - bz
+            let nx0 = uy * vz - uz * vy
+            let ny0 = uz * vx - ux * vz
+            let nz0 = ux * vy - uy * vx
+            let len = std.f64.sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0)
+            if len > 0.0 {
+                let nx = nx0 / len
+                let ny = ny0 / len
+                let nz = nz0 / len
+                let d = -(nx * ax + ny * ay + nz * az)
+                let qa = quadrics[a]
+                simp_quadric_add_face(mut qa, nx, ny, nz, d)
+                quadrics[a] = qa
+                let qb = quadrics[b]
+                simp_quadric_add_face(mut qb, nx, ny, nz, d)
+                quadrics[b] = qb
+                let qc = quadrics[c]
+                simp_quadric_add_face(mut qc, nx, ny, nz, d)
+                quadrics[c] = qc
+            }
+        }
+        ft += 1u64
+    }
+
+    // Edge heap (every triangle edge; duplicates are skipped lazily via union-find).
+    let heap = SimpHeap { data: Vec.new<SimpEdge>(), size: 0u64 }
+    let et: u64 = 0u64
+    while et < tris.len() {
+        if tris[et].removed == false {
+            let a = tris[et].a
+            let b = tris[et].b
+            let c = tris[et].c
+            simp_push_edge(mut heap, a, b, positions, quadrics)
+            simp_push_edge(mut heap, b, c, positions, quadrics)
+            simp_push_edge(mut heap, c, a, positions, quadrics)
+        }
+        et += 1u64
+    }
+
+    // Greedy edge collapses.
+    while triCount > targetTris {
+        let popped = simp_heap_pop(mut heap)
+        if popped is .None { break }
+        let e = popped ?? SimpEdge {}
+        let ru = simp_find(parent, e.u)
+        let rv = simp_find(parent, e.v)
+        if ru == rv { continue }
+        // Count how many triangles this collapse would delete; never delete the last one.
+        let wouldRemove: u64 = 0u64
+        let ct: u64 = 0u64
+        while ct < tris.len() {
+            if tris[ct].removed == false {
+                let a = tris[ct].a
+                let b = tris[ct].b
+                let c = tris[ct].c
+                if a == rv { a = ru }
+                if b == rv { b = ru }
+                if c == rv { c = ru }
+                if a == b || b == c || c == a { wouldRemove += 1u64 }
+            }
+            ct += 1u64
+        }
+        if triCount - wouldRemove < 1u64 { continue }
+        // Collapse rv into ru: midpoint position, accumulate quadric.
+        let mx = (positions[ru * 3u64] + positions[rv * 3u64]) * 0.5
+        let my = (positions[ru * 3u64 + 1u64] + positions[rv * 3u64 + 1u64]) * 0.5
+        let mz = (positions[ru * 3u64 + 2u64] + positions[rv * 3u64 + 2u64]) * 0.5
+        positions[ru * 3u64] = mx
+        positions[ru * 3u64 + 1u64] = my
+        positions[ru * 3u64 + 2u64] = mz
+        let q = quadrics[ru]
+        q = simp_quadric_add(mut q, quadrics[rv])
+        quadrics[ru] = q
+        parent[rv] = ru
+
+        // Rewrite triangles touching rv.
+        let t: u64 = 0u64
+        while t < tris.len() {
+            if tris[t].removed == false {
+                let a = tris[t].a
+                let b = tris[t].b
+                let c = tris[t].c
+                let touched = false
+                if a == rv { a = ru; touched = true }
+                if b == rv { b = ru; touched = true }
+                if c == rv { c = ru; touched = true }
+                if touched {
+                    if a == b || b == c || c == a {
+                        tris[t].removed = true
+                        triCount -= 1u64
+                    } else {
+                        tris[t].a = a
+                        tris[t].b = b
+                        tris[t].c = c
+                    }
+                }
+            }
+            t += 1u64
+        }
+    }
+
+    // Compact: only vertices referenced by surviving triangles.
+    let remap = Vec.filled<u32>(vertexCount, 0xffffffffu32)
+    let unique: u64 = 0u64
+    let t2: u64 = 0u64
+    while t2 < tris.len() {
+        if tris[t2].removed == false {
+            let ids = [tris[t2].a, tris[t2].b, tris[t2].c]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let id = ids[k]
+                if remap[id] == 0xffffffffu32 {
+                    remap[id] = unique.to_u32()
+                    unique += 1u64
+                }
+                k += 1u64
+            }
+        }
+        t2 += 1u64
+    }
+    let newIndexes = Vec.new<u32>()
+    let t3: u64 = 0u64
+    while t3 < tris.len() {
+        if tris[t3].removed == false {
+            newIndexes.push(remap[tris[t3].a])
+            newIndexes.push(remap[tris[t3].b])
+            newIndexes.push(remap[tris[t3].c])
+        }
+        t3 += 1u64
+    }
+
+    let result = three.core.BufferGeometry.new()
+    let attrNames = g.attributes.keys_view()
+    let ai: u64 = 0u64
+    while ai < attrNames.len() {
+        let name = attrNames[ai]
+        let attr = g.getAttribute(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        let out = simp_attr_alloc(attr, unique)
+        let src: u64 = 0u64
+        while src < vertexCount {
+            let dst = remap[src]
+            if dst != 0xffffffffu32 {
+                simp_attr_set_vertex(mut out, dst.to_u64(), attr, src, attr.itemSize)
+            }
+            src += 1u64
+        }
+        result.setAttribute(name, three.core.BufferAttribute.new(out, attr.itemSize, attr.normalized))
+        ai += 1u64
+    }
+    result.setIndex(three.core.BufferAttribute.new_default(.U32(newIndexes), 1u64))
+    return result
+}
+
+fn simp_push_edge(mut heap: SimpHeap, u: u64, v: u64, positions: [f64], quadrics: [[f64; 10]]) {
+    let mx = (positions[u * 3u64] + positions[v * 3u64]) * 0.5
+    let my = (positions[u * 3u64 + 1u64] + positions[v * 3u64 + 1u64]) * 0.5
+    let mz = (positions[u * 3u64 + 2u64] + positions[v * 3u64 + 2u64]) * 0.5
+    let q = quadrics[u]
+    q = simp_quadric_add(mut q, quadrics[v])
+    let cost = simp_quadric_eval(q, mx, my, mz)
+    simp_heap_push(mut heap, SimpEdge { cost, u, v })
+}
