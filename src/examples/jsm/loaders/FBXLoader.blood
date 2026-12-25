@@ -4,8 +4,9 @@
 /// camera / light), skin binding data and animation clips.
 ///
 /// Port notes / deviations:
-/// - Binary FBX parsing lives in `FBXTree.blood` (`parse_binary_fbx`). ASCII FBX
-///   (`TextParser`) is not ported; `FBXLoader.parse` returns an error for ASCII input.
+/// - Binary FBX parsing lives in `FBXTree.blood` (`parse_binary_fbx`) and ASCII FBX
+///   (`TextParser`) in `parse_text_fbx`; `FBXLoader.parse` picks the parser by format
+///   and feeds the same FBXTreeParser pipeline.
 /// - Blood has no inheritance and Object3D children are owned values, so the scene graph
 ///   is a tree of `FBXSceneNode` values: `object: three.core.Object3D` carries the
 ///   transform/name/type, `children: Vec<FBXSceneNode>` carries the hierarchy, and
@@ -21,9 +22,15 @@
 ///   contract as `three.loaders.TextureLoader.load`). Embedded image blobs are kept as
 ///   raw bytes on `FBXImage` (no `blob:` URL is created); base64 string content keeps
 ///   its `data:` URL string.
-/// - `SkinnedMesh` / `Skeleton` are not constructed: a skinned mesh is a
-///   `FBXKind.Mesh` with `skinned: true` and `skin: Some(FBXSkinBinding { bone_ids,
-///   bone_inverses })` (the data `bindSkeleton` would hand to `new Skeleton`).
+/// - Skinning (`bindSkeleton`): after the scene transforms are applied, every skinned
+///   `FBXKind.Mesh` node (with `skin: Some(FBXSkinBinding)`) gets a
+///   `three.objects.SkinnedMesh` (`node.skinned_mesh`: geometry with skinIndex/skinWeight,
+///   normalized skin weights, bound to a `three.objects.Skeleton` built from the scene's
+///   `Bone` nodes + inverse bind matrices, bind matrix = the mesh's `matrixWorld`), the
+///   skeleton is stored in `node.skeleton`, and `node.object.type` becomes
+///   `"SkinnedMesh"` (the node's object stays the plain Object3D value; the SkinnedMesh
+///   embeds its own object copy). Bone nodes have `kind == .Bone` and `object.type ==
+///   "Bone"`.
 /// - `NURBSCurve` geometry is not ported (the curve lives in examples/jsm/curves):
 ///   `parseNurbsGeometry` returns an empty `BufferGeometry`.
 /// - Morph target dictionary lookup for animation (`morphTargetInfluences[n]`) uses
@@ -306,6 +313,10 @@ pub struct FBXSceneNode {
     pub transform_data: Option<FBXTransformData> = .None
     pub unit_scale_factor: f64 = 1.0
     pub animations: Vec<three.animation.AnimationClip> = Vec.new()
+    /// Skeleton built by `bindSkeleton` for a skinned mesh node.
+    pub skeleton: Option<three.objects.Skeleton> = .None
+    /// SkinnedMesh built by `bindSkeleton` for a skinned mesh node.
+    pub skinned_mesh: Option<three.objects.SkinnedMesh> = .None
 }
 
 pub struct FBXScene {
@@ -2880,6 +2891,74 @@ fn fbx_parse_animations(tree: FBXTree, conns: FBXConnections, sceneGraph: FBXSce
 }
 
 // ---------------------------------------------------------------------------
+// bindSkeleton
+// ---------------------------------------------------------------------------
+
+fn fbx_gather_bones(node: FBXSceneNode, mut out: Vec<(f64, three.objects.Bone)>) {
+    if node.kind is .Bone {
+        if node.id is .Some(id) {
+            let b = three.objects.Bone.new_default()
+            b.object.to_copy(node.object)
+            b.object.type = "Bone".clone()
+            out.push((id, b))
+        }
+    }
+    for i in 0..node.children.len() {
+        fbx_gather_bones(node.children[i], mut out)
+    }
+}
+
+fn fbx_bone_index(bones: Vec<(f64, three.objects.Bone)>, id: f64) -> Option<u64> {
+    for i in 0..bones.len() {
+        if bones[i].0 == id { return .Some(i) }
+    }
+    return .None
+}
+
+/// `bindSkeleton`: builds `Skeleton` + `SkinnedMesh` for every skinned mesh node.
+fn fbx_bind_skinned_meshes(mut node: FBXSceneNode, bones: Vec<(f64, three.objects.Bone)>) {
+    let k = node.kind.clone()
+    match k {
+        .Mesh { geometry, materials, skinned, skin } => {
+            if skinned && skin is .Some(_) {
+                let binding = skin ?? FBXSkinBinding {}
+                let skelBones = Vec.new<three.objects.Bone>()
+                for i in 0..binding.bone_ids.len() {
+                    if binding.bone_ids[i] is .Some(bid) {
+                        match fbx_bone_index(bones.clone(), bid) {
+                            .Some(bi) => {
+                                let b = three.objects.Bone.new_default()
+                                b.object.to_copy(bones[bi].1.object)
+                                b.object.type = "Bone".clone()
+                                skelBones.push(b)
+                            }
+                            .None => { skelBones.push(three.objects.Bone.new_default()) }
+                        }
+                    } else {
+                        skelBones.push(three.objects.Bone.new_default())
+                    }
+                }
+                let skel = three.objects.Skeleton.new(move skelBones, binding.bone_inverses.clone())
+                let mat = three.materials.Material.new()
+                if materials.len() > 0u64 {
+                    mat.to_copy(materials[0].base())
+                }
+                let sm = three.objects.SkinnedMesh.new(geometry.clone(), mat)
+                three.objects.SkinnedMesh.normalizeSkinWeights(mut sm)
+                three.objects.SkinnedMesh.bindWithMatrix(mut sm, three.objects.Skeleton.cloneSkeleton(skel), node.object.matrixWorld)
+                node.skeleton = .Some(three.objects.Skeleton.cloneSkeleton(skel))
+                node.skinned_mesh = .Some(sm)
+                node.object.type = "SkinnedMesh".clone()
+            }
+        }
+        _ => {}
+    }
+    for i in 0..node.children.len() {
+        fbx_bind_skinned_meshes(mut node.children[i], bones.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // parseScene
 // ---------------------------------------------------------------------------
 
@@ -2990,6 +3069,16 @@ fn fbx_parse_scene(
         fbx_scene_update_world(mut mut_root.children[ci3], ident)
         ci3 += 1u64
     }
+    // bindSkeleton: Skeleton + SkinnedMesh for skinned meshes
+    let bones = Vec.new<(f64, three.objects.Bone)>()
+    for bi2 in 0..mut_root.children.len() {
+        fbx_gather_bones(mut_root.children[bi2], mut bones)
+    }
+    let ci4: u64 = 0u64
+    while ci4 < mut_root.children.len() {
+        fbx_bind_skinned_meshes(mut mut_root.children[ci4], bones.clone())
+        ci4 += 1u64
+    }
     // animations
     let mut_sg2 = mut_root.clone()
     let animations = fbx_parse_animations(tree, conns, mut_sg2, trim)
@@ -3040,7 +3129,10 @@ pub fn FBXLoader.parse(loader: FBXLoader, buffer: [u8], opts: FBXParseOptions) -
             }
             .None => return .Err("THREE.FBXLoader: Cannot find the version number for the file given.")
         }
-        return .Err("THREE.FBXLoader: ASCII FBX (TextParser) is not supported by this port.")
+        match parse_text_fbx(text) {
+            .Ok(t) => { tree = t }
+            .Err(e) => return .Err(e)
+        }
     }
     let conns = fbx_parse_connections(tree.clone())
     let images = fbx_parse_images(tree.clone())
