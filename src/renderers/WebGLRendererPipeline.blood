@@ -351,6 +351,9 @@ pub struct WebGLPipeline {
     /// Render frame on which a geometry id was last passed to `objects.update`
     /// (`updateObjectGeometryById` fast path; see there).
     pub geometryUploadFrame: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    /// Reusable scratch BindingObject for `renderBufferDirectFull` (avoids a fresh
+    /// BindingObject + instanced map per draw).
+    pub scratchBinding: three.webgl.BindingObject = three.webgl.BindingObject.new(0u64, false)
     /// Shadow-caster draws collected by the frame-path shadow pass (per light, face,
     /// visible shadow-casting mesh). `shadowDraws` is cleared at the start of each
     /// `renderShadowMap`; `shadowDrawCount` is cumulative.
@@ -1656,6 +1659,22 @@ priv fn propsMeta(p: WebGLPipeline, id: u64) -> PipelineMaterialProps {
     }
 }
 
+/// Moves the registered uniform map of material `id` out of its property bag (no
+/// clone); callers that do not store it back must return it with `propsPutUniforms`.
+priv fn propsTakeUniforms(mut p: WebGLPipeline, id: u64) -> std.Map<str, three.core.Uniform> {
+    match p.materialPropsIndex(id) {
+        .Some(i) => return std.mem.take(mut p.materialProps[i].uniforms),
+        .None => return std.Map.new<str, three.core.Uniform>()
+    }
+}
+
+priv fn propsPutUniforms(mut p: WebGLPipeline, id: u64, move u: std.Map<str, three.core.Uniform>) {
+    match p.materialPropsIndex(id) {
+        .Some(i) => { p.materialProps[i].uniforms = move u },
+        .None => {}
+    }
+}
+
 /// Owned copy of the registered uniform map of material `id`.
 priv fn propsUniformsOf(p: WebGLPipeline, id: u64) -> std.Map<str, three.core.Uniform> {
     match p.materialPropsIndex(id) {
@@ -2336,7 +2355,13 @@ pub fn WebGLRenderer.renderBufferDirectFull(
         }
         p.bindingPrograms.insert(programIndex, bprog)
     }
-    let bobj = three.webgl.BindingObject.new(object.id, flags.isInstancedMesh)
+    let mutBinding = std.mem.take(mut p.scratchBinding)
+    mutBinding.id = object.id
+    mutBinding.isInstancedMesh = flags.isInstancedMesh
+    mutBinding.instanceMatrix = .None
+    mutBinding.instanceColor = .None
+    mutBinding.instanced.clear()
+    let bobj = mutBinding
     if flags.isInstancedMesh {
         match p.pipelineObjectOf(object.id) {
             .Some(po) => {
@@ -2352,17 +2377,22 @@ pub fn WebGLRenderer.renderBufferDirectFull(
         }
     }
     // Geometry-declared instanced attributes (InstancedBufferAttribute / meshPerAttribute).
-    let instKeys = geometry.instancedAttributes.keys_view()
-    for i in 0..instKeys.len() {
-        match geometry.instancedAttributes.lookup(instKeys[i]) {
-            .Some(ia) => { bobj.instanced.insert(instKeys[i].clone(), ia.meshPerAttribute) }
-            .None => {}
+    if geometry.instancedAttributes.len() > 0u64 {
+        let instKeys = geometry.instancedAttributes.keys_view()
+        for i in 0..instKeys.len() {
+            match geometry.instancedAttributes.lookup(instKeys[i]) {
+                .Some(ia) => { bobj.instanced.insert(instKeys[i].clone(), ia.meshPerAttribute) }
+                .None => {}
+            }
         }
     }
+    p.scratchBinding = bobj
+    let scratchB = p.scratchBinding
     match p.bindingPrograms.get_view(programIndex) {
-        .Some(bprog) => { p.bindingStates.setupBorrowed(move r.gl, mut p.attributes, bobj, wireframe, bprog, geometry, mutHasIndex, mutIndexVersion) }
+        .Some(bprog) => { p.bindingStates.setupBorrowed(move r.gl, mut p.attributes, scratchB, wireframe, bprog, geometry, mutHasIndex, mutIndexVersion) }
         .None => {}
     }
+    let indexKey = if mutHasIndex && !wireframe { three.webgl.geometryIndexKey(geometry) } else { "" }
     if mutHasIndex {
         if wireframe {
             match mutWireIndex {
@@ -2371,7 +2401,7 @@ pub fn WebGLRenderer.renderBufferDirectFull(
             }
         } else {
             match geometry.index {
-                .Some(idx) => { p.attributes.updateBorrowed(move r.gl, three.webgl.geometryIndexKey(geometry), idx, three.webgl.AttrGL.ELEMENT_ARRAY_BUFFER) }
+                .Some(idx) => { p.attributes.updateBorrowed(move r.gl, indexKey, idx, three.webgl.AttrGL.ELEMENT_ARRAY_BUFFER) }
                 .None => {}
             }
         }
@@ -2379,7 +2409,7 @@ pub fn WebGLRenderer.renderBufferDirectFull(
 
     let mode: i32 = PL_GL_TRIANGLES
     if mutHasIndex {
-        let attr = p.attributes.get(three.webgl.geometryIndexKey(geometry))
+        let attr = p.attributes.get(indexKey)
         match attr {
             .Some(data) => {
                 let ir = p.indexedBufferRenderer
@@ -3289,9 +3319,9 @@ pub fn WebGLRenderer.setProgram(
     let ctx = r.gl
     // three.js `textures.resetTextureUnits()` + a fresh recorder for this draw.
     p.textureUnits = three.webgl.TextureUnits.new()
-    let resetTextures = p.textures.clone()
-    resetTextures.resetTextureUnits()
-    p.textures = resetTextures
+    let mutTextures = p.textures
+    mutTextures.resetTextureUnits()
+    p.textures = mutTextures
     let colorSpace = if r._currentRenderTarget is .None {
         r._outputColorSpace.clone()
     } else {
@@ -3302,9 +3332,26 @@ pub fn WebGLRenderer.setProgram(
         .None => 0u64
     }
     let vertexAlphas = material.vertexColors == true && colorItemSize == 4u64
-    let mpBase = materialParamsForBase(material)
-    let baseHasNormalMap = match mpBase.normalMap { .Some(_) => true, .None => false }
-    let vertexTangents = geometry.attributes.contains("tangent") && (baseHasNormalMap || mpBase.anisotropy > 0.0)
+    let mutBaseHasNormalMap = false
+    let mutBaseAnisotropy = 0.0
+    match p.materialParamsIndex(material.id) {
+        .Some(mpi) => {
+            match p.materialParamsById.get_view(mpi) {
+                .Some(mp) => {
+                    mutBaseHasNormalMap = mp.normalMap is .Some(_)
+                    mutBaseAnisotropy = mp.anisotropy
+                },
+                .None => {}
+            }
+        },
+        .None => {
+            let mpBase = materialParamsForBase(material)
+            mutBaseHasNormalMap = mpBase.normalMap is .Some(_)
+            mutBaseAnisotropy = mpBase.anisotropy
+        }
+    }
+    let baseHasNormalMap = mutBaseHasNormalMap
+    let vertexTangents = geometry.attributes.contains("tangent") && (baseHasNormalMap || mutBaseAnisotropy > 0.0)
     let morphTargets = geometry.morphAttributes.contains("position")
     let morphNormals = geometry.morphAttributes.contains("normal")
     let morphColors = geometry.morphAttributes.contains("color")
@@ -3409,7 +3456,7 @@ pub fn WebGLRenderer.setProgram(
         mutProgramIndex = r.getProgram(mut p, material, scene, object, geometry, flags)
     }
     let mutProgramHandle = p.programs.programHandleAt(mutProgramIndex)
-    let p_uniforms = p.programs.programUniformsAt(mutProgramIndex, move ctx)
+    let p_uniforms = p.programs.takeUniformsAt(mutProgramIndex, move ctx)
     let mutProps = propsMeta(p, material.id)
 
     let mutRefreshProgram = false
@@ -3595,7 +3642,7 @@ pub fn WebGLRenderer.setProgram(
     if mutRefreshMaterial {
         let unlitCS = unlitUniformColorSpace(r)
         p_uniforms.setValue(move ctx, "toneMappingExposure", three.webgl.UniformInput.f64(r.toneMappingExposure), mut p.textureUnits)
-        let mutUniforms = propsUniformsOf(p, material.id)
+        let mutUniforms = propsTakeUniforms(mut p, material.id)
         let mutIsShader = false
         let mutShaderNeedsUpdate = false
         match shaderIdx {
@@ -3636,40 +3683,63 @@ pub fn WebGLRenderer.setProgram(
                 }
                 .None => {}
             }
-            let mutMP = match p.materialParamsIndex(material.id) {
-                .Some(i) => p.materialParamsById[i].clone()
-                .None => materialParamsForBase(material)
-            }
             // three.js: scene.environment only applies to Standard/Physical/Lambert/Phong
             // (and only when the material has no envMap of its own), with
             // envMapIntensity = scene.environmentIntensity and scene.environmentRotation.
-            let envKindAllowed = mutMP.kind == .Standard || mutMP.kind == .Physical ||
-                mutMP.kind == .Lambert || mutMP.kind == .Phong
-            if mutMP.envMap is .None && envKindAllowed {
-                match scene.environment.clone() {
-                    .Some(e) => {
-                        let eOwned = copyTextureOwned(e)
-                        let envTex = envMapResolvedTexture(p, copyTextureOwned(eOwned), true)
-                        match p.environmentTexture.clone() {
-                            .Some(et) => {
-                                if p.environmentTextureId != 0u64 && et.id == p.environmentTextureId { envTex = copyTextureOwned(et) }
+            // Common case (no envMap and no scene.environment): refresh from the registry
+            // view directly (no MaterialParams clone).
+            let mutRefreshed = false
+            let mutMPi = p.materialParamsIndex(material.id)
+            match mutMPi {
+                .Some(i) => {
+                    match p.materialParamsById.get_view(i) {
+                        .Some(mpView) => {
+                            let envKindAllowed = mpView.kind == .Standard || mpView.kind == .Physical ||
+                                mpView.kind == .Lambert || mpView.kind == .Phong
+                            let needsEnv = (mpView.envMap is .Some(_)) || (envKindAllowed && scene.environment is .Some(_))
+                            if needsEnv == false {
+                                three.webgl.refreshMaterialUniforms(mut mutUniforms, mpView, r._pixelRatio, r._height, transmissionRT)
+                                mutRefreshed = true
                             }
-                            .None => {}
-                        }
-                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(envTex)))
-                        mutMP.envMapIsCube = three.webgl.isCubeMapping(envTex.mapping) && envTex.isRenderTargetTexture == false
-                        mutMP.envMap = .Some(envTex)
-                        mutMP.envMapRotation = scene.environmentRotation.clone()
-                        mutMP.envMapIntensity = scene.environmentIntensity
+                        },
+                        .None => {}
                     }
-                    .None => {}
-                }
-            } else if mutMP.envMap is .Some(me) {
-                let envTex = envMapResolvedTexture(p, copyTextureOwned(me), envMapUsesPmrem(mutMP.kind, true))
-                mutMP.envMapIsCube = three.webgl.isCubeMapping(envTex.mapping) && envTex.isRenderTargetTexture == false
-                mutMP.envMap = .Some(envTex)
+                },
+                .None => {}
             }
-            three.webgl.refreshMaterialUniforms(mut mutUniforms, mutMP, r._pixelRatio, r._height, transmissionRT)
+            if mutRefreshed == false {
+                let mutMP = match mutMPi {
+                    .Some(i) => p.materialParamsById[i].clone()
+                    .None => materialParamsForBase(material)
+                }
+                let envKindAllowed = mutMP.kind == .Standard || mutMP.kind == .Physical ||
+                    mutMP.kind == .Lambert || mutMP.kind == .Phong
+                if mutMP.envMap is .None && envKindAllowed {
+                    match scene.environment.clone() {
+                        .Some(e) => {
+                            let eOwned = copyTextureOwned(e)
+                            let envTex = envMapResolvedTexture(p, copyTextureOwned(eOwned), true)
+                            match p.environmentTexture.clone() {
+                                .Some(et) => {
+                                    if p.environmentTextureId != 0u64 && et.id == p.environmentTextureId { envTex = copyTextureOwned(et) }
+                                },
+                                .None => {}
+                            }
+                            p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(envTex)))
+                            mutMP.envMapIsCube = three.webgl.isCubeMapping(envTex.mapping) && envTex.isRenderTargetTexture == false
+                            mutMP.envMap = .Some(envTex)
+                            mutMP.envMapRotation = scene.environmentRotation.clone()
+                            mutMP.envMapIntensity = scene.environmentIntensity
+                        },
+                        .None => {}
+                    }
+                } else if mutMP.envMap is .Some(me) {
+                    let envTex = envMapResolvedTexture(p, copyTextureOwned(me), envMapUsesPmrem(mutMP.kind, true))
+                    mutMP.envMapIsCube = three.webgl.isCubeMapping(envTex.mapping) && envTex.isRenderTargetTexture == false
+                    mutMP.envMap = .Some(envTex)
+                }
+                three.webgl.refreshMaterialUniforms(mut mutUniforms, mutMP, r._pixelRatio, r._height, transmissionRT)
+            }
         }
         // three.js: if ( m_uniforms.dfgLUT !== undefined ) m_uniforms.dfgLUT.value = getDFGLUT();
         // (set for every material whose uniform map declares the DFG LUT sampler)
@@ -3712,6 +3782,7 @@ pub fn WebGLRenderer.setProgram(
         p_uniforms.setValue(move ctx, "center", three.webgl.UniformInput.vec2_fixed(flags.center_x, flags.center_y), mut p.textureUnits)
     }
     p.upsertProps(mutProps)
+    p.programs.putUniformsAt(mutProgramIndex, move p_uniforms)
     // Replay the recorded texture-unit bindings onto WebGLState / WebGLTextures.
     replayTextureUnits(mut p, move ctx)
     return mutProgramIndex

@@ -1,0 +1,1787 @@
+/// Independent GLSL / WGSL validity checker tests.
+///
+/// The port's existing shader tests assert substrings ("contains(...)"); they do
+/// not notice a generated shader that is syntactically invalid (e.g. a type name
+/// emitted in expression position, an undeclared `nodeVarN`, a duplicated WGSL
+/// binding). This file adds a compact, independent validator (tokenizer +
+/// declaration-before-use + balance + output/binding checks) and runs it on:
+///   - display-node quad passes (TemporalReprojectNode seed/resolve,
+///     DenoiseNode temporal/prepare/filter/resolve) through `buildNodeQuadShader`
+///   - the standard pipeline material shaders (MeshBasic / MeshStandard /
+///     MeshPhysical) assembled through `WebGLProgram.new` (real prefix + chunks)
+///   - WGSL from `WGSLNodeGraph` (textured material graph, wrap functions,
+///     node-material graph with DFG_LUT)
+/// Negative-control tests prove the validator catches deliberately broken input.
+namespace three.renderers
+
+// ---------------------------------------------------------------------------
+// Result
+// ---------------------------------------------------------------------------
+
+pub struct SvResult {
+    pub errors: Vec<str> = Vec.new()
+    pub ok: bool = true
+    pub checks: u64 = 0u64
+}
+
+pub fn SvResult.fail(mut r: SvResult, msg: str) {
+    r.errors.push(msg.clone())
+    r.ok = false
+}
+
+/// Asserts a validation result is clean. On failure the panic text carries the
+/// first validator error(s) so a real shader bug is reported with its line.
+priv fn sv_expect_ok(r: SvResult, label: str) {
+    if !r.ok {
+        // surface the validator's messages through the assert diff
+        let lim = if r.errors.len() < 6u64 { r.errors.len() } else { 6u64 }
+        for i in 0..lim {
+            assert r.errors[i] == "[${label}] expected no shader validity errors"
+        }
+    }
+    assert r.ok == true
+}
+
+
+priv fn sv_expect_fail(r: SvResult, label: str) {
+    assert r.ok == false
+    assert r.errors.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer (shared by GLSL and WGSL; `directives` enables `#...` lines)
+// ---------------------------------------------------------------------------
+
+pub struct SvToken {
+    pub kind: u64 = 0u64 // 0 ident, 1 number, 2 punct, 3 preprocessor directive
+    pub text: str = ""
+    pub line: u64 = 0u64
+}
+
+priv fn sv_is_ident_start(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn sv_is_ident(b: u8) -> bool {
+    return sv_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn sv_is_digit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8
+}
+
+priv fn sv_is_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn sv_trim(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && sv_is_space(bytes[a]) { a += 1u64 }
+    while b > a && sv_is_space(bytes[b - 1u64]) { b -= 1u64 }
+    return s[a..b].clone()
+}
+
+priv fn sv_tokenize(src: str, directives: bool) -> Vec<SvToken> {
+    let toks: Vec<SvToken> = Vec.new()
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let mutI: u64 = 0u64
+    let mutLine: u64 = 1u64
+    while mutI < n {
+        let b = bytes[mutI]
+        if b == 10u8 {
+            mutLine += 1u64
+            mutI += 1u64
+            continue
+        }
+        if sv_is_space(b) {
+            mutI += 1u64
+            continue
+        }
+        if b == 47u8 && mutI + 1u64 < n && bytes[mutI + 1u64] == 47u8 {
+            while mutI < n && bytes[mutI] != 10u8 { mutI += 1u64 }
+            continue
+        }
+        if b == 47u8 && mutI + 1u64 < n && bytes[mutI + 1u64] == 42u8 {
+            mutI += 2u64
+            while mutI + 1u64 < n && !(bytes[mutI] == 42u8 && bytes[mutI + 1u64] == 47u8) {
+                if bytes[mutI] == 10u8 { mutLine += 1u64 }
+                mutI += 1u64
+            }
+            if mutI + 1u64 < n { mutI += 2u64 } else { mutI = n }
+            continue
+        }
+        if b == 35u8 && directives {
+            let start = mutI
+            while mutI < n {
+                if bytes[mutI] == 10u8 {
+                    let k = mutI
+                    if k > start && bytes[k - 1u64] == 13u8 { k -= 1u64 }
+                    if k > start && bytes[k - 1u64] == 92u8 {
+                        mutLine += 1u64
+                        mutI += 1u64
+                        continue
+                    }
+                    break
+                }
+                mutI += 1u64
+            }
+            toks.push(SvToken { kind: 3u64, text: src[start..mutI].clone(), line: mutLine })
+            continue
+        }
+        if sv_is_ident_start(b) {
+            let start = mutI
+            while mutI < n && sv_is_ident(bytes[mutI]) { mutI += 1u64 }
+            toks.push(SvToken { kind: 0u64, text: src[start..mutI].clone(), line: mutLine })
+            continue
+        }
+        if sv_is_digit(b) || (b == 46u8 && mutI + 1u64 < n && sv_is_digit(bytes[mutI + 1u64])) {
+            let start = mutI
+            while mutI < n {
+                let c = bytes[mutI]
+                if sv_is_ident(c) || c == 46u8 {
+                    mutI += 1u64
+                } else if (c == 43u8 || c == 45u8) && mutI > start && (bytes[mutI - 1u64] == 101u8 || bytes[mutI - 1u64] == 69u8 || bytes[mutI - 1u64] == 112u8 || bytes[mutI - 1u64] == 80u8) {
+                    mutI += 1u64
+                } else {
+                    break
+                }
+            }
+            toks.push(SvToken { kind: 1u64, text: src[start..mutI].clone(), line: mutLine })
+            continue
+        }
+        toks.push(SvToken { kind: 2u64, text: src[mutI..mutI + 1u64].clone(), line: mutLine })
+        mutI += 1u64
+    }
+    return toks
+}
+
+priv fn sv_tok_at(toks: Vec<SvToken>, i: u64) -> str {
+    if i < toks.len() { return toks[i].text.clone() }
+    return ""
+}
+
+priv fn sv_is_punct(toks: Vec<SvToken>, i: u64, ch: str) -> bool {
+    if i < toks.len() { return toks[i].kind == 2u64 && toks[i].text == ch }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// GLSL identifier tables
+// ---------------------------------------------------------------------------
+
+priv fn sv_put(mut m: std.Map<str, str>, name: str, cat: str) {
+    m.insert(name.clone(), cat.clone())
+}
+
+priv fn glsl_add_types(mut m: std.Map<str, str>) {
+    let scalar = ["void", "bool", "int", "uint", "float", "double"]
+    for i in 0..scalar.len() { sv_put(mut m, scalar[i].clone(), "type") }
+    let vecs = ["vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4", "dvec2", "dvec3", "dvec4"]
+    for i in 0..vecs.len() { sv_put(mut m, vecs[i].clone(), "type") }
+    let mats = ["mat2", "mat3", "mat4", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4", "dmat2", "dmat3", "dmat4", "dmat2x2", "dmat2x3", "dmat2x4", "dmat3x2", "dmat3x3", "dmat3x4", "dmat4x2", "dmat4x3", "dmat4x4"]
+    for i in 0..mats.len() { sv_put(mut m, mats[i].clone(), "type") }
+    let samplers = ["sampler2D", "sampler3D", "samplerCube", "samplerCubeShadow", "sampler2DShadow", "sampler2DArray", "sampler2DArrayShadow", "sampler2DMS", "sampler2DMSArray", "isampler2D", "isampler3D", "isamplerCube", "isampler2DArray", "isampler2DMS", "isampler2DMSArray", "usampler2D", "usampler3D", "usamplerCube", "usampler2DArray", "usampler2DMS", "usampler2DMSArray", "samplerExternalOES", "samplerCubeArray", "samplerCubeArrayShadow", "isamplerCubeArray", "usamplerCubeArray", "samplerBuffer", "isamplerBuffer", "usamplerBuffer", "atomic_uint", "image2D", "image3D", "imageCube", "image2DArray", "iimage2D", "iimage3D", "iimageCube", "iimage2DArray", "uimage2D", "uimage3D", "uimageCube", "uimage2DArray", "subpassInput", "isubpassInput", "usubpassInput", "accelerationStructureEXT", "rayQueryEXT"]
+    for i in 0..samplers.len() { sv_put(mut m, samplers[i].clone(), "type") }
+}
+
+priv fn glsl_add_keywords(mut m: std.Map<str, str>) {
+    let kws = ["if", "else", "for", "while", "do", "break", "continue", "return", "discard", "switch", "case", "default", "struct", "true", "false", "uniform", "attribute", "varying", "in", "out", "inout", "const", "layout", "centroid", "flat", "smooth", "noperspective", "patch", "sample", "invariant", "precise", "precision", "highp", "mediump", "lowp", "coherent", "volatile", "restrict", "readonly", "writeonly", "shared", "buffer", "subroutine"]
+    for i in 0..kws.len() { sv_put(mut m, kws[i].clone(), "kw") }
+}
+
+priv fn glsl_add_vars(mut m: std.Map<str, str>) {
+    let vars = ["gl_Position", "gl_PointSize", "gl_ClipDistance", "gl_CullDistance", "gl_FragCoord", "gl_FrontFacing", "gl_PointCoord", "gl_FragColor", "gl_FragData", "gl_FragDepth", "gl_FragDepthEXT", "gl_DepthRange", "gl_DepthRangeParameters", "gl_VertexID", "gl_InstanceID", "gl_MaxDrawBuffers", "gl_MaxTextureImageUnits", "gl_MaxVertexAttribs", "gl_MaxVertexUniformVectors", "gl_MaxVertexOutputVectors", "gl_MaxFragmentInputVectors", "gl_MaxVertexTextureImageUnits", "gl_MaxCombinedTextureImageUnits", "gl_MaxFragmentUniformVectors", "gl_MaxVaryingVectors", "gl_MinProgramTexelOffset", "gl_MaxProgramTexelOffset", "gl_NumSamples", "gl_SampleID", "gl_SamplePosition", "gl_SampleMask", "gl_SampleMaskIn", "gl_FragColorEXT", "gl_LastFragDepthEXT"]
+    for i in 0..vars.len() { sv_put(mut m, vars[i].clone(), "var") }
+}
+
+priv fn glsl_add_funcs(mut m: std.Map<str, str>) {
+    let fns = ["radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "pow", "exp", "log", "exp2", "log2", "sqrt", "inversesqrt", "abs", "sign", "floor", "trunc", "round", "roundEven", "ceil", "fract", "mod", "modf", "min", "max", "clamp", "mix", "step", "smoothstep", "isnan", "isinf", "floatBitsToInt", "floatBitsToUint", "intBitsToFloat", "uintBitsToFloat", "packSnorm2x16", "unpackSnorm2x16", "packUnorm2x16", "unpackUnorm2x16", "packHalf2x16", "unpackHalf2x16", "packUnorm4x8", "packSnorm4x8", "unpackUnorm4x8", "unpackSnorm4x8", "length", "distance", "dot", "cross", "normalize", "faceforward", "reflect", "refract", "matrixCompMult", "outerProduct", "transpose", "determinant", "inverse", "lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual", "equal", "notEqual", "any", "all", "not", "dFdx", "dFdy", "dFdxFine", "dFdyFine", "dFdxCoarse", "dFdyCoarse", "fwidth", "fwidthFine", "fwidthCoarse", "textureSize", "textureQueryLod", "textureQueryLevels", "textureSamples", "texture", "textureProj", "textureLod", "textureOffset", "texelFetch", "texelFetchOffset", "textureProjOffset", "textureLodOffset", "textureProjLod", "textureProjLodOffset", "textureGrad", "textureGradOffset", "textureProjGrad", "textureProjGradOffset", "textureGather", "textureGatherOffset", "textureGatherOffsets", "texture2D", "texture2DProj", "texture2DLod", "texture2DProjLod", "textureCube", "textureCubeLod", "texture2DLodEXT", "texture2DProjLodEXT", "texture2DGradEXT", "texture2DProjGradEXT", "textureCubeGradEXT", "textureCubeLodEXT", "texture3D", "texture3DProj", "texture3DLod", "texture3DProjLod", "texture2DArray", "texture2DArrayLod", "texture2DArrayGrad", "texture2DArrayOffset", "texture2DArrayLodOffset", "texture2DArrayLodEXT", "texture2DArrayGradEXT", "textureCubeArray", "shadow2D", "shadow2DProj", "shadow2DEXT", "shadow2DProjEXT", "shadow2DLodEXT", "shadow2DProjLodEXT", "shadow2DProjLod", "shadowCube", "shadowCubeLodEXT", "shadow2DArray", "bitfieldExtract", "bitfieldInsert", "bitfieldReverse", "bitCount", "findLSB", "findMSB", "uaddCarry", "usubBorrow", "umulExtended", "imulExtended", "atomicCounterIncrement", "atomicCounterDecrement", "atomicCounter", "atomicAdd", "atomicMin", "atomicMax", "atomicAnd", "atomicOr", "atomicXor", "atomicExchange", "atomicCompSwap", "imageSize", "imageSamples", "imageLoad", "imageStore", "imageAtomicAdd", "imageAtomicMin", "imageAtomicMax", "imageAtomicAnd", "imageAtomicOr", "imageAtomicXor", "imageAtomicExchange", "imageAtomicCompSwap", "EmitVertex", "EndPrimitive", "barrier", "memoryBarrier", "memoryBarrierAtomicCounter", "memoryBarrierBuffer", "memoryBarrierShared", "memoryBarrierImage", "groupMemoryBarrier", "interpolateAtOffset", "interpolateAtCentroid", "interpolateAtSample", "fma", "ldexp", "frexp", "doubleBitsToInt64", "int64BitsToDouble", "packDouble2x32", "unpackDouble2x32"]
+    for i in 0..fns.len() { sv_put(mut m, fns[i].clone(), "func") }
+}
+
+pub fn glsl_known() -> std.Map<str, str> {
+    let m = std.Map.new<str, str>()
+    glsl_add_types(mut m)
+    glsl_add_keywords(mut m)
+    glsl_add_vars(mut m)
+    glsl_add_funcs(mut m)
+    return m
+}
+
+priv fn glsl_is_qualifier(s: str) -> bool {
+    let qs = ["layout", "uniform", "attribute", "varying", "in", "out", "inout", "const", "flat", "smooth", "centroid", "noperspective", "invariant", "precise", "precision", "highp", "mediump", "lowp", "coherent", "volatile", "restrict", "readonly", "writeonly", "shared", "buffer", "subroutine", "patch", "sample"]
+    for i in 0..qs.len() {
+        if qs[i] == s { return true }
+    }
+    return false
+}
+
+// ---- GLSL preprocessor: #define / #ifdef / #ifndef / #if / #elif / #else / #endif ----
+// Inactive branches are NOT validated (three.js guards chunk code that relies on
+// prefix defines which only exist when the guard is active, e.g. MORPHTARGETS_COUNT
+// under USE_MORPHTARGETS, ENVMAP_MAX_LOD under ENVMAP_TYPE_PMREM).
+
+struct SvDirective {
+    kw: str = ""
+    rest: str = ""
+}
+
+struct SvEval {
+    v: i64 = 0i64
+    pos: u64 = 0u64
+}
+
+priv fn sv_directive(text: str) -> SvDirective {
+    let bytes = std.bytes.of_str(text)
+    let mutP: u64 = 1u64
+    while mutP < bytes.len() && sv_is_space(bytes[mutP]) { mutP += 1u64 }
+    let ws = mutP
+    while mutP < bytes.len() && sv_is_ident(bytes[mutP]) { mutP += 1u64 }
+    let kw = text[ws..mutP].clone()
+    let mutRest = text[mutP..bytes.len()].clone()
+    if mutRest.contains("//") {
+        let at = mutRest.find("//") ?? 0u64
+        mutRest = mutRest[0u64..at].clone()
+    }
+    return SvDirective { kw: kw, rest: sv_trim(mutRest) }
+}
+
+priv fn sv_espace(s: str, pos: u64) -> u64 {
+    let b = std.bytes.of_str(s)
+    let p = pos
+    while p < b.len() && sv_is_space(b[p]) { p += 1u64 }
+    return p
+}
+
+priv fn sv_expr_primary(s: str, pos: u64, defs: std.Map<str, str>) -> SvEval {
+    let b = std.bytes.of_str(s)
+    let p = sv_espace(s, pos)
+    if p >= b.len() { return SvEval { v: 0i64, pos: p } }
+    if b[p] == 40u8 {
+        let inner = sv_expr_or(s, p + 1u64, defs)
+        let q = sv_espace(s, inner.pos)
+        if q < b.len() && b[q] == 41u8 { return SvEval { v: inner.v, pos: q + 1u64 } }
+        return SvEval { v: inner.v, pos: q }
+    }
+    if b[p] == 33u8 {
+        let inner = sv_expr_primary(s, p + 1u64, defs)
+        return SvEval { v: if inner.v == 0i64 { 1i64 } else { 0i64 }, pos: inner.pos }
+    }
+    if b[p] == 45u8 {
+        let inner = sv_expr_primary(s, p + 1u64, defs)
+        return SvEval { v: -inner.v, pos: inner.pos }
+    }
+    if sv_is_digit(b[p]) {
+        let st = p
+        while p < b.len() && (sv_is_ident(b[p]) || b[p] == 46u8) { p += 1u64 }
+        let txt = s[st..p].clone()
+        let tb = std.bytes.of_str(txt)
+        let digits = ""
+        for k in 0..tb.len() {
+            if sv_is_digit(tb[k]) { digits.push(txt[k..k + 1u64].clone()) } else { break }
+        }
+        let v: i64 = if digits == "" { 0i64 } else { try { std.text.parse_i64(digits)? } catch { _ => 0i64 } }
+        return SvEval { v: v, pos: p }
+    }
+    if sv_is_ident_start(b[p]) {
+        let st = p
+        while p < b.len() && sv_is_ident(b[p]) { p += 1u64 }
+        let name = s[st..p].clone()
+        if name == "defined" {
+            let q = sv_espace(s, p)
+            let mutR = q
+            if q < b.len() && b[q] == 40u8 { mutR = sv_espace(s, q + 1u64) }
+            let ns = mutR
+            while mutR < b.len() && sv_is_ident(b[mutR]) { mutR += 1u64 }
+            let dn = s[ns..mutR].clone()
+            let e = sv_espace(s, mutR)
+            if q < b.len() && b[q] == 40u8 && e < b.len() && b[e] == 41u8 { mutR = e + 1u64 }
+            return SvEval { v: if defs.contains(dn) { 1i64 } else { 0i64 }, pos: mutR }
+        }
+        let raw = defs.lookup(name) ?? ""
+        let rb = std.bytes.of_str(raw)
+        let mutK: u64 = 0u64
+        while mutK < rb.len() && sv_is_space(rb[mutK]) { mutK += 1u64 }
+        let mutNeg = false
+        if mutK < rb.len() && rb[mutK] == 45u8 {
+            mutNeg = true
+            mutK += 1u64
+        }
+        let ds = mutK
+        while mutK < rb.len() && sv_is_digit(rb[mutK]) { mutK += 1u64 }
+        if mutK > ds {
+            let digits = raw[ds..mutK].clone()
+            let mutV: i64 = try { std.text.parse_i64(digits)? } catch { _ => 0i64 }
+            if mutNeg { mutV = -mutV }
+            return SvEval { v: mutV, pos: p }
+        }
+        return SvEval { v: 0i64, pos: p }
+    }
+    return SvEval { v: 0i64, pos: p + 1u64 }
+}
+
+priv fn sv_expr_mul(s: str, pos: u64, defs: std.Map<str, str>) -> SvEval {
+    let b = std.bytes.of_str(s)
+    let cur = sv_expr_primary(s, pos, defs)
+    let mutV = cur.v
+    let mutP = cur.pos
+    while true {
+        let p = sv_espace(s, mutP)
+        if p < b.len() && (b[p] == 42u8 || b[p] == 47u8 || b[p] == 37u8) {
+            let op = b[p]
+            let rhs = sv_expr_primary(s, p + 1u64, defs)
+            if op == 42u8 {
+                mutV = mutV * rhs.v
+            } else if op == 47u8 {
+                mutV = if rhs.v != 0i64 { mutV / rhs.v } else { 0i64 }
+            } else {
+                mutV = if rhs.v != 0i64 { mutV % rhs.v } else { 0i64 }
+            }
+            mutP = rhs.pos
+        } else {
+            break
+        }
+    }
+    return SvEval { v: mutV, pos: mutP }
+}
+
+priv fn sv_expr_add(s: str, pos: u64, defs: std.Map<str, str>) -> SvEval {
+    let b = std.bytes.of_str(s)
+    let cur = sv_expr_mul(s, pos, defs)
+    let mutV = cur.v
+    let mutP = cur.pos
+    while true {
+        let p = sv_espace(s, mutP)
+        if p < b.len() && (b[p] == 43u8 || b[p] == 45u8) {
+            let op = b[p]
+            let rhs = sv_expr_mul(s, p + 1u64, defs)
+            if op == 43u8 { mutV = mutV + rhs.v } else { mutV = mutV - rhs.v }
+            mutP = rhs.pos
+        } else {
+            break
+        }
+    }
+    return SvEval { v: mutV, pos: mutP }
+}
+
+priv fn sv_expr_cmp(s: str, pos: u64, defs: std.Map<str, str>) -> SvEval {
+    let b = std.bytes.of_str(s)
+    let cur = sv_expr_add(s, pos, defs)
+    let mutV = cur.v
+    let mutP = cur.pos
+    let p = sv_espace(s, mutP)
+    let mutOp = ""
+    let mutAfter = p
+    if p + 1u64 < b.len() {
+        let c0 = b[p]
+        let c1 = b[p + 1u64]
+        if c0 == 61u8 && c1 == 61u8 { mutOp = "=="; mutAfter = p + 2u64 }
+        else if c0 == 33u8 && c1 == 61u8 { mutOp = "!="; mutAfter = p + 2u64 }
+        else if c0 == 60u8 && c1 == 61u8 { mutOp = "<="; mutAfter = p + 2u64 }
+        else if c0 == 62u8 && c1 == 61u8 { mutOp = ">="; mutAfter = p + 2u64 }
+    }
+    if mutOp == "" && p < b.len() {
+        if b[p] == 60u8 { mutOp = "<"; mutAfter = p + 1u64 }
+        else if b[p] == 62u8 { mutOp = ">"; mutAfter = p + 1u64 }
+    }
+    if mutOp != "" {
+        let rhs = sv_expr_add(s, mutAfter, defs)
+        let mutR = 0i64
+        if mutOp == "==" { mutR = if mutV == rhs.v { 1i64 } else { 0i64 } }
+        else if mutOp == "!=" { mutR = if mutV != rhs.v { 1i64 } else { 0i64 } }
+        else if mutOp == "<=" { mutR = if mutV <= rhs.v { 1i64 } else { 0i64 } }
+        else if mutOp == ">=" { mutR = if mutV >= rhs.v { 1i64 } else { 0i64 } }
+        else if mutOp == "<" { mutR = if mutV < rhs.v { 1i64 } else { 0i64 } }
+        else { mutR = if mutV > rhs.v { 1i64 } else { 0i64 } }
+        return SvEval { v: mutR, pos: rhs.pos }
+    }
+    return SvEval { v: mutV, pos: mutP }
+}
+
+priv fn sv_expr_and(s: str, pos: u64, defs: std.Map<str, str>) -> SvEval {
+    let b = std.bytes.of_str(s)
+    let cur = sv_expr_cmp(s, pos, defs)
+    let mutV = cur.v
+    let mutP = cur.pos
+    while true {
+        let p = sv_espace(s, mutP)
+        if p + 1u64 < b.len() && b[p] == 38u8 && b[p + 1u64] == 38u8 {
+            let rhs = sv_expr_cmp(s, p + 2u64, defs)
+            mutV = if mutV != 0i64 && rhs.v != 0i64 { 1i64 } else { 0i64 }
+            mutP = rhs.pos
+        } else {
+            break
+        }
+    }
+    return SvEval { v: mutV, pos: mutP }
+}
+
+priv fn sv_expr_or(s: str, pos: u64, defs: std.Map<str, str>) -> SvEval {
+    let b = std.bytes.of_str(s)
+    let cur = sv_expr_and(s, pos, defs)
+    let mutV = cur.v
+    let mutP = cur.pos
+    while true {
+        let p = sv_espace(s, mutP)
+        if p + 1u64 < b.len() && b[p] == 124u8 && b[p + 1u64] == 124u8 {
+            let rhs = sv_expr_and(s, p + 2u64, defs)
+            mutV = if mutV != 0i64 || rhs.v != 0i64 { 1i64 } else { 0i64 }
+            mutP = rhs.pos
+        } else {
+            break
+        }
+    }
+    return SvEval { v: mutV, pos: mutP }
+}
+
+/// Walks directive tokens in order: records active `#define`s (and reports a
+/// macro redefined with a different replacement list), evaluates conditionals
+/// against the macros defined so far, and returns the per-token active mask.
+priv fn glsl_preprocess(toks: Vec<SvToken>, mut known: std.Map<str, str>, mut res: SvResult) -> Vec<bool> {
+    let active: Vec<bool> = Vec.new()
+    let defs = std.Map.new<str, str>()
+    let stackParent: Vec<bool> = Vec.new()
+    let stackTaken: Vec<bool> = Vec.new()
+    let mutCur = true
+    for i in 0..toks.len() {
+        let t = toks[i].clone()
+        if t.kind != 3u64 {
+            active.push(mutCur)
+            continue
+        }
+        let d = sv_directive(t.text.clone())
+        let kw = d.kw.clone()
+        if kw == "define" {
+            if mutCur {
+                let rb = std.bytes.of_str(d.rest)
+                let mutP: u64 = 0u64
+                while mutP < rb.len() && sv_is_space(rb[mutP]) { mutP += 1u64 }
+                let ns = mutP
+                while mutP < rb.len() && sv_is_ident(rb[mutP]) { mutP += 1u64 }
+                let name = d.rest[ns..mutP].clone()
+                if name != "" {
+                    let val = sv_trim(d.rest[mutP..rb.len()].clone())
+                    let old = defs.lookup(name) ?? "\x01undef"
+                    if old == "\x01undef" {
+                        defs.insert(name.clone(), val.clone())
+                        known.insert(name.clone(), "macro")
+                    } else if old != val {
+                        res.fail("GLSL line ${t.line}: macro '${name}' redefined with a different value ('${old}' vs '${val}')")
+                    }
+                }
+            }
+            active.push(false)
+            continue
+        }
+        if kw == "ifdef" || kw == "ifndef" || kw == "if" {
+            let cond = if kw == "ifdef" {
+                defs.contains(d.rest.clone())
+            } else if kw == "ifndef" {
+                !defs.contains(d.rest.clone())
+            } else {
+                sv_expr_or(d.rest.clone(), 0u64, defs).v != 0i64
+            }
+            stackParent.push(mutCur)
+            stackTaken.push(cond && mutCur)
+            mutCur = mutCur && cond
+            active.push(false)
+            continue
+        }
+        if kw == "elif" {
+            let parent = if stackParent.len() > 0u64 { stackParent[stackParent.len() - 1u64] } else { true }
+            let taken = if stackTaken.len() > 0u64 { stackTaken[stackTaken.len() - 1u64] } else { false }
+            let cond = if parent && !taken { sv_expr_or(d.rest.clone(), 0u64, defs).v != 0i64 } else { false }
+            if stackTaken.len() > 0u64 { stackTaken[stackTaken.len() - 1u64] = taken || cond }
+            mutCur = parent && cond
+            active.push(false)
+            continue
+        }
+        if kw == "else" {
+            let parent = if stackParent.len() > 0u64 { stackParent[stackParent.len() - 1u64] } else { true }
+            let taken = if stackTaken.len() > 0u64 { stackTaken[stackTaken.len() - 1u64] } else { false }
+            mutCur = parent && !taken
+            if stackTaken.len() > 0u64 { stackTaken[stackTaken.len() - 1u64] = true }
+            active.push(false)
+            continue
+        }
+        if kw == "endif" {
+            if stackParent.len() > 0u64 {
+                let parent = stackParent[stackParent.len() - 1u64]
+                let _ = stackParent.pop() ?? true
+                let _ = stackTaken.pop() ?? true
+                mutCur = parent
+            }
+            active.push(false)
+            continue
+        }
+        if kw == "undef" && mutCur {
+            defs.remove(d.rest.clone())
+            known.remove(d.rest.clone())
+        }
+        active.push(false)
+    }
+    return active
+}
+
+/// Reference check: `afterDot` skips struct members/swizzles; a type name may
+/// only appear in constructor position (`Type(`), never as a value.
+priv fn glsl_ref(mut res: SvResult, id: str, nextIsParen: bool, afterDot: bool, known: std.Map<str, str>, line: u64) {
+    if afterDot { return }
+    res.checks += 1u64
+    let cat = known.lookup(id) ?? ""
+    if cat == "" {
+        if nextIsParen {
+            res.fail("GLSL line ${line}: call to undefined function '${id}'")
+        } else {
+            res.fail("GLSL line ${line}: undeclared identifier '${id}'")
+        }
+    } else if cat == "type" {
+        if !nextIsParen {
+            res.fail("GLSL line ${line}: type name '${id}' used in expression position")
+        }
+    }
+}
+
+pub fn glsl_validate_fragment(src: str, expectedOutputs: u64) -> SvResult {
+    return glsl_validate(src, true, expectedOutputs)
+}
+
+pub fn glsl_validate_vertex(src: str) -> SvResult {
+    return glsl_validate(src, false, 0u64)
+}
+
+pub fn glsl_validate(src: str, isFragment: bool, expectedOutputs: u64) -> SvResult {
+    let res = SvResult {}
+    let toks = sv_tokenize(src, true)
+    let known = glsl_known()
+    let active = glsl_preprocess(toks, mut known, mut res)
+    let n = toks.len()
+    // pre-scan struct names so `StructType x;` declarations resolve
+    for i in 0..n {
+        if toks[i].kind == 0u64 && toks[i].text == "struct" && i + 2u64 < n {
+            if toks[i + 1u64].kind == 0u64 && sv_is_punct(toks, i + 2u64, "{") {
+                known.insert(toks[i + 1u64].text.clone(), "type")
+            }
+        }
+    }
+    let scopeCounts: Vec<u64> = Vec.new()
+    let scopeNames: Vec<str> = Vec.new()
+    let mutParen: i64 = 0i64
+    let mutBracket: i64 = 0i64
+    let mutBrace: i64 = 0i64
+    let mutLastSig = ""
+    let mutStmtStart = true
+    let mutPendingIsFunc = false
+    let mutPendingParams: Vec<str> = Vec.new()
+    let mutOutCount: u64 = 0u64
+    let outLocs = std.Map.new<str, bool>()
+    let mutHasMain = false
+    let mutWritesFragColor = false
+    let mutI: u64 = 0u64
+    while mutI < n {
+        let t = toks[mutI].clone()
+        if t.kind == 3u64 || !active[mutI] {
+            mutI += 1u64
+            continue
+        }
+        if t.kind == 1u64 {
+            mutLastSig = "0"
+            mutStmtStart = false
+            mutI += 1u64
+            continue
+        }
+        if t.kind == 2u64 {
+            let tx = t.text.clone()
+            if tx == "(" {
+                mutParen += 1i64
+                mutStmtStart = mutLastSig == "for"
+                mutLastSig = tx
+                mutI += 1u64
+                continue
+            }
+            if tx == ")" {
+                mutParen -= 1i64
+                if mutParen < 0i64 {
+                    res.fail("GLSL line ${t.line}: unbalanced ')'")
+                    mutParen = 0i64
+                }
+                mutStmtStart = false
+                mutLastSig = tx
+                mutI += 1u64
+                continue
+            }
+            if tx == "[" {
+                mutBracket += 1i64
+                mutStmtStart = false
+                mutLastSig = tx
+                mutI += 1u64
+                continue
+            }
+            if tx == "]" {
+                mutBracket -= 1i64
+                if mutBracket < 0i64 {
+                    res.fail("GLSL line ${t.line}: unbalanced ']'")
+                    mutBracket = 0i64
+                }
+                mutStmtStart = false
+                mutLastSig = tx
+                mutI += 1u64
+                continue
+            }
+            if tx == "{" {
+                mutBrace += 1i64
+                scopeCounts.push(0u64)
+                if mutPendingIsFunc {
+                    for k in 0..mutPendingParams.len() {
+                        let pn = mutPendingParams[k].clone()
+                        if (known.lookup(pn) ?? "") != "decl" {
+                            known.insert(pn.clone(), "decl")
+                            scopeNames.push(pn.clone())
+                            scopeCounts[scopeCounts.len() - 1u64] += 1u64
+                        }
+                    }
+                    mutPendingParams = Vec.new<str>()
+                    mutPendingIsFunc = false
+                }
+                mutStmtStart = true
+                mutLastSig = tx
+                mutI += 1u64
+                continue
+            }
+            if tx == "}" {
+                if scopeCounts.len() > 0u64 {
+                    let cnt = scopeCounts[scopeCounts.len() - 1u64]
+                    let _ = scopeCounts.pop() ?? 0u64
+                    for k in 0..cnt {
+                        let nm = scopeNames[scopeNames.len() - 1u64].clone()
+                        let _ = scopeNames.pop() ?? ""
+                        if (known.lookup(nm) ?? "") == "decl" { known.remove(nm) }
+                    }
+                }
+                mutBrace -= 1i64
+                if mutBrace < 0i64 {
+                    res.fail("GLSL line ${t.line}: unbalanced '}'")
+                    mutBrace = 0i64
+                }
+                mutStmtStart = true
+                mutLastSig = tx
+                mutI += 1u64
+                continue
+            }
+            if tx == ";" {
+                mutStmtStart = true
+            } else {
+                mutStmtStart = false
+            }
+            mutLastSig = tx
+            mutI += 1u64
+            continue
+        }
+        // ---- identifier ----
+        let id = t.text.clone()
+        let nextText = sv_tok_at(toks, mutI + 1u64)
+        let nextIsParen = nextText == "("
+        let afterDot = mutLastSig == "."
+        if id == "gl_FragColor" { mutWritesFragColor = true }
+        let mutHandled = false
+        if mutStmtStart && !afterDot {
+            if id == "precision" {
+                // precision statement: skip to ';'
+                while mutI < n && !sv_is_punct(toks, mutI, ";") { mutI += 1u64 }
+                mutI += 1u64
+                mutStmtStart = true
+                mutLastSig = ";"
+                continue
+            }
+            if id == "struct" {
+                // struct Name { ... }: name was pre-registered; continue at '{'
+                mutI += 1u64
+                if mutI < n && toks[mutI].kind == 0u64 { mutI += 1u64 }
+                mutStmtStart = true
+                mutLastSig = ""
+                continue
+            }
+            let isQual = glsl_is_qualifier(id)
+            if isQual || (known.lookup(id) ?? "") == "type" {
+                let mutJ = mutI
+                let mutSawOut = false
+                let mutLocValue = ""
+                let mutScanning = true
+                while mutScanning && mutJ < n {
+                    let q = toks[mutJ].clone()
+                    if q.kind != 0u64 { break }
+                    if q.text == "layout" {
+                        mutJ += 1u64
+                        if sv_is_punct(toks, mutJ, "(") {
+                            let mutDepth: i64 = 0i64
+                            while mutJ < n {
+                                if sv_is_punct(toks, mutJ, "(") { mutDepth += 1i64 }
+                                if sv_is_punct(toks, mutJ, ")") { mutDepth -= 1i64 }
+                                if toks[mutJ].kind == 0u64 && toks[mutJ].text == "location" && sv_tok_at(toks, mutJ + 1u64) == "=" {
+                                    mutLocValue = sv_tok_at(toks, mutJ + 2u64)
+                                }
+                                mutJ += 1u64
+                                if mutDepth == 0i64 { break }
+                            }
+                        }
+                        continue
+                    }
+                    if glsl_is_qualifier(q.text) {
+                        if q.text == "out" { mutSawOut = true }
+                        mutJ += 1u64
+                        continue
+                    }
+                    mutScanning = false
+                }
+                if mutJ < n && toks[mutJ].kind == 0u64 && (known.lookup(toks[mutJ].text) ?? "") == "type" {
+                    let k = mutJ + 1u64
+                    if k < n && toks[k].kind == 0u64 {
+                        let dname0 = toks[k].text.clone()
+                        let afterName = sv_tok_at(toks, k + 1u64)
+                        if afterName == "(" {
+                            // ---- function declaration / definition ----
+                            mutHandled = true
+                            known.insert(dname0.clone(), "func")
+                            if dname0 == "main" { mutHasMain = true }
+                            let mutP = k + 2u64
+                            let mutPdepth: i64 = 1i64
+                            let mutParamNames: Vec<str> = Vec.new()
+                            let mutSegHasType = false
+                            let mutLastIdent = ""
+                            while mutP < n && mutPdepth > 0i64 {
+                                let pt = toks[mutP].clone()
+                                if pt.kind == 2u64 {
+                                    if pt.text == "(" { mutPdepth += 1i64 }
+                                    if pt.text == ")" {
+                                        mutPdepth -= 1i64
+                                        if mutPdepth == 0i64 { break }
+                                    }
+                                    if pt.text == "," {
+                                        if mutLastIdent != "" && mutSegHasType { mutParamNames.push(mutLastIdent.clone()) }
+                                        mutLastIdent = ""
+                                        mutSegHasType = false
+                                    }
+                                    mutP += 1u64
+                                    continue
+                                }
+                                if pt.kind == 0u64 {
+                                    if glsl_is_qualifier(pt.text) { mutP += 1u64; continue }
+                                    if (known.lookup(pt.text) ?? "") == "type" {
+                                        mutSegHasType = true
+                                        mutLastIdent = ""
+                                        mutP += 1u64
+                                        continue
+                                    }
+                                    if mutSegHasType { mutLastIdent = pt.text.clone() }
+                                    mutP += 1u64
+                                    continue
+                                }
+                                mutP += 1u64
+                            }
+                            if mutLastIdent != "" && mutSegHasType { mutParamNames.push(mutLastIdent.clone()) }
+                            if sv_tok_at(toks, mutP + 1u64) == "{" {
+                                mutPendingIsFunc = true
+                                mutPendingParams = mutParamNames
+                                mutI = mutP + 1u64
+                                mutStmtStart = true
+                                mutLastSig = ""
+                                continue
+                            }
+                            // prototype: skip to ';'
+                            mutI = mutP + 1u64
+                            mutStmtStart = false
+                            mutLastSig = ")"
+                            continue
+                        }
+                        // ---- variable declaration(s) ----
+                        mutHandled = true
+                        let mutQ = k
+                        while mutQ < n && toks[mutQ].kind == 0u64 {
+                            let dname = toks[mutQ].text.clone()
+                            mutQ += 1u64
+                            // array dimensions
+                            while sv_is_punct(toks, mutQ, "[") {
+                                let mutD: i64 = 0i64
+                                while mutQ < n {
+                                    if sv_is_punct(toks, mutQ, "[") { mutD += 1i64 }
+                                    if sv_is_punct(toks, mutQ, "]") { mutD -= 1i64 }
+                                    mutQ += 1u64
+                                    if mutD == 0i64 { break }
+                                }
+                            }
+                            if (known.lookup(dname) ?? "") != "decl" {
+                                known.insert(dname.clone(), "decl")
+                                if scopeCounts.len() > 0u64 {
+                                    scopeNames.push(dname.clone())
+                                    scopeCounts[scopeCounts.len() - 1u64] += 1u64
+                                }
+                            }
+                            if mutBrace == 0i64 && mutSawOut {
+                                mutOutCount += 1u64
+                                if mutLocValue != "" {
+                                    if outLocs.contains(mutLocValue) {
+                                        res.fail("GLSL line ${t.line}: duplicate layout(location = ${mutLocValue}) output")
+                                    }
+                                    outLocs.insert(mutLocValue.clone(), true)
+                                }
+                            }
+                            // initializer
+                            if sv_is_punct(toks, mutQ, "=") {
+                                mutQ += 1u64
+                                let mutD: i64 = 0i64
+                                while mutQ < n {
+                                    let et = toks[mutQ].clone()
+                                    if et.kind == 2u64 {
+                                        if et.text == "(" || et.text == "[" { mutD += 1i64 }
+                                        if et.text == ")" || et.text == "]" { mutD -= 1i64 }
+                                        if mutD == 0i64 && (et.text == "," || et.text == ";") { break }
+                                        mutQ += 1u64
+                                        continue
+                                    }
+                                    if et.kind == 0u64 {
+                                        let nx = sv_tok_at(toks, mutQ + 1u64)
+                                        let ad = mutQ > 0u64 && sv_is_punct(toks, mutQ - 1u64, ".")
+                                        glsl_ref(mut res, et.text.clone(), nx == "(" || nx == "[", ad, known, et.line)
+                                        if et.text == "gl_FragColor" { mutWritesFragColor = true }
+                                    }
+                                    mutQ += 1u64
+                                }
+                            }
+                            if sv_is_punct(toks, mutQ, ",") {
+                                mutQ += 1u64
+                                continue
+                            }
+                            if sv_is_punct(toks, mutQ, ";") { mutQ += 1u64 }
+                            break
+                        }
+                        mutI = mutQ
+                        mutStmtStart = true
+                        mutLastSig = ";"
+                        continue
+                    }
+                }
+            }
+        }
+        if !mutHandled {
+            if afterDot {
+                // member / swizzle
+            } else {
+                let cat = known.lookup(id) ?? ""
+                res.checks += 1u64
+                if cat == "" {
+                    if nextIsParen {
+                        res.fail("GLSL line ${t.line}: call to undefined function '${id}'")
+                    } else {
+                        res.fail("GLSL line ${t.line}: undeclared identifier '${id}'")
+                    }
+                } else if cat == "type" {
+                    if !nextIsParen && nextText != "[" {
+                        res.fail("GLSL line ${t.line}: type name '${id}' used in expression position")
+                    }
+                }
+            }
+            mutStmtStart = false
+            mutLastSig = id
+            mutI += 1u64
+        }
+    }
+    if mutParen != 0i64 { res.fail("GLSL: unbalanced parentheses (depth ${mutParen})") }
+    if mutBracket != 0i64 { res.fail("GLSL: unbalanced brackets (depth ${mutBracket})") }
+    if mutBrace != 0i64 { res.fail("GLSL: unbalanced braces (depth ${mutBrace})") }
+    if !mutHasMain { res.fail("GLSL: no main() function defined") }
+    if isFragment {
+        if !mutWritesFragColor {
+            if mutOutCount == 0u64 {
+                res.fail("GLSL: fragment shader has no output (no gl_FragColor and no out declaration)")
+            } else if expectedOutputs > 0u64 && mutOutCount < expectedOutputs {
+                res.fail("GLSL: fragment declares ${mutOutCount} output(s) but the MRT target expects ${expectedOutputs}")
+            }
+        }
+    }
+    return res
+}
+
+// ---------------------------------------------------------------------------
+// WGSL identifier tables
+// ---------------------------------------------------------------------------
+
+priv fn wgsl_known() -> std.Map<str, str> {
+    let m = std.Map.new<str, str>()
+    let kws = ["fn", "var", "let", "const", "override", "alias", "struct", "return", "if", "else", "for", "while", "loop", "break", "continue", "switch", "case", "default", "continuing", "discard", "true", "false", "enable", "requires", "diagnostic", "const_assert", "uniform", "storage", "private", "function", "workgroup", "read", "write", "read_write"]
+    for i in 0..kws.len() { sv_put(mut m, kws[i].clone(), "kw") }
+    let types = ["f32", "f16", "i32", "u32", "bool", "vec2", "vec3", "vec4", "vec2f", "vec3f", "vec4f", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u", "vec2h", "vec3h", "vec4h", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4", "mat2x2f", "mat2x3f", "mat2x4f", "mat3x2f", "mat3x3f", "mat3x4f", "mat4x2f", "mat4x3f", "mat4x4f", "mat2x2h", "mat3x3h", "mat4x4h", "array", "ptr", "atomic", "sampler", "sampler_comparison", "texture_1d", "texture_2d", "texture_2d_array", "texture_3d", "texture_cube", "texture_cube_array", "texture_multisampled_2d", "texture_depth_2d", "texture_depth_2d_array", "texture_depth_cube", "texture_depth_cube_array", "texture_depth_multisampled_2d", "texture_storage_1d", "texture_storage_2d", "texture_storage_2d_array", "texture_storage_3d", "binding_array", "sampler_comparison"]
+    for i in 0..types.len() { sv_put(mut m, types[i].clone(), "type") }
+    let fns = ["radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "pow", "exp", "log", "exp2", "log2", "sqrt", "inverseSqrt", "abs", "sign", "floor", "trunc", "round", "ceil", "fract", "modf", "mod", "min", "max", "clamp", "mix", "step", "smoothstep", "saturate", "length", "distance", "dot", "cross", "normalize", "faceForward", "reflect", "refract", "transpose", "determinant", "inverse", "all", "any", "select", "isNan", "isInf", "isFinite", "isNormal", "fma", "ldexp", "frexp", "dot4U8Packed", "dot4I8Packed", "pack4x8snorm", "pack4x8unorm", "pack4xI8", "pack4xU8", "pack4xI8Clamp", "pack4xU8Clamp", "pack2x16snorm", "pack2x16unorm", "pack2x16float", "unpack4x8snorm", "unpack4x8unorm", "unpack4xI8", "unpack4xU8", "unpack2x16snorm", "unpack2x16unorm", "unpack2x16float", "countOneBits", "countLeadingZeros", "countTrailingZeros", "reverseBits", "firstLeadingBit", "firstTrailingBit", "extractBits", "insertBits", "bitcast", "dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine", "fwidth", "fwidthCoarse", "fwidthFine", "textureDimensions", "textureGather", "textureGatherCompare", "textureLoad", "textureNumLayers", "textureNumLevels", "textureNumSamples", "textureSample", "textureSampleBias", "textureSampleCompare", "textureSampleCompareLevel", "textureSampleGrad", "textureSampleLevel", "textureSampleBaseClampToEdge", "textureStore", "atomicLoad", "atomicStore", "atomicAdd", "atomicSub", "atomicMax", "atomicMin", "atomicAnd", "atomicOr", "atomicXor", "atomicExchange", "atomicCompareExchangeWeak", "workgroupBarrier", "storageBarrier", "textureBarrier", "workgroupUniformLoad", "subgroupBallot", "subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor", "subgroupElect", "subgroupBroadcast", "subgroupShuffle", "quantizeToF16", "arrayLength"]
+    for i in 0..fns.len() { sv_put(mut m, fns[i].clone(), "func") }
+    return m
+}
+
+/// WGSL validation.
+///   - `stage`: "vertex" / "fragment" (checks the matching entry point attribute)
+///   - `allocs`: the builder's `bindingAllocations`; every `@group/@binding` var
+///     must be unique per group and its type must match the allocation kind.
+/// Module-scope names (fn / var / const / struct) are collected first (WGSL
+/// allows module-scope declarations in any order); function-local declarations
+/// must precede their first use.
+pub fn wgsl_validate(src: str, stage: str, allocs: Vec<three.renderers.webgpu.WGSLBindingAllocation>) -> SvResult {
+    let res = SvResult {}
+    let toks = sv_tokenize(src, false)
+    let known = wgsl_known()
+    let n = toks.len()
+    let mutSawVertex = false
+    let mutSawFragment = false
+    let mutSawCompute = false
+    let mutHasMain = false
+    let mutDepth: i64 = 0i64
+    let mutPendingV = false
+    let mutPendingF = false
+    let mutPendingC = false
+    // ---- pass 1: module-scope declarations ----
+    let mutI: u64 = 0u64
+    while mutI < n {
+        let t = toks[mutI].clone()
+        if t.kind == 2u64 {
+            if t.text == "{" { mutDepth += 1i64 }
+            if t.text == "}" { mutDepth -= 1i64 }
+            if t.text == "@" {
+                let an = sv_tok_at(toks, mutI + 1u64)
+                if an == "vertex" { mutPendingV = true }
+                if an == "fragment" { mutPendingF = true }
+                if an == "compute" { mutPendingC = true }
+                mutI += 2u64
+                if sv_is_punct(toks, mutI, "(") {
+                    let mutD: i64 = 0i64
+                    while mutI < n {
+                        if sv_is_punct(toks, mutI, "(") { mutD += 1i64 }
+                        if sv_is_punct(toks, mutI, ")") { mutD -= 1i64 }
+                        mutI += 1u64
+                        if mutD == 0i64 { break }
+                    }
+                }
+                continue
+            }
+            mutI += 1u64
+            continue
+        }
+        if mutDepth == 0i64 && t.kind == 0u64 {
+            if t.text == "fn" && mutI + 1u64 < n {
+                let name = toks[mutI + 1u64].text.clone()
+                known.insert(name.clone(), "func")
+                if name == "main" { mutHasMain = true }
+                if mutPendingV { mutSawVertex = true }
+                if mutPendingF { mutSawFragment = true }
+                if mutPendingC { mutSawCompute = true }
+                mutPendingV = false
+                mutPendingF = false
+                mutPendingC = false
+            } else if t.text == "var" || t.text == "let" || t.text == "const" || t.text == "override" || t.text == "alias" {
+                let mutJ = mutI + 1u64
+                if sv_is_punct(toks, mutJ, "<") {
+                    let mutD: i64 = 0i64
+                    while mutJ < n {
+                        if sv_is_punct(toks, mutJ, "<") { mutD += 1i64 }
+                        if sv_is_punct(toks, mutJ, ">") { mutD -= 1i64 }
+                        mutJ += 1u64
+                        if mutD == 0i64 { break }
+                    }
+                }
+                if mutJ < n && toks[mutJ].kind == 0u64 {
+                    known.insert(toks[mutJ].text.clone(), "decl")
+                }
+            } else if t.text == "struct" && mutI + 1u64 < n {
+                known.insert(toks[mutI + 1u64].text.clone(), "type")
+            }
+        }
+        mutI += 1u64
+    }
+    // ---- pass 2: declarations-before-use, bindings, types ----
+    let scopeCounts: Vec<u64> = Vec.new()
+    let scopeNames: Vec<str> = Vec.new()
+    let mutParen: i64 = 0i64
+    let mutBracket: i64 = 0i64
+    let mutBrace: i64 = 0i64
+    let mutLastSig = ""
+    let mutCurGroup: i64 = -1i64
+    let mutCurBinding: i64 = -1i64
+    let mutHasBindingAttr = false
+    let mutFnBodyDepth: i64 = -1i64
+    let mutPendingFnBody = false
+    let mutStructDepth: i64 = -1i64
+    let mutStructPending = false
+    let mutSeenBindings = std.Map.new<str, bool>()
+    let mutDfgLut = 0u64
+    let mutDfgSampler = 0u64
+    let mutI2: u64 = 0u64
+    while mutI2 < n {
+        let t = toks[mutI2].clone()
+        if t.kind == 1u64 {
+            mutLastSig = "0"
+            mutI2 += 1u64
+            continue
+        }
+        if t.kind == 2u64 {
+            let tx = t.text.clone()
+            if tx == "(" {
+                mutParen += 1i64
+                mutLastSig = tx
+                mutI2 += 1u64
+                continue
+            }
+            if tx == ")" {
+                mutParen -= 1i64
+                if mutParen < 0i64 {
+                    res.fail("WGSL line ${t.line}: unbalanced ')'")
+                    mutParen = 0i64
+                }
+                mutLastSig = tx
+                mutI2 += 1u64
+                continue
+            }
+            if tx == "[" {
+                mutBracket += 1i64
+                mutLastSig = tx
+                mutI2 += 1u64
+                continue
+            }
+            if tx == "]" {
+                mutBracket -= 1i64
+                if mutBracket < 0i64 {
+                    res.fail("WGSL line ${t.line}: unbalanced ']'")
+                    mutBracket = 0i64
+                }
+                mutLastSig = tx
+                mutI2 += 1u64
+                continue
+            }
+            if tx == "{" {
+                mutBrace += 1i64
+                scopeCounts.push(0u64)
+                if mutStructPending {
+                    mutStructDepth = mutBrace
+                    mutStructPending = false
+                }
+                if mutPendingFnBody {
+                    mutFnBodyDepth = mutBrace
+                    mutPendingFnBody = false
+                }
+                mutLastSig = tx
+                mutI2 += 1u64
+                continue
+            }
+            if tx == "}" {
+                if scopeCounts.len() > 0u64 {
+                    let cnt = scopeCounts[scopeCounts.len() - 1u64]
+                    let _ = scopeCounts.pop() ?? 0u64
+                    for k in 0..cnt {
+                        let nm = scopeNames[scopeNames.len() - 1u64].clone()
+                        let _ = scopeNames.pop() ?? ""
+                        if (known.lookup(nm) ?? "") == "decl" { known.remove(nm) }
+                    }
+                }
+                if mutStructDepth == mutBrace { mutStructDepth = -1i64 }
+                if mutFnBodyDepth == mutBrace {
+                    // pop the parameter scope as well
+                    if scopeCounts.len() > 0u64 {
+                        let cnt2 = scopeCounts[scopeCounts.len() - 1u64]
+                        let _ = scopeCounts.pop() ?? 0u64
+                        for k in 0..cnt2 {
+                            let nm2 = scopeNames[scopeNames.len() - 1u64].clone()
+                            let _ = scopeNames.pop() ?? ""
+                            if (known.lookup(nm2) ?? "") == "decl" { known.remove(nm2) }
+                        }
+                    }
+                    mutFnBodyDepth = -1i64
+                }
+                mutBrace -= 1i64
+                if mutBrace < 0i64 {
+                    res.fail("WGSL line ${t.line}: unbalanced '}'")
+                    mutBrace = 0i64
+                }
+                mutLastSig = tx
+                mutI2 += 1u64
+                continue
+            }
+            if tx == "@" {
+                let an = sv_tok_at(toks, mutI2 + 1u64)
+                let mutJ = mutI2 + 2u64
+                let mutArg = ""
+                if sv_is_punct(toks, mutJ, "(") {
+                    let mutD: i64 = 0i64
+                    let mutFirst = true
+                    while mutJ < n {
+                        if sv_is_punct(toks, mutJ, "(") { mutD += 1i64 }
+                        if sv_is_punct(toks, mutJ, ")") { mutD -= 1i64 }
+                        if mutD == 1i64 && mutFirst && toks[mutJ].kind == 1u64 {
+                            mutArg = toks[mutJ].text.clone()
+                            mutFirst = false
+                        }
+                        mutJ += 1u64
+                        if mutD == 0i64 { break }
+                    }
+                }
+                if an == "group" {
+                    mutCurGroup = sv_parse_int(mutArg)
+                    mutHasBindingAttr = true
+                } else if an == "binding" {
+                    mutCurBinding = sv_parse_int(mutArg)
+                    mutHasBindingAttr = true
+                }
+                mutI2 = mutJ
+                continue
+            }
+            mutLastSig = tx
+            mutI2 += 1u64
+            continue
+        }
+        // ---- identifier ----
+        let id = t.text.clone()
+        let nextText = sv_tok_at(toks, mutI2 + 1u64)
+        let afterDot = mutLastSig == "."
+        if id == "fn" {
+            let fname = nextText.clone()
+            if mutI2 + 2u64 < n && sv_is_punct(toks, mutI2 + 2u64, "(") {
+                scopeCounts.push(0u64)
+                let mutP = mutI2 + 3u64
+                let mutPd: i64 = 1i64
+                while mutP < n && mutPd > 0i64 {
+                    let pt = toks[mutP].clone()
+                    if pt.kind == 2u64 {
+                        if pt.text == "@" {
+                            mutP += 2u64
+                            if sv_is_punct(toks, mutP, "(") {
+                                let mutD: i64 = 0i64
+                                while mutP < n {
+                                    if sv_is_punct(toks, mutP, "(") { mutD += 1i64 }
+                                    if sv_is_punct(toks, mutP, ")") { mutD -= 1i64 }
+                                    mutP += 1u64
+                                    if mutD == 0i64 { break }
+                                }
+                            }
+                            continue
+                        }
+                        if pt.text == "(" { mutPd += 1i64 }
+                        if pt.text == ")" { mutPd -= 1i64 }
+                        mutP += 1u64
+                        continue
+                    }
+                    if pt.kind == 0u64 && sv_tok_at(toks, mutP + 1u64) == ":" {
+                        let pn = pt.text.clone()
+                        if (known.lookup(pn) ?? "") != "decl" {
+                            known.insert(pn.clone(), "decl")
+                            scopeNames.push(pn.clone())
+                            scopeCounts[scopeCounts.len() - 1u64] += 1u64
+                        }
+                    }
+                    mutP += 1u64
+                }
+                mutPendingFnBody = true
+                mutI2 = mutP + 1u64
+                mutLastSig = ")"
+                continue
+            }
+            mutI2 += 1u64
+            continue
+        }
+        if id == "struct" {
+            mutI2 += 2u64
+            mutStructPending = true
+            mutLastSig = ""
+            continue
+        }
+        // struct field: `name : type`
+        if mutStructDepth == mutBrace && mutBrace > 0i64 && nextText == ":" {
+            if (known.lookup(id) ?? "") != "decl" {
+                known.insert(id.clone(), "decl")
+                if scopeCounts.len() > 0u64 {
+                    scopeNames.push(id.clone())
+                    scopeCounts[scopeCounts.len() - 1u64] += 1u64
+                }
+            }
+            mutI2 += 1u64
+            mutLastSig = id
+            continue
+        }
+        if (id == "var" || id == "let" || id == "const" || id == "override") && mutBrace > 0i64 && mutStructDepth != mutBrace {
+            // local declaration
+            let mutJ = mutI2 + 1u64
+            if sv_is_punct(toks, mutJ, "<") {
+                let mutD: i64 = 0i64
+                while mutJ < n {
+                    if sv_is_punct(toks, mutJ, "<") { mutD += 1i64 }
+                    if sv_is_punct(toks, mutJ, ">") { mutD -= 1i64 }
+                    mutJ += 1u64
+                    if mutD == 0i64 { break }
+                }
+            }
+            if mutJ < n && toks[mutJ].kind == 0u64 {
+                let lname = toks[mutJ].text.clone()
+                if (known.lookup(lname) ?? "") != "decl" {
+                    known.insert(lname.clone(), "decl")
+                    if scopeCounts.len() > 0u64 {
+                        scopeNames.push(lname.clone())
+                        scopeCounts[scopeCounts.len() - 1u64] += 1u64
+                    }
+                }
+            }
+            mutLastSig = id
+            mutI2 += 1u64
+            continue
+        }
+        if id == "var" && mutBrace == 0i64 {
+            // module-scope var: binding attribute + type/allocation check
+            let mutJ = mutI2 + 1u64
+            let mutAddr = "function"
+            if sv_is_punct(toks, mutJ, "<") {
+                mutAddr = sv_tok_at(toks, mutJ + 1u64)
+                let mutD: i64 = 0i64
+                while mutJ < n {
+                    if sv_is_punct(toks, mutJ, "<") { mutD += 1i64 }
+                    if sv_is_punct(toks, mutJ, ">") { mutD -= 1i64 }
+                    mutJ += 1u64
+                    if mutD == 0i64 { break }
+                }
+            }
+            let vname = sv_tok_at(toks, mutJ)
+            let mutVtype = ""
+            if sv_tok_at(toks, mutJ + 1u64) == ":" { mutVtype = sv_tok_at(toks, mutJ + 2u64) }
+            if vname == "DFG_LUT" { mutDfgLut += 1u64 }
+            if vname == "DFG_LUT_sampler" { mutDfgSampler += 1u64 }
+            if mutHasBindingAttr || mutCurBinding >= 0i64 || mutCurGroup >= 0i64 {
+                let g = if mutCurGroup < 0i64 { 0i64 } else { mutCurGroup }
+                let b = if mutCurBinding < 0i64 { 0i64 } else { mutCurBinding }
+                let key = "${g}:${b}"
+                if mutSeenBindings.contains(key) {
+                    res.fail("WGSL line ${t.line}: duplicate @group( ${g} ) @binding( ${b} ) (var '${vname}')")
+                }
+                mutSeenBindings.insert(key.clone(), true)
+                // match the builder allocation for this stage
+                let mutFound = false
+                let mutMismatch = ""
+                // bind group layouts are shared between stages: prefer the same
+                // stage's allocation, then fall back to any stage with the same slot
+                for pass in 0..2u64 {
+                for ai in 0..allocs.len() {
+                    let al = allocs[ai].clone()
+                    if mutFound || mutMismatch != "" { continue }
+                    if pass == 0u64 && al.stage != stage { continue }
+                    if al.group.to_i64() == g && al.binding.to_i64() == b {
+                        mutFound = true
+                        let kind = al.kind.clone()
+                        let baseDecl = sv_type_base(mutVtype)
+                        let baseAlloc = sv_type_base(al.type_name.clone())
+                        if kind == "texture" {
+                            if !baseDecl.starts_with("texture_") {
+                                mutMismatch = "allocation '${al.name}' is a ${kind} (${al.type_name}) but '${vname}' is declared '${mutVtype}'"
+                            } else if baseAlloc != "" && baseDecl != baseAlloc {
+                                mutMismatch = "allocation '${al.name}' expects '${al.type_name}' but '${vname}' is declared '${mutVtype}'"
+                            }
+                        } else if kind == "sampler" {
+                            if baseDecl != "sampler" && baseDecl != "sampler_comparison" {
+                                mutMismatch = "allocation '${al.name}' is a sampler but '${vname}' is declared '${mutVtype}'"
+                            } else if baseAlloc != "" && baseDecl != baseAlloc {
+                                mutMismatch = "allocation '${al.name}' expects '${al.type_name}' but '${vname}' is declared '${mutVtype}'"
+                            }
+                        } else if kind == "uniformsGroup" || kind == "uniformBuffer" {
+                            if mutAddr != "uniform" {
+                                mutMismatch = "allocation '${al.name}' is a uniform buffer but '${vname}' has address space '${mutAddr}'"
+                            }
+                        } else if kind == "storageBuffer" {
+                            if mutAddr != "storage" {
+                                mutMismatch = "allocation '${al.name}' is a storage buffer but '${vname}' has address space '${mutAddr}'"
+                            }
+                        }
+                    }
+                }
+                }
+                if mutMismatch != "" {
+                    res.fail("WGSL line ${t.line}: binding type mismatch: ${mutMismatch}")
+                } else if !mutFound {
+                    res.fail("WGSL line ${t.line}: @group( ${g} ) @binding( ${b} ) var '${vname}' has no matching '${stage}' allocation")
+                }
+                mutCurGroup = -1i64
+                mutCurBinding = -1i64
+                mutHasBindingAttr = false
+            }
+            mutLastSig = id
+            mutI2 += 1u64
+            continue
+        }
+        if afterDot {
+            mutLastSig = id
+            mutI2 += 1u64
+            continue
+        }
+        let cat = known.lookup(id) ?? ""
+        res.checks += 1u64
+        if cat == "" {
+            if nextText == "(" || nextText == "<" {
+                res.fail("WGSL line ${t.line}: call to undefined function '${id}'")
+            } else {
+                res.fail("WGSL line ${t.line}: undeclared identifier '${id}'")
+            }
+        } else if cat == "func" {
+            if nextText != "(" && nextText != "<" {
+                res.fail("WGSL line ${t.line}: function '${id}' used as a value")
+            }
+        }
+        mutLastSig = id
+        mutI2 += 1u64
+    }
+    if mutParen != 0i64 { res.fail("WGSL: unbalanced parentheses (depth ${mutParen})") }
+    if mutBracket != 0i64 { res.fail("WGSL: unbalanced brackets (depth ${mutBracket})") }
+    if mutBrace != 0i64 { res.fail("WGSL: unbalanced braces (depth ${mutBrace})") }
+    if !mutHasMain { res.fail("WGSL: no main() entry point defined") }
+    if stage == "vertex" && !mutSawVertex { res.fail("WGSL: no @vertex entry point") }
+    if stage == "fragment" && !mutSawFragment { res.fail("WGSL: no @fragment entry point") }
+    if stage == "compute" && !mutSawCompute { res.fail("WGSL: no @compute entry point") }
+    if mutDfgLut > 1u64 { res.fail("WGSL: DFG_LUT declared ${mutDfgLut} times (must be declared once)") }
+    if mutDfgSampler > 1u64 { res.fail("WGSL: DFG_LUT_sampler declared ${mutDfgSampler} times (must be declared once)") }
+    return res
+}
+
+/// Type base name before any `<...>` generic (e.g. `texture_2d<f32>` -> `texture_2d`).
+priv fn sv_type_base(t: str) -> str {
+    if t == "" { return "" }
+    if t.contains("<") {
+        let at = t.find("<") ?? 0u64
+        return t[0u64..at].clone()
+    }
+    return t.clone()
+}
+
+priv fn sv_parse_int(s: str) -> i64 {
+    let digits = ""
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if sv_is_digit(bytes[i]) { digits.push(s[i..i + 1u64].clone()) }
+    }
+    if digits == "" { return -1i64 }
+    return try { std.text.parse_i64(digits)? } catch { _ => -1i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Negative controls: the validator must reject deliberately broken snippets
+// ---------------------------------------------------------------------------
+
+test "ShaderValidity: GLSL validator rejects undeclared identifiers, undefined calls and type names in expression position" {
+    // baseline: a minimal valid shader passes
+    let good = "uniform sampler2D map;\nvarying vec2 vUv;\nvoid main() {\n\tvec4 c = texture2D( map, vUv );\n\tgl_FragColor = c;\n}\n"
+    let okRes = glsl_validate_fragment(good, 1u64)
+    sv_expect_ok(okRes, "minimal good fragment")
+    assert okRes.checks >= 3u64
+
+    // undeclared identifier
+    let r1 = glsl_validate_fragment("void main() {\n\tgl_FragColor = vec4( x, 0.0, 0.0, 1.0 );\n}\n", 1u64)
+    sv_expect_fail(r1, "undeclared identifier")
+    assert r1.errors[0].contains("undeclared identifier 'x'")
+
+    // declaration after use (declare-before-use order is enforced)
+    let r2 = glsl_validate_fragment("void main() {\n\tgl_FragColor = vec4( y );\n\tfloat y = 1.0;\n}\n", 1u64)
+    sv_expect_fail(r2, "use before declaration")
+    assert r2.errors[0].contains("undeclared identifier 'y'")
+
+    // type name in expression position (the class of bug the audits found)
+    let r3 = glsl_validate_fragment("void main() {\n\tgl_FragColor = texelFetch( sampler2D, ivec2( 0 ), 0 );\n}\n", 1u64)
+    sv_expect_fail(r3, "type name in expression position")
+    let sawType = false
+    for i in 0..r3.errors.len() {
+        if r3.errors[i].contains("type name 'sampler2D' used in expression position") { sawType = true }
+    }
+    assert sawType == true
+
+    // undefined function call
+    let r4 = glsl_validate_fragment("void main() {\n\tgl_FragColor = vec4( noSuchFunc( 1.0 ) );\n}\n", 1u64)
+    sv_expect_fail(r4, "undefined function")
+    assert r4.errors[0].contains("call to undefined function 'noSuchFunc'")
+
+    // unbalanced braces / parens
+    let r5 = glsl_validate_fragment("void main() {\n\tgl_FragColor = vec4( 1.0 );\n", 1u64)
+    sv_expect_fail(r5, "unbalanced brace")
+    let r6 = glsl_validate_fragment("void main() {\n\tgl_FragColor = vec4( 1.0;\n}\n", 1u64)
+    sv_expect_fail(r6, "unbalanced paren")
+
+    // no fragment output
+    let r7 = glsl_validate_fragment("void main() {\n\tfloat a = 1.0;\n}\n", 1u64)
+    sv_expect_fail(r7, "missing fragment output")
+
+    // MRT output count mismatch
+    let mrtBad = "layout(location = 0) out vec4 m0;\nvoid main() {\n\tm0 = vec4( 1.0 );\n}\n"
+    sv_expect_ok(glsl_validate_fragment(mrtBad, 1u64), "1 output for 1 expected")
+    let r8 = glsl_validate_fragment(mrtBad, 2u64)
+    sv_expect_fail(r8, "MRT count mismatch")
+    assert r8.errors[0].contains("expects 2")
+    // duplicate layout location
+    let r9 = glsl_validate_fragment("layout(location = 0) out vec4 m0;\nlayout(location = 0) out vec4 m1;\nvoid main() {\n\tm0 = vec4( 1.0 );\n\tm1 = vec4( 0.0 );\n}\n", 2u64)
+    sv_expect_fail(r9, "duplicate location")
+    // no main
+    let r10 = glsl_validate_fragment("layout(location = 0) out vec4 m0;\nvoid notMain() {\n\tm0 = vec4( 1.0 );\n}\n", 1u64)
+    sv_expect_fail(r10, "missing main")
+
+    // duplicate #define with different values (identical redefinition is legal)
+    let dupOk = "#define A 1\n#define A 1\nvoid main() { gl_FragColor = vec4( float( A ) ); }\n"
+    sv_expect_ok(glsl_validate_fragment(dupOk, 1u64), "identical duplicate define")
+    let dupBad = "#define A 1\n#define A 2\nvoid main() { gl_FragColor = vec4( float( A ) ); }\n"
+    let r11 = glsl_validate_fragment(dupBad, 1u64)
+    sv_expect_fail(r11, "conflicting duplicate define")
+    assert r11.errors[0].contains("redefined with a different value")
+
+    // uniform declared after use is caught
+    let lateUniform = "void main() {\n\tgl_FragColor = vec4( scale );\n}\nuniform float scale;\n"
+    sv_expect_fail(glsl_validate_fragment(lateUniform, 1u64), "uniform after use")
+
+    // a valid multi-output shader with helpers, struct, for-loop and swizzles passes
+    let rich = "struct Light {\n\tvec3 dir;\n\tfloat intensity;\n};\nuniform Light light0;\nfloat attenuation( float d ) {\n\treturn 1.0 / max( d, 0.0001 );\n}\nlayout(location = 0) out vec4 m0;\nlayout(location = 1) out float m1;\nvoid main() {\n\tfloat acc = 0.0;\n\tfor ( int i = 0; i < 4; i ++ ) {\n\t\tacc += attenuation( float( i ) + 1.0 );\n\t}\n\tm0 = vec4( light0.dir.xyz * light0.intensity, acc );\n\tm1 = acc;\n}\n"
+    sv_expect_ok(glsl_validate_fragment(rich, 2u64), "rich valid shader")
+}
+
+test "ShaderValidity: WGSL validator rejects undeclared identifiers, duplicate bindings and type mismatches" {
+    let allocs: Vec<three.renderers.webgpu.WGSLBindingAllocation> = Vec.new()
+    // minimal valid fragment module
+    let good = "@group( 0 ) @binding( 0 ) var<uniform> object : objectStruct;\nstruct objectStruct {\n\tmaterial_color : vec3<f32>,\n};\n@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\tlet c = object.material_color;\n\treturn vec4<f32>( c, 1.0 );\n}\n"
+    let allocsGood: Vec<three.renderers.webgpu.WGSLBindingAllocation> = Vec.new()
+    allocsGood.push(three.renderers.webgpu.WGSLBindingAllocation { stage: "fragment", group: 0u64, binding: 0u64, kind: "uniformsGroup", name: "object", type_name: "objectStruct" })
+    // objectStruct is referenced before its declaration (legal at module scope)
+    let r0 = wgsl_validate(good, "fragment", allocsGood)
+    sv_expect_ok(r0, "minimal good wgsl")
+
+    // undeclared local: the canonical negative control
+    let r1 = wgsl_validate("fn main() {\n\tx = 1.0;\n}\n", "fragment", allocs)
+    sv_expect_fail(r1, "undeclared x")
+    assert r1.errors[0].contains("undeclared identifier 'x'")
+    // missing @fragment entry point is also reported
+    let sawEntry = false
+    for i in 0..r1.errors.len() {
+        if r1.errors[i].contains("no @fragment entry point") { sawEntry = true }
+    }
+    assert sawEntry == true
+
+    // use before local declaration
+    let r2 = wgsl_validate("@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\tlet a = b;\n\tlet b = 1.0;\n\treturn vec4<f32>( a, 0.0, 0.0, 1.0 );\n}\n", "fragment", allocs)
+    sv_expect_fail(r2, "local use before declaration")
+    assert r2.errors[0].contains("undeclared identifier 'b'")
+
+    // undefined function call
+    let r3 = wgsl_validate("@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn vec4<f32>( nope( 1.0 ) );\n}\n", "fragment", allocs)
+    sv_expect_fail(r3, "undefined function")
+    assert r3.errors[0].contains("call to undefined function 'nope'")
+
+    // duplicate @binding within the same group
+    let dup = "@group( 0 ) @binding( 1 ) var map_sampler : sampler;\n@group( 0 ) @binding( 1 ) var map : texture_2d<f32>;\n@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn textureSample( map, map_sampler, vec2<f32>( 0.0 ) );\n}\n"
+    let allocsDup: Vec<three.renderers.webgpu.WGSLBindingAllocation> = Vec.new()
+    allocsDup.push(three.renderers.webgpu.WGSLBindingAllocation { stage: "fragment", group: 0u64, binding: 1u64, kind: "sampler", name: "map_sampler", type_name: "sampler" })
+    let r4 = wgsl_validate(dup, "fragment", allocsDup)
+    sv_expect_fail(r4, "duplicate binding")
+    let sawDup = false
+    for i in 0..r4.errors.len() {
+        if r4.errors[i].contains("duplicate @group( 0 ) @binding( 1 )") { sawDup = true }
+    }
+    assert sawDup == true
+
+    // texture/sampler declared type does not match the binding allocation
+    let mismatch = "@group( 0 ) @binding( 1 ) var map_sampler : sampler;\n@group( 0 ) @binding( 2 ) var map : texture_cube<f32>;\n@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn textureSample( map, map_sampler, vec3<f32>( 0.0 ) );\n}\n"
+    let allocsMm: Vec<three.renderers.webgpu.WGSLBindingAllocation> = Vec.new()
+    allocsMm.push(three.renderers.webgpu.WGSLBindingAllocation { stage: "fragment", group: 0u64, binding: 1u64, kind: "sampler", name: "map_sampler", type_name: "sampler" })
+    allocsMm.push(three.renderers.webgpu.WGSLBindingAllocation { stage: "fragment", group: 0u64, binding: 2u64, kind: "texture", name: "map", type_name: "texture_2d<f32>" })
+    let r5 = wgsl_validate(mismatch, "fragment", allocsMm)
+    sv_expect_fail(r5, "texture type mismatch")
+    let sawMm = false
+    for i in 0..r5.errors.len() {
+        if r5.errors[i].contains("binding type mismatch") { sawMm = true }
+    }
+    assert sawMm == true
+
+    // sampler allocation declared as a texture
+    let swap = "@group( 0 ) @binding( 1 ) var map_sampler : texture_2d<f32>;\n@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn vec4<f32>( 1.0 );\n}\n"
+    let allocsSw: Vec<three.renderers.webgpu.WGSLBindingAllocation> = Vec.new()
+    allocsSw.push(three.renderers.webgpu.WGSLBindingAllocation { stage: "fragment", group: 0u64, binding: 1u64, kind: "sampler", name: "map_sampler", type_name: "sampler" })
+    let r6 = wgsl_validate(swap, "fragment", allocsSw)
+    sv_expect_fail(r6, "sampler allocation with texture type")
+
+    // DFG_LUT declared twice
+    let dfgDup = "@group( 0 ) @binding( 1 ) var DFG_LUT : texture_2d<f32>;\n@group( 0 ) @binding( 2 ) var DFG_LUT : texture_2d<f32>;\n@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn textureLoad( DFG_LUT, vec2<i32>( 0 ), 0 );\n}\n"
+    let r7 = wgsl_validate(dfgDup, "fragment", allocs)
+    let sawDfg = false
+    for i in 0..r7.errors.len() {
+        if r7.errors[i].contains("DFG_LUT declared 2 times") { sawDfg = true }
+    }
+    assert sawDfg == true
+
+    // missing @vertex entry point
+    let r8 = wgsl_validate("@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn vec4<f32>( 1.0 );\n}\n", "vertex", allocs)
+    sv_expect_fail(r8, "missing vertex entry")
+    let sawV = false
+    for i in 0..r8.errors.len() {
+        if r8.errors[i].contains("no @vertex entry point") { sawV = true }
+    }
+    assert sawV == true
+
+    // unbalanced braces
+    let r9 = wgsl_validate("@fragment\nfn main() -> @location( 0 ) vec4<f32> {\n\treturn vec4<f32>( 1.0 );\n", "fragment", allocs)
+    sv_expect_fail(r9, "unbalanced braces")
+}
+
+// ---------------------------------------------------------------------------
+// Display-node quad pass shaders (TemporalReprojectNode / DenoiseNode)
+// ---------------------------------------------------------------------------
+
+priv fn sv_tex(id: u64, name: str, w: f64, h: f64) -> three.textures.Texture {
+    let t = three.textures.Texture.default()
+    t.id = id
+    t.name = name.clone()
+    t.isRenderTargetTexture = true
+    t.generateMipmaps = false
+    t.source.width = w
+    t.source.height = h
+    return t
+}
+
+/// Builds the real quad-pass shaders for a node material and runs the GLSL
+/// validator on both stages. Returns the shader's output count.
+priv fn sv_check_quad(nm: three.materials.nodes.NodeMaterial, label: str) -> u64 {
+    let lights: Vec<three.webgl.LightInput> = Vec.new()
+    let qs = buildNodeQuadShader(mut nm.clone(), node_quad_build_options(nm.clone(), lights))
+    sv_expect_ok(glsl_validate_vertex(qs.vertex_shader.clone()), "${label} vertex")
+    sv_expect_ok(glsl_validate_fragment(qs.fragment_shader.clone(), qs.output_count), "${label} fragment")
+    return qs.output_count
+}
+
+test "ShaderValidity: TemporalReprojectNode seed/resolve quad shaders are valid GLSL" {
+    let normalTex = sv_tex(78u64, "Normal", 128.0, 64.0)
+    let depthTex = sv_tex(67u64, "Depth", 128.0, 64.0)
+    depthTex.isDepthTexture = true
+    depthTex.format = three.constants.DepthFormat
+    let beauty = three.nodes.TextureNode.new(.Some(sv_tex(56u64, "Beauty", 128.0, 64.0)), .None, .None, .None).node
+    let depth = three.nodes.TextureNode.new(.Some(depthTex.clone()), .None, .None, .None).node
+    let normal = three.nodes.TextureNode.new(.Some(normalTex.clone()), .None, .None, .None).node
+    let velocity = three.nodes.TextureNode.new(.Some(sv_tex(89u64, "Velocity", 128.0, 64.0)), .None, .None, .None).node
+    let n = three.examples.tsl.display.TemporalReprojectNode.new(beauty, depth, normal, velocity, 3u64, three.examples.tsl.display.TemporalReprojectOptions.default())
+    let b = three.nodes.NodeBuilder.new()
+    let _ = n.setup(b.clone())
+    assert n._seedMaterial.is_some()
+    assert n._resolveMaterial.is_some()
+
+    // seed pass: fragmentNode = current beauty
+    let seedMat = three.materials.nodes.NodeMaterial.new()
+    seedMat.material.name = "TemporalReproject.seed"
+    seedMat.fragmentNode = n._seedMaterial.clone()
+    let seedOut = sv_check_quad(seedMat, "TemporalReproject.seed")
+    // seed writes colour (+ frame weight when the seed material is an OutputStruct)
+    assert seedOut >= 1u64
+
+    // resolve pass: variance-clipped reprojected history (MRT: colour + frame weight)
+    let resolveMat = three.materials.nodes.NodeMaterial.new()
+    resolveMat.material.name = "TemporalReproject.resolve"
+    resolveMat.fragmentNode = n._resolveMaterial.clone()
+    let resolveOut = sv_check_quad(resolveMat, "TemporalReproject.resolve")
+    assert resolveOut >= 1u64
+
+    // the shaders really are the reprojection graphs, not empty stubs
+    let lights: Vec<three.webgl.LightInput> = Vec.new()
+    let seedQs = buildNodeQuadShader(mut seedMat.clone(), node_quad_build_options(seedMat.clone(), lights.clone()))
+    assert seedQs.fragment_shader.contains("// NODE_QUAD_FRAGMENT")
+    assert seedQs.fragment_shader.contains("gl_FragColor = ")
+    assert seedQs.fragment_shader.contains("nmTex")
+    let resolveQs = buildNodeQuadShader(mut resolveMat.clone(), node_quad_build_options(resolveMat.clone(), lights.clone()))
+    assert resolveQs.fragment_shader.contains("// NODE_QUAD_FRAGMENT")
+    assert resolveQs.fragment_shader.contains("trMoment1") || resolveQs.fragment_shader.contains("trCurrentFrameCount")
+    assert resolveQs.is_mrt == true
+    assert resolveQs.output_count == 2u64
+}
+
+test "ShaderValidity: DenoiseNode temporal/prepare/filter/resolve quad shaders are valid GLSL" {
+    let d = three.nodes.TextureNode.new(.Some(sv_tex(41u64, "DenoiseInput", 64.0, 64.0)), .None, .None, .None)
+    let mats: Vec<three.materials.nodes.NodeMaterial> = Vec.new()
+    let names: Vec<str> = Vec.new()
+
+    // screen-space node (depth + camera, no position guide): temporal + prepare + filter materials.
+    // alpha + coverage with quality "high" (direct=false) => the prepare target/material is created.
+    let ds = three.examples.tsl.display.temporalDenoise(d.clone(), three.examples.tsl.display.DenoiseOptions {
+        depth: .Some(d.clone()),
+        normal: .Some(d.clone()),
+        cameraId: .Some(1u64),
+        velocity: .Some(d.clone()),
+        roughness: .Some(d.clone()),
+        alpha: true,
+        coverage: true,
+        quality: "high"
+    })
+    let b = three.nodes.NodeBuilder.new()
+    let _ = ds.setup(b.clone())
+    assert ds._temporalMaterial.is_some()
+    assert ds._prepareMaterial.is_some()
+    match ds._temporalMaterial.clone() {
+        .Some(m) => { mats.push(m); names.push("Denoise.temporal") },
+        .None => {}
+    }
+    match ds._prepareMaterial.clone() {
+        .Some(m) => { mats.push(m); names.push("Denoise.prepare") },
+        .None => {}
+    }
+    mats.push(ds.get_filter_material(false, false, b.clone()))
+    names.push("Denoise.filter0")
+    mats.push(ds.get_filter_material(true, false, b.clone()))
+    names.push("Denoise.filterFinal")
+
+    // world-space node (position + normal guide; three.js supports neither alpha nor temporal here):
+    // prepare + resolve + filter materials.
+    let dw = three.examples.tsl.display.denoise(d.clone(), three.examples.tsl.display.DenoiseOptions {
+        depth: .Some(d.clone()),
+        normal: .Some(d.clone()),
+        cameraId: .Some(1u64),
+        position: .Some(d.clone()),
+        velocity: .Some(d.clone()),
+        roughness: .Some(d.clone()),
+        coverage: true,
+        quality: "fast"
+    })
+    let wb = three.nodes.NodeBuilder.new()
+    let _ = dw.setup(wb.clone())
+    assert dw._prepareMaterial.is_some()
+    assert dw._resolveMaterial.is_some()
+    match dw._prepareMaterial.clone() {
+        .Some(m) => { mats.push(m); names.push("Denoise.world.prepare") },
+        .None => {}
+    }
+    match dw._resolveMaterial.clone() {
+        .Some(m) => { mats.push(m); names.push("Denoise.resolve") },
+        .None => {}
+    }
+    mats.push(dw.get_filter_material(false, false, wb.clone()))
+    names.push("Denoise.world.filter0")
+    mats.push(dw.get_filter_material(true, false, wb.clone()))
+    names.push("Denoise.world.filterFinal")
+
+    assert mats.len() == 8u64
+    for i in 0..mats.len() {
+        let nm = mats[i].clone()
+        let out = sv_check_quad(nm, names[i].clone())
+        assert out >= 1u64
+    }
+    // each generated fragment shader is a real NODE_QUAD_FRAGMENT program
+    let lights: Vec<three.webgl.LightInput> = Vec.new()
+    for i in 0..mats.len() {
+        let qs = buildNodeQuadShader(mut mats[i].clone(), node_quad_build_options(mats[i].clone(), lights.clone()))
+        assert qs.fragment_shader.contains("// NODE_QUAD_FRAGMENT")
+        assert qs.fragment_shader.contains("void main()")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard pipeline materials: real assembled GLSL (prefix + resolved chunks)
+// ---------------------------------------------------------------------------
+
+priv fn sv_check_standard(def: three.shaders.ShaderDef, shaderID: str, shaderType: str, label: str, lights: bool) needs { three.gl.Gl } {
+    let r = WebGLRenderer.new_default()
+    let params = three.webgl.ProgramParameters.new()
+    params.shaderID = shaderID.clone()
+    params.shaderType = shaderType.clone()
+    params.shaderName = shaderType.clone()
+    if lights {
+        params.numDirLights = 1u64
+        params.numDirLightShadows = 1u64
+        params.numPointLights = 1u64
+        params.numSpotLights = 1u64
+        params.numHemiLights = 1u64
+        params.useFog = true
+        params.fog = true
+    }
+    params.vertexShader = def.vertexShader.clone()
+    params.fragmentShader = def.fragmentShader.clone()
+    let prog = three.webgl.WebGLProgram.new(move r.gl, 9001u64, "sv-${label}", params, false)
+    let vbody = three.webgl.unrollLoops(three.webgl.replaceClippingPlaneNums(three.webgl.replaceLightNums(three.webgl.resolveIncludes(params.vertexShader.clone()), params), params))
+    let fbody = three.webgl.unrollLoops(three.webgl.replaceClippingPlaneNums(three.webgl.replaceLightNums(three.webgl.resolveIncludes(params.fragmentShader.clone()), params), params))
+    let vsrc = "#version 300 es\n${prog.prefixVertex}${vbody}"
+    let fsrc = "#version 300 es\n${prog.prefixFragment}${fbody}"
+    // sanity: the assembled source really is the full program
+    assert vsrc.contains("void main()")
+    assert fsrc.contains("void main()")
+    assert fsrc.contains("pc_fragColor")
+    sv_expect_ok(glsl_validate_vertex(vsrc), "${label} vertex")
+    sv_expect_ok(glsl_validate_fragment(fsrc, 1u64), "${label} fragment")
+}
+
+test "ShaderValidity: standard pipeline material shaders (MeshBasic/MeshStandard/MeshPhysical) are valid GLSL" {
+    provide { three.gl.Gl } {
+        sv_check_standard(three.shaders.ShaderLib.basic(), "basic", "MeshBasicMaterial", "MeshBasic", false)
+        sv_check_standard(three.shaders.ShaderLib.standard(), "standard", "MeshStandardMaterial", "MeshStandard", false)
+        sv_check_standard(three.shaders.ShaderLib.physical(), "physical", "MeshPhysicalMaterial", "MeshPhysical", false)
+        // lit variants activate the light-loop / shadow chunks
+        sv_check_standard(three.shaders.ShaderLib.standard(), "standard", "MeshStandardMaterial", "MeshStandardLit", true)
+        sv_check_standard(three.shaders.ShaderLib.physical(), "physical", "MeshPhysicalMaterial", "MeshPhysicalLit", true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WGSL from WGSLNodeGraph
+// ---------------------------------------------------------------------------
+
+priv fn sv_wgsl_clip() -> three.nodes.Node {
+    let obj = three.nodes.object_group()
+    let proj = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("projectionMatrix").setGroup(obj)
+    let pos = three.nodes.positionLocal()
+    return proj.mul(three.nodes.vec4_w(pos, three.nodes.float(1.0)))
+}
+
+priv fn sv_check_wgsl_graph(b: three.renderers.webgpu.WGSLNodeBuilder, label: str) {
+    let allocs = b.bindingAllocations
+    sv_expect_ok(wgsl_validate(b.vertexShader.clone(), "vertex", allocs.clone()), "${label} vertex")
+    sv_expect_ok(wgsl_validate(b.fragmentShader.clone(), "fragment", allocs.clone()), "${label} fragment")
+}
+
+test "ShaderValidity: WGSLNodeGraph shaders (textured material graph) are valid WGSL" {
+    let nb = three.nodes.NodeBuilder.new()
+    nb.geometry_attributes.insert("position", "vec3")
+    nb.geometry_attributes.insert("normal", "vec3")
+    let obj = three.nodes.object_group()
+    let mv = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("modelViewMatrix").setGroup(obj)
+    let proj = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("projectionMatrix").setGroup(obj)
+    let pos = three.nodes.positionLocal()
+    let clip = proj.mul(mv).mul(three.nodes.vec4_w(pos, three.nodes.float(1.0))).toVarName("mvPosition")
+    let vNormal = three.nodes.normalLocal(nb).toVaryingName("vNormal")
+    let vertex_root = clip.add(three.nodes.vec4_w(vNormal.mul(three.nodes.float(0.0)), three.nodes.float(0.0)))
+    let tex = three.nodes.texture(.Some(sv_tex(301u64, "map", 64.0, 64.0)), .None, .None, .None)
+    let mapColor = tex.sample(three.nodes.uv(0)).node.rgb()
+    let frag_root = mapColor.mul(three.nodes.materialColor().node).mul(three.nodes.vec3_c(1.0, 0.5, 0.25)).add(vNormal)
+    let g = three.renderers.webgpu.buildWGSLNodeGraph(vertex_root, frag_root, 71u64)
+    assert g.unsupported.len() == 0u64
+    assert g.builder.vertexShader.contains("@vertex")
+    assert g.builder.fragmentShader.contains("@fragment")
+    assert g.builder.bindingAllocations.len() >= 3u64
+    sv_check_wgsl_graph(g.builder, "WGSL textured graph")
+}
+
+test "ShaderValidity: WGSLNodeGraph wrap-function shaders (repeat wrapping) are valid WGSL and declare tsl_coord_* before use" {
+    let t = sv_tex(302u64, "wrapMap", 64.0, 64.0)
+    t.wrapS = three.constants.RepeatWrapping
+    t.wrapT = three.constants.RepeatWrapping
+    t.minFilter = three.constants.NearestFilter
+    t.magFilter = three.constants.NearestFilter
+    let tex = three.nodes.texture(.Some(t), .None, .None, .None)
+    let g = three.renderers.webgpu.buildWGSLNodeGraph(sv_wgsl_clip(), tex.sample(three.nodes.uv(0)).node, 72u64)
+    assert g.unsupported.len() == 0u64
+    let fs = g.builder.fragmentShader
+    assert fs.contains("fn tsl_coord_repeatS_repeatT_2d")
+    assert fs.contains("tsl_coord_repeatS_repeatT_2d(")
+    sv_check_wgsl_graph(g.builder, "WGSL wrap graph")
+}
+
+test "ShaderValidity: WGSLNodeGraph node-material shaders (MeshStandard/MeshPhysical with DFG_LUT) are valid WGSL" {
+    let lights: Vec<three.renderers.webgpu.WebGPUDirectionalLight> = Vec.new()
+    lights.push(three.renderers.webgpu.WebGPUDirectionalLight { direction: [0.0, -1.0, 0.0], color: [1.0, 0.5, 0.25], intensity: 2.0 })
+    let materials = ["MeshStandardNodeMaterial", "MeshPhysicalNodeMaterial"]
+    for mi in 0..materials.len() {
+        let g = three.renderers.webgpu.buildTSLNodeMaterialGraph(420u64 + mi, materials[mi].clone(), lights.clone(), [0.8, 0.2, 0.1], [false, false, false, false, false, false, false, false])
+        let fs = g.builder.fragmentShader
+        assert fs.contains("DFG_LUT")
+        // single DFG_LUT declaration (w143 duplicate fix) is also enforced by wgsl_validate
+        let first = fs.find("var DFG_LUT : texture_2d<f32>;") ?? fs.len()
+        assert first < fs.len()
+        assert fs[first + 1u64..fs.len()].clone().contains("var DFG_LUT : texture_2d<f32>;") == false
+        sv_check_wgsl_graph(g.builder, "WGSL ${materials[mi]}")
+    }
+}
+
