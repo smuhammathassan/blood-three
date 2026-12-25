@@ -219,10 +219,12 @@ the `webgpu/utils/*` line references). What actually remains:
   `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no
   `wgpu_*` import layer or wasm build exists yet).
 - **`WebGPURenderer` → `common.Renderer` pipeline wiring** — `WebGPURenderer`
-  constructs the backend and calls `init()`; `common.Renderer` exists
-  (`src/renderers/common/Renderer.blood`) but its `render()` body is still a
-  stub, so no frame is driven end to end through `beginRender` → `draw` →
-  `finishRender`.
+  constructs the backend and calls `init()`; `common.Renderer.init()` and
+  `Renderer.render()` → `pipelineRender()` exist (`src/renderers/common/Renderer.blood`),
+  and the default `drawingPipelineProject` hook walks a registered scene root
+  through `StandardDrawingPipeline`. What is still missing is a host
+  `WebGPUDeviceOps` implementation (default hooks are `.None`) so no WebGPU frame
+  is driven end to end through `beginRender` → `draw` → `finishRender`.
 - **Async pipeline creation** — three.js `createRenderPipelineAsync` /
   promises are not modelled; pipelines are created synchronously via the
   `createRenderPipeline` hook.
@@ -245,8 +247,11 @@ builds `StandardNodeLibrary.new()` and constructs `backendInstance` for the
 WebGPU path. `init()` calls `WebGPUBackend.init(renderer_id)` and stamps the
 backend id into the sub-utils. The common `Renderer` lifecycle (pipeline
 caches, animation loop, output color space) lives in
-`src/renderers/common/Renderer.blood` (27 KB, present in this port); its
-`render()` body is still a stub that records arguments.
+`src/renderers/common/Renderer.blood`: `Renderer.init()` initializes the backend
+and configures the pipeline, `Renderer.render()`/`renderScene()` delegate to
+`pipelineRender()` (and `WebGLBackend.draw` is called when a WebGL backend is
+attached). Driving `WebGPUBackend`'s `beginRender` → `draw` → `finishRender`
+end to end still needs a real `WebGPUDeviceOps` host implementation.
 
 ## Testing without a GPU
 

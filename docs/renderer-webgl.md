@@ -41,7 +41,7 @@ extern service Gl {
       src: "src"
       caps: [.Stdio]
       ffi: .Some { value: Ffi {
-          symbols: ["gl_*"]
+          symbols: ["gl_*", "three_*", "blood_*"]
           common: Link { c_sources: ["src/renderers/gl/gl_stub.c"] }
       } }
   }
@@ -52,7 +52,7 @@ extern service Gl {
 
   ```blood
   ffi: .Some { value: Ffi {
-      symbols: ["gl_*"]
+      symbols: ["gl_*", "three_*", "blood_*"]
       common: Link { ld_flags: ["--allow-undefined", "--export-memory"] }
   } }
   ```
@@ -215,5 +215,6 @@ from `three.constants` / a dedicated GL constants table (or receive them as
 the `gl_*` symbols, which only exist in the glue). The two `test` blocks
 assert struct defaults and that `provide { Gl }` wires the extern provider.
 `blood check` / `blood test` need the `ffi: .Some { value: Ffi { symbols:
-["gl_*"] } }` line in `package.blood`; without it the compiler rejects the
-`extern service`.
+["gl_*", "three_*", "blood_*"] } }` line in `package.blood` (the `three_*`
+wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
+`gl_*` wildcard the compiler rejects the `extern service`.
