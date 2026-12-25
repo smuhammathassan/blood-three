@@ -1,0 +1,2482 @@
+/// Live TSL node-graph traversal for the WebGPU backend.
+///
+/// This is the bridge that was missing between `three.nodes.Node` graphs and
+/// `WGSLNodeBuilder.buildCode()`: given a root node per shader stage it runs the
+/// Blood `NodeBuilder` setup/analyze bookkeeping (`Node.id` assignment, per-node
+/// `NodeData`, `node_setup` lowering such as `MathNode.oneMinus` -> `sub` and
+/// `MaterialNode` -> `MaterialReferenceNode` -> `UniformNode`), emits WGSL
+/// expressions for the node kinds it knows, and fills the `WGSLStageInput`
+/// records (`uniforms`, `attributes`, `varyings`, `vars`, `flow`, `result`,
+/// `resultType`, `outputType`) that `WGSLNodeBuilder.buildCode` turns into the
+/// `@vertex` / `@fragment` shader modules.
+///
+/// Supported node kinds (WGSL emission):
+/// - `Const`, `Expression`, `Operator`, `Math` (backend `"wgsl"` method table,
+///   polyfill includes collected into `includedCode`), `Split`, `Join`
+/// - `Uniform` (uniform groups `object` / `frame` / `render`, names, values)
+/// - `Material` / `MaterialReference` (via `node_setup` lowering to a uniform)
+/// - `Attribute` (geometry attribute -> `@location` input)
+/// - `Varying` (vertex assignment + fragment argument, `needs_interpolation`)
+/// - `Var` (module-scope `var` + flow assignment; read-only `let`)
+/// - `Assign` (flow line / expression)
+/// - `Texture` (sampler + texture bindings, `textureSample` / `textureSampleLevel`
+///   / `textureSampleBias`)
+/// - `OutputStruct` (multi-member fragment output struct), `Stack` (linear statement list)
+/// - transparent wrappers: `SubBuild`, `Isolate`, `Deferred`, `Inspector`
+/// - flow control / functions: `Conditional` (`select`), `Loop` (`for`/`while`),
+///   `FunctionCall` / `Code` (WGSL function declarations + raw snippets), `Bypass`,
+///   `Context`, `MRT`
+/// - data nodes: `StructType` / `Struct` / `Member`, `Array` / `ArrayElement`,
+///   `Index`, `Flip` / `Set`, `Bitcast` / `PackFloat` / `UnpackFloat` / `Bitcount`,
+///   `Property`, `Object3D`
+/// - accessors: `TextureSize`, camera uniforms (via `Camera.blood`), texture
+///   sample / level / bias / compare / gather / grad / load chains
+/// - multi-use caching (structural key -> `let node<id>`), deterministic read-only
+///   `VarNode`s as module-scope `const`, and a compute-stage entry point
+///   (`buildWGSLComputeGraph`).
+///
+/// Everything else is recorded in `WGSLNodeGraph.unsupported` (node kind name)
+/// and emits an empty snippet; see `docs/renderer-webgpu.md` for the remaining
+/// gaps (buffer/storage nodes, storage textures, shadow/environment/PMREM, full
+/// lighting-model family).
+namespace three.renderers.webgpu
+
+/// Buffer-attribute descriptor recorded by `BufferAttributeNode` traversal (vertex
+/// buffer layout facts for the frame layer).
+pub struct WGSLGraphBufferAttribute {
+    pub name: str = ""
+    pub type_name: str = ""
+    pub stride: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub instanced: bool = false
+}
+
+/// State of one live node-graph build (vertex + fragment stage).
+pub struct WGSLNodeGraph {
+    /// WGSL code generator (bindings, uniform groups, `buildCode`).
+    pub builder: WGSLNodeBuilder = WGSLNodeBuilder {}
+    /// TSL `NodeBuilder` used for ids, per-node data, setup/analyze and type helpers.
+    pub nodeBuilder: three.nodes.NodeBuilder = three.nodes.NodeBuilder.new()
+    pub vertex: WGSLStageInput = WGSLStageInput {}
+    pub fragment: WGSLStageInput = WGSLStageInput {}
+    pub compute: WGSLStageInput = WGSLStageInput {}
+    /// Current stage ("vertex" / "fragment" / "compute") and its working flow buffer.
+    pub stage: str = "fragment"
+    pub flow: str = ""
+    pub stage_uniforms: Vec<WGSLUniform> = Vec.new()
+    pub stage_vars: Vec<three.nodes.NodeVar> = Vec.new()
+    pub stage_attributes: Vec<three.nodes.NodeAttribute> = Vec.new()
+    /// Module-scope statements emitted during the current stage (`const name = ...;`).
+    pub stage_codes: Vec<str> = Vec.new()
+    /// Texture values recorded for `TextureNode`s (node id -> Texture), used by the
+    /// frame layer for layout / bind group / upload assembly.
+    pub texture_values: std.Map<u64, three.textures.Texture> = std.Map.new<u64, three.textures.Texture>()
+    /// Buffer values recorded for `UniformArrayNode` / `BufferNode` (node id -> padded
+    /// element values) for uniform-buffer uploads.
+    pub buffer_values: std.Map<u64, Vec<f64>> = std.Map.new<u64, Vec<f64>>()
+    /// `BufferAttributeNode` descriptors (vertex buffer attributes / instancing).
+    pub buffer_attributes: Vec<WGSLGraphBufferAttribute> = Vec.new()
+    /// Extra WGSL function declarations (WGSL `FunctionNode` / `CodeNode` includes),
+    /// keyed by name, emitted before the shader entry points.
+    pub function_decls: std.Map<str, str> = std.Map.new<str, str>()
+    /// Struct names already emitted into the stage inputs.
+    pub struct_names: std.Map<str, bool> = std.Map.new<str, bool>()
+    /// Multi-use expression cache: `"<stage>:<key>:"` -> bound `let` property name.
+    pub expr_cache: std.Map<str, str> = std.Map.new<str, str>()
+    /// Cache keys currently being expanded (guards re-entrant DAG sharing).
+    pub cache_pending: std.Map<str, bool> = std.Map.new<str, bool>()
+    /// Current graphBuildNode recursion depth (diagnostic guard).
+    pub rec_depth: u64 = 0u64
+    /// Per-node inferred TSL type cache (avoids exponential DAG re-inference).
+    pub type_cache: std.Map<u64, str> = std.Map.new<u64, str>()
+    /// Structural node-key occurrence counts (folded analyze pass), per shader stage.
+    pub key_counts_vertex: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub key_counts_fragment: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub key_counts_compute: std.Map<str, u64> = std.Map.new<str, u64>()
+    /// Whether repeated cacheable subexpressions are bound to `let node<id>` (default on).
+    pub use_cache: bool = true
+    /// Nesting depth of `VarNode` children (their subexpressions are not hoisted).
+    pub no_cache_depth: u64 = 0
+    /// All varyings registered during the traversal (shared by both stages).
+    pub varyings: Vec<three.nodes.NodeVarying> = Vec.new()
+    /// Binding group order (`UniformGroup.order`) by group name, insertion ordered.
+    pub group_orders: std.Map<str, i64> = std.Map.new<str, i64>()
+    pub group_names: Vec<str> = Vec.new()
+    /// Uniform values by `"<group>.<name>"` (used to pack uniform buffers).
+    pub member_values: std.Map<str, three.nodes.NodeValue> = std.Map.new<str, three.nodes.NodeValue>()
+    /// Names already declared with `let` in the current stage flow.
+    pub declared: std.Map<str, bool> = std.Map.new<str, bool>()
+    /// Unsupported node kinds encountered (kind name).
+    pub unsupported: Vec<str> = Vec.new()
+    /// Include names pulled in by WGSL method mappings (`mod_float`, ...).
+    pub polyfills: Vec<str> = Vec.new()
+    /// Output-struct flag for the fragment stage.
+    pub fragment_output_struct: bool = false
+}
+
+pub fn WGSLNodeGraph.new() -> WGSLNodeGraph {
+    let g = WGSLNodeGraph {}
+    g.nodeBuilder.backend = "wgsl"
+    // Geometry attributes the accessor nodes query through `hasGeometryAttribute`.
+    g.nodeBuilder.geometry_attributes.insert("position", "vec3")
+    g.nodeBuilder.geometry_attributes.insert("normal", "vec3")
+    g.nodeBuilder.geometry_attributes.insert("uv", "vec2")
+    return g
+}
+
+// ---------------------------------------------------------------------------
+// Flow / stage helpers
+// ---------------------------------------------------------------------------
+
+fn graphLine(mut g: WGSLNodeGraph, code: str) {
+    if code == "" { return }
+    g.flow = "${g.flow}\t${code};\n"
+}
+
+/// Appends a raw flow line (no trailing semicolon) for control-flow braces.
+fn graphRawLine(mut g: WGSLNodeGraph, code: str) {
+    if code == "" { return }
+    g.flow = "${g.flow}\t${code}\n"
+}
+
+fn graphBeginStage(mut g: WGSLNodeGraph, stage: str) {
+    g.stage = stage.clone()
+    g.flow = ""
+    g.stage_uniforms = Vec.new()
+    g.stage_vars = Vec.new()
+    g.stage_attributes = Vec.new()
+    g.stage_codes = Vec.new()
+    g.declared = std.Map.new<str, bool>()
+    g.nodeBuilder.shader_stage = stage.clone()
+}
+
+fn graphStageCodes(g: WGSLNodeGraph) -> str {
+    let out = ""
+    for i in 0..g.stage_codes.len() {
+        if i > 0u64 { out = "${out}\n" }
+        out = "${out}${g.stage_codes[i]}"
+    }
+    return out
+}
+
+fn graphEndStage(mut g: WGSLNodeGraph, result: str, result_type: str) {
+    let codes = graphStageCodes(g)
+    if g.stage == "vertex" {
+        g.vertex.flow = g.flow.clone()
+        g.vertex.result = result.clone()
+        g.vertex.resultType = result_type.clone()
+        g.vertex.uniforms = g.stage_uniforms.clone()
+        g.vertex.vars = g.stage_vars.clone()
+        g.vertex.attributes = g.stage_attributes.clone()
+        g.vertex.varyings = g.varyings.clone()
+        g.vertex.codes = codes
+    } else if g.stage == "compute" {
+        g.compute.flow = g.flow.clone()
+        g.compute.result = result.clone()
+        g.compute.resultType = result_type.clone()
+        g.compute.uniforms = g.stage_uniforms.clone()
+        g.compute.vars = g.stage_vars.clone()
+        g.compute.attributes = g.stage_attributes.clone()
+        g.compute.codes = codes
+    } else {
+        g.fragment.flow = g.flow.clone()
+        g.fragment.result = result.clone()
+        g.fragment.resultType = result_type.clone()
+        g.fragment.uniforms = g.stage_uniforms.clone()
+        g.fragment.vars = g.stage_vars.clone()
+        g.fragment.attributes = g.stage_attributes.clone()
+        g.fragment.varyings = g.varyings.clone()
+        g.fragment.codes = codes
+    }
+}
+
+fn graphRecordGroup(mut g: WGSLNodeGraph, group_name: str, order: i64) {
+    if g.group_orders.contains(group_name) == false {
+        g.group_orders.insert(group_name.clone(), order)
+        g.group_names.push(group_name.clone())
+    }
+}
+
+fn graphPushUniform(mut g: WGSLNodeGraph, u: WGSLUniform) {
+    for i in 0..g.stage_uniforms.len() {
+        let e = g.stage_uniforms[i].clone()
+        if e.nodeId == u.nodeId && e.name == u.name && e.type_name == u.type_name && e.group_name == u.group_name {
+            return
+        }
+    }
+    g.stage_uniforms.push(u.clone())
+}
+
+/// Allocates (through `WGSLNodeBuilder.getUniformFromNode`) the WGSL uniform record
+/// for a node and registers its group + value.
+fn graphRegisterUniform(mut g: WGSLNodeGraph, node_id: u64, name: str, type_name: str, group_name: str, order: i64, value: three.nodes.NodeValue, texture: Option<WGSLTextureInfo>) -> WGSLUniform {
+    graphRecordGroup(mut g, group_name.clone(), order)
+    let info = WGSLNodeInfo {
+        id: node_id,
+        name: name.clone(),
+        type_name: type_name.clone(),
+        isNodeUniform: true,
+        groupName: group_name.clone(),
+        texture: texture.clone()
+    }
+    let nm: Option<str> = if name != "" { .Some(name.clone()) } else { .None }
+    let wb = g.builder.clone()
+    let u = wb.getUniformFromNode(info, type_name.clone(), g.stage.clone(), nm)
+    g.builder = wb
+    graphPushUniform(mut g, u.clone())
+    if isTextureType(type_name) == false {
+        g.member_values.insert("${group_name}.${u.name}", value.clone())
+    }
+    return u
+}
+
+/// Registers a buffer uniform (`buffer` / `storageBuffer`) for a node: allocates the
+/// binding through `WGSLNodeBuilder.getUniformFromNode` with the resolved buffer info.
+fn graphRegisterBufferUniform(mut g: WGSLNodeGraph, node_id: u64, name: str, type_name: str, group_name: str, order: i64, buffer: WGSLBufferBindingInfo, buffer_node_type: str) -> WGSLUniform {
+    graphRecordGroup(mut g, group_name.clone(), order)
+    let info = WGSLNodeInfo {
+        id: node_id,
+        name: name.clone(),
+        type_name: type_name.clone(),
+        isNodeUniform: true,
+        groupName: group_name.clone(),
+        buffer: .Some(buffer.clone()),
+        bufferNodeType: buffer_node_type.clone()
+    }
+    let nm: Option<str> = if name != "" { .Some(name.clone()) } else { .None }
+    let wb = g.builder.clone()
+    let u = wb.getUniformFromNode(info, type_name.clone(), g.stage.clone(), nm)
+    g.builder = wb
+    graphPushUniform(mut g, u.clone())
+    return u
+}
+
+fn graphUniformSnippet(u: WGSLUniform, type_name: str, is_varying: bool, needs_interp: bool, stage: str) -> str {
+    let info = WGSLNodeInfo { id: u.nodeId, name: u.name.clone(), type_name: u.type_name.clone(), isNodeUniform: is_varying == false, isNodeVarying: is_varying, needsInterpolation: needs_interp, groupName: u.group_name.clone() }
+    let wb = WGSLNodeBuilder.default()
+    return wb.getPropertyName(info, stage)
+}
+
+fn graphUnsupported(mut g: WGSLNodeGraph, kind_name: str) {
+    let present = false
+    for i in 0..g.unsupported.len() {
+        if g.unsupported[i] == kind_name { present = true }
+    }
+    if present == false { g.unsupported.push(kind_name.clone()) }
+}
+
+fn graphValueKey(v: three.nodes.NodeValue) -> str {
+    match v {
+        .Null => return "null",
+        .Bool(b) => {
+            if b { return "true" }
+            return "false"
+        },
+        .F64(f) => return "${f}",
+        .Str(s) => return "s:${s}",
+        .Vec2(a) => return "${a.x},${a.y}",
+        .Vec3(a) => return "${a.x},${a.y},${a.z}",
+        .Vec4(a) => return "${a.x},${a.y},${a.z},${a.w}",
+        .Color(c) => return "${c.r},${c.g},${c.b}",
+        .Mat3(m) => return "${m.elements[0]},${m.elements[1]},${m.elements[2]},${m.elements[3]},${m.elements[4]},${m.elements[5]},${m.elements[6]},${m.elements[7]},${m.elements[8]}",
+        .Mat4(m) => return "${m.elements[0]},${m.elements[1]},${m.elements[2]},${m.elements[3]},${m.elements[4]},${m.elements[5]},${m.elements[6]},${m.elements[7]},${m.elements[8]},${m.elements[9]},${m.elements[10]},${m.elements[11]},${m.elements[12]},${m.elements[13]},${m.elements[14]},${m.elements[15]}"
+    }
+}
+
+fn graphOptKeyDepth(n: Option<three.nodes.Node>, depth: u64) -> str {
+    match n {
+        .Some(x) => return graphNodeKeyDepth(x, depth),
+        .None => return "-"
+    }
+}
+
+fn graphOptKey(n: Option<three.nodes.Node>) -> str {
+    return graphOptKeyDepth(n, 0u64)
+}
+
+/// Structural key of a node (used for multi-use caching of cloned shared
+/// subexpressions; depth-limited so shared DAGs stay cheap).
+fn graphNodeKey(n: three.nodes.Node) -> str {
+    return graphNodeKeyDepth(n, 0u64)
+}
+
+fn graphNodeKeyDepth(n: three.nodes.Node, depth: u64) -> str {
+    if depth > 2u64 { return "id:${n.id}" }
+    match n.kind {
+        .Const { .. } => return "const:${n.node_type ?? ""}:${graphValueKey(n.value.clone())}",
+        .Uniform { group } => {
+            if n.name != "" { return "uniform:${n.name}:${group.name}:${graphValueKey(n.value.clone())}" }
+            return "uniform:${n.id}"
+        },
+        .Attribute { attribute_name } => return "attr:${attribute_name}",
+        .Varying { node, .. } => return "vary:${n.name}:${graphNodeKeyDepth(node, depth + 1u64)}",
+        .Operator { op, aNode, bNode, .. } => return "op:${op}(${graphNodeKeyDepth(aNode, depth + 1u64)},${graphNodeKeyDepth(bNode, depth + 1u64)})",
+        .Math { method, aNode, bNode, cNode, .. } => return "math:${method}(${graphNodeKeyDepth(aNode, depth + 1u64)},${graphOptKeyDepth(bNode, depth + 1u64)},${graphOptKeyDepth(cNode, depth + 1u64)})",
+        .Convert { source, convertTo } => return "conv:${convertTo}(${graphNodeKeyDepth(source, depth + 1u64)})",
+        .Join { nodes, nodeType } => {
+            let k = "join:${nodeType ?? ""}("
+            for i in 0..nodes.len() { k = "${k}${graphNodeKeyDepth(nodes[i], depth + 1u64)}," }
+            return "${k})"
+        },
+        .Split { source, components } => return "split:${components}(${graphNodeKeyDepth(source, depth + 1u64)})",
+        .Texture { value_id, value_name, uvNode, levelNode, biasNode, compareNode, depthNode, gradNode, gatherNode, offsetNode, sampler, cube, .. } => {
+            let k = "tex:${value_id}:${value_name}:${graphOptKeyDepth(uvNode, depth + 1u64)}:${graphOptKeyDepth(levelNode, depth + 1u64)}:${graphOptKeyDepth(biasNode, depth + 1u64)}:${graphOptKeyDepth(compareNode, depth + 1u64)}:${graphOptKeyDepth(depthNode, depth + 1u64)}:${graphOptKeyDepth(gatherNode, depth + 1u64)}:${graphOptKeyDepth(offsetNode, depth + 1u64)}:${sampler}:${cube}"
+            match gradNode {
+                .Some(gs) => { for i in 0..gs.len() { k = "${k}:${graphNodeKeyDepth(gs[i], depth + 1u64)}" } },
+                .None => {}
+            }
+            return k
+        },
+        .Var { node, .. } => return "var:${n.name}:${graphNodeKeyDepth(node, depth + 1u64)}",
+        .Member { structNode, property } => return "mem:${property}(${graphNodeKeyDepth(structNode, depth + 1u64)})",
+        .ArrayElement { arrayNode, indexNode, .. } => return "elem(${graphNodeKeyDepth(arrayNode, depth + 1u64)},${graphNodeKeyDepth(indexNode, depth + 1u64)})",
+        .Conditional { condNode, ifNode, elseNode } => return "cond(${graphNodeKeyDepth(condNode, depth + 1u64)},${graphNodeKeyDepth(ifNode, depth + 1u64)},${graphOptKeyDepth(elseNode, depth + 1u64)})",
+        .Code { code, .. } => return "code:${code}",
+        .FunctionCall { code, parameters, named_keys, named_values, .. } => {
+            let k = "fn:${code}("
+            for i in 0..parameters.len() { k = "${k}${graphNodeKeyDepth(parameters[i], depth + 1u64)}," }
+            for i in 0..named_values.len() { k = "${k}${named_keys[i]}=${graphNodeKeyDepth(named_values[i], depth + 1u64)}," }
+            return "${k})"
+        },
+        .Flip { sourceNode, components } => return "flip:${components}(${graphNodeKeyDepth(sourceNode, depth + 1u64)})",
+        .Set { sourceNode, components, targetNode } => return "set:${components}(${graphNodeKeyDepth(sourceNode, depth + 1u64)},${graphNodeKeyDepth(targetNode, depth + 1u64)})",
+        .Bitcast { valueNode, conversionType, inputType } => return "bitcast:${conversionType}:${inputType}(${graphNodeKeyDepth(valueNode, depth + 1u64)})",
+        .PackFloat { vectorNode, encoding, layout } => return "pack:${encoding}:${layout}(${graphNodeKeyDepth(vectorNode, depth + 1u64)})",
+        .UnpackFloat { uintNode, encoding, layout } => return "unpack:${encoding}:${layout}(${graphNodeKeyDepth(uintNode, depth + 1u64)})",
+        .Array { count, values } => {
+            let k = "arr:${count}("
+            for i in 0..values.len() { k = "${k}${graphNodeKeyDepth(values[i], depth + 1u64)}," }
+            return "${k})"
+        },
+        .BufferAttribute { buffer_type, buffer_stride, buffer_offset, instanced, .. } => {
+            let bt = match buffer_type { .Some(t) => t.clone(), .None => "float".clone() }
+            return "bufattr:${n.name}:${bt}:${buffer_stride}:${buffer_offset}:${instanced}"
+        },
+        .UniformArray { element_type, buffer_count, .. } => return "uarr:${n.name}:${element_type}:${buffer_count}",
+        .Buffer { buffer_type, buffer_count, .. } => return "buf:${n.name}:${buffer_type}:${buffer_count}",
+        .StorageBuffer { buffer_type, buffer_count, access, is_atomic, is_struct } => return "sbuf:${n.name}:${buffer_type}:${buffer_count}:${access}:${is_atomic}:${is_struct}",
+        .StorageTexture { uvNode, storeNode, mip_level, access, .. } => return "stex:${n.name}:${graphOptKeyDepth(uvNode, depth + 1u64)}:${graphOptKeyDepth(storeNode, depth + 1u64)}:${mip_level}:${access}",
+        .PMREM { texture_handle, uv_node, level_node, max_lod } => return "pmrem:${texture_handle}:${graphOptKeyDepth(uv_node, depth + 1u64)}:${graphOptKeyDepth(level_node, depth + 1u64)}:${max_lod}",
+        .Environment { env_texture, env_intensity, use_anisotropy, use_retroreflection, roughness, normal_view, normal_world, .. } => return "env:${env_texture}:${env_intensity}:${use_anisotropy}:${use_retroreflection}:${graphOptKeyDepth(roughness, depth + 1u64)}:${graphOptKeyDepth(normal_view, depth + 1u64)}:${graphOptKeyDepth(normal_world, depth + 1u64)}",
+        .Lights { entries, model } => {
+            let k = "lights:${model}("
+            for i in 0..entries.len() {
+                let e = entries[i].clone()
+                k = "${k}${e.kind}:${e.x},${e.y},${e.z}:${e.r},${e.g},${e.b}:${e.intensity}:${e.cast_shadow};"
+            }
+            return "${k})"
+        },
+        .Shadow { light, shadow_map_type, reversed_depth_buffer, depth_layer } => return "shadow:${light}:${shadow_map_type}:${reversed_depth_buffer}:${depth_layer}",
+        .Parameter => return "param:${n.name}:${n.node_type ?? ""}",
+        .Property { varying, placeholder } => return "prop:${n.name}:${varying}:${graphOptKeyDepth(placeholder, depth + 1u64)}",
+        .Index { scope } => return "index:${scope}",
+        .Object3D { scope } => return "obj:${scope}",
+        .TextureSize { textureNode, levelNode } => return "texsize(${graphNodeKeyDepth(textureNode, depth + 1u64)},${graphOptKeyDepth(levelNode, depth + 1u64)})",
+        .Bitcount { method, aNode } => return "bitcount:${method}(${graphNodeKeyDepth(aNode, depth + 1u64)})",
+        .Material { scope } => return "mat:${scope}",
+        .MaterialReference { property, input_type, .. } => return "matref:${property}:${input_type}",
+        .Range { min_node, max_node, salt } => return "range:${salt}(${graphNodeKeyDepth(min_node, depth + 1u64)},${graphNodeKeyDepth(max_node, depth + 1u64)})",
+        _ => return "hash:${n.get_hash()}"
+    }
+}
+
+/// Shallow base copy of a node (id / nodeType / value / name) used to wrap a node
+/// in a standalone node struct without deep-cloning its child subtree.
+fn graphBaseNode(n: three.nodes.Node) -> three.nodes.Node {
+    let b = three.nodes.Node.new("")
+    b.id = n.id
+    b.node_type = n.node_type.clone()
+    b.value = n.value.clone()
+    b.name = n.name.clone()
+    b.assignable = n.assignable
+    return b
+}
+
+/// Folded analyze pass: counts every occurrence of a node in the graph so
+/// multi-use subexpressions (`usageCount > 1`) can be bound once to a `let`.
+fn graphCountUsage(mut g: WGSLNodeGraph, n: three.nodes.Node, stage: str) {
+    let nb = g.nodeBuilder.clone()
+    let d = nb.get_data_from_node(n)
+    d.usage_count += 1u64
+    nb.set_data_from_node(n, d)
+    g.nodeBuilder = nb
+    let k = graphNodeKey(n)
+    let counts = if stage == "vertex" { g.key_counts_vertex.clone() } else if stage == "compute" { g.key_counts_compute.clone() } else { g.key_counts_fragment.clone() }
+    // A structural key already seen: bump the count but do not re-traverse its
+    // subtree (shared DAG subexpressions would otherwise expand exponentially).
+    let seen = counts.contains(k.clone())
+    let c = (counts.lookup(k.clone()) ?? 0u64) + 1u64
+    if stage == "vertex" { g.key_counts_vertex.insert(k.clone(), c) } else if stage == "compute" { g.key_counts_compute.insert(k.clone(), c) } else { g.key_counts_fragment.insert(k.clone(), c) }
+    if seen == true { return }
+    let kids = n.children()
+    for i in 0..kids.len() {
+        graphCountUsage(mut g, kids[i].clone(), stage.clone())
+    }
+}
+
+fn graphStageKeyCount(g: WGSLNodeGraph, key: str) -> u64 {
+    if g.stage == "vertex" { return g.key_counts_vertex.lookup(key.clone()) ?? 0u64 }
+    if g.stage == "compute" { return g.key_counts_compute.lookup(key.clone()) ?? 0u64 }
+    return g.key_counts_fragment.lookup(key.clone()) ?? 0u64
+}
+
+/// Registers a WGSL `struct` (once) in both material stages.
+fn graphRegisterStruct(mut g: WGSLNodeGraph, name: str, members: Vec<WGSLStructMember>) {
+    if g.struct_names.contains(name.clone()) == true { return }
+    g.struct_names.insert(name.clone(), true)
+    let st = WGSLStruct { name: name.clone(), members: members.clone(), output: false }
+    g.vertex.structs.push(st.clone())
+    g.fragment.structs.push(st)
+}
+
+/// Registers a WGSL function declaration (once), emitted before the entry points.
+fn graphIncludeFunction(mut g: WGSLNodeGraph, name: str, code: str) {
+    if g.function_decls.contains(name.clone()) == true { return }
+    g.function_decls.insert(name.clone(), code.clone())
+}
+
+/// Resolves a `CodeNode` / `FunctionNode` include entry:
+/// - `tsl_*` / bare include names are pulled in through `WGSLNodeBuilder.include` (real
+///   polyfill includes rather than raw strings);
+/// - full WGSL `fn ...` sources are parsed with `WGSLNodeFunction` and registered under
+///   the parsed function name (deduplicated);
+/// - anything else is treated as a raw WGSL declaration keyed by its first token.
+fn graphIncludeEntry(mut g: WGSLNodeGraph, inc: str) {
+    if inc == "" { return }
+    let trimmed = inc.trim()
+    if trimmed == "" { return }
+    if trimmed.starts_with("fn ") {
+        let wf = WGSLNodeFunction.new(trimmed.clone())
+        let name = wf.function.name.clone()
+        if name != "" {
+            graphIncludeFunction(mut g, name.clone(), wf.getCode(name))
+            return
+        }
+    }
+    // bare include / polyfill name: no whitespace, braces or newlines
+    let is_bare = trimmed.contains(" ") == false && trimmed.contains("\n") == false && trimmed.contains("{") == false && trimmed.contains("(") == false && trimmed.contains(";") == false
+    if is_bare == true {
+        let wb = g.builder.clone()
+        wb.include(trimmed.clone())
+        g.builder = wb
+        return
+    }
+    // raw declaration: key by first token
+    let parts = trimmed.split(" ")
+    let first = if parts.len() > 0u64 { parts[0].clone() } else { trimmed.clone() }
+    graphIncludeFunction(mut g, "raw:${first}", trimmed.clone())
+}
+
+/// `isDeterministic( node )` — const-expression test used by `VarNode` read-only
+/// declarations (`const` vs `let`).
+fn graphIsDeterministic(n: three.nodes.Node) -> bool {
+    match n.kind {
+        .Const { .. } => return true,
+        .Convert { source, .. } => return graphIsDeterministic(source),
+        .Array { values, .. } => {
+            for i in 0..values.len() {
+                if graphIsDeterministic(values[i]) == false { return false }
+            }
+            return true
+        },
+        .Math { aNode, bNode, cNode, .. } => {
+            if graphIsDeterministic(aNode) == false { return false }
+            match bNode { .Some(b) => { if graphIsDeterministic(b) == false { return false } }, .None => {} }
+            match cNode { .Some(c) => { if graphIsDeterministic(c) == false { return false } }, .None => {} }
+            return true
+        },
+        .Operator { aNode, bNode, .. } => {
+            return graphIsDeterministic(aNode) && graphIsDeterministic(bNode)
+        },
+        .Var { node, .. } => {
+            if n.assignable == true { return graphIsDeterministic(node) }
+            return false
+        },
+        .Join { nodes, .. } => {
+            for i in 0..nodes.len() {
+                if graphIsDeterministic(nodes[i]) == false { return false }
+            }
+            return true
+        },
+        .Split { source, .. } => return graphIsDeterministic(source),
+        _ => return false
+    }
+}
+
+/// Whether a node kind benefits from multi-use caching (excludes trivial leaves like
+/// constants / uniforms / attributes / varyings that are already cheap references).
+fn graphCacheableKind(n: three.nodes.Node) -> bool {
+    match n.kind {
+        .Operator { .. } => return true,
+        .Math { .. } => return true,
+        .Texture { .. } => return true,
+        .Conditional { .. } => return true,
+        .FunctionCall { .. } => return true,
+        .Member { .. } => return true,
+        .ArrayElement { .. } => return true,
+        .Bitcast { .. } => return true,
+        .PackFloat { .. } => return true,
+        .UnpackFloat { .. } => return true,
+        .Convert { .. } => return true,
+        .Join { .. } => return true,
+        .Split { .. } => return true,
+        _ => return false
+    }
+}
+
+/// Vector component letter for index `i`.
+fn graphComponent(i: u64) -> str {
+    if i == 0u64 { return "x" }
+    if i == 1u64 { return "y" }
+    if i == 2u64 { return "z" }
+    return "w"
+}
+
+/// Whether `components` contains `c`.
+fn graphHasComponent(components: str, c: str) -> bool {
+    return components.contains(c)
+}
+
+// ---------------------------------------------------------------------------
+// WGSL texture info helpers
+// ---------------------------------------------------------------------------
+
+/// Resolves the `WGSLTextureInfo` descriptor for a `.Texture` node snapshot.
+fn graphTextureInfo(info: three.nodes.TextureInfo, value: Option<three.textures.Texture>, cube: bool, sample_compare: bool) -> WGSLTextureInfo {
+    let out = WGSLTextureInfo.new()
+    out.wrapS = 1001i64
+    out.wrapT = 1001i64
+    out.wrapR = 1001i64
+    out.minFilter = three.constants.LinearFilter
+    out.magFilter = three.constants.LinearFilter
+    out.type_ = info.type
+    out.compareFunction = info.compare_function.clone()
+    out.isCubeTexture = cube
+    out.isDepthTexture = info.is_depth
+    out.isArrayTexture = info.is_array
+    out.isSampleCompareNode = sample_compare
+    match value {
+        .Some(t) => {
+            out.wrapS = t.wrapS
+            out.wrapT = t.wrapT
+            out.minFilter = t.minFilter
+            out.magFilter = t.magFilter
+            out.type_ = t.type
+            out.compareFunction = t.compareFunction.clone()
+            out.normalized = t.normalized
+            if t.isCubeTexture == true || cube == true { out.isCubeTexture = true }
+            if t.isDepthTexture == true || info.is_depth == true { out.isDepthTexture = true }
+            if t.isArrayTexture == true { out.isArrayTexture = true }
+            if t.isData3DTexture == true { out.isData3DTexture = true }
+        },
+        .None => {}
+    }
+    out.type_name = if out.isCubeTexture == true { "cubeTexture" } else if out.isData3DTexture == true { "texture3D" } else { "texture" }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Node emission
+// ---------------------------------------------------------------------------
+
+/// Cached `graphNodeType(mut g, node)` (keyed by assigned node id).
+fn graphNodeType(mut g: WGSLNodeGraph, n: three.nodes.Node) -> str {
+    if n.id != 0u64 {
+        match g.type_cache.lookup(n.id) {
+            .Some(t) => return t,
+            .None => {}
+        }
+    }
+    let nb = g.nodeBuilder.clone()
+    let t = n.get_node_type(nb)
+    if n.id != 0u64 { g.type_cache.insert(n.id, t.clone()) }
+    return t
+}
+
+/// Builds one node in WGSL for the current stage and returns its snippet formatted
+/// to `output` (pass "" for the natural type).
+fn graphBuildNode(mut g: WGSLNodeGraph, node: three.nodes.Node, output: str) -> str {
+    if g.rec_depth > 200u64 {
+        graphUnsupported(mut g, "REC_DEPTH")
+        return ""
+    }
+    g.rec_depth += 1u64
+    let r = graphBuildNodeImpl(mut g, node, output)
+    g.rec_depth -= 1u64
+    return r
+}
+
+fn graphBuildNodeImpl(mut g: WGSLNodeGraph, node: three.nodes.Node, output: str) -> str {
+    if node.id == 0u64 {
+        let nb = g.nodeBuilder.clone()
+        let assigned = nb.assign_ids(node)
+        g.nodeBuilder = nb
+        return graphBuildNodeImpl(mut g, assigned, output)
+    }
+
+    // --- analyze + setup through the Blood NodeBuilder ---
+    let nb = g.nodeBuilder.clone()
+    let d = nb.get_data_from_node(node)
+    let pre_usage = d.usage_count
+    d.usage_count += 1u64
+    d.read_usage_count += 1u64
+    nb.set_data_from_node(node, d)
+    if d.initialized == false {
+        d.initialized = true
+        d.stage = "setup"
+        nb.set_data_from_node(node, d)
+        let override = three.nodes.node_setup(node, mut nb)
+        match override {
+            .Some(out) => {
+                let od = nb.get_data_from_node(node)
+                od.output_node = .Some(out.clone())
+                od.stage = "generate"
+                nb.set_data_from_node(node, od)
+                g.nodeBuilder = nb
+                if out.id != 0u64 && out.id == node.id { return "" }
+                return graphBuildNode(mut g, out, output)
+            },
+            .None => {}
+        }
+        let after = nb.get_data_from_node(node)
+        after.stage = "generate"
+        nb.set_data_from_node(node, after)
+    }
+    g.nodeBuilder = nb
+
+    let wb = g.builder.clone()
+    let type_name = graphNodeType(mut g, node)
+
+    // --- multi-use caching: bind repeated cacheable subexpressions once ---
+    // The cache stores the bound `let node<id>` name keyed by the natural expression
+    // (output ""), so requests for different output types reuse the same binding
+    // instead of re-expanding the subgraph.
+    if g.use_cache == true && g.no_cache_depth == 0u64 && output != "void" && type_name != "" && type_name != "void" && graphCacheableKind(node) == true {
+        let nkey = graphNodeKey(node)
+        let cache_key = "${g.stage}:${nkey}:"
+        match g.expr_cache.lookup(cache_key.clone()) {
+            .Some(cached) => {
+                let wb3 = g.builder.clone()
+                return wb3.format(cached, type_name, output)
+            },
+            .None => {}
+        }
+        let pending = g.cache_pending.lookup(cache_key.clone()) ?? false
+        if pending == true {
+            return graphBuildNodeInner(mut g, node, type_name, output)
+        }
+        let total = graphStageKeyCount(g, nkey.clone())
+        if total > 1u64 {
+            let prop = "node${node.id}"
+            g.cache_pending.insert(cache_key.clone(), true)
+            let natural = graphBuildNodeInner(mut g, node, type_name.clone(), "")
+            g.cache_pending.insert(cache_key.clone(), false)
+            if natural != "" {
+                g.expr_cache.insert(cache_key.clone(), prop.clone())
+                let wb2 = g.builder.clone()
+                let snippet = wb2.format(prop.clone(), type_name.clone(), output)
+                g.declared.insert(prop.clone(), true)
+                graphLine(mut g, "let ${prop} = ${natural}")
+                return snippet
+            }
+            return ""
+        }
+    }
+
+    return graphBuildNodeInner(mut g, node, type_name, output)
+}
+
+fn graphBuildNodeInner(mut g: WGSLNodeGraph, n: three.nodes.Node, type_name: str, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Const { .. } => {
+            return graphBuildConst(mut g, n, output)
+        },
+        .Expression { snippet } => {
+            if type_name == "void" {
+                graphLine(mut g, snippet)
+                return ""
+            }
+            if snippet == "gl_FragCoord" {
+                // NodeBuilder.get_frag_coord() is backend-agnostic ("gl_FragCoord");
+                // WGSL exposes the fragment position through the `fragCoord` builtin.
+                let wb2 = g.builder.clone()
+                let _ = wb2.getBuiltin("position", "fragCoord", "vec4<f32>", "fragment")
+                g.builder = wb2
+                return wb.format("fragCoord.xy", type_name, output)
+            }
+            if snippet == "gl_FrontFacing" {
+                let wb2 = g.builder.clone()
+                let _ = wb2.getBuiltin("front_facing", "frontFacing", "bool", "fragment")
+                g.builder = wb2
+                return wb.format("frontFacing", "bool", output)
+            }
+            return wb.format(snippet, type_name, output)
+        },
+        .Operator { op, aNode, bNode, rest } => {
+            let o = three.nodes.OperatorNode { node: graphBaseNode(n), op: op.clone(), aNode: aNode.clone(), bNode: bNode.clone(), rest: rest.clone() }
+            return graphBuildOperator(mut g, o, output)
+        },
+        .Math { method, aNode, bNode, cNode, rest } => {
+            let m = three.nodes.MathNode { node: graphBaseNode(n), method: method.clone(), aNode: aNode.clone(), bNode: bNode.clone(), cNode: cNode.clone(), rest: rest.clone() }
+            return graphBuildMath(mut g, m, output)
+        },
+        .Split { source, components } => {
+            let s = three.nodes.SplitNode { node: graphBaseNode(n), source: source.clone(), components: components.clone() }
+            return graphBuildSplit(mut g, s, output)
+        },
+        .Join { nodes, nodeType } => {
+            let j = three.nodes.JoinNode { node: graphBaseNode(n), nodes: nodes.clone(), nodeType: nodeType.clone() }
+            return graphBuildJoin(mut g, j, output)
+        },
+        .Convert { .. } => {
+            return graphBuildConvertNode(mut g, n, output)
+        },
+        .Uniform { group } => {
+            return graphBuildUniform(mut g, n, group, type_name, output)
+        },
+        .MaterialReference { .. } => {
+            return graphBuildMaterialReferenceNode(mut g, n, output)
+        },
+        .Material { scope } => {
+            let out = three.nodes.material_node_setup(n, g.nodeBuilder)
+            return graphBuildNode(mut g, out, output)
+        },
+        .Attribute { attribute_name } => {
+            return graphBuildAttribute(mut g, n, attribute_name, type_name, output)
+        },
+        .BufferAttribute { buffer_type, buffer_stride, buffer_offset, instanced, .. } => {
+            return graphBuildBufferAttribute(mut g, n, buffer_type, buffer_stride, buffer_offset, instanced, output)
+        },
+        .Parameter => {
+            let wb2 = g.builder.clone()
+            return wb2.format(n.name.clone(), type_name, output)
+        },
+        .UniformArray { element_type, buffer_count, buffer_type, value, .. } => {
+            return graphBuildUniformArray(mut g, n, element_type, buffer_count, buffer_type, value, output)
+        },
+        .Buffer { buffer_type, buffer_count, .. } => {
+            return graphBuildBuffer(mut g, n, buffer_type, buffer_count, output)
+        },
+        .StorageBuffer { buffer_type, buffer_count, access, is_atomic, is_struct } => {
+            return graphBuildStorageBuffer(mut g, n, buffer_type, buffer_count, access, is_atomic, is_struct, output)
+        },
+        .StorageTexture { texture, uvNode, storeNode, mip_level, access } => {
+            return graphBuildStorageTexture(mut g, n, texture, uvNode, storeNode, mip_level, access, output)
+        },
+        .Shadow { .. } => {
+            return graphBuildShadowNode(mut g, n, output)
+        },
+        .PMREM { .. } => {
+            return graphBuildPMREMNode(mut g, n, output)
+        },
+        .Environment { .. } => {
+            return graphBuildEnvironmentNode(mut g, n, output)
+        },
+        .Lights { .. } => {
+            return graphBuildLightsNode(mut g, n, output)
+        },
+        .Varying { node: child, interpolation_type, interpolation_sampling } => {
+            return graphBuildVarying(mut g, n, child, interpolation_type, interpolation_sampling, type_name, output)
+        },
+        .Var { node: child, read_only, address_space } => {
+            return graphBuildVar(mut g, n, child, read_only, address_space, type_name, output)
+        },
+        .Assign { target, source } => {
+            return graphBuildAssign(mut g, target, source, output)
+        },
+        .Texture { .. } => {
+            return graphBuildTextureKind(mut g, n, output)
+        },
+        .OutputStruct { members } => {
+            return graphBuildOutputStruct(mut g, n, members)
+        },
+        .Stack { .. } => {
+            return graphBuildStackNode(mut g, n, output)
+        },
+        .SubBuild { node: child, .. } => {
+            return graphBuildNode(mut g, child, output)
+        },
+        .Isolate { node: child, .. } => {
+            return graphBuildNode(mut g, child, output)
+        },
+        .Deferred { node: child, .. } => {
+            return graphBuildNode(mut g, child, output)
+        },
+        .Inspector { node: child, .. } => {
+            return graphBuildNode(mut g, child, output)
+        },
+        .Sample { node: child } => {
+            match child {
+                .Some(x) => return graphBuildNode(mut g, x, output),
+                .None => return ""
+            }
+        },
+        // --- flow control / functions ---
+        .Conditional { condNode, ifNode, elseNode } => {
+            let c = three.nodes.ConditionalNode { node: graphBaseNode(n), condNode: condNode.clone(), ifNode: ifNode.clone(), elseNode: elseNode.clone() }
+            return graphBuildConditional(mut g, c, type_name, output)
+        },
+        .Loop { params, body } => {
+            return graphBuildLoop(mut g, params, body)
+        },
+        .Bypass { .. } => {
+            return graphBuildBypassNode(mut g, n, output)
+        },
+        .Context { .. } => {
+            return graphBuildContextNode(mut g, n, output)
+        },
+        .OverrideContext { .. } => {
+            return graphBuildOverrideContextNode(mut g, n, output)
+        },
+        .Range { .. } => {
+            return graphBuildRangeNode(mut g, n, output)
+        },
+        .MRT { output_nodes, .. } => {
+            return graphBuildOutputStruct(mut g, n, output_nodes)
+        },
+        .Code { code, includes, language } => {
+            return graphBuildCode(mut g, n, code, includes, language, output)
+        },
+        .FunctionCall { code, includes, language, pure, parameters, uses_named, named_keys, named_values, ret_type } => {
+            return graphBuildFunctionCall(mut g, n, code, includes, language, pure, parameters, uses_named, named_keys, named_values, output)
+        },
+        // --- data nodes ---
+        .StructType { .. } => {
+            return graphBuildStructTypeNode(mut g, n)
+        },
+        .Struct { .. } => {
+            return graphBuildStructNode(mut g, n, output)
+        },
+        .Member { .. } => {
+            return graphBuildMemberNode(mut g, n, output)
+        },
+        .Array { .. } => {
+            return graphBuildArrayNode(mut g, n, type_name, output)
+        },
+        .ArrayElement { .. } => {
+            return graphBuildArrayElementNode(mut g, n, output)
+        },
+        .Flip { .. } => {
+            return graphBuildFlipNode(mut g, n, output)
+        },
+        .Set { .. } => {
+            return graphBuildSetNode(mut g, n, output)
+        },
+        .Index { scope } => {
+            return graphBuildIndex(mut g, n, scope, type_name, output)
+        },
+        .Bitcast { .. } => {
+            return graphBuildBitcastNode(mut g, n, output)
+        },
+        .PackFloat { .. } => {
+            return graphBuildPackFloatNode(mut g, n, output)
+        },
+        .UnpackFloat { .. } => {
+            return graphBuildUnpackFloatNode(mut g, n, output)
+        },
+        .Bitcount { method, aNode } => {
+            let m = three.nodes.MathNode.new1(method.clone(), aNode.clone())
+            return graphBuildMath(mut g, m, output)
+        },
+        .Property { varying, placeholder } => {
+            return graphBuildProperty(mut g, n, varying, placeholder, type_name, output)
+        },
+        // --- accessors ---
+        .Object3D { scope } => {
+            return graphBuildObject3D(mut g, n, scope, type_name, output)
+        },
+        .TextureSize { textureNode, levelNode } => {
+            return graphBuildTextureSize(mut g, n, textureNode, levelNode, type_name, output)
+        },
+        _ => {
+            graphUnsupported(mut g, n.type_name())
+            return ""
+        }
+    }
+}
+
+/// `ConstNode` with the WGSL backend (`vec3<f32>( 1.0, 0.5, 0.25 )`).
+fn graphBuildConst(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let type_name = graphNodeType(mut g, n)
+    let mut_type = type_name.clone()
+    if three.nodes.is_num_type(type_name) && three.nodes.is_num_type(output) {
+        let v = n.value.clone()
+        if type_name == "int" {
+            v = .F64(std.f64.trunc(three.nodes.value_to_f64(n.value)))
+        } else if type_name == "uint" {
+            let f = three.nodes.value_to_f64(n.value)
+            v = .F64(if f >= 0.0 { std.f64.trunc(f) } else { 0.0 })
+        }
+        return nb.generate_const_value(output, v)
+    }
+    let snippet = nb.generate_const_value(type_name, n.value)
+    return nb.format(snippet, mut_type, output)
+}
+
+/// `UniformNode` -> shared uniform group member / binding via `getUniformFromNode`.
+fn graphBuildUniform(mut g: WGSLNodeGraph, n: three.nodes.Node, group: three.nodes.UniformGroup, type_name: str, output: str) -> str {
+    let wb = g.builder.clone()
+    let group_name = if group.name != "" { group.name.clone() } else { "object" }
+    let order = group.order.to_i64()
+    let input_type = if type_name == "bool" { "uint" } else { type_name.clone() }
+    let name = if n.name != "" { n.name.clone() } else { "" }
+    let u = graphRegisterUniform(mut g, n.id, name, input_type, group_name, order, n.value.clone(), .None)
+    let mut_snippet = "${group_name}.${u.name}"
+    if type_name == "bool" {
+        let vname = "nodeBool${n.id}"
+        if g.declared.contains(vname) == false {
+            g.declared.insert(vname.clone(), true)
+            graphLine(mut g, "let ${vname} = ( ${mut_snippet} != 0u )")
+        }
+        mut_snippet = vname
+    }
+    return wb.format(mut_snippet, type_name, output)
+}
+
+/// `AttributeNode` -> `@location` vertex input.
+fn graphBuildAttribute(mut g: WGSLNodeGraph, n: three.nodes.Node, attribute_name: str, type_name: str, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let mut_type = type_name.clone()
+    if mut_type == "" || mut_type == "float" {
+        match nb.geometry_attributes.lookup(attribute_name.clone()) {
+            .Some(t) => { mut_type = t.clone() },
+            .None => {}
+        }
+    }
+    if nb.geometry_attributes.contains(attribute_name) == false {
+        nb.geometry_attributes.insert(attribute_name.clone(), mut_type.clone())
+    }
+    g.nodeBuilder = nb
+    let present = false
+    for i in 0..g.stage_attributes.len() {
+        if g.stage_attributes[i].name == attribute_name { present = true }
+    }
+    if present == false {
+        g.stage_attributes.push(three.nodes.NodeAttribute.new(attribute_name.clone(), mut_type.clone()))
+    }
+    let wb = g.builder.clone()
+    if g.stage != "vertex" {
+        // Fragment stage: attributes are vertex inputs, so route the value through a
+        // synthesized varying (`v_uv`, ...) assigned in the vertex flow.
+        let vname = "v_${attribute_name}"
+        let mut_known = false
+        for i in 0..g.varyings.len() {
+            if g.varyings[i].var.name == vname { mut_known = true }
+        }
+        if mut_known == false {
+            let v = three.nodes.NodeVarying.new(vname.clone(), mut_type.clone(), .None, .None)
+            v.needs_interpolation = true
+            g.varyings.push(v.clone())
+            g.vertex.flow = "${g.vertex.flow}\tvaryings.${vname} = ${attribute_name};\n"
+        }
+        let mut_present = false
+        for i in 0..g.vertex.attributes.len() {
+            if g.vertex.attributes[i].name == attribute_name { mut_present = true }
+        }
+        if mut_present == false {
+            g.vertex.attributes.push(three.nodes.NodeAttribute.new(attribute_name.clone(), mut_type.clone()))
+        }
+        return wb.format(vname, mut_type, output)
+    }
+    return wb.format(attribute_name, mut_type, output)
+}
+
+/// `BufferAttributeNode` -> vertex `@location` input (compute: attribute; fragment:
+/// synthesized varying assigned in the vertex flow). Records the vertex buffer layout
+/// facts in `g.buffer_attributes`.
+fn graphBuildBufferAttribute(mut g: WGSLNodeGraph, n: three.nodes.Node, buffer_type: Option<str>, buffer_stride: u64, buffer_offset: u64, instanced: bool, output: str) -> str {
+    let mut_type = match buffer_type {
+        .Some(t) => t.clone(),
+        .None => "float"
+    }
+    let nb = g.nodeBuilder.clone()
+    let mut_name = n.name.clone()
+    if mut_name == "" {
+        match nb.context.node_name.clone() {
+            .Some(nm) => {
+                mut_name = nm
+                nb.context.node_name = .None
+            },
+            .None => {
+                mut_name = "nodeAttribute${nb.next_attribute}"
+                nb.next_attribute += 1u64
+            }
+        }
+    }
+    if nb.geometry_attributes.contains(mut_name.clone()) == false {
+        nb.geometry_attributes.insert(mut_name.clone(), mut_type.clone())
+    }
+    g.nodeBuilder = nb
+    // record buffer layout facts once
+    let known = false
+    for i in 0..g.buffer_attributes.len() {
+        if g.buffer_attributes[i].name == mut_name { known = true }
+    }
+    if known == false {
+        g.buffer_attributes.push(WGSLGraphBufferAttribute { name: mut_name.clone(), type_name: mut_type.clone(), stride: buffer_stride, offset: buffer_offset, instanced: instanced })
+    }
+    let wb = g.builder.clone()
+    if g.stage == "vertex" || g.stage == "compute" {
+        let present = false
+        for i in 0..g.stage_attributes.len() {
+            if g.stage_attributes[i].name == mut_name { present = true }
+        }
+        if present == false {
+            g.stage_attributes.push(three.nodes.NodeAttribute.new(mut_name.clone(), mut_type.clone()))
+        }
+        return wb.format(mut_name, mut_type, output)
+    }
+    // fragment stage: route through a synthesized varying assigned in the vertex flow
+    let vname = "${mut_name}Varying"
+    let mut_known = false
+    for i in 0..g.varyings.len() {
+        if g.varyings[i].var.name == vname { mut_known = true }
+    }
+    if mut_known == false {
+        let v = three.nodes.NodeVarying.new(vname.clone(), mut_type.clone(), .None, .None)
+        v.needs_interpolation = true
+        g.varyings.push(v.clone())
+        g.vertex.flow = "${g.vertex.flow}\tvaryings.${vname} = ${mut_name};\n"
+    }
+    let mut_present = false
+    for i in 0..g.vertex.attributes.len() {
+        if g.vertex.attributes[i].name == mut_name { mut_present = true }
+    }
+    if mut_present == false {
+        g.vertex.attributes.push(three.nodes.NodeAttribute.new(mut_name.clone(), mut_type.clone()))
+    }
+    return wb.format(vname, mut_type, output)
+}
+
+/// `UniformArrayNode` -> padded uniform buffer binding (`buffer` uniform) returning
+/// `name.value` formatted from the padded type to the output type.
+fn graphBuildUniformArray(mut g: WGSLNodeGraph, n: three.nodes.Node, element_type: str, buffer_count: u64, buffer_type: str, value: Vec<f64>, output: str) -> str {
+    let padded = if element_type == "mat2" {
+        "mat2".clone()
+    } else if buffer_type != "" {
+        buffer_type.clone()
+    } else {
+        three.nodes.uniform_array_padded_type(element_type.clone(), false)
+    }
+    let grp = three.nodes.object_group()
+    let order = grp.uniform_group_value().order.to_i64()
+    let buffer = WGSLBufferBindingInfo { buffer_type: padded.clone(), bufferCount: buffer_count, isStorageBufferNode: false, isStorageStructNode: false, isAtomic: false, access: "readOnly".clone() }
+    let u = graphRegisterBufferUniform(mut g, n.id, n.name.clone(), "buffer".clone(), "object".clone(), order, buffer, padded.clone())
+    g.buffer_values.insert(n.id, value.clone())
+    let wb = g.builder.clone()
+    return wb.format("${u.name}.value", padded, output)
+}
+
+/// `BufferNode` -> uniform buffer binding (`buffer` uniform) returning `name.value`.
+fn graphBuildBuffer(mut g: WGSLNodeGraph, n: three.nodes.Node, buffer_type: str, buffer_count: u64, output: str) -> str {
+    let bt = if buffer_type != "" { buffer_type.clone() } else { "vec4".clone() }
+    let grp = three.nodes.object_group()
+    let order = grp.uniform_group_value().order.to_i64()
+    let buffer = WGSLBufferBindingInfo { buffer_type: bt.clone(), bufferCount: buffer_count, isStorageBufferNode: false, isStorageStructNode: false, isAtomic: false, access: "readOnly".clone() }
+    let u = graphRegisterBufferUniform(mut g, n.id, n.name.clone(), "buffer".clone(), "object".clone(), order, buffer, bt.clone())
+    g.buffer_values.insert(n.id, Vec.new<f64>())
+    let wb = g.builder.clone()
+    return wb.format("${u.name}.value", bt, output)
+}
+
+/// `StorageBufferNode` -> storage buffer binding (`storageBuffer` uniform) returning
+/// `name` (storage struct) or `name.value` (array).
+fn graphBuildStorageBuffer(mut g: WGSLNodeGraph, n: three.nodes.Node, buffer_type: str, buffer_count: u64, access: str, is_atomic: bool, is_struct: bool, output: str) -> str {
+    let bt = if buffer_type != "" { buffer_type.clone() } else { "vec4".clone() }
+    let grp = three.nodes.object_group()
+    let order = grp.uniform_group_value().order.to_i64()
+    let buffer = WGSLBufferBindingInfo { buffer_type: bt.clone(), bufferCount: buffer_count, isStorageBufferNode: true, isStorageStructNode: is_struct, isAtomic: is_atomic, access: access.clone() }
+    let u = graphRegisterBufferUniform(mut g, n.id, n.name.clone(), "storageBuffer".clone(), "object".clone(), order, buffer, bt.clone())
+    g.buffer_values.insert(n.id, Vec.new<f64>())
+    let wb = g.builder.clone()
+    let snippet = if is_struct == true { u.name.clone() } else { "${u.name}.value" }
+    return wb.format(snippet, bt, output)
+}
+
+/// `StorageTextureNode` -> storage texture binding (`texture_storage_*`) with
+/// `textureStore(...)` flow (store node present) or `textureLoad(...)` (read chain).
+fn graphBuildStorageTexture(mut g: WGSLNodeGraph, n: three.nodes.Node, texture: Option<three.textures.Texture>, uvNode: Option<three.nodes.Node>, storeNode: Option<three.nodes.Node>, mip_level: f64, access: str, output: str) -> str {
+    let _ = mip_level
+    let tex = match texture.clone() {
+        .Some(t) => t,
+        .None => three.textures.Texture.default()
+    }
+    let info = graphTextureInfo(three.nodes.TextureInfo {}, texture.clone(), false, false)
+    info.isStorageTextureNode = true
+    info.isStorageTexture = true
+    info.access = access.clone()
+    info.type_name = "storageTexture".clone()
+    if tex.isData3DTexture == true { info.is3DTexture = true }
+    if tex.isArrayTexture == true { info.isArrayTexture = true }
+    let fmt_opt = getFormat(TextureFormatInfo { format: tex.format, type: tex.type, normalized: tex.normalized, transfer: three.nodes.color_space_transfer(tex.colorSpace.clone()), isCompressedTexture: false, isCompressedArrayTexture: false }, true)
+    match fmt_opt {
+        .Some(f) => { info.storageFormat = f.clone() },
+        .None => { info.storageFormat = "rgba8unorm".clone() }
+    }
+    let uname = if tex.name != "" { tex.name.clone() } else { "storageTexture${n.id}" }
+    let grp = three.nodes.object_group()
+    let order = grp.uniform_group_value().order.to_i64()
+    let u = graphRegisterUniform(mut g, n.id, uname, "storageTexture".clone(), "object".clone(), order, .Null, .Some(info.clone()))
+    g.texture_values.insert(n.id, tex.clone())
+    if output == "property" { return u.name.clone() }
+    let uv_source = match uvNode {
+        .Some(x) => x,
+        .None => three.nodes.uv(0u64)
+    }
+    let uv_type = if info.is3DTexture == true { "uvec3" } else { "uvec2" }
+    let uv_snippet = graphBuildNode(mut g, uv_source, uv_type)
+    let comp = g.builder.getComponentTypeFromTexture(info.clone())
+    let wb = g.builder.clone()
+    match storeNode {
+        .Some(st) => {
+            let store_type = wb.getTypeFromLength(4u64, comp)
+            let store_snippet = graphBuildNode(mut g, st, store_type)
+            let wb2 = g.builder.clone()
+            let snippet = wb2.generateTextureStore(info.clone(), u.name.clone(), uv_snippet.clone(), .None, store_snippet)
+            graphLine(mut g, snippet)
+            return ""
+        },
+        .None => {}
+    }
+    let wb2 = g.builder.clone()
+    let snippet = wb2.generateStorageTextureLoad(info.clone(), u.name.clone(), uv_snippet.clone(), .None, .None, .None)
+    let out_type = wb.getTypeFromLength(4u64, comp)
+    let formatted = wb.format(snippet, out_type.clone(), out_type.clone())
+    return wb.format(formatted, out_type, output)
+}
+
+/// `EnvironmentNode` -> emits `radiance += ...; irradiance += ...;` using real PMREM
+/// cube sampling (`PMREMNode` -> `CubeTextureNode`) for the environment texture.
+fn graphBuildEnvironment(mut g: WGSLNodeGraph, env_node: Option<three.nodes.Node>, env_texture: Option<u64>, env_intensity: f64, use_anisotropy: bool, use_retroreflection: bool, roughness: Option<three.nodes.Node>, normal_view: Option<three.nodes.Node>, normal_world: Option<three.nodes.Node>, output: str) -> str {
+    let _ = env_node
+    let _ = use_anisotropy
+    let _ = output
+    match env_texture {
+        .Some(tex_handle) => {},
+        .None => return ""
+    }
+    let tex_handle = env_texture ?? 0u64
+    let nb = g.nodeBuilder.clone()
+    let rough = match roughness.clone() {
+        .Some(r) => r,
+        .None => three.nodes.roughness()
+    }
+    let nview = match normal_view.clone() {
+        .Some(v) => v,
+        .None => three.nodes.normalView(nb.clone())
+    }
+    let nworld = match normal_world.clone() {
+        .Some(w) => w,
+        .None => three.nodes.normalWorld(nb.clone())
+    }
+    let pmrem = three.nodes.pmremTexture(.Some(tex_handle), .None, .None)
+    let uv = three.nodes.create_radiance_context_uv(rough.clone(), nview.clone(), nb.clone())
+    let mut_radiance = three.nodes.pmrem_node_with_uv(pmrem, uv, rough.clone()).mul(three.nodes.materialEnvIntensity())
+    let radiance: three.nodes.Node = if use_retroreflection == true {
+        let pmrem2 = three.nodes.pmremTexture(.Some(tex_handle), .None, .None)
+        let retro_uv = three.nodes.create_retro_radiance_context_uv(rough.clone(), nview.clone(), nb.clone())
+        let retro = three.nodes.pmrem_node_with_uv(pmrem2, retro_uv, rough.clone())
+        let factor = three.nodes.property("float", "Retroreflectivity", .None).clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+        three.nodes.isolate(factor.mix(mut_radiance, retro))
+    } else {
+        three.nodes.isolate(mut_radiance)
+    }
+    let pmrem3 = three.nodes.pmremTexture(.Some(tex_handle), .None, .None)
+    let irradiance = three.nodes.pmrem_node_with_uv(pmrem3, nworld, three.nodes.float(1.0)).mul(three.nodes.float(std.f64.PI * env_intensity))
+    let irr = three.nodes.isolate(irradiance)
+    let ctx = three.nodes.LightingContext.new()
+    let a1 = ctx.radiance.addAssign(radiance)
+    let a2 = ctx.irradiance.addAssign(irr)
+    let _ = graphBuildNode(mut g, a1, "void")
+    let _ = graphBuildNode(mut g, a2, "void")
+    return ""
+}
+
+/// `VaryingNode` -> vertex `varyings.name = ...` / fragment argument `name`.
+fn graphBuildVarying(mut g: WGSLNodeGraph, n: three.nodes.Node, child: three.nodes.Node, interpolation_type: Option<str>, interpolation_sampling: Option<str>, type_name: str, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let nm: Option<str> = if n.name != "" { .Some(n.name.clone()) } else { .None }
+    let v = nb.get_varying_from_node(n, nm, type_name.clone(), interpolation_type, interpolation_sampling)
+    v.needs_interpolation = true
+    nb.update_varying(v.clone())
+    g.nodeBuilder = nb
+    let known = false
+    for i in 0..g.varyings.len() {
+        if g.varyings[i].var.name == v.var.name {
+            g.varyings[i] = v.clone()
+            known = true
+        }
+    }
+    if known == false { g.varyings.push(v.clone()) }
+    let wb = g.builder.clone()
+    let property = if g.stage == "vertex" { "varyings.${v.var.name}" } else { v.var.name.clone() }
+    if g.stage == "fragment" {
+        return wb.format(property, type_name, output)
+    }
+    let snippet = graphBuildNode(mut g, child, type_name)
+    graphLine(mut g, "${property} = ${snippet}")
+    return wb.format(property, type_name, output)
+}
+
+/// `VarNode` -> module-scope `var name : type;` + flow assignment (`const` / `let` for read-only).
+fn graphBuildVar(mut g: WGSLNodeGraph, n: three.nodes.Node, child: three.nodes.Node, read_only: bool, address_space: Option<str>, type_name: str, output: str) -> str {
+    if type_name == "void" {
+        return graphBuildNode(mut g, child, "")
+    }
+    let nb = g.nodeBuilder.clone()
+    let vector_type = nb.get_vector_type(type_name)
+    let nm: Option<str> = if n.name != "" { .Some(n.name.clone()) } else { .None }
+    let node_var = nb.get_var_from_node(n, nm, vector_type.clone(), read_only, n.assignable, address_space)
+    g.nodeBuilder = nb
+    let property = node_var.name.clone()
+    let wb = g.builder.clone()
+    if read_only == true {
+        if g.declared.contains(property.clone()) == true {
+            return wb.format(property, type_name, output)
+        }
+        let deterministic = graphIsDeterministic(child)
+        g.no_cache_depth += 1u64
+        let snippet = graphBuildNode(mut g, child, vector_type)
+        g.no_cache_depth -= 1u64
+        g.declared.insert(property.clone(), true)
+        if deterministic == true {
+            // deterministic const: module-scope `const name = <const-expr>;`
+            g.stage_codes.push("const ${property} = ${snippet};")
+        } else {
+            graphLine(mut g, "let ${property} = ${snippet}")
+        }
+    } else {
+        let present = false
+        for i in 0..g.stage_vars.len() {
+            if g.stage_vars[i].name == property { present = true }
+        }
+        if present == true {
+            return wb.format(property, type_name, output)
+        }
+        g.no_cache_depth += 1u64
+        let snippet = graphBuildNode(mut g, child, vector_type)
+        g.no_cache_depth -= 1u64
+        g.stage_vars.push(node_var.clone())
+        graphLine(mut g, "${property} = ${snippet}")
+    }
+    return wb.format(property, type_name, output)
+}
+
+/// `AssignNode` -> `<target> = <source>` (flow line for void / `output == "void"`).
+/// When swizzle assignment is unavailable (WGSL backend) and the target is a reordered
+/// multi-component split (`v.zy = rhs`), the source is stored in a temporary and each
+/// target component is assigned separately (AssignNode.blood split-assign rule).
+fn graphBuildAssign(mut g: WGSLNodeGraph, target: three.nodes.Node, source: three.nodes.Node, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let target_type = graphNodeType(mut g, target)
+    let needs_split = three.nodes.assign_target_needs_split_assign(target, nb)
+    if needs_split == true {
+        let target_snippet = graphBuildNode(mut g, target, "")
+        let source_snippet = graphBuildNode(mut g, source, target_type.clone())
+        let source_var = nb.get_var_from_node(target, .None, target_type.clone(), false, false, .None)
+        let source_property = source_var.name.clone()
+        let present = false
+        for i in 0..g.stage_vars.len() {
+            if g.stage_vars[i].name == source_property { present = true }
+        }
+        if present == false { g.stage_vars.push(source_var.clone()) }
+        g.nodeBuilder = nb
+        graphLine(mut g, "${source_property} = ${source_snippet}")
+        match target.kind {
+            .Split { source: split_source, components } => {
+                let old_ctx = g.nodeBuilder.context.clone()
+                g.nodeBuilder.context = three.nodes.NodeContext.new().with_assign()
+                let target_root = graphBuildNode(mut g, split_source, "")
+                g.nodeBuilder.context = old_ctx
+                let i: u64 = 0u64
+                for c in components.chars() {
+                    let component = std.text.from_utf8_slice([c.to_u8()]) ?? ""
+                    graphLine(mut g, "${target_root}.${component} = ${source_property}[ ${i} ]")
+                    i += 1u64
+                }
+            },
+            _ => {}
+        }
+        let wb = g.builder.clone()
+        return wb.format(target_snippet, target_type, output)
+    }
+    let target_snippet = graphBuildNode(mut g, target, "")
+    let source_snippet = graphBuildNode(mut g, source, target_type.clone())
+    let source_type = graphNodeType(mut g, source)
+    let mut_snippet = "${target_snippet} = ${source_snippet}"
+    if output == "void" || source_type == "void" {
+        graphLine(mut g, mut_snippet)
+        if output != "void" { mut_snippet = target_snippet.clone() }
+    }
+    let wb = g.builder.clone()
+    return wb.format(mut_snippet, target_type, output)
+}
+
+/// `TextureNode` -> sampler + texture bindings and `textureSample*`.
+fn graphBuildTexture(mut g: WGSLNodeGraph, n: three.nodes.Node, info: three.nodes.TextureInfo, t: three.nodes.TextureNode, uvNode: Option<three.nodes.Node>, levelNode: Option<three.nodes.Node>, biasNode: Option<three.nodes.Node>, compareNode: Option<three.nodes.Node>, depthNode: Option<three.nodes.Node>, gradNode: Option<Vec<three.nodes.Node>>, gatherNode: Option<three.nodes.Node>, offsetNode: Option<three.nodes.Node>, sampler: bool, cube: bool, output: str) -> str {
+    let mut_info = info.clone()
+    let texture_property = three.nodes.texture_node_property(mut_info.clone())
+    let tinfo = graphTextureInfo(mut_info.clone(), t.value.clone(), cube, compareNode.is_some())
+    let uniform_type = if tinfo.isCubeTexture == true { "cubeTexture" } else if tinfo.isData3DTexture == true { "texture3D" } else { "texture" }
+    // TextureNode extends UniformNode in three.js: default group is objectGroup.
+    let u = graphRegisterUniform(mut g, n.id, texture_property, uniform_type, "object", 1i64, .Null, .Some(tinfo.clone()))
+    // record the Texture value for the frame layer (layout / bind group / upload)
+    match t.value.clone() {
+        .Some(tex) => { g.texture_values.insert(n.id, tex.clone()) },
+        .None => {}
+    }
+    if output == "property" {
+        return u.name.clone()
+    }
+    if output == "sampler" || output == "samplerComparison" {
+        return "${u.name}_sampler"
+    }
+
+    // UV argument
+    let uv_type = if sampler == false { "uvec2" } else if tinfo.isCubeTexture == true { "vec3" } else if tinfo.isData3DTexture == true { "vec3" } else { "vec2" }
+    let uv_source = match uvNode {
+        .Some(uv_node) => uv_node,
+        .None => three.nodes.uv(mut_info.channel)
+    }
+    let uv_snippet = graphBuildNode(mut g, uv_source, uv_type)
+
+    let depth_snippet: Option<str> = match depthNode {
+        .Some(d) => .Some(graphBuildNode(mut g, d, "int")),
+        .None => if tinfo.isArrayTexture == true && tinfo.isData3DTexture == false { .Some("0") } else { .None }
+    }
+    let offset_snippet: Option<str> = match offsetNode {
+        .Some(o) => .Some(graphBuildNode(mut g, o, "ivec2")),
+        .None => .None
+    }
+    let level_snippet: Option<str> = match levelNode {
+        .Some(l) => .Some(graphBuildNode(mut g, l, "float")),
+        .None => .None
+    }
+    let bias_snippet: Option<str> = match biasNode {
+        .Some(b) => .Some(graphBuildNode(mut g, b, "float")),
+        .None => .None
+    }
+    let compare_snippet: Option<str> = match compareNode {
+        .Some(c) => .Some(graphBuildNode(mut g, c, "float")),
+        .None => .None
+    }
+    let gather_snippet: Option<str> = match gatherNode {
+        .Some(gn) => .Some(graphBuildNode(mut g, gn, "int")),
+        .None => .None
+    }
+    let mut_grad: Vec<str> = Vec.new()
+    match gradNode {
+        .Some(gs) => {
+            for i in 0..gs.len() {
+                if i < 2u64 { mut_grad.push(graphBuildNode(mut g, gs[i].clone(), "vec2")) }
+            }
+        },
+        .None => {}
+    }
+
+    let wb = g.builder.clone()
+    let mut_snippet = ""
+    if sampler == false {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureLoad(tinfo.clone(), u.name.clone(), uv_snippet.clone(), level_snippet.clone(), depth_snippet.clone(), offset_snippet.clone())
+        g.builder = wb2
+    } else if compare_snippet.is_some() == true && gather_snippet.is_some() == true {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureGatherCompare(tinfo.clone(), u.name.clone(), uv_snippet.clone(), compare_snippet ?? "0.0", depth_snippet.clone(), offset_snippet.clone())
+        g.builder = wb2
+    } else if compare_snippet.is_some() == true {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureCompare(tinfo.clone(), u.name.clone(), uv_snippet.clone(), compare_snippet ?? "0.0", depth_snippet.clone(), offset_snippet.clone(), g.stage.clone())
+        g.builder = wb2
+    } else if gather_snippet.is_some() == true {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureGather(tinfo.clone(), u.name.clone(), uv_snippet.clone(), gather_snippet ?? "0", depth_snippet.clone(), offset_snippet.clone())
+        g.builder = wb2
+    } else if mut_grad.len() >= 2u64 {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureGrad(tinfo.clone(), u.name.clone(), uv_snippet.clone(), [mut_grad[0].clone(), mut_grad[1].clone()], depth_snippet.clone(), offset_snippet.clone(), g.stage.clone())
+        g.builder = wb2
+    } else if level_snippet.is_some() == true {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureLevel(tinfo.clone(), u.name.clone(), uv_snippet.clone(), level_snippet ?? "0.0", depth_snippet.clone(), offset_snippet.clone())
+        g.builder = wb2
+    } else if bias_snippet.is_some() == true {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTextureBias(tinfo.clone(), u.name.clone(), uv_snippet.clone(), bias_snippet ?? "0.0", depth_snippet.clone(), offset_snippet.clone(), g.stage.clone())
+        g.builder = wb2
+    } else {
+        let wb2 = g.builder.clone()
+        mut_snippet = wb2.generateTexture(tinfo.clone(), u.name.clone(), uv_snippet.clone(), depth_snippet.clone(), offset_snippet.clone(), g.stage.clone())
+        g.builder = wb2
+    }
+    let node_type = three.nodes.texture_node_type_for(mut_info.clone())
+    let snippet_type = if tinfo.isDepthTexture == true && gather_snippet.is_some() == false { "float" } else if tinfo.type_ == three.constants.UnsignedIntType { "uvec4" } else if tinfo.type_ == three.constants.IntType { "ivec4" } else { "vec4" }
+    let formatted = wb.format(mut_snippet, snippet_type, node_type.clone())
+    return wb.format(formatted, node_type, output)
+}
+
+/// `OutputStructNode` -> `FragmentOutput` struct + `output.m<i> = ...` flow lines.
+fn graphBuildOutputStruct(mut g: WGSLNodeGraph, n: three.nodes.Node, members: Vec<three.nodes.Node>) -> str {
+    let struct_name = "FragmentOutput"
+    let wgsl_members: Vec<WGSLStructMember> = Vec.new()
+    let i: u64 = 0u64
+    while i < members.len() {
+        let member = members[i].clone()
+        let mt = graphNodeType(mut g, member)
+        wgsl_members.push(WGSLStructMember { name: "m${i}", type_name: mt.clone(), index: i })
+        let snippet = graphBuildNode(mut g, member, mt)
+        graphLine(mut g, "output.m${i} = ${snippet}")
+        i += 1u64
+    }
+    let st = WGSLStruct { name: struct_name.clone(), members: wgsl_members, output: true }
+    let present = false
+    for k in 0..g.fragment.structs.len() {
+        if g.fragment.structs[k].name == struct_name { present = true }
+    }
+    if present == false { g.fragment.structs.push(st) }
+    g.fragment_output_struct = true
+    return "output"
+}
+
+// ---------------------------------------------------------------------------
+// Flow control / functions / data nodes / accessors
+// ---------------------------------------------------------------------------
+
+/// `ConditionalNode` -> WGSL `select( else, if, cond )`.
+fn graphBuildConditional(mut g: WGSLNodeGraph, c: three.nodes.ConditionalNode, type_name: str, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let mut_type = type_name.clone()
+    if mut_type == "" || mut_type == "void" { mut_type = graphNodeType(mut g, c.ifNode) }
+    let cond_type = graphNodeType(mut g, c.condNode)
+    let cond_out = "bool"
+    if nb.getTypeLength(cond_type) > 1u64 {
+        cond_out = nb.change_component_type(mut_type.clone(), "bool")
+    }
+    let cond = graphBuildNode(mut g, c.condNode, cond_out)
+    let if_snippet = graphBuildNode(mut g, c.ifNode, mut_type.clone())
+    let else_snippet = ""
+    match c.elseNode {
+        .Some(e) => { else_snippet = graphBuildNode(mut g, e, mut_type.clone()) },
+        .None => { else_snippet = nb.generateConst(mut_type.clone()) }
+    }
+    let wb = g.builder.clone()
+    let snippet = "select( ${else_snippet}, ${if_snippet}, ${cond} )"
+    if output == "void" { return "" }
+    return wb.format(snippet, mut_type, output)
+}
+
+/// `LoopNode` -> nested WGSL `for ( var i : i32 = 0; i < n; i++ ) { ... }` loops with the
+/// body emitted inside the braces (or `while ( cond )` for `isWhile` params).
+fn graphBuildLoop(mut g: WGSLNodeGraph, params: Vec<three.nodes.LoopParam>, body: Option<three.nodes.Node>) -> str {
+    let nb = g.nodeBuilder.clone()
+    let loopNode = three.nodes.LoopNode.new(params.clone())
+    for i in 0..params.len() {
+        let p = params[i].clone()
+        if p.isWhile == true {
+            graphRawLine(mut g, "while ( ${p.end} ) {")
+        } else {
+            let name = if p.name != "" { p.name.clone() } else { loopNode.getVarName(i) }
+            let wtype = nb.get_type(p.type.clone())
+            let start = if p.start != "" { p.start.clone() } else { nb.generateConst(p.type.clone()) }
+            let end = if p.end != "" { p.end.clone() } else { nb.generateConst(p.type.clone()) }
+            let condition = if p.condition != "" { p.condition.clone() } else { "<" }
+            let update = if p.update != "" {
+                p.update.clone()
+            } else if p.type == "int" || p.type == "uint" {
+                if condition.contains("<") { "${name}++" } else { "${name}--" }
+            } else if condition.contains("<") {
+                "${name} += 1.0"
+            } else {
+                "${name} -= 1.0"
+            }
+            graphRawLine(mut g, "for ( var ${name} : ${wtype} = ${start}; ${name} ${condition} ${end}; ${update} ) {")
+        }
+    }
+    match body {
+        .Some(b) => {
+            let _ = graphBuildNode(mut g, b, "void")
+        },
+        .None => {}
+    }
+    for _ in 0..params.len() {
+        graphRawLine(mut g, "}")
+    }
+    return ""
+}
+
+/// `CodeNode` -> raw WGSL snippet (includes registered as extra declarations).
+fn graphBuildCode(mut g: WGSLNodeGraph, n: three.nodes.Node, code: str, includes: Vec<str>, language: str, output: str) -> str {
+    let _ = language
+    for i in 0..includes.len() {
+        graphIncludeEntry(mut g, includes[i].clone())
+    }
+    let nb = g.nodeBuilder.clone()
+    let type_name = graphNodeType(mut g, n)
+    if type_name == "code" || type_name == "" {
+        if output == "void" {
+            graphRawLine(mut g, code)
+            return ""
+        }
+        return code.clone()
+    }
+    let wb = g.builder.clone()
+    if output == "void" {
+        graphRawLine(mut g, code)
+        return ""
+    }
+    return wb.format(code, type_name, output)
+}
+
+/// `FunctionCallNode` -> WGSL function declaration (parsed via `WGSLNodeFunction`,
+/// emitted once before the entry points) + `name( args )` call.
+fn graphBuildFunctionCall(mut g: WGSLNodeGraph, n: three.nodes.Node, code: str, includes: Vec<str>, language: str, pure: bool, parameters: Vec<three.nodes.Node>, uses_named: bool, named_keys: Vec<str>, named_values: Vec<three.nodes.Node>, output: str) -> str {
+    let _ = language
+    let _ = pure
+    for i in 0..includes.len() {
+        graphIncludeEntry(mut g, includes[i].clone())
+    }
+    let wf = WGSLNodeFunction.new(code)
+    let fn_name = wf.function.name.clone()
+    if fn_name == "" { fn_name = "tslFunction${n.id}" }
+    let decl = wf.getCode(fn_name.clone())
+    graphIncludeFunction(mut g, fn_name.clone(), decl)
+    let inputs = wf.function.inputs.clone()
+    let nb = g.nodeBuilder.clone()
+    let args: Vec<str> = Vec.new()
+    if uses_named == false {
+        let count = if parameters.len() < inputs.len() { parameters.len() } else { inputs.len() }
+        for i in 0..count {
+            let it = inputs[i].type_name.clone()
+            args.push(graphBuildNode(mut g, parameters[i].clone(), it))
+        }
+    } else {
+        for i in 0..inputs.len() {
+            let iname = inputs[i].name.clone()
+            let it = inputs[i].type_name.clone()
+            let found = false
+            for k in 0..named_keys.len() {
+                if named_keys[k] == iname && k < named_values.len() {
+                    args.push(graphBuildNode(mut g, named_values[k].clone(), it.clone()))
+                    found = true
+                }
+            }
+            if found == false { args.push(nb.generateConst(it.clone())) }
+        }
+    }
+    let call = "${fn_name}( ${std.text.join(args, ", ")} )"
+    let out_type = wf.function.type_name.clone()
+    if out_type == "void" || output == "void" {
+        graphRawLine(mut g, call)
+        return ""
+    }
+    let wb = g.builder.clone()
+    return wb.format(call, out_type, output)
+}
+
+/// `IndexNode` -> vertex/compute builtins (`vertexIndex`, `instanceIndex`, ...) or a
+/// synthesized fragment varying assigned in the vertex flow.
+fn graphBuildIndex(mut g: WGSLNodeGraph, n: three.nodes.Node, scope: str, type_name: str, output: str) -> str {
+    let builtin_name = ""
+    let prop = ""
+    let needs_subgroups = false
+    if scope == "vertex" {
+        builtin_name = "vertex_index"
+        prop = "vertexIndex"
+    } else if scope == "instance" {
+        builtin_name = "instance_index"
+        prop = "instanceIndex"
+    } else if scope == "invocationLocal" {
+        builtin_name = "local_invocation_index"
+        prop = "invocationLocalIndex"
+    } else if scope == "invocationSubgroup" {
+        builtin_name = "subgroup_invocation_id"
+        prop = "invocationSubgroupIndex"
+        needs_subgroups = true
+    } else if scope == "subgroup" {
+        builtin_name = "subgroup_id"
+        prop = "subgroupIndex"
+        needs_subgroups = true
+    } else {
+        graphUnsupported(mut g, "IndexNode:${scope}")
+        return ""
+    }
+    let wb0 = g.builder.clone()
+    if needs_subgroups == true {
+        wb0.enableSubGroups()
+    }
+    let builtin_prop = wb0.getBuiltin(builtin_name, prop, "u32", "attribute")
+    g.builder = wb0
+    let wb = g.builder.clone()
+    if g.stage == "vertex" || g.stage == "compute" {
+        return wb.format(builtin_prop, "uint", output)
+    }
+    // fragment: route through a synthesized varying assigned in the vertex flow
+    let vname = "v_index_${scope}"
+    let known = false
+    for i in 0..g.varyings.len() {
+        if g.varyings[i].var.name == vname { known = true }
+    }
+    if known == false {
+        let v = three.nodes.NodeVarying.new(vname.clone(), "uint", .None, .None)
+        v.needs_interpolation = false
+        g.varyings.push(v.clone())
+        g.vertex.flow = "${g.vertex.flow}\tvaryings.${vname} = ${builtin_prop};\n"
+    }
+    return wb.format(vname, "uint", output)
+}
+
+/// `PropertyNode` -> module-scope var (or varying) declaration + placeholder assignment.
+fn graphBuildProperty(mut g: WGSLNodeGraph, n: three.nodes.Node, varying: bool, placeholder: Option<three.nodes.Node>, type_name: str, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let mut_type = type_name.clone()
+    if mut_type == "output" { mut_type = nb.get_output_type(0u64) }
+    let name_opt: Option<str> = if n.name != "" { .Some(n.name.clone()) } else { .None }
+    if varying == true {
+        let v = nb.get_varying_from_node(n, name_opt, mut_type.clone(), .None, .None)
+        v.needs_interpolation = true
+        nb.update_varying(v.clone())
+        g.nodeBuilder = nb
+        let known = false
+        for i in 0..g.varyings.len() {
+            if g.varyings[i].var.name == v.var.name {
+                g.varyings[i] = v.clone()
+                known = true
+            }
+        }
+        if known == false { g.varyings.push(v.clone()) }
+        let wb = g.builder.clone()
+        let prop = if g.stage == "vertex" { "varyings.${v.var.name}" } else { v.var.name.clone() }
+        return wb.format(prop, mut_type, output)
+    }
+    let node_var = nb.get_var_from_node(n, name_opt, mut_type.clone(), false, false, .None)
+    let has_write = nb.has_write_usage(n)
+    g.nodeBuilder = nb
+    let prop = node_var.name.clone()
+    let present = false
+    for i in 0..g.stage_vars.len() {
+        if g.stage_vars[i].name == prop { present = true }
+    }
+    if present == false { g.stage_vars.push(node_var.clone()) }
+    match placeholder {
+        .Some(p) => {
+            if has_write == false {
+                let snippet = graphBuildNode(mut g, p, mut_type.clone())
+                graphLine(mut g, "${prop} = ${snippet}")
+            }
+        },
+        .None => {}
+    }
+    let wb = g.builder.clone()
+    return wb.format(prop, mut_type, output)
+}
+
+/// `Object3DNode` -> the scope's named uniform in the `object` group
+/// (`modelWorldMatrix`, `objectPosition`, `objectScale`, `objectViewPosition`, ...).
+fn graphBuildObject3D(mut g: WGSLNodeGraph, n: three.nodes.Node, scope: str, type_name: str, output: str) -> str {
+    let _ = n
+    let uname = "objectPosition"
+    if scope == "worldMatrix" { uname = "modelWorldMatrix" }
+    else if scope == "scale" { uname = "objectScale" }
+    else if scope == "viewPosition" { uname = "objectViewPosition" }
+    else if scope == "direction" { uname = "objectDirection" }
+    else if scope == "radius" { uname = "objectRadius" }
+    let utype = if scope == "worldMatrix" { "mat4" } else if scope == "radius" { "float" } else { "vec3" }
+    let grp = three.nodes.object_group()
+    let u = three.nodes.uniform(.Null, utype).setName(uname).setGroup(grp)
+    let _ = type_name
+    return graphBuildNode(mut g, u, output)
+}
+
+/// `TextureSizeNode` -> `textureDimensions( textureProperty, level )` (uvec2).
+fn graphBuildTextureSize(mut g: WGSLNodeGraph, n: three.nodes.Node, textureNode: three.nodes.Node, levelNode: Option<three.nodes.Node>, type_name: str, output: str) -> str {
+    let _ = n
+    let _ = type_name
+    // ensure the texture binding exists and fetch its property name + texture info
+    let property = graphBuildNode(mut g, textureNode, "property")
+    let tinfo = WGSLTextureInfo.new()
+    let stage_data = g.builder.clone().getDataFromNode(textureNode.id, g.stage.clone())
+    match stage_data.uniform {
+        .Some(u) => {
+            match u.texture {
+                .Some(info) => { tinfo = info.clone() },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let level = match levelNode {
+        .Some(l) => graphBuildNode(mut g, l, "int"),
+        .None => "0"
+    }
+    let wb = g.builder.clone()
+    let snippet = wb.generateTextureSize(tinfo, property, level)
+    let wb2 = g.builder.clone()
+    return wb2.format(snippet, "uvec2", output)
+}
+
+// ---------------------------------------------------------------------------
+// Expressions: Operator / Math / Join / Split (WGSL backend, children via graphBuildNode)
+// ---------------------------------------------------------------------------
+
+fn graphIncludeMethod(mut g: WGSLNodeGraph, method: str) {
+    if method.starts_with("tsl_") == false { return }
+    let name = method[4..method.len()].clone()
+    let present = false
+    for i in 0..g.polyfills.len() {
+        if g.polyfills[i] == name { present = true }
+    }
+    if present == false {
+        g.polyfills.push(name.clone())
+        let wb = g.builder.clone()
+        wb.include(name)
+        g.builder = wb
+    }
+}
+
+/// `OperatorNode.generate_with_backend(..., "wgsl")` with graph-built children.
+fn graphBuildOperator(mut g: WGSLNodeGraph, o: three.nodes.OperatorNode, output: str) -> str {
+    let op = o.op.clone()
+    let aNode = o.aNode.clone()
+    let bNode = o.bNode.clone()
+    let nb = g.nodeBuilder.clone()
+    let wb = g.builder.clone()
+    let type = o.generateNodeType(nb, output)
+    let mut_typeA = ""
+    let mut_typeB = ""
+    if type != "void" {
+        mut_typeA = graphNodeType(mut g, aNode)
+        mut_typeB = graphNodeType(mut g, bNode)
+        if op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!=" {
+            let aLen = nb.getTypeLength(mut_typeA)
+            let bLen = nb.getTypeLength(mut_typeB)
+            let length = if aLen > bLen { aLen } else { bLen }
+            let list: Vec<three.nodes.Node> = Vec.new()
+            list.push(aNode.clone())
+            list.push(bNode.clone())
+            let comp = three.nodes.math_promoted_component_type(nb, list)
+            mut_typeA = nb.getTypeFromLength(length, comp)
+            mut_typeB = mut_typeA.clone()
+        } else if op == ">>" || op == "<<" {
+            mut_typeA = type.clone()
+            mut_typeB = nb.change_component_type(mut_typeB, "uint")
+        } else if nb.is_matrix(mut_typeA) {
+            if nb.is_scalar(mut_typeB) {
+                mut_typeB = "float"
+            } else if nb.isVector(mut_typeB) {
+                mut_typeB = nb.get_vector_from_matrix(mut_typeA)
+            } else if nb.is_matrix(mut_typeB) {
+            } else {
+                mut_typeA = type.clone()
+                mut_typeB = type.clone()
+            }
+        } else if nb.is_matrix(mut_typeB) {
+            if nb.is_scalar(mut_typeA) {
+                mut_typeA = "float"
+            } else if nb.isVector(mut_typeA) {
+                mut_typeA = nb.get_vector_from_matrix(mut_typeB)
+            } else {
+                mut_typeA = type.clone()
+                mut_typeB = type.clone()
+            }
+        } else {
+            mut_typeA = type.clone()
+            mut_typeB = type.clone()
+        }
+    } else {
+        mut_typeA = type.clone()
+        mut_typeB = type.clone()
+    }
+    let a = graphBuildNode(mut g, aNode, mut_typeA.clone())
+    let b = graphBuildNode(mut g, bNode, mut_typeB.clone())
+    if output != "void" {
+        if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+            let snip = "( ${a} ${op} ${b} )"
+            return wb.format(snip, type, output)
+        } else if op == "%" {
+            if nb.isInteger(mut_typeB) {
+                let snip = "( ${a} % ${b} )"
+                return wb.format(snip, type, output)
+            }
+            let method = three.nodes.math_get_method("mod", type.clone(), "wgsl")
+            graphIncludeMethod(mut g, method.clone())
+            let snip = "${method}( ${a}, ${b} )"
+            return wb.format(snip, type, output)
+        } else if op == "!" {
+            return wb.format("( ! ${a} )", mut_typeA.clone(), output)
+        } else if op == "~" {
+            return wb.format("( ~ ${a} )", mut_typeA.clone(), output)
+        } else if op == "^^" {
+            graphIncludeMethod(mut g, "tsl_xor")
+            return wb.format("tsl_xor( ${a}, ${b} )", type, output)
+        }
+        if nb.is_matrix(mut_typeA) && nb.is_scalar(mut_typeB) {
+            let snip = "( ${b} ${op} ${a} )"
+            return wb.format(snip, type, output)
+        } else if nb.is_scalar(mut_typeA) && nb.is_matrix(mut_typeB) {
+            let snip = "${a} ${op} ${b}"
+            return wb.format(snip, type, output)
+        }
+        let snippet = "( ${a} ${op} ${b} )"
+        if type == "bool" && nb.isVector(mut_typeA) && nb.isVector(mut_typeB) {
+            return wb.format("all${snippet}", type, output)
+        }
+        return wb.format(snippet, type, output)
+    } else if mut_typeA != "void" {
+        if nb.is_matrix(mut_typeA) && nb.is_scalar(mut_typeB) {
+            let snip = "${b} ${op} ${a}"
+            return wb.format(snip, type, output)
+        }
+        let snip = "${a} ${op} ${b}"
+        return wb.format(snip, type, output)
+    }
+    return ""
+}
+
+/// `MathNode.generate_with_backend(..., "wgsl")` with graph-built children.
+fn graphBuildMath(mut g: WGSLNodeGraph, m: three.nodes.MathNode, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let wb = g.builder.clone()
+    let method = m.method.clone()
+    let type = m.generateNodeType(nb)
+    let inputType = m.getInputType(nb)
+    let a = m.aNode.clone()
+    if method == "negate" {
+        let av = graphBuildNode(mut g, a, inputType)
+        return wb.format("( - ${av} )", type, output)
+    }
+    let params: Vec<str> = Vec.new()
+    let mut_method_name = method.clone()
+    if method == "cross" {
+        let b = m.bNode ?? three.nodes.Node.new("")
+        params.push(graphBuildNode(mut g, a, type.clone()))
+        params.push(graphBuildNode(mut g, b, type.clone()))
+    } else if method == "refract" {
+        let b = m.bNode ?? three.nodes.Node.new("")
+        let c = m.cNode ?? three.nodes.Node.new("")
+        params.push(graphBuildNode(mut g, a, inputType.clone()))
+        params.push(graphBuildNode(mut g, b, inputType.clone()))
+        params.push(graphBuildNode(mut g, c, "float"))
+    } else if method == "mix" {
+        let b = m.bNode ?? three.nodes.Node.new("")
+        let c = m.cNode ?? three.nodes.Node.new("")
+        params.push(graphBuildNode(mut g, a, inputType.clone()))
+        params.push(graphBuildNode(mut g, b, inputType.clone()))
+        let nb2 = g.nodeBuilder.clone()
+        let cType = graphNodeType(mut g, c)
+        let cOut = if nb2.getTypeLength(cType) == 1u64 { "float" } else { inputType.clone() }
+        params.push(graphBuildNode(mut g, c, cOut))
+    } else {
+        if mut_method_name == "atan" && m.bNode.is_some() {
+            mut_method_name = "atan2"
+        }
+        if g.stage != "fragment" && (mut_method_name == "dFdx" || mut_method_name == "dFdy") {
+            mut_method_name = ""
+        }
+        params.push(graphBuildNode(mut g, a, inputType.clone()))
+        match m.bNode {
+            .Some(b) => { params.push(graphBuildNode(mut g, b, inputType.clone())) },
+            .None => {}
+        }
+        match m.cNode {
+            .Some(c) => { params.push(graphBuildNode(mut g, c, inputType.clone())) },
+            .None => {}
+        }
+    }
+    let fn_name = three.nodes.math_get_method(mut_method_name, type.clone(), "wgsl")
+    graphIncludeMethod(mut g, fn_name.clone())
+    let joined = std.text.join(params, ", ")
+    let snip = "${fn_name}( ${joined} )"
+    let wb2 = g.builder.clone()
+    return wb2.format(snip, type, output)
+}
+
+fn graphBuildJoin(mut g: WGSLNodeGraph, j: three.nodes.JoinNode, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let wb = g.builder.clone()
+    let type = j.generateNodeType(nb)
+    let maxLength = nb.getTypeLength(type)
+    let primitiveType = nb.getComponentType(type)
+    let snippetValues: Vec<str> = Vec.new()
+    let length: u64 = 0u64
+    for idx in 0..j.nodes.len() {
+        if length >= maxLength { break }
+        let input = j.nodes[idx].clone()
+        let mut_inputType = graphNodeType(mut g, input)
+        let mut_inputTypeLength = nb.getTypeLength(mut_inputType)
+        if length + mut_inputTypeLength > maxLength {
+            mut_inputTypeLength = maxLength - length
+            mut_inputType = nb.getTypeFromLength(mut_inputTypeLength, primitiveType.clone())
+        }
+        length += mut_inputTypeLength
+        let inputSnippet = graphBuildNode(mut g, input, mut_inputType.clone())
+        let inputPrimitiveType = nb.getComponentType(mut_inputType)
+        let mut_snippet = inputSnippet.clone()
+        if inputPrimitiveType != primitiveType {
+            let targetType = nb.getTypeFromLengthComp(mut_inputTypeLength, primitiveType.clone())
+            mut_snippet = wb.format(inputSnippet, mut_inputType, targetType)
+        }
+        snippetValues.push(mut_snippet.clone())
+    }
+    let snippet = "${wb.getType(type)}( ${std.text.join(snippetValues, ", ")} )"
+    return wb.format(snippet, type, output)
+}
+
+fn graphBuildSplit(mut g: WGSLNodeGraph, s: three.nodes.SplitNode, output: str) -> str {
+    let nb = g.nodeBuilder.clone()
+    let wb = g.builder.clone()
+    let sourceType = graphNodeType(mut g, s.source)
+    let nodeTypeLength = nb.getTypeLength(sourceType)
+    if nodeTypeLength > 1u64 {
+        let mut_type = ""
+        let componentsLength = s.getVectorLength()
+        if componentsLength >= nodeTypeLength {
+            mut_type = nb.getTypeFromLengthComp(s.getVectorLength(), nb.getComponentType(sourceType))
+        }
+        let nodeSnippet = graphBuildNode(mut g, s.source, mut_type.clone())
+        if s.components.len() == nodeTypeLength && s.components == "xyzw"[0..s.components.len()] {
+            return wb.format(nodeSnippet, mut_type, output)
+        }
+        let out_type = s.generateNodeType(g.nodeBuilder)
+        return wb.format("${nodeSnippet}.${s.components}", out_type, output)
+    }
+    return graphBuildNode(mut g, s.source, output)
+}
+
+
+// ---------------------------------------------------------------------------
+// Per-kind node builders (extracted from graphBuildNodeInner to keep its stack
+// frame small; deep expressions recurse through graphBuildNode).
+// ---------------------------------------------------------------------------
+
+fn graphBuildConvertNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Convert { source, convertTo } => {
+            let src_type = graphNodeType(mut g, source)
+            let s = graphBuildNode(mut g, source, src_type)
+            return wb.format(s, src_type, convertTo)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildMaterialReferenceNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .MaterialReference { property, input_type, material } => {
+            let r = three.nodes.MaterialReferenceNode.new(property, input_type, material)
+            let u = r.setup(g.nodeBuilder)
+            return graphBuildNode(mut g, u, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildShadowNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Shadow { light, shadow_map_type, reversed_depth_buffer, depth_layer } => {
+            let nb = g.nodeBuilder.clone()
+            let depth_texture = three.nodes.shadow_default_depth_texture()
+            let shadow_position = three.nodes.shadow_position_node(light, nb)
+            let layer: Option<three.nodes.Node> = if depth_layer == 0u64 { .None } else { .Some(three.nodes.float(depth_layer.to_f64())) }
+            match three.nodes.shadow_graph_build(nb, shadow_position, depth_texture, shadow_map_type, reversed_depth_buffer, layer) {
+                .Some(graph) => return graphBuildNode(mut g, graph, output),
+                .None => return graphBuildNode(mut g, three.nodes.float(1.0), output)
+            }
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildPMREMNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .PMREM { texture_handle, uv_node, level_node, max_lod } => {
+            let p = three.nodes.PMREMNode { node: graphBaseNode(n), value: .Some(texture_handle), uvNode: uv_node.clone(), levelNode: level_node.clone(), textureHandle: .Some(texture_handle), maxLod: max_lod }
+            match three.nodes.PMREMNode.setup(p, g.nodeBuilder.clone()) {
+                .Some(graph) => return graphBuildNode(mut g, graph, output),
+                .None => return ""
+            }
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildEnvironmentNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Environment { env_node, env_texture, env_intensity, use_anisotropy, use_retroreflection, roughness, normal_view, normal_world } => {
+            return graphBuildEnvironment(mut g, env_node, env_texture, env_intensity, use_anisotropy, use_retroreflection, roughness, normal_view, normal_world, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildLightsNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Lights { entries, model } => {
+            let nb = g.nodeBuilder.clone()
+            let graph = three.nodes.lights_graph_from_entries(entries, model, nb)
+            return graphBuildNode(mut g, graph, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildTextureKind(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Texture { value_id, value_name, value_type, value_format, value_channel, value_compare_function, value_is_array, value_generate_mipmaps, uvNode, levelNode, biasNode, compareNode, depthNode, gradNode, gatherNode, offsetNode, sampler, cube, texture, .. } => {
+            let info = three.nodes.texture_info_new(value_id, value_name.clone(), value_type, value_format, value_channel, value_compare_function.clone(), value_is_array, value_generate_mipmaps)
+            let t = three.nodes.texture_node_from_node(n)
+            t.value = texture.clone()
+            return graphBuildTexture(mut g, n, info, t, uvNode, levelNode, biasNode, compareNode, depthNode, gradNode, gatherNode, offsetNode, sampler, cube, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildStackNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Stack { nodes, output_node } => {
+            for i in 0..nodes.len() {
+                let item = nodes[i].clone()
+                let _ = graphBuildNode(mut g, item, "void")
+            }
+            match output_node {
+                .Some(o) => return graphBuildNode(mut g, o, output),
+                .None => return ""
+            }
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildBypassNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Bypass { output: outNode, call } => {
+            let callSnippet = graphBuildNode(mut g, call, "void")
+            if callSnippet != "" { graphLine(mut g, callSnippet) }
+            return graphBuildNode(mut g, outNode, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildContextNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Context { node: child, value } => {
+            let old = g.nodeBuilder.context.clone()
+            g.nodeBuilder.context = three.nodes.merge_context(old.clone(), value.clone())
+            let result = match child {
+                .Some(c) => graphBuildNode(mut g, c, output),
+                .None => ""
+            }
+            g.nodeBuilder.context = old
+            return result
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildOverrideContextNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .OverrideContext { flow_node, shader_stage, .. } => {
+            let old = g.nodeBuilder.context.clone()
+            let mut_ctx = old.clone()
+            match shader_stage {
+                .Some(s) => { mut_ctx.shader_stage = .Some(s.clone()) },
+                .None => {}
+            }
+            g.nodeBuilder.context = mut_ctx
+            let result = match flow_node {
+                .Some(f) => graphBuildNode(mut g, f, output),
+                .None => ""
+            }
+            g.nodeBuilder.context = old
+            return result
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildRangeNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    match n.kind {
+        .Range { min_node, max_node, salt } => {
+            let r = three.nodes.RangeNode { node: graphBaseNode(n), min_node: min_node.clone(), max_node: max_node.clone(), salt }
+            let nb = g.nodeBuilder.clone()
+            match three.nodes.RangeNode.setup(r, mut nb) {
+                .Some(out) => return graphBuildNode(mut g, out, output),
+                .None => {
+                    graphUnsupported(mut g, "RangeNode:noConst")
+                    return graphBuildNode(mut g, three.nodes.float(0.0), output)
+                }
+            }
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildStructTypeNode(mut g: WGSLNodeGraph, n: three.nodes.Node) -> str {
+    match n.kind {
+        .StructType { members_layout } => {
+            let name = if n.name != "" { n.name.clone() } else { "StructType" }
+            let members: Vec<WGSLStructMember> = Vec.new()
+            for i in 0..members_layout.len() {
+                let m = members_layout[i].clone()
+                members.push(WGSLStructMember { name: m.name.clone(), type_name: m.type_name.clone(), index: i })
+            }
+            graphRegisterStruct(mut g, name.clone(), members)
+            return name
+        },
+        _ => return "StructType"
+    }
+}
+
+fn graphBuildStructNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Struct { struct_type, values } => {
+            let struct_type_snippet = graphBuildNode(mut g, struct_type, "")
+            let wb2 = g.builder.clone()
+            let st = wb2.getType(struct_type_snippet.clone())
+            let args: Vec<str> = Vec.new()
+            for i in 0..values.len() {
+                let v = values[i].clone()
+                let vt = graphNodeType(mut g, v)
+                args.push(graphBuildNode(mut g, v, vt))
+            }
+            let snippet = "${st}( ${std.text.join(args, ", ")} )"
+            return wb.format(snippet, struct_type_snippet, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildMemberNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Member { structNode, property } => {
+            let m = three.nodes.MemberNode { node: graphBaseNode(n), structNode: structNode.clone(), property: property.clone() }
+            let nb = g.nodeBuilder.clone()
+            if m.hasMember(nb) == false {
+                let t = m.generateNodeType(nb)
+                return nb.generateConst(t)
+            }
+            let stype = graphNodeType(mut g, structNode)
+            let base = graphBuildNode(mut g, structNode, stype)
+            return wb.format("${base}.${property}", m.generateNodeType(nb), output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildArrayNode(mut g: WGSLNodeGraph, n: three.nodes.Node, type_name: str, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Array { count, values } => {
+            let wb2 = g.builder.clone()
+            let elementType = if type_name != "" { type_name.clone() } else { "float" }
+            let args: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < count {
+                if i < values.len() {
+                    args.push(graphBuildNode(mut g, values[i].clone(), elementType.clone()))
+                } else {
+                    args.push((g.nodeBuilder.clone()).generateConst(elementType.clone()))
+                }
+                i += 1u64
+            }
+            let decl = wb2.generateArrayDeclaration(elementType.clone(), "${count}")
+            let snippet = "${decl}( ${std.text.join(args, ", ")} )"
+            return wb.format(snippet, type_name, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildArrayElementNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .ArrayElement { arrayNode, indexNode, redirectedNode } => {
+            let a = three.nodes.ArrayElementNode { node: graphBaseNode(n), arrayNode: arrayNode.clone(), indexNode: indexNode.clone(), redirectedNode: redirectedNode.clone() }
+            let nb = g.nodeBuilder.clone()
+            let indexType = graphNodeType(mut g, indexNode)
+            let arrSnippet = graphBuildNode(mut g, arrayNode, "")
+            let targetType = if nb.isVector(indexType) == false && nb.isInteger(indexType) { indexType.clone() } else { "uint" }
+            let idxSnippet = graphBuildNode(mut g, indexNode, targetType)
+            let outType = a.generateNodeType(nb)
+            let access = "${arrSnippet}[ ${idxSnippet} ]"
+            let is_uniform_array = match arrayNode.kind {
+                .UniformArray { .. } => true,
+                _ => false
+            }
+            if is_uniform_array == true {
+                let padded = arrayNode.get_padded_type(nb)
+                let converted = wb.format(access, padded, outType)
+                return wb.format(converted, outType, output)
+            }
+            return wb.format(access, outType, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildFlipNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Flip { sourceNode, components } => {
+            let nb = g.nodeBuilder.clone()
+            let srcType = graphNodeType(mut g, sourceNode)
+            let src = graphBuildNode(mut g, sourceNode, srcType)
+            let len = nb.getTypeLength(srcType)
+            let parts: Vec<str> = Vec.new()
+            for i in 0..len {
+                let comp = graphComponent(i)
+                if graphHasComponent(components.clone(), comp.clone()) {
+                    parts.push("( 1.0 - ${src}.${comp} )")
+                } else {
+                    parts.push("${src}.${comp}")
+                }
+            }
+            let snippet = "${wb.getType(srcType)}( ${std.text.join(parts, ", ")} )"
+            return wb.format(snippet, srcType, output)
+        },
+        _ => return ""
+    }
+}
+
+/// `SetNode.generate` (three.js SetNode.js:82-104): walks the source components in
+/// order and inserts `target` at the first component named by `components`, skipping
+/// `components.length` positions (so `set( vec3, 'y', t )` -> `vec3( src.x, t, src.z )`,
+/// `set( vec4, 'yz', t )` -> `vec4( src.x, t, src.w )`).
+fn graphBuildSetNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Set { sourceNode, components, targetNode } => {
+            let nb = g.nodeBuilder.clone()
+            let srcType = graphNodeType(mut g, sourceNode)
+            let targetTypeNode = graphNodeType(mut g, targetNode)
+            let componentType = nb.getComponentType(targetTypeNode)
+            let targetLen = components.len()
+            let targetOutType = nb.getTypeFromLength(targetLen, componentType)
+            let targetSnippet = graphBuildNode(mut g, targetNode, targetOutType)
+            let srcSnippet = graphBuildNode(mut g, sourceNode, srcType)
+            let len = nb.getTypeLength(srcType)
+            let first = if targetLen > 0u64 { components[0..1].clone() } else { "".clone() }
+            let parts: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < len {
+                let comp = graphComponent(i)
+                if targetLen > 0u64 && comp == first {
+                    parts.push(targetSnippet.clone())
+                    i += targetLen
+                } else {
+                    parts.push("${srcSnippet}.${comp}")
+                    i += 1u64
+                }
+            }
+            let snippet = "${wb.getType(srcType)}( ${std.text.join(parts, ", ")} )"
+            return wb.format(snippet, srcType, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildBitcastNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .Bitcast { valueNode, conversionType, inputType } => {
+            let nb = g.nodeBuilder.clone()
+            let bc = three.nodes.BitcastNode { node: graphBaseNode(n), valueNode: valueNode.clone(), conversionType: conversionType.clone(), inputType: inputType.clone() }
+            let outType = bc.generateNodeType(nb)
+            let inType = if inputType != "" {
+                let vt = graphNodeType(mut g, valueNode)
+                if nb.getTypeLength(vt) == 1u64 { inputType.clone() } else { nb.change_component_type(vt, inputType.clone()) }
+            } else {
+                graphNodeType(mut g, valueNode)
+            }
+            let method = three.nodes.bitcast_get_method(nb, outType.clone(), inType.clone(), "wgsl")
+            let built = graphBuildNode(mut g, valueNode, inType)
+            return wb.format("${method}( ${built} )", outType, output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildPackFloatNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .PackFloat { vectorNode, encoding, layout } => {
+            let nb = g.nodeBuilder.clone()
+            let inputType = graphNodeType(mut g, vectorNode)
+            let method = three.nodes.pack_float_method(encoding, layout, "wgsl")
+            let built = graphBuildNode(mut g, vectorNode, inputType)
+            return wb.format("${method}( ${built} )", "uint", output)
+        },
+        _ => return ""
+    }
+}
+
+fn graphBuildUnpackFloatNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
+    let wb = g.builder.clone()
+    match n.kind {
+        .UnpackFloat { uintNode, encoding, layout } => {
+            let nb = g.nodeBuilder.clone()
+            let inputType = graphNodeType(mut g, uintNode)
+            let method = three.nodes.unpack_float_method(encoding, layout, "wgsl")
+            let built = graphBuildNode(mut g, uintNode, inputType)
+            let outType = if layout == "4x8" { "vec4" } else { "vec2" }
+            return wb.format("${method}( ${built} )", outType, output)
+        },
+        _ => return ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// Runs the live node-graph traversal for `vertex_root` and `fragment_root`,
+/// allocates bindings through `WGSLNodeBuilder`, sorts the binding groups and
+/// calls `WGSLNodeBuilder.buildCode` to emit the `@vertex` / `@fragment` WGSL.
+///
+/// `builder_id` is stored on the embedded `NodeBuilder` (three.js builder id).
+pub fn buildWGSLNodeGraph(vertex_root: three.nodes.Node, fragment_root: three.nodes.Node, builder_id: u64) -> WGSLNodeGraph {
+    return buildWGSLNodeGraphWithContext(vertex_root, fragment_root, builder_id, three.nodes.NodeContext.new())
+}
+
+/// Same as `buildWGSLNodeGraph`, with an explicit `NodeBuilder` context (material /
+/// material_props / node_name — read by `MaterialNode` / `MaterialReferenceNode` setup).
+pub fn buildWGSLNodeGraphWithContext(vertex_root: three.nodes.Node, fragment_root: three.nodes.Node, builder_id: u64, context: three.nodes.NodeContext) -> WGSLNodeGraph {
+    let g = WGSLNodeGraph.new()
+    g.builder = WGSLNodeBuilder.new(builder_id)
+    g.nodeBuilder.context = context.clone()
+
+    // --- analyze: assign ids + count usages (folded analyze pass for caching) ---
+    let nba = g.nodeBuilder.clone()
+    let vertex_root = nba.assign_ids(vertex_root)
+    let fragment_root = nba.assign_ids(fragment_root)
+    g.nodeBuilder = nba
+    graphCountUsage(mut g, vertex_root, "vertex")
+    graphCountUsage(mut g, fragment_root, "fragment")
+
+    // --- vertex stage ---
+    graphBeginStage(mut g, "vertex")
+    let v_result = graphBuildNode(mut g, vertex_root, "vec4")
+    let nb = g.nodeBuilder.clone()
+    let v_type = graphNodeType(mut g, vertex_root)
+    g.nodeBuilder = nb
+    graphEndStage(mut g, v_result, v_type)
+
+    // --- fragment stage ---
+    graphBeginStage(mut g, "fragment")
+    let f_result = graphBuildNode(mut g, fragment_root, "")
+    let nb2 = g.nodeBuilder.clone()
+    let f_type = graphNodeType(mut g, fragment_root)
+    g.nodeBuilder = nb2
+    graphEndStage(mut g, f_result, f_type)
+    // varyings are shared by both stages (same locations / order)
+    g.vertex.varyings = g.varyings.clone()
+    g.fragment.varyings = g.varyings.clone()
+
+    // fragment output: OutputStructNode -> struct return, otherwise default vec4 target
+    if g.fragment_output_struct == true {
+        g.fragment.outputType = "FragmentOutput"
+        g.fragment.isOutputStruct = true
+        g.fragment.resultType = "FragmentOutput"
+    } else {
+        g.fragment.outputType = "vec4"
+    }
+    g.vertex.outputType = "vec4"
+
+    // --- sort binding groups by UniformGroup.order ---
+    let orders: Vec<WGSLBindingGroupOrder> = Vec.new()
+    for i in 0..g.group_names.len() {
+        let name = g.group_names[i].clone()
+        let order = g.group_orders.lookup(name.clone()) ?? 0i64
+        orders.push(WGSLBindingGroupOrder { name: name.clone(), order: order })
+    }
+    let wb = g.builder.clone()
+    let _ = wb.sortBindingGroups(orders)
+    g.builder = wb
+
+    // --- buildCode ---
+    let wb2 = g.builder.clone()
+    let _ = wb2.buildCode(true, getSignature(), "", g.vertex.clone(), g.fragment.clone(), WGSLStageInput {}, 1u64, 1u64, 1u64)
+    g.builder = wb2
+
+    // function declarations (WGSL FunctionNode / CodeNode includes) go before the
+    // shaders; polyfill includes + wrap functions were already emitted by buildCode.
+    let fnames = g.function_decls.keys()
+    let decl_parts: Vec<str> = Vec.new()
+    for i in 0..fnames.len() {
+        let decl = g.function_decls.lookup(fnames[i].clone()) ?? ""
+        if decl != "" { decl_parts.push(decl.clone()) }
+    }
+    if decl_parts.len() > 0u64 {
+        let decls = std.text.join(decl_parts, "\n")
+        let sig = getSignature()
+        g.builder.vertexShader = "${sig}\n${decls}${g.builder.vertexShader[sig.len()..g.builder.vertexShader.len()].clone()}"
+        g.builder.fragmentShader = "${sig}\n${decls}${g.builder.fragmentShader[sig.len()..g.builder.fragmentShader.len()].clone()}"
+    }
+    return g
+}
+
+/// Traverses a compute root node (`computeShader` / compute stage) and builds the
+/// `@compute` shader through `WGSLNodeBuilder.buildCode( isMaterial: false, ... )`.
+pub fn buildWGSLComputeGraph(compute_root: three.nodes.Node, builder_id: u64, workgroup_x: u64, workgroup_y: u64, workgroup_z: u64) -> WGSLNodeGraph {
+    return buildWGSLComputeGraphWithContext(compute_root, builder_id, workgroup_x, workgroup_y, workgroup_z, three.nodes.NodeContext.new())
+}
+
+/// Same as `buildWGSLComputeGraph` with an explicit `NodeBuilder` context.
+pub fn buildWGSLComputeGraphWithContext(compute_root: three.nodes.Node, builder_id: u64, workgroup_x: u64, workgroup_y: u64, workgroup_z: u64, context: three.nodes.NodeContext) -> WGSLNodeGraph {
+    let g = WGSLNodeGraph.new()
+    g.builder = WGSLNodeBuilder.new(builder_id)
+    g.nodeBuilder.context = context.clone()
+
+    let nba = g.nodeBuilder.clone()
+    let compute_root = nba.assign_ids(compute_root)
+    g.nodeBuilder = nba
+    graphCountUsage(mut g, compute_root, "compute")
+
+    graphBeginStage(mut g, "compute")
+    let result = graphBuildNode(mut g, compute_root, "void")
+    let nb = g.nodeBuilder.clone()
+    let r_type = graphNodeType(mut g, compute_root)
+    g.nodeBuilder = nb
+    graphEndStage(mut g, result, r_type)
+
+    let orders: Vec<WGSLBindingGroupOrder> = Vec.new()
+    for i in 0..g.group_names.len() {
+        let name = g.group_names[i].clone()
+        let order = g.group_orders.lookup(name.clone()) ?? 0i64
+        orders.push(WGSLBindingGroupOrder { name: name.clone(), order: order })
+    }
+    let wb = g.builder.clone()
+    let _ = wb.sortBindingGroups(orders)
+    g.builder = wb
+
+    let wb2 = g.builder.clone()
+    let _ = wb2.buildCode(false, getSignature(), "", WGSLStageInput {}, WGSLStageInput {}, g.compute.clone(), workgroup_x, workgroup_y, workgroup_z)
+    g.builder = wb2
+
+    let fnames = g.function_decls.keys()
+    let decl_parts: Vec<str> = Vec.new()
+    for i in 0..fnames.len() {
+        let decl = g.function_decls.lookup(fnames[i].clone()) ?? ""
+        if decl != "" { decl_parts.push(decl.clone()) }
+    }
+    if decl_parts.len() > 0u64 {
+        let decls = std.text.join(decl_parts, "\n")
+        let sig = getSignature()
+        g.builder.computeShader = "${sig}\n${decls}${g.builder.computeShader[sig.len()..g.builder.computeShader.len()].clone()}"
+    }
+    return g
+}
+
+/// Convenience: builds a material graph with a default vertex graph
+/// (`projection * modelView * vec4( positionLocal, 1.0 )`) and the given fragment root.
+pub fn buildWGSLMaterialGraph(fragment_root: three.nodes.Node, projection: three.nodes.Node, model_view: three.nodes.Node, builder_id: u64) -> WGSLNodeGraph {
+    let pos = three.nodes.positionLocal()
+    let clip = projection.mul(model_view).mul(three.nodes.vec4_w(pos, three.nodes.float(1.0))).toVarName("mvPosition")
+    return buildWGSLNodeGraph(clip, fragment_root, builder_id)
+}
