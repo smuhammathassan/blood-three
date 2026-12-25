@@ -13,7 +13,10 @@
 // 13 shaderSource (a = source len, d = offset into source buffer, obj = shader),
 // 14 compileShader (obj = shader), 15 enableVertexAttribArray (a = index),
 // 16 vertexAttribPointer (a = index, b = size, c = type, d = offset),
-// 17 clearColor (a/b/c = float bits r/g/b, d = alpha float bits).
+// 17 clearColor (a/b/c = float bits r/g/b, d = alpha float bits),
+// 18 vertexAttribDivisor (a = index, b = divisor),
+// 19 bindVertexArray (obj = array),
+// 20 bufferData (a = byte len, b = target, obj = bound buffer).
 typedef struct { int32_t kind; int32_t a, b, c; int64_t d; uint64_t obj; } GlRecEvent;
 #define GL_REC_MAX 8192
 #define GL_REC_SRC_MAX 4194304
@@ -25,6 +28,10 @@ static int32_t gl_rec_source_event_count = 0;
 static uint64_t gl_rec_next_fbo = 1;
 static uint64_t gl_rec_next_rbo = 1;
 static uint64_t gl_rec_next_tex = 1;
+static uint64_t gl_rec_next_buf = 1;
+static uint64_t gl_rec_next_vao = 1;
+static uint64_t gl_rec_bound_array_buffer = 0;
+static uint64_t gl_rec_bound_element_buffer = 0;
 static int32_t gl_rec_armed = 0;
 static int32_t gl_num_shaders = 0;
 static int32_t gl_num_programs = 0;
@@ -36,7 +43,7 @@ static void gl_rec_push(int32_t kind, int32_t a, int32_t b, int32_t c, int64_t d
         e->kind = kind; e->a = a; e->b = b; e->c = c; e->d = d; e->obj = obj;
     }
 }
-void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_source_used = 0; gl_rec_source_event_count = 0; gl_num_shaders = 0; gl_num_programs = 0; gl_rec_reset_values(); }
+void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_next_buf = 1; gl_rec_next_vao = 1; gl_rec_bound_array_buffer = 0; gl_rec_bound_element_buffer = 0; gl_rec_source_used = 0; gl_rec_source_event_count = 0; gl_num_shaders = 0; gl_num_programs = 0; gl_rec_reset_values(); }
 int32_t gl_rec_count(void) { return gl_rec_len; }
 int32_t gl_rec_kind(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].kind : 0; }
 int32_t gl_rec_a(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].a : 0; }
@@ -516,12 +523,12 @@ int32_t gl_isContextLost(GlContext ctx) { return 0; }
 void gl_finish(GlContext ctx) {}
 void gl_flush(GlContext ctx) {}
 void gl_activeTexture(GlContext ctx, int32_t texture) {}
-void gl_bindBuffer(GlContext ctx, int32_t target, uint64_t buffer) {}
+void gl_bindBuffer(GlContext ctx, int32_t target, uint64_t buffer) { (void)ctx; if (target == 0x8892) gl_rec_bound_array_buffer = buffer; else if (target == 0x8893) gl_rec_bound_element_buffer = buffer; }
 void gl_bindBufferBase(GlContext ctx, int32_t target, int32_t index, uint64_t buffer) {}
 void gl_bindFramebuffer(GlContext ctx, int32_t target, uint64_t framebuffer) { (void)ctx; gl_rec_push(1, target, 0, 0, 0, framebuffer); }
 void gl_bindRenderbuffer(GlContext ctx, int32_t target, uint64_t renderbuffer) {}
 void gl_bindTexture(GlContext ctx, int32_t target, uint64_t texture) { (void)ctx; gl_rec_push(2, target, 0, 0, 0, texture); }
-void gl_bindVertexArray(GlContext ctx, uint64_t array) {}
+void gl_bindVertexArray(GlContext ctx, uint64_t array) { (void)ctx; gl_rec_push(19, 0, 0, 0, 0, array); }
 void gl_blendColor(GlContext ctx, double red, double green, double blue, double alpha) {}
 void gl_blendEquation(GlContext ctx, int32_t mode) {}
 void gl_blendEquationSeparate(GlContext ctx, int32_t mode_rgb, int32_t mode_alpha) {}
@@ -559,7 +566,7 @@ void gl_stencilFunc(GlContext ctx, int32_t func, int32_t ref, int32_t mask) {}
 void gl_stencilMask(GlContext ctx, int32_t mask) {}
 void gl_stencilOp(GlContext ctx, int32_t fail, int32_t zfail, int32_t zpass) {}
 void gl_viewport(GlContext ctx, int32_t x, int32_t y, int32_t width, int32_t height) { (void)ctx; gl_rec_push(4, x, y, width, (int64_t)height, 0); }
-void gl_bufferData(GlContext ctx, int32_t target, uint8_t* data, size_t data_len, int32_t usage) {}
+void gl_bufferData(GlContext ctx, int32_t target, uint8_t* data, size_t data_len, int32_t usage) { (void)ctx; (void)data; (void)usage; uint64_t buf = (target == 0x8893) ? gl_rec_bound_element_buffer : gl_rec_bound_array_buffer; gl_rec_push(20, (int32_t)data_len, target, 0, 0, buf); }
 void gl_bufferDataSize(GlContext ctx, int32_t target, int64_t size, int32_t usage) {}
 void gl_bufferSubData(GlContext ctx, int32_t target, int64_t dst_byte_offset, uint8_t* src_data, size_t src_data_len) {}
 void gl_bufferSubDataRange(GlContext ctx, int32_t target, int64_t dst_byte_offset, uint8_t* src_data, size_t src_data_len, int64_t src_offset, int64_t length) {}
@@ -756,8 +763,8 @@ void gl_renderbufferStorageMultisample(GlContext ctx, int32_t target, int32_t sa
 void gl_blitFramebuffer(GlContext ctx, int32_t src_x0, int32_t src_y0, int32_t src_x1, int32_t src_y1, int32_t dst_x0, int32_t dst_y0, int32_t dst_x1, int32_t dst_y1, int32_t mask, int32_t filter) {}
 void gl_invalidateFramebuffer(GlContext ctx, int32_t target, int32_t* attachments, size_t attachments_len) {}
 void gl_drawBuffers(GlContext ctx, int32_t* buffers, size_t buffers_len) { (void)ctx; gl_rec_push(10, (int32_t)buffers_len, 0, 0, 0, (buffers_len > 0 && buffers) ? (uint64_t)buffers[0] : 0); }
-uint64_t gl_createBuffer(GlContext ctx) { return 0; }
-uint64_t gl_createVertexArray(GlContext ctx) { return 0; }
+uint64_t gl_createBuffer(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0xB000ull + (gl_rec_next_buf++)) : 0ull; }
+uint64_t gl_createVertexArray(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0x5000ull + (gl_rec_next_vao++)) : 0ull; }
 void gl_deleteBuffer(GlContext ctx, uint64_t buffer) {}
 void gl_deleteVertexArray(GlContext ctx, uint64_t array) {}
 void gl_disableVertexAttribArray(GlContext ctx, int32_t index) {}
@@ -766,7 +773,7 @@ void gl_vertexAttrib1fv(GlContext ctx, int32_t index, float* value, size_t value
 void gl_vertexAttrib2fv(GlContext ctx, int32_t index, float* value, size_t value_len) {}
 void gl_vertexAttrib3fv(GlContext ctx, int32_t index, float* value, size_t value_len) {}
 void gl_vertexAttrib4fv(GlContext ctx, int32_t index, float* value, size_t value_len) {}
-void gl_vertexAttribDivisor(GlContext ctx, int32_t index, int32_t divisor) {}
+void gl_vertexAttribDivisor(GlContext ctx, int32_t index, int32_t divisor) { (void)ctx; gl_rec_push(18, index, divisor, 0, 0, 0); }
 void gl_vertexAttribIPointer(GlContext ctx, int32_t index, int32_t size, int32_t kind, int32_t stride, int64_t offset) {}
 void gl_vertexAttribPointer(GlContext ctx, int32_t index, int32_t size, int32_t kind, int32_t normalized, int32_t stride, int64_t offset) { (void)ctx; (void)normalized; (void)stride; gl_rec_push(16, index, size, kind, offset, 0); }
 void gl_drawArrays(GlContext ctx, int32_t mode, int32_t first, int32_t count) { (void)ctx; gl_rec_push(5, mode, first, count, 0, 0); }

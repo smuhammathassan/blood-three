@@ -257,6 +257,10 @@ pub struct WebGLPipeline {
     pub properties: three.webgl.WebGLProperties = three.webgl.WebGLProperties.new()
     pub textures: three.webgl.WebGLTextures = three.webgl.WebGLTextures.default()
     pub textureUnits: three.webgl.TextureUnits = three.webgl.TextureUnits.new()
+    /// Texture id -> TextureRef registry: replayTextureUnits resolves each recorded
+    /// texture id to its value so WebGLTextures.setTexture2D/Cube/3D/2DArray can
+    /// upload lazily and bind the real GL handle (props.webglTexture).
+    pub textureRefs: std.Map<u64, three.webgl.TextureRef> = std.Map.new()
     pub attributes: three.webgl.WebGLAttributes = three.webgl.WebGLAttributes.new()
     pub geometries: three.webgl.WebGLGeometries = three.webgl.WebGLGeometries.new()
     pub objects: three.webgl.WebGLObjects = three.webgl.WebGLObjects.new()
@@ -1250,6 +1254,19 @@ pub fn WebGLPipeline.setMaterialParams(mut p: WebGLPipeline, material_id: u64, m
 /// Register a `TextureRenderTarget` view (used for the multisample / mipmap calls).
 pub fn WebGLPipeline.registerRenderTargetView(mut p: WebGLPipeline, move view: three.webgl.TextureRenderTarget) {
     let vid = view.id
+    // Register the render target's textures so replayTextureUnits can bind their real
+    // GL handles (WebGLTextures.setTexture2D on a render-target texture binds
+    // props.webglTexture created by setupRenderTarget).
+    let vtex = view.textures.clone()
+    for i in 0..vtex.len() {
+        p.textureRefs.insert(vtex[i].texture.id, vtex[i].clone())
+    }
+    match view.depthTexture.clone() {
+        .Some(dt) => {
+            p.textureRefs.insert(dt.texture.id, three.webgl.TextureRef.from_texture(dt.texture.clone()))
+        }
+        .None => {}
+    }
     match p.renderTargetViewIndex(vid) {
         .Some(i) => { p.renderTargetViews[i] = move view }
         .None => {
@@ -1700,26 +1717,44 @@ pub fn WebGLRenderer.objectIntersectsFrustumRegistered(object: three.core.Object
 /// instance/skeleton data), so later objects skip the call and its copy.
 pub fn WebGLRenderer.updateObjectGeometryById(mut r: WebGLRenderer, mut p: WebGLPipeline, flags: ObjectFlags, geoId: u64) needs { three.gl.Gl } {
     let frame = p.info.render.frame
-    if p.geometryUploadFrame.lookup(geoId) == .Some(frame) { return }
-    match p.geometryIndex(geoId) {
-        .Some(gi) => {
-            match p.geometriesById.get_view(gi) {
-                .Some(geo) => {
-                    let objects = p.objects
-                    objects.updateGeometry(move r.gl, mut p.geometries, mut p.attributes, mut p.bindingStates, mut p.info, flags.id, geo, flags.isInstancedMesh)
-                    p.objects = objects
-                }
-                .None => {}
+    let mutInstanceMatrix: Option<three.core.BufferAttribute> = .None
+    let mutInstanceColor: Option<three.core.BufferAttribute> = .None
+    if flags.isInstancedMesh {
+        match p.pipelineObjectOf(flags.id) {
+            .Some(po) => {
+                mutInstanceMatrix = po.instanceMatrix
+                mutInstanceColor = po.instanceColor
             }
-        }
-        .None => {
-            let geo = three.core.BufferGeometry.new()
-            let objects = p.objects
-            objects.updateGeometry(move r.gl, mut p.geometries, mut p.attributes, mut p.bindingStates, mut p.info, flags.id, geo, flags.isInstancedMesh)
-            p.objects = objects
+            .None => {}
         }
     }
-    p.geometryUploadFrame.insert(geoId, frame)
+    if p.geometryUploadFrame.lookup(geoId) != .Some(frame) {
+        match p.geometryIndex(geoId) {
+            .Some(gi) => {
+                match p.geometriesById.get_view(gi) {
+                    .Some(geo) => {
+                        let objects = p.objects
+                        objects.updateGeometry(move r.gl, mut p.geometries, mut p.attributes, mut p.bindingStates, mut p.info, flags.id, geo, flags.isInstancedMesh, mutInstanceMatrix.clone(), mutInstanceColor.clone())
+                        p.objects = objects
+                    }
+                    .None => {}
+                }
+            }
+            .None => {
+                let geo = three.core.BufferGeometry.new()
+                let objects = p.objects
+                objects.updateGeometry(move r.gl, mut p.geometries, mut p.attributes, mut p.bindingStates, mut p.info, flags.id, geo, flags.isInstancedMesh, mutInstanceMatrix.clone(), mutInstanceColor.clone())
+                p.objects = objects
+            }
+        }
+        p.geometryUploadFrame.insert(geoId, frame)
+    } else if flags.isInstancedMesh {
+        // Geometry already uploaded this frame, but each InstancedMesh still needs its
+        // own instanceMatrix / instanceColor buffers.
+        let objects = p.objects
+        objects.updateInstancedAttributes(move r.gl, mut p.attributes, mut p.info, flags.id, mutInstanceMatrix, mutInstanceColor)
+        p.objects = objects
+    }
 }
 
 /// `objects.update( object )` (geometry upload) for a registered object.
@@ -1812,7 +1847,7 @@ pub fn shallowCopyObject3D(o: three.core.Object3D) -> three.core.Object3D {
 }
 
 /// JS `renderObjects( renderList, scene, camera )`.
-pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, items: Vec<three.webgl.RenderItem>, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl } {
+pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, items: Vec<three.webgl.RenderItem>, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let hasOverride = scene.overrideMaterial is .Some(_)
     for i in 0..items.len() {
         let item = items[i]
@@ -1926,7 +1961,7 @@ pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, it
 }
 
 /// Draw body of `renderObject` with the geometry passed as a borrowed view.
-pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, geometry: three.core.BufferGeometry, mut object: three.core.Object3D, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl } {
+pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, geometry: three.core.BufferGeometry, mut object: three.core.Object3D, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let material = materialIn
     // object.onBeforeRender( renderer, scene, camera, geometry, material, group )
     let hookArgs = three.core.RenderHookArgs {
@@ -1978,7 +2013,7 @@ pub fn WebGLRenderer.renderBufferDirectFull(
     material: three.materials.Material,
     object: three.core.Object3D,
     group: Option<three.core.GeometryGroup>
-) needs { three.gl.Gl } {
+) needs { three.gl.Gl, three.webgl.TexGl } {
     let sc = scene
     let flags = p.flagsOfId(object.id)
     let frontFaceCW = flags.isMesh && object.matrixWorld.determinantAffine() < 0.0
@@ -2068,6 +2103,25 @@ pub fn WebGLRenderer.renderBufferDirectFull(
         p.bindingPrograms.insert(programIndex, bprog)
     }
     let bobj = three.webgl.BindingObject.new(object.id, flags.isInstancedMesh)
+    if flags.isInstancedMesh {
+        match p.pipelineObjectOf(object.id) {
+            .Some(po) => {
+                bobj.instanceMatrix = po.instanceMatrix
+                bobj.instanceColor = po.instanceColor
+                bobj.instanced.insert("instanceMatrix", 1u64)
+                if po.instanceColor is .Some(_) { bobj.instanced.insert("instanceColor", 1u64) }
+            }
+            .None => {}
+        }
+    }
+    // Geometry-declared instanced attributes (InstancedBufferAttribute / meshPerAttribute).
+    let instKeys = geometry.instancedAttributes.keys_view()
+    for i in 0..instKeys.len() {
+        match geometry.instancedAttributes.lookup(instKeys[i]) {
+            .Some(ia) => { bobj.instanced.insert(instKeys[i].clone(), ia.meshPerAttribute) }
+            .None => {}
+        }
+    }
     match p.bindingPrograms.get_view(programIndex) {
         .Some(bprog) => { p.bindingStates.setupBorrowed(move r.gl, mut p.attributes, bobj, wireframe, bprog, geometry, mutHasIndex, mutIndexVersion) }
         .None => {}
@@ -2075,12 +2129,12 @@ pub fn WebGLRenderer.renderBufferDirectFull(
     if mutHasIndex {
         if wireframe {
             match mutWireIndex {
-                .Some(widx) => { p.attributes.updateBorrowed(move r.gl, three.webgl.wireframeKey(geometry.id), widx, three.webgl.AttrGL.ELEMENT_ARRAY_BUFFER) }
+                .Some(widx) => { p.attributes.updateBorrowed(move r.gl, three.webgl.geometryWireframeKey(geometry), widx, three.webgl.AttrGL.ELEMENT_ARRAY_BUFFER) }
                 .None => {}
             }
         } else {
             match geometry.index {
-                .Some(idx) => { p.attributes.updateBorrowed(move r.gl, three.webgl.indexKey(geometry.id), idx, three.webgl.AttrGL.ELEMENT_ARRAY_BUFFER) }
+                .Some(idx) => { p.attributes.updateBorrowed(move r.gl, three.webgl.geometryIndexKey(geometry), idx, three.webgl.AttrGL.ELEMENT_ARRAY_BUFFER) }
                 .None => {}
             }
         }
@@ -2088,7 +2142,7 @@ pub fn WebGLRenderer.renderBufferDirectFull(
 
     let mode: i32 = PL_GL_TRIANGLES
     if mutHasIndex {
-        let attr = p.attributes.get(three.webgl.indexKey(geometry.id))
+        let attr = p.attributes.get(three.webgl.geometryIndexKey(geometry))
         match attr {
             .Some(data) => {
                 let ir = p.indexedBufferRenderer
@@ -2124,28 +2178,26 @@ pub fn WebGLRenderer.renderBufferDirectFull(
 
     let start_i32 = drawStart.to_i64().to_i32()
     let count_i32 = drawCount.to_i64().to_i32()
-    if flags.isInstancedMesh {
-        let br = p.bufferRenderer
-        br.setMode(mode)
-        br.renderInstances(move r.gl, mut p.info, start_i32, count_i32, flags.count.to_i64().to_i32())
-        p.bufferRenderer = br
-        if mutHasIndex {
-            let ir = p.indexedBufferRenderer
-            ir.setMode(mode)
+    // Exactly one draw path: indexed (drawElements / drawElementsInstanced) when the
+    // geometry has an index, otherwise non-indexed (drawArrays / drawArraysInstanced).
+    if mutHasIndex {
+        let ir = p.indexedBufferRenderer
+        ir.setMode(mode)
+        if flags.isInstancedMesh {
             ir.renderInstances(move r.gl, mut p.info, start_i32, count_i32, flags.count.to_i64().to_i32())
-            p.indexedBufferRenderer = ir
+        } else {
+            ir.render(move r.gl, mut p.info, start_i32, count_i32)
         }
+        p.indexedBufferRenderer = ir
     } else {
         let br = p.bufferRenderer
         br.setMode(mode)
-        br.render(move r.gl, mut p.info, start_i32, count_i32)
-        p.bufferRenderer = br
-        if mutHasIndex {
-            let ir = p.indexedBufferRenderer
-            ir.setMode(mode)
-            ir.render(move r.gl, mut p.info, start_i32, count_i32)
-            p.indexedBufferRenderer = ir
+        if flags.isInstancedMesh {
+            br.renderInstances(move r.gl, mut p.info, start_i32, count_i32, flags.count.to_i64().to_i32())
+        } else {
+            br.render(move r.gl, mut p.info, start_i32, count_i32)
         }
+        p.bufferRenderer = br
     }
     match p.shaderMaterialIndex(material.id) {
         .Some(_) => { p.shaderDraws += 1u64 }
@@ -2278,6 +2330,20 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
     }
 
     let env = three.webgl.EnvInfo.new()
+    if view.envMap == false {
+        match scene.environment.clone() {
+            .Some(e) => {
+                view.envMap = true
+                env.present = true
+                env.mapping = e.mapping
+                env.isPMREM = e.isPMREMTexture
+                env.maxLod = e.maxMipLevel.to_f64()
+                env.size = e.source.width
+                p.registerTextureRef(three.webgl.TextureRef.from_texture(e))
+            }
+            .None => {}
+        }
+    }
     let lights = lightCountsOf(p.lights.state)
     let sceneInfo = three.webgl.SceneInfo.new()
     sceneInfo.fog = match scene.fog { .Some(_) => true, .None => false }
@@ -2347,7 +2413,7 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
     mutProps.programIndex = mutIndex
     mutProps.needsLights = materialNeedsLights(material.type)
     mutProps.lightsStateVersion = p.lights.state.version
-    mutProps.envMapId = 0u64
+    mutProps.envMapId = p.environmentTextureId
     mutProps.fogPresent = match scene.fog { .Some(_) => true, .None => false }
     applyCommonMaterialProps(mut mutProps, parameters)
     p.upsertProps(mutProps)
@@ -2369,6 +2435,18 @@ pub fn WebGLPipeline.transmissionTargetOf(p: WebGLPipeline, camId: u64) -> Optio
 
 /// Store the transmission target for a camera id (map + index + list).
 pub fn WebGLPipeline.setTransmissionTarget(mut p: WebGLPipeline, camId: u64, rt: WebGLRenderTarget) {
+    for i in 0..rt.target.textures.len() {
+        let tid = rt.target.textures[i]
+        if tid != 0u64 && !p.textureRefs.contains(tid) {
+            let tex = three.textures.Texture.default()
+            tex.id = tid
+            tex.name = "transmissionTarget"
+            tex.isRenderTargetTexture = true
+            tex.source.width = rt.target.width
+            tex.source.height = rt.target.height
+            p.textureRefs.insert(tid, three.webgl.TextureRef.from_texture(move tex))
+        }
+    }
     p.transmissionTargets.insert(camId, WebGLRenderTarget.to_owned_copy(rt))
     match p.transmissionTargetIndex.lookup(camId) {
         .Some(i) => {
@@ -2596,22 +2674,104 @@ priv fn uploadLightUniforms(
     u.setValue(move ctx, "spotLightMap", three.webgl.UniformInput.texvec(ls.spotLightMap.clone()), mut textures)
 }
 
-/// Replay the `TextureUnits` recorder onto `WebGLState` / `WebGLTextures`
-/// (`state.activeTexture` + `state.bindTexture` per recorded unit; the recorder's
-/// `next_unit` becomes `WebGLTextures.textureUnits`).
-pub fn replayTextureUnits(mut p: WebGLPipeline, move ctx: three.gl.GlContext) needs { three.gl.Gl } {
+/// Register a `TextureRef` so replayTextureUnits can resolve its id to the texture value.
+pub fn WebGLPipeline.registerTextureRef(mut p: WebGLPipeline, move tr: three.webgl.TextureRef) {
+    p.textureRefs.insert(tr.texture.id, tr)
+}
+
+priv fn materialTextureRef(mp: three.webgl.MaterialParams, id: u64) -> Option<three.webgl.TextureRef> {
+    let slots = Vec.new<Option<three.textures.Texture>>()
+    slots.push(mp.map)
+    slots.push(mp.alphaMap)
+    slots.push(mp.bumpMap)
+    slots.push(mp.normalMap)
+    slots.push(mp.displacementMap)
+    slots.push(mp.emissiveMap)
+    slots.push(mp.specularMap)
+    slots.push(mp.lightMap)
+    slots.push(mp.aoMap)
+    slots.push(mp.envMap)
+    slots.push(mp.gradientMap)
+    slots.push(mp.metalnessMap)
+    slots.push(mp.roughnessMap)
+    slots.push(mp.matcap)
+    slots.push(mp.diffuseRoughnessMap)
+    slots.push(mp.sheenColorMap)
+    slots.push(mp.sheenRoughnessMap)
+    slots.push(mp.clearcoatMap)
+    slots.push(mp.clearcoatRoughnessMap)
+    slots.push(mp.clearcoatNormalMap)
+    slots.push(mp.iridescenceMap)
+    slots.push(mp.iridescenceThicknessMap)
+    slots.push(mp.transmissionMap)
+    slots.push(mp.thicknessMap)
+    slots.push(mp.anisotropyMap)
+    slots.push(mp.specularColorMap)
+    slots.push(mp.specularIntensityMap)
+    for i in 0..slots.len() {
+        match slots[i] {
+            .Some(t) => {
+                if t.id == id {
+                    return .Some(three.webgl.TextureRef.from_texture(t.clone()))
+                }
+            }
+            .None => {}
+        }
+    }
+    return .None
+}
+
+/// Resolve a recorded texture id to its `TextureRef` (registry first, then the
+/// material parameter records); the result is cached in `textureRefs`.
+pub fn WebGLPipeline.resolveTextureRef(mut p: WebGLPipeline, id: u64) -> Option<three.webgl.TextureRef> {
+    match p.textureRefs.lookup(id) {
+        .Some(tr) => return .Some(tr.clone()),
+        .None => {}
+    }
+    for i in 0..p.materialParamsById.len() {
+        match materialTextureRef(p.materialParamsById[i], id) {
+            .Some(tr) => {
+                p.textureRefs.insert(id, tr.clone())
+                return .Some(tr)
+            }
+            .None => {}
+        }
+    }
+    return .None
+}
+
+/// Replay the `TextureUnits` recorder through `WebGLTextures` (`setTexture2D` /
+/// `setTextureCube` / `setTexture3D` / `setTexture2DArray`): each recorded texture id
+/// is resolved to its `TextureRef`, lazily uploaded and bound as the real GL handle
+/// (`props.webglTexture`), never as the raw Texture id. Unknown / empty sentinel ids
+/// bind 0. The recorder's `next_unit` becomes `WebGLTextures.textureUnits`.
+pub fn replayTextureUnits(mut p: WebGLPipeline, move ctx: three.gl.GlContext) needs { three.gl.Gl, three.webgl.TexGl } {
     let bindings = p.textureUnits.bindings.clone()
     let nextUnit = p.textureUnits.next_unit
-    let state = p.state.clone()
+    let mutTextures = p.textures.clone()
     for i in 0..bindings.len() {
         let b = bindings[i]
-        let slot = 0x84C0i32 + b.unit.to_i32()
-        state.bindTexture(move ctx, b.target, b.texture, slot)
+        match p.resolveTextureRef(b.texture) {
+            .Some(tr) => {
+                if b.target == 0x8513 {
+                    mutTextures.setTextureCube(tr, b.unit)
+                } else if b.target == 0x806F {
+                    mutTextures.setTexture3D(tr, b.unit)
+                } else if b.target == 0x8C1A {
+                    mutTextures.setTexture2DArray(tr, b.unit)
+                } else {
+                    mutTextures.setTexture2D(tr, b.unit)
+                }
+            }
+            .None => {
+                let state = p.state.clone()
+                state.bindTexture(move ctx, b.target, 0u64, 0x84C0i32 + b.unit.to_i32())
+                p.state = state
+            }
+        }
     }
-    p.state = state
-    let textures = p.textures.clone()
-    textures.textureUnits = nextUnit
-    p.textures = textures
+    mutTextures.textureUnits = nextUnit
+    p.textures = mutTextures
 }
 
 /// JS `setProgram( camera, scene, geometry, material, object )`. Returns the index
@@ -2625,7 +2785,7 @@ pub fn WebGLRenderer.setProgram(
     material: three.materials.Material,
     object: three.core.Object3D,
     flags: ObjectFlags
-) -> u64 needs { three.gl.Gl } {
+) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
     let ctx = r.gl
     // three.js `textures.resetTextureUnits()` + a fresh recorder for this draw.
     p.textureUnits = three.webgl.TextureUnits.new()
@@ -2973,9 +3133,29 @@ pub fn WebGLRenderer.setProgram(
                 .None => {}
             }
             match p.materialParamsIndex(material.id) {
-                .Some(i) => { three.webgl.refreshMaterialUniforms(mut mutUniforms, p.materialParamsById[i], r._pixelRatio, r._height, transmissionRT) }
+                .Some(i) => {
+                    let mp = p.materialParamsById[i].clone()
+                    // three.js: material.envMap || scene.environment
+                    if mp.envMap is .None {
+                        match scene.environment.clone() {
+                            .Some(e) => {
+                                mp.envMap = .Some(e.clone())
+                                p.registerTextureRef(three.webgl.TextureRef.from_texture(e))
+                            }
+                            .None => {}
+                        }
+                    }
+                    three.webgl.refreshMaterialUniforms(mut mutUniforms, mp, r._pixelRatio, r._height, transmissionRT)
+                }
                 .None => {
                     let mpDefault = materialParamsForBase(material)
+                    match scene.environment.clone() {
+                        .Some(e) => {
+                            mpDefault.envMap = .Some(e.clone())
+                            p.registerTextureRef(three.webgl.TextureRef.from_texture(e))
+                        }
+                        .None => {}
+                    }
                     three.webgl.refreshMaterialUniforms(mut mutUniforms, mpDefault, r._pixelRatio, r._height, transmissionRT)
                 }
             }
@@ -3025,7 +3205,7 @@ pub fn WebGLRenderer.setProgram(
 // ---------------------------------------------------------------------------
 
 /// JS `renderScene( currentRenderList, scene, camera, viewport )`.
-pub fn WebGLRenderer.renderScene(mut r: WebGLRenderer, mut p: WebGLPipeline, listIndex: u64, scene: three.scenes.Scene, camera: three.cameras.Camera, viewport: Option<three.math.Vector4>) needs { three.gl.Gl } {
+pub fn WebGLRenderer.renderScene(mut r: WebGLRenderer, mut p: WebGLPipeline, listIndex: u64, scene: three.scenes.Scene, camera: three.cameras.Camera, viewport: Option<three.math.Vector4>) needs { three.gl.Gl, three.webgl.TexGl } {
     if listIndex >= p.renderLists.items.len() { return }
     let list = p.renderLists.items[listIndex].clone()
     // currentRenderState.setupLightsView( camera )
@@ -3370,7 +3550,7 @@ pub fn WebGLRenderer.drawFullscreenQuad(
     framebuffer: u64,
     width: f64,
     height: f64
-) needs { three.gl.Gl } {
+) needs { three.gl.Gl, three.webgl.TexGl } {
     let prevFb = p.state.currentBoundFramebuffers.lookup(three.webgl.StateGL.DRAW_FRAMEBUFFER) ?? 0u64
     let prevVp = p.state.currentViewport.clone()
     let prevMatId = p.currentMaterialId
@@ -3488,7 +3668,7 @@ pub fn buildOutputQuadMaterial(
 /// `WebGLBackground.addToRenderList` prepares the plane / box background draw
 /// (`p.backgroundDraw`, counted in `p.backgroundDraws`). `scene.environment` is
 /// resolved into `p.environmentTextureId` (PMREM when cached / available).
-pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline, scene: three.scenes.Scene) needs { three.gl.Gl } {
+pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline, scene: three.scenes.Scene) needs { three.gl.Gl, three.webgl.TexGl } {
     let params = three.webgl.BackgroundSceneParams {}
     params.isScene = true
     params.backgroundBlurriness = scene.backgroundBlurriness
@@ -3502,6 +3682,7 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
         .Some(t) => {
             mutHasTexture = true
             params.background = three.webgl.BackgroundInput.Texture(backgroundTextureInfoOf(t))
+            p.registerTextureRef(three.webgl.TextureRef.from_texture(t.clone()))
             mutResolvedId = resolveBackgroundTextureId(p, t, scene.backgroundBlurriness)
         }
         .None => {
@@ -3515,8 +3696,34 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
     // scene.environment -> PMREM resolution (three.js environments.get(environment, true))
     p.environmentTextureId = 0u64
     match scene.environment.clone() {
-        .Some(e) => { p.environmentTextureId = resolveEnvironmentTextureId(p, e) }
+        .Some(e) => {
+            p.registerTextureRef(three.webgl.TextureRef.from_texture(e.clone()))
+            p.environmentTextureId = resolveEnvironmentTextureId(p, e)
+            if p.environmentTextureId != 0u64 && p.environmentTextureId != scene.environment?.id {
+                let envAlias = three.textures.Texture.default()
+                envAlias.id = p.environmentTextureId
+                envAlias.name = "environment"
+                envAlias.mapping = three.constants.CubeReflectionMapping
+                envAlias.isRenderTargetTexture = true
+                p.textureRefs.insert(p.environmentTextureId, three.webgl.TextureRef.from_texture(move envAlias))
+            }
+        }
         .None => {}
+    }
+    if mutHasTexture && mutResolvedId != 0u64 {
+        match scene.backgroundTexture.clone() {
+            .Some(bt) => {
+                if bt.id != mutResolvedId {
+                    let bgAlias = three.textures.Texture.default()
+                    bgAlias.id = mutResolvedId
+                    bgAlias.name = "background"
+                    bgAlias.mapping = bt.mapping
+                    bgAlias.isRenderTargetTexture = true
+                    p.textureRefs.insert(mutResolvedId, three.webgl.TextureRef.from_texture(move bgAlias))
+                }
+            }
+            .None => {}
+        }
     }
     let rp = three.webgl.BackgroundRenderParams {}
     rp.scene = params.clone()
