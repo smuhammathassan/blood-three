@@ -11,12 +11,14 @@ glue that talks to real WebGPU. Blood cannot call `navigator.gpu` /
    the three.js names; every device/queue/encoder operation is delegated to a
    `WebGPUDeviceOps` table of function pointers (`Option<fn(...) -> ...>`)
    installed by the glue.
-3. **Not ported (documented)** — the stateful pass/binding/pipeline/texture
-   managers that read `backend.get(obj)` records and the in-flight
-   `three.renderers.common` types (`RenderContext`, `RenderObject`, `BindGroup`,
-   `Pipeline`, `Info`, `Renderer`, `Backend`, …). Their behaviour is specified
-   below so the glue (or a follow-up pass once `common` settles) can implement
-   them without re-reading three.js.
+3. **Hook-driven lifecycle + resource managers (implemented)** — the stateful
+   pass/compute/copy/texture/render-target paths of `WebGPUBackend` and the
+   device-facing methods of `webgpu/utils/*` are implemented against the
+   `WebGPUDeviceOps` hooks (mock-device tested). `three.renderers.common` now
+   exists (73 files incl. `RenderContext`, `RenderObject`, `BindGroup`,
+   `Pipeline`, `Info`, `Renderer`, `Backend`), and `WebGPUBackend` consumes
+   those record types; the remaining work is the real JS `wgpu_*` glue and the
+   `WebGPURenderer` → `common.Renderer` pipeline wiring (see "Remaining gaps").
 
 Unlike the WebGL2 contract in `docs/renderer-webgl.md` (an `extern service Gl`
 lowering to `gl_*` FFI imports), the WebGPU contract uses **function-pointer
@@ -31,12 +33,12 @@ the same table later if Wasm FFI imports are preferred; the op list is the same.
 | `utils/WebGPUConstants.js` | `utils/WebGPUConstants.blood` | ported (all 24 constant groups flattened as `Type_Key`, plus `GPUShaderStage_*` and `gpu_feature_alias`) |
 | `utils/WebGPUCapabilities.js` | `utils/WebGPUCapabilities.blood` | ported (`getMaxAnisotropy` = 16, uniform buffer limit mirrored from device) |
 | `utils/WebGPUUtils.js` | `utils/WebGPUUtils.blood` | pure decision logic ported; backend data lookups stay on `WebGPUBackend`; `submit` is a hook |
-| `utils/WebGPUTextureUtils.js` | `utils/WebGPUTextureUtils.blood` | format tables ported (`getFormat`, `getBytesPerTexel`, `getBlockData`, `getTypedArrayType`, address/filter/compare/dimension/flip maps); device-facing methods documented below |
-| `utils/WebGPUAttributeUtils.js` | `utils/WebGPUAttributeUtils.blood` | vertex-format tables + `getVertexFormat` ported; buffer creation/update documented below |
-| `utils/WebGPUBindingUtils.js` | `utils/WebGPUBindingUtils.blood` | layout-entry decision helpers ported (`bufferBindingType`, `storageTextureAccess`, `storageTextureViewDimension`, `textureSampleType`, `textureViewDimension`, `samplerBindingType`); bind group creation documented below |
-| `utils/WebGPUPipelineUtils.js` | `utils/WebGPUPipelineUtils.blood` | blend/stencil/depth/primitive mapping ported (`getBlendFactor`, `getBlendOperation`, `getBlendComponent`, `getBlending`, `getStencilCompare`, `getStencilOperation`, `getColorWriteMask`, `getDepthCompare`, `getPrimitiveState`, `getSampleCount`); pipeline creation documented below |
-| `utils/WebGPUTexturePassUtils.js` | `utils/WebGPUTexturePassUtils.blood` | `MIPMAP_SHADER_SOURCE` WGSL + `FACE_MAT` ported; pass creation/flip/mipmaps documented below |
-| `utils/WebGPUTimestampQueryPool.js` | `utils/WebGPUTimestampQueryPool.blood` | `getDuration` + index bookkeeping ported; GPU query resolve documented below |
+| `utils/WebGPUTextureUtils.js` | `utils/WebGPUTextureUtils.blood` | format tables ported (`getFormat`, `getBytesPerTexel`, `getBlockData`, `getTypedArrayType`, address/filter/compare/dimension/flip maps); device-facing methods (`createTexture`, `createTextureView`, `destroyTextureGPU`, samplers, mipmaps) implemented hook-side — see below |
+| `utils/WebGPUAttributeUtils.js` | `utils/WebGPUAttributeUtils.blood` | vertex-format tables + `getVertexFormat` ported; `createAttribute`/`updateAttribute`/`destroyAttribute` implemented hook-side — see below |
+| `utils/WebGPUBindingUtils.js` | `utils/WebGPUBindingUtils.blood` | layout-entry decision helpers ported (`bufferBindingType`, `storageTextureAccess`, `storageTextureViewDimension`, `textureSampleType`, `textureViewDimension`, `samplerBindingType`); `createBindGroupLayout`/`createBindGroup` (cache + refcount) implemented hook-side — see below |
+| `utils/WebGPUPipelineUtils.js` | `utils/WebGPUPipelineUtils.blood` | blend/stencil/depth/primitive mapping ported (`getBlendFactor`, `getBlendOperation`, `getBlendComponent`, `getBlending`, `getStencilCompare`, `getStencilOperation`, `getColorWriteMask`, `getDepthCompare`, `getPrimitiveState`, `getSampleCount`); `createRenderPipeline`/`createComputePipeline`/`createPipelineLayout` implemented hook-side — see below |
+| `utils/WebGPUTexturePassUtils.js` | `utils/WebGPUTexturePassUtils.blood` | `MIPMAP_SHADER_SOURCE` WGSL + `FACE_MAT` ported; `getTransferPipeline`/flip/mipmap passes implemented hook-side — see below |
+| `utils/WebGPUTimestampQueryPool.js` | `utils/WebGPUTimestampQueryPool.blood` | `getDuration` + index bookkeeping ported; query-set creation/resolve implemented hook-side — see below |
 | `nodes/WGSLNodeFunction.js` | `nodes/WGSLNodeFunction.blood` | ported (hand-written parser replacing the two regexps; `wgsl_type_lib`, `parse_wgsl`, `try_new`, `getCode`) |
 | `nodes/WGSLNodeParser.js` | `nodes/WGSLNodeParser.blood` | ported (`parseFunction` -> `WGSLNodeFunction`) |
 | `nodes/WGSLNodeBuilder.js` | `nodes/WGSLNodeBuilder.blood` | all tables + pure template helpers ported (17 `wgslPolyfill` sources, `wgslMethods`, `wgslTypeLib`, reserved keywords, diagnostics, struct/vertex/fragment/compute code templates); stateful builder stubbed |
@@ -203,105 +205,39 @@ Utility device-facing methods made real: `WebGPUPipelineUtils.createRenderPipeli
 `createDefaultSampler` / `destroySampler` (sampler cache + refcounts);
 `WebGPUUtils.submitCommand` / `submitEncoder`.
 
-## Not ported — behaviour the glue / follow-up pass must implement
+## Remaining gaps (the old "Not ported" spec is superseded)
 
-These three.js methods depend on `backend.get(obj)` data records and the
-in-flight `common` types. The pure decisions they contain are already ported
-(see file map), so only the record plumbing and GPU calls remain.
+The former "Not ported — behaviour the glue / follow-up pass must implement"
+section listed `beginRender`/`finishRender`/`draw`, `beginCompute`/`compute`/
+`finishCompute` and the attribute/binding/pipeline/texture/pass/timestamp
+managers. **Those are now implemented in hook-driven form** (see "Lifecycle
+methods" and "Utility device-facing methods made real" above; verified against
+`WebGPUBackend.blood:631,663,909,950,1105,1126,1178,1195,1235,1270,1442` and
+the `webgpu/utils/*` line references). What actually remains:
 
-### Render pass (`WebGPUBackend.beginRender` / `finishRender` / `draw`)
+- **Real JS `wgpu_*` glue** — the browser-side implementation of the
+  `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no
+  `wgpu_*` import layer or wasm build exists yet).
+- **`WebGPURenderer` → `common.Renderer` pipeline wiring** — `WebGPURenderer`
+  constructs the backend and calls `init()`; `common.Renderer` exists
+  (`src/renderers/common/Renderer.blood`) but its `render()` body is still a
+  stub, so no frame is driven end to end through `beginRender` → `draw` →
+  `finishRender`.
+- **Async pipeline creation** — three.js `createRenderPipelineAsync` /
+  promises are not modelled; pipelines are created synchronously via the
+  `createRenderPipeline` hook.
+- **Details that stay simpler than three.js** — render bundles for
+  array-camera layers, occlusion-query resolve (`resolveOccludedAsync`),
+  timestamp query resolve inside `finishRender`, external XR texture views,
+  transient-attachment selection, and full texture-usage/MSAA decisions in
+  `WebGPUTextureUtils`. The backend's records are plain maps keyed by id
+  (no `WeakMap` `backend.get`), and the exact three.js descriptor fields are
+  built only where the hook table accepts them.
+- **`WGSLNodeBuilder` code generation** — tables and templates are ported, the
+  stateful builder that emits shader modules is stubbed (so
+  `createShaderModule` gets no generated WGSL yet).
 
-- `beginRender(renderContext)`: reads `backend.get(renderContext)`, builds the
-  render pass descriptor via `utils.getCurrentColorFormat(s)` and
-  `utils.getCurrentDepthStencilFormat`, resolves MSAA / depth-stencil views
-  (`textureUtils.getColorBuffer`, `getDepthBuffer`, external XR textures),
-  applies `clearValue`s from `renderContext.clearColorValue` (linear→output
-  color space), creates the `GPURenderPassEncoder`
-  (`commandEncoder.beginRenderPass(descriptor)`), sets viewport/scissor
-  (`updateViewport`/`updateScissor`), binds pipeline + bind groups per render
-  object and calls `passEncoder.draw/drawIndexed/drawIndirect/...`. Render
-  bundles are used for array-camera layers. Timestamp writes come from
-  `WebGPUTimestampQueryPool` when `trackTimestamp` is on.
-- `draw(renderObject, info)`: obtains the pipeline via `pipelineUtils`, the bind
-  groups via `bindingUtils`, vertex buffers via `attributeUtils.getVertexBufferLayout`,
-  index format via `utils.getStripIndexFormat`, and issues the draw call; updates
-  `info.update(...)` counters.
-- `finishRender(renderContext)`: `passEncoder.end()`, resolves occlusion queries
-  (`resolveOccludedAsync`), submits the command buffer through `submit(device, command)`.
-
-### Compute (`beginCompute` / `compute` / `finishCompute`)
-
-`compute(computeGroup, computeNode, bindings, pipeline, dispatchSize)`:
-`beginComputePass`, `setPipeline`, `setBindGroup`, `dispatchWorkgroups` or
-`dispatchWorkgroupsIndirect` with the indirect buffer from the compute node.
-
-### Resource managers
-
-- `WebGPUAttributeUtils`: `createAttribute(attribute, usage)` maps
-  `AttributeType_VERTEX/INDEX/STORAGE/INDIRECT` to `GPUBufferUsage` flags, creates
-  a buffer through `createBuffer`, uploads initial data with `writeBuffer`, and
-  records `{ buffer, type, format, bytesPerElement, elementSize, vertexBuffer }`
-  in `backend.get(attribute)`; `_getVertexFormat` is the ported
-  `getVertexFormat`; `updateAttribute` re-uploads changed ranges
-  (`updateRanges`, 4-byte-aligned writes = `writeBufferAligned` semantics:
-  aligned body + zero-padded 4-byte tail); `getVertexBufferLayout` sorts
-  attributes by shader location and emits `GPUVertexBufferLayout`
-  (`arrayStride = BufferUtils.getStride`, `stepMode = 'instance'` for instanced
-  buffers, `attributes: [{ shaderLocation, offset, format }]`);
-  `getArrayBufferAsync` copies the buffer into a `MAP_READ` buffer and returns
-  a typed array (`getTypedArrayType`).
-- `WebGPUBindingUtils`: `_createLayoutEntries(bindGroup)` assigns
-  `binding = index`, `visibility = binding.visibility`, then the ported helpers
-  choose `buffer.type`, `storageTexture.{format,access,viewDimension}`,
-  `texture.{sampleType,viewDimension,multisampled}`,
-  `sampler.type`. `createBindingsLayout` caches by
-  `hashString(JSON.stringify(entries))` with a refcount (`BindGroupLayout`);
-  `createBindings` caches `GPUBindGroup`s per `cacheKey`/`version` and updates
-  on version change; `updateBinding` rebuilds one entry's resource
-  (buffer binding or texture view from `textureUtils`); `deleteBindGroupData`
-  releases the layout refcount and destroys cached groups.
-- `WebGPUPipelineUtils`: `createRenderPipeline(renderObject, promises)` builds
-  `GPURenderPipelineDescriptor` from `_getPrimitiveState` (ported),
-  `_getBlending` (ported, becomes `fragment.targets[0].blend`),
-  `_getColorWriteMask`, `_getDepthCompare`, `_getStencilCompare` /
-  `_getStencilOperation` (ported), `multisample.count =
-  utils.getSampleCountRenderContext`, `vertex.buffers =
-  attributeUtils.getVertexBufferLayout`, `fragment.targets[i].format =
-  utils.getCurrentColorFormats[i]`, `layout = 'auto'`; shader modules are
-  `createShaderModule` from `WGSLNodeBuilder` output. `createComputePipeline`
-  mirrors it with `compute.entryPoint = 'main'` and `layout = 'auto'`.
-- `WebGPUTextureUtils`: `createTexture(texture, options)` computes dimension
-  (`getDimension`), format (`getFormat` with `info.transfer` from
-  `ColorManagement.getTransfer(texture.colorSpace)` and
-  `textureFormatsTier1 = hasFeature('texture-formats-tier1')`), samples
-  (`WebGPUUtils.getTextureSampleData`), usage flags
-  (`TEXTURE_BINDING | COPY_DST | COPY_SRC`, plus `STORAGE_BINDING`,
-  `RENDER_ATTACHMENT` unless compressed or `rgb9e5ufloat`; transient
-  attachments when supported), creates the texture (`createTexture` hook) and
-  optional MSAA texture(s); `updateTexture` uploads via `writeTexture` /
-  `copyExternalImageToTexture` (flipY via the pass utils);
-  `_copyBufferToTexture` uses `bytesPerRow = width * getBytesPerTexel(format)`;
-  `_copyCompressedBufferToTexture` uses `getBlockData`; `generateMipmaps` runs
-  `WebGPUTexturePassUtils`; `getColorBuffer`/`getDepthBuffer` manage the
-  canvas-target textures; `updateSampler` builds `GPUSamplerDescriptor` from
-  `convertAddressMode` / `convertFilterMode` / `convertMipmapFilterMode`,
-  `getCompareFunction`, and caches by
-  `min-mag-wrapS-wrapT-wrapR-anisotropy-isDepth-compare` key with refcounts.
-- `WebGPUTexturePassUtils`: creates the two samplers (`minFilter: 'linear'` /
-  `'nearest'`), the flip / no-flip uniform buffers (`[1]` / empty),
-  `createShaderModule({ label: 'mipmap', code: MIPMAP_SHADER_SOURCE })`, and
-  caches transfer pipelines per `format + textureBindingViewDimension` (default
-  `'2d-array'`); `flipY` and `generateMipmaps` render fullscreen triangles into
-  texture views (mip chains, array layers, cube faces via `FACE_MAT`).
-- `WebGPUTimestampQueryPool`: creates the `GPUQuerySet` (`type: 'timestamp'`,
-  `count: maxQueries`), resolve buffer (`QUERY_RESOLVE | COPY_SRC`) and result
-  buffer (`COPY_DST | MAP_READ`), each `maxQueries * 8` bytes;
-  `allocateQueries` rotates query sets when `currentQueryIndex + 2 > maxQueries`
-  (`needsNewQuerySet` / `advanceQueryIndex` ported); `_resolveQueries` encodes
-  `resolveQuerySet` + `copyBufferToBuffer`, submits via `submit`, maps the
-  result buffer and fills `timer.begin/finish`; `getDuration` is ported.
-
-### Renderer wiring (`WebGPURenderer`)
+## Renderer wiring (`WebGPURenderer`)
 
 `WebGPURenderer.new(parameters, ops)` picks `backendKind = "WebGPUBackend"`
 (or `"WebGLBackend"` with `forceWebGL`), sets `fallbackEnabled = !forceWebGL`,
@@ -309,7 +245,8 @@ builds `StandardNodeLibrary.new()` and constructs `backendInstance` for the
 WebGPU path. `init()` calls `WebGPUBackend.init(renderer_id)` and stamps the
 backend id into the sub-utils. The common `Renderer` lifecycle (pipeline
 caches, animation loop, output color space) lives in
-`three.renderers.common.Renderer`, which is not part of this port.
+`src/renderers/common/Renderer.blood` (27 KB, present in this port); its
+`render()` body is still a stub that records arguments.
 
 ## Testing without a GPU
 
@@ -317,22 +254,18 @@ Tests never need a device: pure tables are asserted directly, and
 `WebGPUBackend_tests.blood` installs fake hook functions
 (`fakeRequestAdapter`, `fakeRequestDevice`, `fakeDeviceHasFeature`, …) into
 `WebGPUDeviceOps` to exercise `init`, feature caching, the op wrappers and
-`dispose`.
+`dispose`. `WebGPUBackend_tests.blood` now has **28 test blocks** (86 blocks
+across the 8 `src/renderers/webgpu` test files) including a recording
+mock-device encoder → render pass → pipeline/bind group → buffer → draw → end
+→ finish trace assertion.
 
-The shared repo currently has in-flight files in other directories, so the
-scratch verification uses a minimal package containing only `src/constants.blood`,
-`src/math/`, `src/renderers/webgpu/`, the three `src/nodes` files this port
-depends on (`NodeFunction`, `NodeFunctionInput`, `NodeParser`, `constants`),
-and a `three.utils.reversedDepthFunc` stub:
+The old scratch recipe (a minimal package with `NodeFunction.get_code` losing
+its `NodeBuilder` param and a `src/utils.blood` stub) is stale: `common` types
+and the full node builder now exist and `NodeFunction.get_code(f, builder:
+NodeBuilder)` takes the builder (`src/nodes/NodeFunction.blood:20`). Verify
+with the whole package instead:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-mini=/tmp/wgpu-mini; rm -rf "$mini"; mkdir -p "$mini/src/renderers/webgpu" "$mini/src/nodes"
-cp package.blood "$mini/"; cp src/constants.blood "$mini/src/"
-cp -R src/math "$mini/src/"; cp -R src/renderers/webgpu/. "$mini/src/renderers/webgpu/"
-cp src/nodes/NodeFunction.blood src/nodes/NodeFunctionInput.blood src/nodes/NodeParser.blood src/nodes/constants.blood "$mini/src/nodes/"
-cd "$mini" && blood test src/renderers/webgpu/WebGPUBackend_tests.blood
+blood test src/renderers/webgpu/WebGPUBackend_tests.blood
 ```
-
-(Scratch-only tweaks: `NodeFunction.get_code` drops the in-flight `NodeBuilder`
-param; `src/utils.blood` is replaced by a `reversedDepthFunc` stub.)

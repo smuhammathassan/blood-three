@@ -1,7 +1,8 @@
 # Porting three.js to Blood — conventions
 
-Source of truth: a three.js checkout (r188 / package version 0.188.0), `src/math/*.js`.
-Clone it next to this repo: `git clone --depth 1 --filter=blob:none --sparse https://github.com/mrdoob/three.js.git three && cd three && git sparse-checkout set src`.
+Source of truth: a three.js checkout (**r189dev** / package version `0.189.0-dev`, `REVISION = "189dev"`), `src/math/*.js`.
+Clone it next to this repo: `git clone --depth 1 --filter=blob:none --sparse https://github.com/mrdoob/three.js.git three && cd three && git sparse-checkout set src examples/jsm`
+(both `src` and `examples/jsm` are needed: the addon port and `tools/coverage.sh` read `examples/jsm`; the checkout used for the current docs snapshot is `0fe7e6b`).
 
 Every ported file mirrors one three.js file: `src/math/Vector3.blood` ports
 `three/src/math/Vector3.js`. The doc comment at the top names the source file.
@@ -76,7 +77,7 @@ Every ported file mirrors one three.js file: `src/math/Vector3.blood` ports
   to return values instead; note the deviation in a `// port note:` comment.
 - JS getters/setters on classes (e.g. Euler's `order` proxy on Quaternion, Color's
   `r/g/b`) are plain public fields in Blood.
-- Keep the doc comment: `/// Port of three/src/math/<File>.js (three.js r188).` plus a
+- Keep the doc comment: `/// Port of three/src/math/<File>.js (three.js r189dev).` plus a
   one-line description.
 
 ## Numeric care

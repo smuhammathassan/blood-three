@@ -1,6 +1,6 @@
 # Blood port — benchmark suite results
 
-Micro-benchmarks for the `three` Blood port (three.js r188/r189dev port, Blood 0.0.22).
+Micro-benchmarks for the `three` Blood port (three.js r189dev port, Blood 0.0.22).
 Each file prints one line per benchmark: median and best ns/op over 5 timed samples
 (plus a warm-up run), the iteration count, and a checksum so dead-code elimination or
 wrong work is visible. `alloc_bench` additionally reports `std.perf.heap_allocs()` and

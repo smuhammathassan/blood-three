@@ -29,16 +29,21 @@ extern service Gl {
   `@repr(C)` struct holding one `u64`, so it is passed **by value** (one 64-bit
   value). `ctx.handle == 0` is reserved as invalid.
 - The service is declared in the shared package, so the package manifest must
-  enable FFI for the symbols (the repo's `package.blood` is owned by the
-  integrator; add this there when wiring the renderer):
+  enable FFI for the symbols. This is **already wired** in `package.blood`:
+  `caps: [.Stdio]` plus the `ffi` block below (the `common: Link` names
+  `src/renderers/gl/gl_stub.c`, the native link stub that returns zeros so
+  `blood check` / `blood test` need no driver):
 
   ```blood
   Package {
       name: "three"
       version: "0.1.0"
       src: "src"
-      caps: []
-      ffi: .Some { value: Ffi { symbols: ["gl_*"] } }
+      caps: [.Stdio]
+      ffi: .Some { value: Ffi {
+          symbols: ["gl_*"]
+          common: Link { c_sources: ["src/renderers/gl/gl_stub.c"] }
+      } }
   }
   ```
 

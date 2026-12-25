@@ -1,7 +1,8 @@
 # TSL node core (`src/nodes/*.blood`, namespace `three.nodes`)
 
 Port of `three/src/nodes/tsl/TSLBase.js`, `tsl/TSLCore.js` and `three/src/nodes/core/*.js`
-(43 files, ~12.6k lines of JS).
+(45 files: 43 core + 2 tsl; 4,674 lines of Blood in the flat `src/nodes/` directory;
+the three.js originals are 43 core/tsl files, ~12.6k lines of JS).
 
 ## Design
 
@@ -12,11 +13,15 @@ module-level mutable state. The port therefore uses:
   `Node` subclass (`id`, `node_type`, `value: NodeValue`, `update_type`,
   `update_before_type`, `update_after_type`, `version`, `name`, `global`, `parents`,
   `assignable`) plus a tagged **`NodeKind`** enum payload.
-- **`NodeKind`** variants replace the class hierarchy: `Const`, `Temp`, `Input`,
-  `Property`, `Parameter`, `Var`, `Assign`, `Array`, `Index`, `Attribute`,
-  `OutputStruct`, `Bypass`, `Context`, `Varying`, `Uniform`, `UniformGroup`, `Struct`,
-  `StructType`, `MRT`, `Stack`, `Isolate`, `Deferred`, `SubBuild`, `OverrideContext`,
-  `Inspector` (plus `Bare`).
+- **`NodeKind`** has **48 variants** (`enum NodeKind` in `Node.blood`) and replaces the
+  class hierarchy. Core variants: `Bare`, `Const`, `Temp`, `Input`, `Property`,
+  `Parameter`, `Var`, `Assign`, `Array`, `Index`, `Attribute`, `OutputStruct`,
+  `Bypass`, `Context`, `Varying`, `Uniform`, `UniformGroup`, `Struct`, `StructType`,
+  `MRT`, `Stack`, `Isolate`, `Deferred`, `SubBuild`, `OverrideContext`, `Inspector`.
+  Standalone node structs add: `Operator`, `Math`, `Conditional`, `Expression`,
+  `Loop`, `Bitcast`, `PackFloat`, `UnpackFloat`, `Bitcount`, `Packed4x8Integer`,
+  `ArrayElement`, `Member`, `Join`, `Split`, `Flip`, `Set`, `Convert`, `Range`,
+  `Texture`, `Sample`, `PassTexture`, `PassMultipleTexture`.
 - Each `src/nodes/<Name>.blood` file owns one variant: its constructor
   (`const_node`, `var_node`, ...), `*_generate`, `*_generate_node_type`, helpers, and
   registers its arm in the dispatch matches in `Node.blood`
@@ -27,7 +32,8 @@ module-level mutable state. The port therefore uses:
   attributes/structs/codes), flow code, type helpers, `generateConst`,
   `generateArray`, `generateStruct`, `format`.
 - **`NodeValue`** (`NodeUtils.blood`): enum modelling raw JS values (float/bool/str/
-  Vector2/3/4/Color/Matrix3/4). `Matrix2` is not in `src/math` yet (no variant).
+  Vector2/3/4/Color/Matrix3/4). `src/math/Matrix2.blood` exists (with tests); only
+  the `Matrix2` variant of `NodeValue` is still absent (`NodeUtils.blood:6`).
 
 ## Conventions / caveats for callers
 
@@ -44,7 +50,7 @@ module-level mutable state. The port therefore uses:
 - No closures: `onUpdate`/`onReference`, `StackNode.If/Else/Case/Loop` builders,
   `nodeProxy`/`nodeImmutable`/`Fn` chaining are omitted (see gaps below).
 
-## Files ported (all 43)
+## Files ported (core 43/43 + tsl 2/2 = 45)
 
 tsl: `TSLBase`, `TSLCore` (pure part) · core: `constants`, `NodeUtils`, `StackTrace`,
 `NodeError`, `NodeCache`, `NodeFrame`, `NodeParser`, `NodeCode`, `NodeAttribute`,
@@ -63,11 +69,20 @@ tsl: `TSLBase`, `TSLCore` (pure part) · core: `constants`, `NodeUtils`, `StackT
   chaining are not portable (no prototypes / dynamic dispatch). Only the pure parts
   (`parse_swizzle`, `parse_swizzle_and_sort`, `get_const_node_type`, `get_const_node`,
   `node_object`, `node_array`) are ported.
-- **NodeBuilder**: single build pass (`setup`/`analyze`/`generate` collapsed); no
-  function-node layer, layout inputs, sub-build layers, binding groups, renderer/
-  material/geometry backends, texture/cube-texture hooks, `resolveNode`, `isDeterministic`
-  for math/operator nodes, `addCode`, `registerDeclaration` renaming, `getCacheFromNode`
-  (IsolateNode does not isolate).
+- **NodeBuilder**: `build_node` now runs per-node `setup` (`NodeBuilder.blood:11-14,
+  477-493`; `node_setup` dispatch for Math/Conditional/Range/Bitcount/Packed4x8/
+  Sample) and tracks usage counts, but `analyze`/`generate` are still collapsed into
+  one pass. No function-node layer, layout inputs, sub-build layers, binding groups,
+  renderer/material/geometry backends, texture/cube-texture hooks, `resolveNode`,
+  `isDeterministic` for math/operator nodes, `addCode`, `registerDeclaration`
+  renaming, `getCacheFromNode` (IsolateNode does not isolate).
+- **Node graph assembly**: `TextureNode.generate` exists (`TextureNode.blood:216`),
+  `NodeMaterial.build` exists (`NodeMaterial.blood:410`, vertex/fragment graph +
+  GLSL result), `LightsNode.setup`/`setup_light_node` exist (`LightsNode.blood:366,
+  542`), but `build_node` does not invoke `LightsNode`'s `setup` override
+  (`LightsNode.blood:535`) — light graphs are not wired in. `ShadowNode`/
+  `ShadowFilterNode` are still placeholders (`ShadowNode.blood:22,197,231,263`).
+  `TSLCore` is ~15%; closures/StackNode builders are omitted (see above).
 - **Node**: no `onUpdate`/`onFrameUpdate`/`onRenderUpdate`/`onObjectUpdate`/
   `onReference` closures; `update*` bodies abstract; `serialize`/`deserialize`/`toJSON`
   skipped; `getCacheKey` hashes type name + child keys + custom key (no property names,

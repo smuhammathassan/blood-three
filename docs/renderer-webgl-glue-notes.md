@@ -12,7 +12,10 @@ does and exactly what was (and was not) verified.
 | `web/demo.html` | Canvas + module script. Self-checks the glue / WebGL2, then tries to load `./three.wasm` (override with `?wasm=…&entry=…`) and shows a graceful message when it is not built. |
 | `web/build.sh` | Builds the package for `wasm32-unknown-unknown` (`--emit cdylib`) into `web/three.wasm`. |
 
-No `src/` file and no `package.blood` was edited.
+At glue-landing time no `src/` file and no `package.blood` was edited. Since then
+`src/web/WebDemo.blood` (wasm entry, `@export("three_webgl_demo")`) and the
+`package.blood` `ffi` block (`caps: [.Stdio]`, `gl_*` symbols, `gl_stub.c` link)
+have landed; see "Current status" below.
 
 ## `createGlue()` surface
 
@@ -99,8 +102,13 @@ leaves the name buffer untouched.
 5. Entry: `options.entry` if given, else the first of `three_webgl_demo`,
    `three_demo`, `three_main`, `blood_main`, `main` that is an exported
    function. Called as `entry(ctxHandle)` unless `options.entryArgs(ctxHandle,
-   glue, canvas)` supplies another argument list. **The entry name/signature
-   is a guess** — nothing in the repo exports a wasm entry yet.
+   glue, canvas)` supplies another argument list. For `three_webgl_demo` the
+   glue itself supplies default args `[ctxHandle, BigInt(canvas.width),
+   BigInt(canvas.height)]` when no `entryArgs` is given (`gl_glue.js:717-723`).
+   **The entry now exists:** `src/web/WebDemo.blood:85` exports
+   `@export("three_webgl_demo")` with signature
+   `(ctx_handle: u64, canvas_w: u64, canvas_h: u64)`; `web/demo.html:62-63`
+   documents the same signature and can pass explicit `entryArgs`.
 6. Returns `{ glue, instance, exports, gl, canvas, ctxHandle, entry, entryResult }`.
 
 ## `web/build.sh`
@@ -123,9 +131,13 @@ Requirements / known blockers, all reported by the script with a message:
 - `blood` on `PATH` or in `$HOME/.blood/bin`.
 - `wasm-ld` on `PATH` or `$BLOOD_WASM_LD` (**not installed on this machine** —
   `which wasm-ld` fails and `BLOOD_WASM_LD` is empty).
-- At least one `@export` function in `src/` — `blood build . --emit cdylib`
-  fails with `no @export functions found in package '.' for --cdylib/--staticlib`
-  until a wasm entry is added by whoever owns it.
+- A wasm32-capable clang: the script checks `$BLOOD_CC` / `clang --print-targets`
+  for `wasm32` and prints the Homebrew LLVM hint (`BLOOD_CC=… BLOOD_WASM_LD=…`)
+  when the default `/usr/bin/clang` has no wasm32 backend.
+- At least one `@export` function in `src/` — **now present**:
+  `src/web/WebDemo.blood` exports `three_webgl_demo` (commit `197e994`), so the
+  "no @export functions found" blocker is resolved; `web/build.sh` widens
+  `symbols` to admit `three_*` before type-checking.
 
 ## What was verified
 
@@ -159,9 +171,10 @@ Requirements / known blockers, all reported by the script with a message:
     resolves any module name to the same table.
 - `sh -n web/build.sh` → OK; running it here stops at the `wasm-ld not found`
   guard (exit 1) as expected. With a dummy `wasm-ld` on `PATH` the script
-  performs the `package.blood` rewrite and reaches `blood build`, which then
-  fails on other agents' in-flux files (e.g. `src/examples/jsm/lights/…`
-  parse/unbound errors) — nothing from `web/`.
+  performs the `package.blood` rewrite and reaches `blood build` (at glue
+  landing time this failed on other agents' in-flux files; the script now also
+  checks `BLOOD_CC`/wasm32 target and prints LLVM hints — not re-verified since
+  the tree settled).
 - The module script inside `web/demo.html` was extracted and passed
   `node --check` (top-level `await`, valid ESM).
 - `blood build . --target wasm32-unknown-unknown --emit cdylib` on a temp copy
@@ -181,22 +194,36 @@ Requirements / known blockers, all reported by the script with a message:
   - that `PrecisionFormat`/`ActiveInfo` come back via a hidden sret pointer
     (the glue also accepts the multi-value array form);
   - the wasm **import module name** (handled generically with a `Proxy`);
-  - the exported **entry name and signature** (candidates + `options.entry`).
+  - the exported **entry signature** (the name `three_webgl_demo` and its
+    `(ctx_handle, canvas_w, canvas_h)` params are now fixed in
+    `src/web/WebDemo.blood:85`, but they have not been observed in a linked
+    binary; `options.entry`/`options.entryArgs` still override).
 - **No browser run.** `demo.html` was syntax-checked only; the glue was not
   executed against a real `WebGL2RenderingContext` (real WebGL argument
   validation, e.g. `compressedTex*` offset rules, `texImage2D` with `null`,
   `getParameter` array types, is untested on a driver).
 - **No integration test** with the Blood renderer: the renderer port and the
-  wasm entry that would call `Gl.*` do not exist/are in flux yet, and
-  `package.blood` (integrator-owned) still links the C stub rather than the wasm
-  `ld_flags`.
+  wasm entry (`src/web/WebDemo.blood`) now exist, but no wasm binary has been
+  linked, and `package.blood` still links the native C stub for native builds
+  (`web/build.sh` rewrites the `ffi` block to `ld_flags` in a temp copy for the
+  wasm build).
+
+## Current status (docs refresh, 2026-12-25)
+
+- Done: the wasm entry exists (`src/web/WebDemo.blood`, `@export("three_webgl_demo")`),
+  `package.blood` carries the `ffi` block + `caps: [.Stdio]`, and the 173/173
+  glue coverage still holds (`web/gl_glue.js` is 730 lines).
+- Still open: `wasm-ld` / wasm32 clang not installed; no real `.wasm` built or
+  browser-tested; `web/build.sh` now prints LLVM hints (`BLOOD_CC`,
+  `BLOOD_WASM_LD`) and its old "other agents' in-flux files" build failure has
+  not been re-verified.
 
 ## Next steps for the integrator
 
-1. Add a wasm entry (`@export("three_webgl_demo")` or pass `?entry=`) that
-   builds `GlContext { handle }`, calls the renderer, returns.
-2. Install `wasm-ld` (LLVM lld) / set `BLOOD_WASM_LD`, run `web/build.sh`,
-   serve `web/` over HTTP, open `demo.html`.
+1. ~~Add a wasm entry~~ — **done** (`src/web/WebDemo.blood`,
+   `@export("three_webgl_demo")` taking `(ctx_handle, canvas_w, canvas_h)`).
+2. Install `wasm-ld` (LLVM lld) / wasm32 clang and set `BLOOD_WASM_LD` /
+   `BLOOD_CC`, run `web/build.sh`, serve `web/` over HTTP, open `demo.html`.
 3. If linking shows a different struct-return or ctx convention, the only code
    to touch is `isSret`/`writeStruct`/`activeInfo` and `gl_getShaderPrecisionFormat`
    in `web/gl_glue.js`.
