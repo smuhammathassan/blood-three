@@ -2516,11 +2516,15 @@ is byte-identical across each non-listed step):
 |---:|---|---|
 | 732094510 | Round 19 (ddabab7) | original all-features graph, before the w181 fix |
 | 732687750 | b1cadcf … 4612504 (Round 21, audit-50) | w181 `smoothstep` arg-order fix in `src/nodes/TSLCompat.blood` (only src change between Round 19 and Round 21) |
-| **732060960** | current (after w184) | w184 iridescence statement fix; allocs 1 279 238, bytes 1 178 312 618, WGSL 169 461 B |
+| **732060960** | current (after w184; unchanged by w188) | w184 iridescence statement fix; allocs 1 279 238, bytes 1 178 312 618, WGSL 169 461 B |
 
 The Round 19 table cell above records the value as measured at Round 19; the current
 value is 732060960 (basic 2302142040, standard 2193220830, physical 1462186720 and
-cached frame 1020 are unchanged throughout).
+cached frame 1020 are unchanged throughout). The w188 `key_cache` collision fix
+(shallow structural-key fingerprint per cache entry, see AUDIT-50) keeps every
+checksum byte-identical and costs one small extra alloc per cached-node key lookup:
+basic 603 → 715, standard 203 009 → 228 567, physical 223 875 → 252 652, physical all
+1 279 238 → 1 485 517 allocs/op (bytes 1 178 312 618 → 1 198 427 026).
 
 ### Tests (fresh scratch copy with Round 21 files)
 ```
