@@ -31,10 +31,14 @@
 ///   `"SkinnedMesh"` (the node's object stays the plain Object3D value; the SkinnedMesh
 ///   embeds its own object copy). Bone nodes have `kind == .Bone` and `object.type ==
 ///   "Bone"`.
-/// - `NURBSCurve` geometry is not ported (the curve lives in examples/jsm/curves):
-///   `parseNurbsGeometry` returns an empty `BufferGeometry`.
-/// - Morph target dictionary lookup for animation (`morphTargetInfluences[n]`) uses
-///   index 0 because the dictionary lives on Mesh in three.js.
+/// - `parseNurbsGeometry` builds a `BufferGeometry` line strip from the NURBS curve
+///   via `three.examples.curves.NURBSCurve` (`Order`, `KnotVector`, `Points`, `Form`
+///   Closed/Periodic handled as in three.js); a missing/invalid `Order` returns an
+///   empty geometry.
+/// - Morph target dictionary lookup for animation (`morphTargetInfluences[n]`): the
+///   dictionary is derived from the target mesh's `geometry.morphAttributes["position"]`
+///   attribute names (what `Mesh.updateMorphTargets()` does in three.js), looked up by
+///   `modelName` / `morphName`; falls back to index 0 when the mesh or name is absent.
 /// - `userData.originalName` / `userData.unitScaleFactor` become fields
 ///   (`original_name`, `unit_scale_factor`) since userData is skipped in Blood.
 /// - `loader.load` has no fetch: use `FBXLoader.parse(buffer, path, host)`.
@@ -1578,8 +1582,53 @@ fn fbx_gen_geometry(
 }
 
 fn fbx_parse_nurbs_geometry(geoNode: FBXNode) -> FBXGeometry {
-    // NURBSCurve is not ported; return an empty geometry (documented gap).
     let geo = three.core.BufferGeometry.new()
+    let orderRaw = geoNode.num("Order", std.f64.NAN)
+    if orderRaw.is_nan() {
+        // three.js: console.error('Invalid Order ...') and returns an empty geometry
+        return FBXGeometry { id: geoNode.id ?? 0.0, name: geoNode.attrName.clone(), geometry: geo, deformer: .None, morph_names: Vec.new<str>() }
+    }
+    // parseInt(geoNode.Order)
+    let order = orderRaw.to_i64()
+    if order < 1i64 {
+        return FBXGeometry { id: geoNode.id ?? 0.0, name: geoNode.attrName.clone(), geometry: geo, deformer: .None, morph_names: Vec.new<str>() }
+    }
+    let degree = (order - 1i64).to_u64()
+    let knots = geoNode.array("KnotVector") ?? Vec.new<f64>()
+    let pointsValues = geoNode.array("Points") ?? Vec.new<f64>()
+    let controlPoints = Vec.new<three.math.Vector4>()
+    let i: u64 = 0u64
+    while i + 3u64 < pointsValues.len() {
+        let v = three.math.Vector4.new(0.0, 0.0, 0.0, 1.0)
+        v.fromArray(pointsValues, i)
+        controlPoints.push(v)
+        i += 4u64
+    }
+    let mut_startKnot: u64 = 0u64
+    let mut_endKnot: u64 = 0u64
+    let form = geoNode.string("Form") ?? ""
+    if controlPoints.len() > 0u64 {
+        if form == "Closed" {
+            controlPoints.push(controlPoints[0])
+        } else if form == "Periodic" {
+            mut_startKnot = degree
+            if knots.len() > 0u64 {
+                mut_endKnot = knots.len() - 1u64 - mut_startKnot
+            }
+            let k: u64 = 0u64
+            while k < degree {
+                controlPoints.push(controlPoints[k])
+                k += 1u64
+            }
+        }
+    }
+    if knots.len() == 0u64 || controlPoints.len() == 0u64 {
+        return FBXGeometry { id: geoNode.id ?? 0.0, name: geoNode.attrName.clone(), geometry: geo, deformer: .None, morph_names: Vec.new<str>() }
+    }
+    let divisions = controlPoints.len() * 12u64
+    let curve = three.examples.curves.NURBSCurve.new(degree, move knots, move controlPoints, mut_startKnot, mut_endKnot)
+    let points = three.examples.curves.NURBSCurve.getPoints(curve, divisions)
+    geo.setFromPoints(points)
     return FBXGeometry { id: geoNode.id ?? 0.0, name: geoNode.attrName.clone(), geometry: geo, deformer: .None, morph_names: Vec.new<str>() }
 }
 
@@ -2770,7 +2819,37 @@ fn fbx_generate_rotation_track(modelName: str, curves: FBXCurveSet, preRotation:
     return .Some(three.animation.KeyframeTrack.create("${modelName}.quaternion", move times, move quaternionValues, three.constants.InterpolateLinear, .Quaternion))
 }
 
-fn fbx_generate_morph_track(rawTracks: FBXLayerNode) -> Option<three.animation.KeyframeTrack> {
+fn fbx_morph_index(node: FBXSceneNode, modelName: str, morphName: str) -> Option<u64> {
+    if node.object.name == modelName {
+        match node.kind {
+            .Mesh { geometry } => {
+                match geometry.morphAttributes.get("position") {
+                    .Some(attrs) => {
+                        let i: u64 = 0u64
+                        while i < attrs.len() {
+                            if attrs[i].name == morphName { return .Some(i) }
+                            i += 1u64
+                        }
+                        return .Some(0u64)
+                    }
+                    .None => return .Some(0u64)
+                }
+            }
+            _ => return .Some(0u64)
+        }
+    }
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        match fbx_morph_index(node.children[i].clone(), modelName.clone(), morphName.clone()) {
+            .Some(n) => return .Some(n)
+            .None => {}
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+fn fbx_generate_morph_track(rawTracks: FBXLayerNode, sceneGraph: FBXSceneNode) -> Option<three.animation.KeyframeTrack> {
     let d = rawTracks.DeformPercent ?? FBXCurveNode {}
     let curves = d.curves.morph ?? FBXCurve {}
     let values = Vec.with_capacity<f64>(curves.values.len())
@@ -2779,8 +2858,13 @@ fn fbx_generate_morph_track(rawTracks: FBXLayerNode) -> Option<three.animation.K
         values.push(curves.values[i] / 100.0)
         i += 1u64
     }
-    // morphTargetDictionary lookup is not available; index 0 (documented gap).
-    let morphNum: u64 = 0u64
+    // three.js: sceneGraph.getObjectByName(modelName).morphTargetDictionary[morphName]
+    let mut_morphNum: u64 = 0u64
+    match fbx_morph_index(sceneGraph, rawTracks.modelName.clone(), rawTracks.morphName.clone()) {
+        .Some(n) => mut_morphNum = n
+        .None => {}
+    }
+    let morphNum: u64 = mut_morphNum
     return .Some(three.animation.KeyframeTrack.create("${rawTracks.modelName}.morphTargetInfluences[${morphNum}]", curves.times.clone(), move values, three.constants.InterpolateLinear, .Number))
 }
 
@@ -2806,7 +2890,7 @@ fn fbx_decompose_initial_scale(rawTracks: FBXLayerNode) -> [f64; 3] {
     return [scl.x, scl.y, scl.z]
 }
 
-fn fbx_generate_tracks(rawTracks: FBXLayerNode, mut tracks: Vec<three.animation.KeyframeTrack>) {
+fn fbx_generate_tracks(rawTracks: FBXLayerNode, mut tracks: Vec<three.animation.KeyframeTrack>, sceneGraph: FBXSceneNode) {
     let initialPosition = fbx_decompose_initial(rawTracks.clone())
     let initialScale = fbx_decompose_initial_scale(rawTracks.clone())
     if rawTracks.T is .Some(t) {
@@ -2831,7 +2915,7 @@ fn fbx_generate_tracks(rawTracks: FBXLayerNode, mut tracks: Vec<three.animation.
         }
     }
     if rawTracks.DeformPercent is .Some(_) {
-        match fbx_generate_morph_track(rawTracks.clone()) {
+        match fbx_generate_morph_track(rawTracks.clone(), sceneGraph) {
             .Some(mt) => tracks.push(mt)
             .None => {}
         }
@@ -2872,13 +2956,13 @@ fn fbx_trim_tracks(tracks: Vec<three.animation.KeyframeTrack>, startTime: f64, e
     return trimmed
 }
 
-fn fbx_add_clip(rawClip: FBXRawClip, layer: FBXLayer, trim: bool) -> three.animation.AnimationClip {
+fn fbx_add_clip(rawClip: FBXRawClip, layer: FBXLayer, trim: bool, sceneGraph: FBXSceneNode) -> three.animation.AnimationClip {
     let tracks = Vec.new<three.animation.KeyframeTrack>()
     let i: u64 = 0u64
     while i < layer.nodes.len() {
         if layer.nodes[i] is .Some(ln) {
             let node = ln.clone()
-            fbx_generate_tracks(node, mut tracks)
+            fbx_generate_tracks(node, mut tracks, sceneGraph.clone())
         }
         i += 1u64
     }
@@ -2906,7 +2990,7 @@ fn fbx_parse_animations(tree: FBXTree, conns: FBXConnections, sceneGraph: FBXSce
     while i < rawClips.len() {
         let rc = rawClips[i].clone()
         match fbx_find_layer(layers.clone(), rc.layer_id) {
-            .Some(layer) => clips.push(fbx_add_clip(rc, layer, trim))
+            .Some(layer) => clips.push(fbx_add_clip(rc, layer, trim, sceneGraph.clone()))
             .None => {}
         }
         i += 1u64

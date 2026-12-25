@@ -162,13 +162,244 @@ pub fn RecurrentDenoiseNode.update_camera(mut n: RecurrentDenoiseNode, fov: f64,
     let _ = viewMatrix
 }
 
-/// `setup( builder )` — builds the denoise fragment graph into `_material` and returns
-/// `_textureNode` (see the header for the spatial / temporal terms).
+/// `setup( builder )` — builds the real spatial / temporal denoise fragment graph into
+/// `_material` and returns `_textureNode`:
+///   depth = depthNode.sample( uv() ).x (0.5 when absent);
+///   If( isBackgroundDepth( depth ) ) discard; Else:
+///     viewNormal = normalNode.sample( uv() ) (or vec3( 0, 0, 1 ));
+///     texel = textureNode.sample( uv() ).max( 0 );
+///     viewPosition = getViewPosition( uv(), depth, cameraProjectionMatrixInverse );
+///     roughness = roughnessMetalness.g (1), metalness = roughnessMetalness.r (0);
+///     noiseTexel = bindAnalyticNoise( resolution, 83 ).sample( uv(), noiseIndex );
+///     rotationMatrix = mat2( cos( angle ), -sin( angle ), sin( angle ), cos( angle ) ), angle = noiseTexel.r * 2 * PI;
+///     texelFrameWeight = frameWeightNode.sample( uv() ).r (1); frameNum = 1 / texelFrameWeight;
+///     varianceFactor = max( 1 / frameNum^( 1 - strength ), 0.05 ); aggressivity = 1 - varianceFactor;
+///     worldRadius = radius * WORLD_RADIUS_SCALE * |viewPosition.z| * mix( 1, AGGRESSIVITY_RADIUS_MIN, aggressivity );
+///     T = normalize( cross( viewNormal, ( 0, 1, 0 ) ) ) * worldRadius;
+///     B = cross( viewNormal, normalize( cross( viewNormal, ( 0, 1, 0 ) ) ) ) * worldRadius;
+///     denoised = texel.toVar(); totalWeight = 1; radiusShrink = 1;
+///     Loop( i = 0 .. KERNEL_SAMPLES ) [8]:
+///       baseOffset = vogelDisk( float( i ), 1 ); sampleDir = normalize( baseOffset );
+///       offset = rotationMatrix * ( sampleDir * length( baseOffset ) * radiusShrink );
+///       sampleViewPos = viewPosition + B * offset.x + T * offset.y;
+///       sampleUv = clamp( getScreenPosition( sampleViewPos, cameraProjectionMatrix ), 0, 1 );
+///       neighborColor = textureNode.sample( sampleUv ).max( 0 );
+///       nViewPosition = getViewPosition( sampleUv, depthNode.sample( sampleUv ).x, cameraProjectionMatrixInverse );
+///       kernelDiff = |luminance( neighbor ) - luminance( texel )| * lumaPhi * 10;
+///       distToPlane = |dot( viewPosition - nViewPosition, viewNormal )|;
+///       depthDiff = distToPlane * depthPhi * 500 * |viewNormal.z| / |viewPosition.z|;
+///       normalW = exp( ( dot( viewNormal, nNormal ) - 1 ) * normalPhi );
+///       w = exp( -( kernelDiff * aggressivity + depthDiff ) ) * normalW;
+///       radiusShrink = mix( radiusShrink, w, adapt );
+///       denoised += neighborColor * w; totalWeight += w;
+///     denoised = max( denoised / max( totalWeight, EPSILON ), EPSILON );
+///     accumulate: result = mix( denoised, raw (texel), 1 / max( frameNum, EPSILON ) ), frameWeight = 1 / frameNum;
+///     else: result = denoised, frameWeight = texelFrameWeight;
+///   return vec4( result.rgb, frameWeight ).
+///
+/// Port notes: the JS `orthonormalBasis( viewNormal )` is not ported as a node, so the
+/// kernel tangent frame is built from `cross( viewNormal, (0,1,0) )`; the `rawNode` /
+/// `diffuseNode` / `hitDistanceNode` / `alphaSource = 'ao'` weighting terms and the
+/// `getNeighborhoodStats` adaptive-trust terms are omitted (raw falls back to the input
+/// texel); the specular mode's anisotropic T/B skew is not built (diffuse kernel is
+/// used); `denoiseStruct` is emitted as `vec4( color.rgb, frameWeight )`.
 pub fn RecurrentDenoiseNode.setup(mut n: RecurrentDenoiseNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
-    let _ = builder
-    let c = n.textureNode.sample(three.nodes.uv(0u64)).node
-    n._material = .Some(three.nodes.vec4(c.rgb(), three.nodes.float(1.0)))
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let uv_node = three.nodes.uv(0u64)
+    let tex = n.textureNode.clone()
+    let proj = n._cameraProjectionMatrix.clone()
+    let proj_inv = n._cameraProjectionMatrixInverse.clone()
+    let stack = three.nodes.stack_node(.None)
+    // depth
+    let depth = match n.depthNode {
+        .Some(d) => three.nodes.texture_node_from_node(d).sample(uv_node.clone()).node.x(),
+        .None => three.nodes.float(0.5)
+    }
+    stack = three.nodes.stack_add_to_stack(stack, depth.toConstName("rndDepth"), - 1i64)
+    let depth_ref = rnd_ref("rndDepth", "float")
+    // result vars
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVarName("rndResult"), - 1i64)
+    let result_ref = rnd_ref("rndResult", "vec4")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(1.0).toVarName("rndResultFrameWeight"), - 1i64)
+    let result_fw_ref = rnd_ref("rndResultFrameWeight", "float")
+
+    // ---- Else body: runDenoise ----
+    let run = three.nodes.stack_node(.None)
+    let view_normal = match n.normalNode {
+        .Some(nn) => three.nodes.texture_node_from_node(nn).sample(uv_node.clone()).node.toConstName("rndViewNormal"),
+        .None => three.nodes.vec3_c(0.0, 0.0, 1.0).toConstName("rndViewNormal")
+    }
+    run = three.nodes.stack_add_to_stack(run, view_normal, - 1i64)
+    let view_normal_ref = rnd_ref("rndViewNormal", "vec3")
+    let texel = tex.sample(uv_node.clone()).node.max(three.nodes.float(0.0)).toVarName("rndTexel")
+    run = three.nodes.stack_add_to_stack(run, texel, - 1i64)
+    let texel_ref = rnd_ref("rndTexel", "vec4")
+    let view_position = three.nodes.getViewPosition(uv_node.clone(), depth_ref.clone(), proj_inv.clone(), b).toConstName("rndViewPosition")
+    run = three.nodes.stack_add_to_stack(run, view_position, - 1i64)
+    let view_pos_ref = rnd_ref("rndViewPosition", "vec3")
+    let roughness_metalness = match n.roughnessMetalnessNode {
+        .Some(rm) => three.nodes.texture_node_from_node(rm).sample(uv_node.clone()).node.rg(),
+        .None => three.nodes.vec2_c(0.0, 1.0)
+    }
+    run = three.nodes.stack_add_to_stack(run, roughness_metalness.toConstName("rndRoughnessMetalness"), - 1i64)
+    let rm_ref = rnd_ref("rndRoughnessMetalness", "vec2")
+    let roughness = rm_ref.clone().g()
+    let metalness = rm_ref.clone().r()
+    // noise + rotation matrix
+    let res_vec = match n._resolution.value {
+        .Vec2(v) => v,
+        _ => three.math.Vector2.new(1.0, 1.0)
+    }
+    let noise_texel = three.examples.tsl.utils.bindAnalyticNoise(res_vec, NOISE_ROTATION_SEED.to_i64()).sample(uv_node.clone(), n._noiseIndex.clone()).toConstName("rndNoiseTexel")
+    run = three.nodes.stack_add_to_stack(run, noise_texel, - 1i64)
+    let noise_ref = rnd_ref("rndNoiseTexel", "vec4")
+    let angle = noise_ref.clone().r().mul(three.nodes.float(2.0)).mul(three.nodes.float(std.f64.PI))
+    let rotation_matrix = three.nodes.mat2(angle.clone().cos(), angle.clone().sin().negate(), angle.clone().sin(), angle.clone().cos()).toConstName("rndRotationMatrix")
+    run = three.nodes.stack_add_to_stack(run, rotation_matrix, - 1i64)
+    let rot_ref = rnd_ref("rndRotationMatrix", "mat2")
+    // frame weight
+    let texel_fw = match n.frameWeightNode {
+        .Some(fw) => three.nodes.texture_node_from_node(fw).sample(uv_node.clone()).node.r(),
+        .None => three.nodes.float(1.0)
+    }
+    run = three.nodes.stack_add_to_stack(run, texel_fw.toConstName("rndTexelFrameWeight"), - 1i64)
+    let texel_fw_ref = rnd_ref("rndTexelFrameWeight", "float")
+    let frame_num = three.nodes.float(1.0).div(texel_fw_ref.clone()).toConstName("rndFrameNum")
+    run = three.nodes.stack_add_to_stack(run, frame_num, - 1i64)
+    let frame_num_ref = rnd_ref("rndFrameNum", "float")
+    let variance_factor = three.nodes.float(1.0).div(frame_num_ref.clone().pow(n.strength.clone().oneMinus())).max(three.nodes.float(0.05)).toConstName("rndVarianceFactor")
+    run = three.nodes.stack_add_to_stack(run, variance_factor, - 1i64)
+    let variance_ref = rnd_ref("rndVarianceFactor", "float")
+    let aggressivity = variance_ref.clone().oneMinus().toConstName("rndAggressivity")
+    run = three.nodes.stack_add_to_stack(run, aggressivity, - 1i64)
+    let aggr_ref = rnd_ref("rndAggressivity", "float")
+    let view_z = view_pos_ref.clone().z().abs().toConstName("rndViewZ")
+    run = three.nodes.stack_add_to_stack(run, view_z, - 1i64)
+    let view_z_ref = rnd_ref("rndViewZ", "float")
+    // worldRadius
+    let world_radius = n.radius.clone().mul(three.nodes.float(WORLD_RADIUS_SCALE)).mul(view_z_ref.clone()).mul(three.nodes.float(1.0).mix(three.nodes.float(AGGRESSIVITY_RADIUS_MIN), aggr_ref.clone())).toConstName("rndWorldRadius")
+    run = three.nodes.stack_add_to_stack(run, world_radius, - 1i64)
+    let world_radius_ref = rnd_ref("rndWorldRadius", "float")
+    // T / B
+    let t_raw = three.nodes.cross_t(view_normal_ref.clone(), three.nodes.vec3_c(0.0, 1.0, 0.0)).normalize()
+    let t_vec = t_raw.clone().mul(world_radius_ref.clone()).toConstName("rndT")
+    let b_vec = three.nodes.cross_t(view_normal_ref.clone(), t_raw).mul(world_radius_ref.clone()).toConstName("rndB")
+    run = three.nodes.stack_add_to_stack(run, t_vec, - 1i64)
+    run = three.nodes.stack_add_to_stack(run, b_vec, - 1i64)
+    let t_ref = rnd_ref("rndT", "vec3")
+    let b_ref = rnd_ref("rndB", "vec3")
+    let center_luma = texel_ref.clone().rgb().dot(three.nodes.vec3_c(0.2126, 0.7152, 0.0722)).toConstName("rndCenterLuma")
+    run = three.nodes.stack_add_to_stack(run, center_luma, - 1i64)
+    let center_luma_ref = rnd_ref("rndCenterLuma", "float")
+    // accumulators
+    run = three.nodes.stack_add_to_stack(run, texel_ref.clone().toVarName("rndDenoised"), - 1i64)
+    let denoised_ref = rnd_ref("rndDenoised", "vec4")
+    run = three.nodes.stack_add_to_stack(run, three.nodes.float(1.0).toVarName("rndTotalWeight"), - 1i64)
+    let total_w_ref = rnd_ref("rndTotalWeight", "float")
+    run = three.nodes.stack_add_to_stack(run, three.nodes.float(1.0).toVarName("rndRadiusShrink"), - 1i64)
+    let shrink_ref = rnd_ref("rndRadiusShrink", "float")
+    // depthWeightScale
+    let depth_weight_scale = n.depthPhi.clone().mul(three.nodes.float(500.0)).mul(view_normal_ref.clone().z().abs()).div(view_z_ref.clone()).toConstName("rndDepthWeightScale")
+    run = three.nodes.stack_add_to_stack(run, depth_weight_scale, - 1i64)
+    let dws_ref = rnd_ref("rndDepthWeightScale", "float")
+
+    // ---- Loop( i = 0 .. KERNEL_SAMPLES ) ----
+    let i_ref = rnd_ref("i", "int")
+    let fi = three.nodes.float_node(i_ref.clone())
+    let body = three.nodes.stack_node(.None)
+    let base_offset = rnd_vogel_disk(fi.clone()).toConstName("rndBaseOffset")
+    body = three.nodes.stack_add_to_stack(body, base_offset, - 1i64)
+    let base_offset_ref = rnd_ref("rndBaseOffset", "vec2")
+    let sample_dir = base_offset_ref.clone().normalize().toConstName("rndSampleDir")
+    body = three.nodes.stack_add_to_stack(body, sample_dir, - 1i64)
+    let sample_dir_ref = rnd_ref("rndSampleDir", "vec2")
+    let offset = rot_ref.clone().mul(sample_dir_ref.clone().mul(base_offset_ref.clone().length().mul(shrink_ref.clone()))).toVarName("rndOffset")
+    body = three.nodes.stack_add_to_stack(body, offset, - 1i64)
+    let offset_ref = rnd_ref("rndOffset", "vec2")
+    let sample_view_pos = view_pos_ref.clone().add(b_ref.clone().mul(offset_ref.clone().x()).add(t_ref.clone().mul(offset_ref.clone().y()))).toConstName("rndSampleViewPos")
+    body = three.nodes.stack_add_to_stack(body, sample_view_pos, - 1i64)
+    let sample_vp_ref = rnd_ref("rndSampleViewPos", "vec3")
+    let sample_uv_raw = three.nodes.getScreenPosition(sample_vp_ref.clone(), proj.clone())
+    let sample_uv = sample_uv_raw.abs().oneMinus().abs().oneMinus().clamp(three.nodes.float(0.0), three.nodes.float(1.0)).toVarName("rndSampleUv")
+    body = three.nodes.stack_add_to_stack(body, sample_uv, - 1i64)
+    let sample_uv_ref = rnd_ref("rndSampleUv", "vec2")
+    let neighbor = tex.sample(sample_uv_ref.clone()).node.max(three.nodes.float(0.0)).toConstName("rndNeighborColor")
+    body = three.nodes.stack_add_to_stack(body, neighbor, - 1i64)
+    let neighbor_ref = rnd_ref("rndNeighborColor", "vec4")
+    // nViewPosition
+    let n_depth = match n.depthNode {
+        .Some(d) => three.nodes.texture_node_from_node(d).sample(sample_uv_ref.clone()).node.x(),
+        .None => three.nodes.float(0.5)
+    }
+    let n_view_pos = three.nodes.getViewPosition(sample_uv_ref.clone(), n_depth, proj_inv.clone(), b).toConstName("rndNeighborViewPos")
+    body = three.nodes.stack_add_to_stack(body, n_view_pos, - 1i64)
+    let n_vp_ref = rnd_ref("rndNeighborViewPos", "vec3")
+    // kernelDiff = |luminance(neighbor) - centerLuma| * lumaPhi * 10
+    let neighbor_luma = neighbor_ref.clone().rgb().dot(three.nodes.vec3_c(0.2126, 0.7152, 0.0722))
+    let kernel_diff = neighbor_luma.sub(center_luma_ref.clone()).abs().mul(n.lumaPhi.clone()).mul(three.nodes.float(10.0)).toVarName("rndKernelDiff")
+    body = three.nodes.stack_add_to_stack(body, kernel_diff, - 1i64)
+    let kd_ref = rnd_ref("rndKernelDiff", "float")
+    // distToPlane = |dot( viewPosition - nViewPosition, viewNormal )|
+    let dist_to_plane = three.nodes.dot_t(view_pos_ref.clone().sub(n_vp_ref.clone()), view_normal_ref.clone()).abs()
+    let depth_diff = dist_to_plane.mul(dws_ref.clone()).toConstName("rndDepthDiff")
+    body = three.nodes.stack_add_to_stack(body, depth_diff, - 1i64)
+    let dd_ref = rnd_ref("rndDepthDiff", "float")
+    // normalW
+    let n_normal = match n.normalNode {
+        .Some(nn) => three.nodes.texture_node_from_node(nn).sample(sample_uv_ref.clone()).node,
+        .None => three.nodes.vec3_c(0.0, 0.0, 1.0)
+    }
+    let normal_w = three.nodes.dot_t(view_normal_ref.clone(), n_normal).sub(three.nodes.float(1.0)).mul(n.normalPhi.clone()).exp().toConstName("rndNormalW")
+    body = three.nodes.stack_add_to_stack(body, normal_w, - 1i64)
+    let normal_w_ref = rnd_ref("rndNormalW", "float")
+    // w = exp( -( kernelDiff * aggressivity + depthDiff ) ) * normalW
+    let w = kd_ref.clone().mul(aggr_ref.clone()).add(dd_ref.clone()).negate().exp().mul(normal_w_ref.clone()).toVarName("rndW")
+    body = three.nodes.stack_add_to_stack(body, w, - 1i64)
+    let w_ref = rnd_ref("rndW", "float")
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(shrink_ref.clone(), three.nodes.mix_t(shrink_ref.clone(), w_ref.clone(), n.adapt.clone())), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(denoised_ref.clone(), denoised_ref.clone().add(neighbor_ref.clone().mul(w_ref.clone()))), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(total_w_ref.clone(), total_w_ref.clone().add(w_ref.clone())), - 1i64)
+    let params: Vec<three.nodes.LoopParam> = Vec.new()
+    params.push(three.nodes.LoopParam { type: "int", name: "i", start: "0", end: "${KERNEL_SAMPLES}", condition: "<" })
+    let loop_node = three.nodes.Node.with_kind(.Loop { params, body: .Some(body) })
+    run = three.nodes.stack_add_to_stack(run, loop_node, - 1i64)
+    // denoised /= totalWeight.max(EPSILON); denoised = denoised.max(EPSILON)
+    run = three.nodes.stack_add_to_stack(run, three.nodes.assign_node(denoised_ref.clone(), denoised_ref.clone().div(total_w_ref.clone().max(three.nodes.float(std.f64.EPSILON))).max(three.nodes.float(std.f64.EPSILON))), - 1i64)
+    // temporal
+    let a_weight = three.nodes.float(1.0).div(frame_num_ref.clone().max(three.nodes.float(std.f64.EPSILON))).toConstName("rndA")
+    run = three.nodes.stack_add_to_stack(run, a_weight, - 1i64)
+    let a_ref = rnd_ref("rndA", "float")
+    let temporal_result = if n.accumulate {
+        three.nodes.mix_t(denoised_ref.clone(), texel_ref.clone(), a_ref.clone())
+    } else {
+        denoised_ref.clone()
+    }
+    let result_fw = if n.accumulate { a_ref.clone() } else { texel_fw_ref.clone() }
+    run = three.nodes.stack_add_to_stack(run, three.nodes.assign_node(result_ref.clone(), temporal_result), - 1i64)
+    run = three.nodes.stack_add_to_stack(run, three.nodes.assign_node(result_fw_ref.clone(), result_fw), - 1i64)
+
+    // If( isBackgroundDepth( depth ) ) discard; Else run
+    let discard_body = three.nodes.stack_node(.None)
+    discard_body = three.nodes.stack_add_to_stack(discard_body, three.nodes.Discard(.None), - 1i64)
+    let cond_node = three.nodes.ConditionalNode.new(three.nodes.isBackgroundDepth(depth_ref.clone(), b), discard_body, .Some(run)).node
+    stack = three.nodes.stack_add_to_stack(stack, cond_node, - 1i64)
+    let out = three.nodes.stack_set_output(stack, three.nodes.vec4_4(result_ref.clone().x(), result_ref.clone().y(), result_ref.clone().z(), result_fw_ref.clone()))
+    out.node_type = .Some("vec4")
+    n._material = .Some(out.clone())
     return n._textureNode.clone()
+}
+
+/// `vogelDisk( i, radius )`: `theta = ( i + 0.5 ) * 2.399827721492203`,
+/// `r = radius * sqrt( ( i + 0.5 ) / 8 )`, returns `vec2( cos( theta ), sin( theta ) ) * r`.
+priv fn rnd_vogel_disk(i: three.nodes.Node) -> three.nodes.Node {
+    let theta = i.clone().add(three.nodes.float(0.5)).mul(three.nodes.float(2.399827721492203))
+    let r = three.nodes.float(1.0).mul(i.clone().add(three.nodes.float(0.5)).div(three.nodes.float(8.0)).sqrt())
+    return three.nodes.vec2(theta.clone().cos(), theta.clone().sin()).mul(r)
+}
+
+priv fn rnd_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
 }
 
 /// `dispose()`.

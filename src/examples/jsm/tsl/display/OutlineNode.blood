@@ -79,6 +79,19 @@ pub struct OutlineNode {
     pub _selectionCache: Vec<u64> = Vec.new()
     pub _lastSelectionCount: u64 = 0u64
     pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+    pub _depthTextureUniform: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _maskTextureUniform: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _maskTextureDownsSampleUniform: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _blurColorTextureUniform: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _edge1TextureUniform: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _edge2TextureUniform: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _depthMaterial: Option<three.nodes.Node> = .None
+    pub _prepareMaskMaterial: Option<three.nodes.Node> = .None
+    pub _materialCopy: Option<three.nodes.Node> = .None
+    pub _edgeDetectionMaterial: Option<three.nodes.Node> = .None
+    pub _separableBlurMaterial: Option<three.nodes.Node> = .None
+    pub _separableBlurMaterial2: Option<three.nodes.Node> = .None
+    pub _compositeMaterial: Option<three.nodes.Node> = .None
 }
 
 pub fn outline_rt_no_depth() -> three.core.RenderTarget {
@@ -149,13 +162,123 @@ pub fn OutlineNode.update_selection(mut n: OutlineNode, selection: Vec<u64>) -> 
     return changed
 }
 
-/// `setup()` — builds the down-sample / edge detection / blur / composite fragment
-/// graphs into the material fields and returns `_textureNode`. Composite:
-/// `mix( sceneColor, edgeColor, edgeAlpha )` with `edgeColor = visible` for visible edges
-/// and `hidden` for occluded edges; blur direction from `_blurDirection`; edge strength
-/// from `edgeThicknessNode`; glow from `edgeGlowNode`.
+/// `setup()` — builds the real down-sample / edge detection / separable blur / composite
+/// fragment graphs into the material fields and returns `_textureNode`:
+///   prepareMask: `depth = depthTex.sample( screenUV )`;
+///     `viewZ = depthToViewZ( depth, cameraNear, cameraFar )`;
+///     `depthTest = positionView.z <= viewZ ? 1 : 0`; returns `vec3( 0, depthTest, 1 )`.
+///   copy: `_maskTextureUniform` (sample of the mask texture).
+///   edgeDetection: `resolution = vec2( 1 / width, 1 / height )` of the downsampled mask
+///     target; `uvOffset = vec4( 1, 0, 0, 1 ) * vec4( invSize, invSize )`;
+///     `c1..c4 = maskTex.sample( uv() +/- uvOffset.xy / uvOffset.yw )`;
+///     `d = length( vec2( ( c1.r - c2.r ) * 0.5, ( c3.r - c4.r ) * 0.5 ) )`;
+///     `visibilityFactor = min( min( c1.g, c2.g ), min( c3.g, c4.g ) )`;
+///     `edgeColor = visibilityFactor.oneMinus() > 0.001 ? visibleEdgeColor : hiddenEdgeColor`;
+///     returns `vec4( edgeColor, 1 ) * d`.
+///   separableBlur( kernelRadius ): `sigma = kernelRadius / 2`;
+///     `gaussianPdf( x, sigma ) = 0.39894 * exp( -0.5 * x^2 / sigma^2 ) / sigma`;
+///     `weightSum = gaussianPdf( 0, sigma )`; `diffuseSum = blurTex.sample( uv() ) * weightSum`;
+///     `delta = _blurDirection * invSize * kernelRadius / 4`; `uvOffset = delta`;
+///     `Loop( i = 1 .. 4 )`: `x = kernelRadius * i / 4`; `w = gaussianPdf( x, sigma )`;
+///     `diffuseSum += ( blurTex.sample( uv() + uvOffset ) + blurTex.sample( uv() - uvOffset ) ) * w`;
+///     `weightSum += w * 2`; `uvOffset += delta`; returns `diffuseSum / weightSum`.
+///     `_separableBlurMaterial` uses `edgeThicknessNode`, `_separableBlurMaterial2` uses 4.
+///   composite: `edgeValue = edge1 + edge2 * edgeGlowNode`; returns `maskColor.r * edgeValue`.
+///
+/// Port notes: `setup()` has no builder argument in JS; the graph helpers that need a
+/// builder (`screenUV`, `positionView`) get a fresh fragment `NodeBuilder`; `textureSize(
+/// _maskTextureDownsSampleUniform )` is replaced by the current downsampled target size
+/// (`1 / width`, `1 / height`); `_edgeDetectionMaterial` / `_separableBlurMaterial*` /
+/// `_compositeMaterial` / `_prepareMaskMaterial` / `_materialCopy` are `Option<Node>`.
 pub fn OutlineNode.setup(mut n: OutlineNode) -> three.nodes.PassTextureNode {
+    let b = three.nodes.NodeBuilder.new()
+    b.set_shader_stage("fragment")
+    // ---- prepareMask ----
+    let depth_sample = n._depthTextureUniform.sample(three.nodes.screenUV(b)).node
+    let view_z = three.nodes.depthToViewZ(depth_sample, n._cameraNear.clone(), n._cameraFar.clone(), false, false, false)
+    let depth_test = three.nodes.positionView(b).z().lessThanEqual(view_z).select(three.nodes.float(1.0), three.nodes.float(0.0))
+    n._prepareMaskMaterial = .Some(three.nodes.vec3(three.nodes.float(0.0), depth_test, three.nodes.float(1.0)))
+    // ---- copy ----
+    n._materialCopy = .Some(n._maskTextureUniform.clone().node)
+    // ---- edge detection ----
+    let ds_w = std.f64.max(n._renderTargetMaskDownSampleBuffer.width, 1.0)
+    let ds_h = std.f64.max(n._renderTargetMaskDownSampleBuffer.height, 1.0)
+    let inv_size = three.nodes.vec2_c(1.0 / ds_w, 1.0 / ds_h)
+    let uv_node = three.nodes.uv(0u64)
+    let uv_offset = three.nodes.vec4_c(1.0, 0.0, 0.0, 1.0).mul(three.nodes.vec4_4(inv_size.clone().x(), inv_size.clone().y(), inv_size.clone().x(), inv_size.clone().y()))
+    let mask_tex = n._maskTextureDownsSampleUniform.clone()
+    let c1 = mask_tex.sample(uv_node.clone().add(uv_offset.clone().xy())).node.toVarName("outlineC1")
+    let c2 = mask_tex.sample(uv_node.clone().sub(uv_offset.clone().xy())).node.toVarName("outlineC2")
+    let c3 = mask_tex.sample(uv_node.clone().add(uv_offset.clone().yw())).node.toVarName("outlineC3")
+    let c4 = mask_tex.sample(uv_node.clone().sub(uv_offset.clone().yw())).node.toVarName("outlineC4")
+    let c1_ref = outline_ref("outlineC1", "vec4")
+    let c2_ref = outline_ref("outlineC2", "vec4")
+    let c3_ref = outline_ref("outlineC3", "vec4")
+    let c4_ref = outline_ref("outlineC4", "vec4")
+    let diff1 = c1_ref.clone().r().sub(c2_ref.clone().r()).mul(three.nodes.float(0.5))
+    let diff2 = c3_ref.clone().r().sub(c4_ref.clone().r()).mul(three.nodes.float(0.5))
+    let d_node = three.nodes.vec2(diff1, diff2).length()
+    let a1 = c1_ref.clone().g().min(c2_ref.clone().g())
+    let a2 = c3_ref.clone().g().min(c4_ref.clone().g())
+    let visibility_factor = a1.min(a2)
+    let edge_color = visibility_factor.oneMinus().greaterThan(three.nodes.float(0.001)).select(n._visibleEdgeColor.clone(), n._hiddenEdgeColor.clone())
+    let edge_out = three.nodes.vec4(edge_color, three.nodes.float(1.0)).mul(d_node)
+    n._edgeDetectionMaterial = .Some(edge_out.clone())
+    // ---- separable blur ----
+    n._separableBlurMaterial = .Some(outline_separable_blur(mask_tex.clone(), n._blurColorTextureUniform.clone(), n._blurDirection.clone(), inv_size.clone(), n.edgeThicknessNode.clone(), "1"))
+    n._separableBlurMaterial2 = .Some(outline_separable_blur(mask_tex.clone(), n._blurColorTextureUniform.clone(), n._blurDirection.clone(), inv_size.clone(), three.nodes.float(4.0), "2"))
+    // ---- composite ----
+    let edge_value = n._edge1TextureUniform.clone().node.add(n._edge2TextureUniform.clone().node.mul(n.edgeGlowNode.clone()))
+    let composite = n._maskTextureUniform.clone().node.r().mul(edge_value)
+    n._compositeMaterial = .Some(composite)
     return n._textureNode.clone()
+}
+
+/// `gaussianPdf( x, sigma ) = 0.39894 * exp( -0.5 * x * x / ( sigma * sigma ) ) / sigma`.
+priv fn outline_gaussian_pdf(x: three.nodes.Node, sigma: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.float(0.39894).mul(three.nodes.float(- 0.5).mul(x).mul(x).div(sigma.clone().mul(sigma.clone())).exp()).div(sigma)
+}
+
+/// `separableBlur( kernelRadius )` — 1D Gaussian blur along `_blurDirection` with
+/// `Loop( i = 1 .. 4 )` (see `OutlineNode.setup`). `suffix` keeps generated names unique.
+priv fn outline_separable_blur(mask_tex: three.nodes.TextureNode, blur_tex: three.nodes.TextureNode, blur_dir: three.nodes.Node, inv_size: three.nodes.Node, kernel_radius: three.nodes.Node, suffix: str) -> three.nodes.Node {
+    let uv_node = three.nodes.uv(0u64)
+    let sigma = kernel_radius.clone().div(three.nodes.float(2.0)).toVarName("outlineSigma${suffix}")
+    let stack = three.nodes.stack_node(.None)
+    stack = three.nodes.stack_add_to_stack(stack, sigma, - 1i64)
+    let sigma_ref = outline_ref("outlineSigma${suffix}", "float")
+    let weight_sum = outline_gaussian_pdf(three.nodes.float(0.0), sigma_ref.clone()).toVarName("outlineWeightSum${suffix}")
+    stack = three.nodes.stack_add_to_stack(stack, weight_sum, - 1i64)
+    let ws_ref = outline_ref("outlineWeightSum${suffix}", "float")
+    let diffuse_sum = blur_tex.sample(uv_node.clone()).node.mul(ws_ref.clone()).toVarName("outlineDiffuseSum${suffix}")
+    stack = three.nodes.stack_add_to_stack(stack, diffuse_sum, - 1i64)
+    let ds_ref = outline_ref("outlineDiffuseSum${suffix}", "vec4")
+    let delta = blur_dir.clone().mul(inv_size.clone()).mul(kernel_radius.clone()).div(three.nodes.float(4.0)).toVarName("outlineDelta${suffix}")
+    stack = three.nodes.stack_add_to_stack(stack, delta, - 1i64)
+    let delta_ref = outline_ref("outlineDelta${suffix}", "vec2")
+    let uv_offset = delta_ref.clone().toVarName("outlineUvOffset${suffix}")
+    stack = three.nodes.stack_add_to_stack(stack, uv_offset, - 1i64)
+    let uvo_ref = outline_ref("outlineUvOffset${suffix}", "vec2")
+    let i_ref = outline_ref("i", "int")
+    let x_node = kernel_radius.clone().mul(three.nodes.float_node(i_ref.clone())).div(three.nodes.float(4.0))
+    let w_node = outline_gaussian_pdf(x_node, sigma_ref.clone())
+    let sample1 = blur_tex.sample(uv_node.clone().add(uvo_ref.clone())).node
+    let sample2 = blur_tex.sample(uv_node.clone().sub(uvo_ref.clone())).node
+    let body = three.nodes.stack_node(.None)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(ds_ref.clone(), ds_ref.clone().add(sample1.add(sample2).mul(w_node.clone()))), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(ws_ref.clone(), ws_ref.clone().add(w_node.mul(three.nodes.float(2.0)))), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(uvo_ref.clone(), uvo_ref.clone().add(delta_ref.clone())), - 1i64)
+    let params: Vec<three.nodes.LoopParam> = Vec.new()
+    params.push(three.nodes.LoopParam { type: "int", start: "1", end: "4", condition: "<=" })
+    let loop_node = three.nodes.Node.with_kind(.Loop { params, body: .Some(body) })
+    stack = three.nodes.stack_add_to_stack(stack, loop_node, - 1i64)
+    let out = three.nodes.stack_set_output(stack, ds_ref.clone().div(ws_ref.clone()))
+    out.node_type = .Some("vec4")
+    return out
+}
+
+priv fn outline_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
 }
 
 /// `dispose()` — disposes every render target and clears the material caches.
