@@ -1,0 +1,910 @@
+/// Port of three/src/materials/nodes/manager/NodeMaterialObserver.js (three.js r189dev).
+/// Tracks per-render-object node-material state (geometry attributes, material
+/// properties, textures, output target, lights, environment, world matrix, morph
+/// influences) and reports when a refresh is needed.
+///
+/// Port notes / deviations:
+/// - Blood has no WeakMaps or object identity: the caches (`renderObjects`,
+///   `_geometryCache`, `_materialCache`, `_textureCache`, `_outputTargetCache`,
+///   `_lightsCache`) are `std.Map<u64, ...>` keyed by the id the caller uses for the
+///   render object / geometry / material / texture / output target / lights node.
+/// - Blood has no reflection: `containsNode(builder)` checks the `NodeMaterial` node
+///   slots (`NodeMaterial.get_node_children()` non-empty) and takes an explicit
+///   `context_has_node` flag for the JS `builder.context.modelViewMatrix / ao / shadow /
+///   ...` overrides. `getMaterialData(material)` reads `material[property]` dynamically
+///   in JS; here the caller passes parallel `properties` / `values` snapshot vectors
+///   (build them with `PropertySnapshot.from_f64`, `.from_color`, `.from_texture`, ...).
+///   `equalsMaterialData` compares/updates those snapshots.
+/// - `getRenderObjectData(renderObject)` reads many live objects in JS (geometry,
+///   object, material, scene, lightsNode, renderer, context, bundle); here the facts are
+///   supplied in a `RenderObjectState` value struct. The render-object key is a `u64`.
+/// - Geometry `dispose` / texture `dispose` event listeners (which bumped `_version`)
+///   become `bump_geometry_version(geometry_id)` / `bump_texture_version(texture_id)`.
+/// - `attribute.id` does not exist on the ported `BufferAttribute`: the attribute id is
+///   `three.renderers.common.attributeSignature(name, attr)` (hash of name/itemSize/
+///   count/array kind), interleaved attributes use a hash of `data.uuid`. The index id
+///   uses the same signature with name `"index"`.
+/// - Instanced-mesh / batched-mesh branches of `equals()` are reduced to the caller
+///   supplied fields on `RenderObjectState` (no `InstancedMesh` / `BatchedMesh` objects).
+///   `hasDisposedAttributes(renderObject, renderObjectData)` needs the render object's
+///   vertex-buffer list and is not ported (documented gap).
+/// - `needsRefresh` returns one of `three.constants.RenderObjectRefreshType_NONE /
+///   _SHARED / _FULL`.
+namespace three.materials.nodes
+
+/// `refreshUniforms` — material properties observed for changes.
+pub fn refresh_uniforms() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("alphaMap")
+    v.push("alphaTest")
+    v.push("anisotropy")
+    v.push("anisotropyMap")
+    v.push("anisotropyRotation")
+    v.push("aoMap")
+    v.push("aoMapIntensity")
+    v.push("attenuationColor")
+    v.push("attenuationDistance")
+    v.push("bumpMap")
+    v.push("bumpScale")
+    v.push("clearcoat")
+    v.push("clearcoatMap")
+    v.push("clearcoatNormalMap")
+    v.push("clearcoatNormalScale")
+    v.push("clearcoatRoughness")
+    v.push("clearcoatRoughnessMap")
+    v.push("color")
+    v.push("dashOffset")
+    v.push("dashSize")
+    v.push("diffuseRoughness")
+    v.push("diffuseRoughnessMap")
+    v.push("dispersion")
+    v.push("displacementBias")
+    v.push("displacementMap")
+    v.push("displacementScale")
+    v.push("emissive")
+    v.push("emissiveIntensity")
+    v.push("emissiveMap")
+    v.push("envMap")
+    v.push("envMapIntensity")
+    v.push("envMapRotation")
+    v.push("gapSize")
+    v.push("gradientMap")
+    v.push("ior")
+    v.push("iridescence")
+    v.push("iridescenceIOR")
+    v.push("iridescenceMap")
+    v.push("iridescenceThicknessMap")
+    v.push("iridescenceThicknessMaximum")
+    v.push("iridescenceThicknessMinimum")
+    v.push("lightMap")
+    v.push("lightMapIntensity")
+    v.push("linewidth")
+    v.push("map")
+    v.push("matcap")
+    v.push("metalness")
+    v.push("metalnessMap")
+    v.push("normalMap")
+    v.push("normalScale")
+    v.push("opacity")
+    v.push("reflectivity")
+    v.push("refractionRatio")
+    v.push("retroreflectivity")
+    v.push("rotation")
+    v.push("roughness")
+    v.push("roughnessMap")
+    v.push("scale")
+    v.push("sheen")
+    v.push("sheenColor")
+    v.push("sheenColorMap")
+    v.push("sheenRoughness")
+    v.push("sheenRoughnessMap")
+    v.push("shininess")
+    v.push("size")
+    v.push("specular")
+    v.push("specularColor")
+    v.push("specularColorMap")
+    v.push("specularIntensity")
+    v.push("specularIntensityMap")
+    v.push("specularMap")
+    v.push("steps")
+    v.push("thickness")
+    v.push("thicknessMap")
+    v.push("transmission")
+    v.push("transmissionMap")
+    v.push("wireframe")
+    return v
+}
+
+/// FNV-1a 64-bit string hash (replaces JS string/object identity for uuid ids).
+fn nmo_hash_str(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for c in s.chars() {
+        h = (h ^ (c.to_u8().to_u64())) * 1099515291u64
+    }
+    return h
+}
+
+/// Texture transform snapshot (`offset`, `repeat`, `center`, `rotation`, `matrix`).
+@derive(Copy)
+pub struct TextureTransformData {
+    pub offset: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub repeat: three.math.Vector2 = three.math.Vector2 { x: 1.0, y: 1.0 }
+    pub center: three.math.Vector2 = three.math.Vector2 { x: 0.0, y: 0.0 }
+    pub rotation: f64 = 0.0
+    pub matrix: three.math.Matrix3 = three.math.Matrix3 { elements: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+/// `getTexturePropertyData(texture, version)` snapshot.
+@derive(Copy)
+pub struct TexturePropertyData {
+    pub id: u64 = 0
+    pub version: u64 = 0
+    pub cache_version: u64 = 0
+    pub transform: TextureTransformData = TextureTransformData {}
+}
+
+/// A snapshot of one observed material property (`getPropertyData(value)`).
+/// (`Euler` is not `Copy`, so the enum is not `@derive(Copy)`.)
+pub enum PropertySnapshot {
+    Null
+    Scalar(f64)
+    Bool(bool)
+    Color(three.math.Color)
+    Vector2(three.math.Vector2)
+    Vector3(three.math.Vector3)
+    Euler(three.math.Euler)
+    Texture(TexturePropertyData)
+}
+
+pub fn PropertySnapshot.from_f64(v: f64) -> PropertySnapshot {
+    return .Scalar(v)
+}
+
+pub fn PropertySnapshot.from_bool(v: bool) -> PropertySnapshot {
+    return .Bool(v)
+}
+
+pub fn PropertySnapshot.from_color(v: three.math.Color) -> PropertySnapshot {
+    return .Color(v.clone())
+}
+
+pub fn PropertySnapshot.from_vector2(v: three.math.Vector2) -> PropertySnapshot {
+    return .Vector2(v.clone())
+}
+
+pub fn PropertySnapshot.from_vector3(v: three.math.Vector3) -> PropertySnapshot {
+    return .Vector3(v.clone())
+}
+
+pub fn PropertySnapshot.from_euler(v: three.math.Euler) -> PropertySnapshot {
+    return .Euler(v.clone())
+}
+
+pub fn PropertySnapshot.from_texture(v: TexturePropertyData) -> PropertySnapshot {
+    return .Texture(v)
+}
+
+/// `value.equals(mtlValue)` for property snapshots.
+pub fn PropertySnapshot.equals(a: PropertySnapshot, b: PropertySnapshot) -> bool {
+    match a {
+        .Null => return b is .Null,
+        .Scalar(x) => {
+            if b is .Scalar(y) { return x == y }
+            return false
+        }
+        .Bool(x) => {
+            if b is .Bool(y) { return x == y }
+            return false
+        }
+        .Color(x) => {
+            if b is .Color(y) { return x.equals(y) }
+            return false
+        }
+        .Vector2(x) => {
+            if b is .Vector2(y) { return x.equals(y) }
+            return false
+        }
+        .Vector3(x) => {
+            if b is .Vector3(y) { return x.equals(y) }
+            return false
+        }
+        .Euler(x) => {
+            if b is .Euler(y) { return x.equals(y) }
+            return false
+        }
+        .Texture(x) => {
+            if b is .Texture(y) {
+                return x.id == y.id && x.version == y.version && x.cache_version == y.cache_version && TextureTransformData.equals(x.transform, y.transform)
+            }
+            return false
+        }
+    }
+}
+
+pub fn TextureTransformData.equals(a: TextureTransformData, b: TextureTransformData) -> bool {
+    return a.rotation == b.rotation && a.offset.equals(b.offset) && a.repeat.equals(b.repeat) && a.center.equals(b.center) && a.matrix.equals(b.matrix)
+}
+
+/// `equalsTextureTransform(transformData, texture)`.
+pub fn equals_texture_transform(transform_data: TextureTransformData, texture: three.textures.Texture) -> bool {
+    if texture.matrixAutoUpdate == true {
+        return transform_data.rotation == texture.rotation && transform_data.offset.equals(texture.offset) && transform_data.repeat.equals(texture.repeat) && transform_data.center.equals(texture.center)
+    }
+    return transform_data.matrix.equals(texture.matrix)
+}
+
+/// `getTextureTransformData(texture)`.
+pub fn get_texture_transform_data(texture: three.textures.Texture) -> TextureTransformData {
+    return TextureTransformData {
+        offset: texture.offset.clone(),
+        repeat: texture.repeat.clone(),
+        center: texture.center.clone(),
+        rotation: texture.rotation,
+        matrix: texture.matrix.clone(),
+    }
+}
+
+/// `getTexturePropertyData(texture, version)`.
+pub fn get_texture_property_data(texture: three.textures.Texture, version: u64, cache_version: u64) -> TexturePropertyData {
+    return TexturePropertyData {
+        id: texture.id,
+        version: version,
+        cache_version: cache_version,
+        transform: get_texture_transform_data(texture),
+    }
+}
+
+/// Per-attribute observer record.
+@derive(Copy)
+pub struct AttributeData {
+    pub id: u64 = 0
+    pub version: u64 = 0
+}
+
+/// `drawRange` snapshot.
+@derive(Copy)
+pub struct GeometryDrawRange {
+    pub start: u64 = 0
+    pub count: u64 = std.u64.MAX
+}
+
+/// `getGeometryData(geometry)` cached record.
+pub struct GeometryData {
+    pub render_id: i64 = -1
+    pub version: u64 = 0
+    pub attributes: std.Map<str, AttributeData> = std.Map.new()
+    pub index_id: Option<u64> = .None
+    pub index_version: Option<u64> = .None
+    pub draw_range: GeometryDrawRange = GeometryDrawRange {}
+}
+
+/// `getMaterialData(material)` cached record.
+pub struct MaterialData {
+    pub render_id: i64 = -1
+    pub version: u64 = 0
+    pub properties: Vec<str> = Vec.new()
+    pub values: Vec<PropertySnapshot> = Vec.new()
+}
+
+/// `getOutputTargetData(outputTarget, renderContext)` record.
+@derive(Copy)
+pub struct OutputTargetData {
+    pub version: u64 = 0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+/// `_textureCache` record.
+@derive(Copy)
+pub struct TextureData {
+    pub version: u64 = 0
+}
+
+/// Per-light observer record (`getLightsData` output).
+@derive(Copy)
+pub struct LightObserverData {
+    pub has_map: bool = false
+    pub map: u64 = 0
+    pub cache_version: u64 = 0
+    pub has_shadow: bool = false
+    pub shadow_map_width: f64 = 0.0
+    pub shadow_map_height: f64 = 0.0
+}
+
+/// Input describing one light for `getLightsData`.
+@derive(Copy)
+pub struct LightObserverInput {
+    pub is_spot_light: bool = false
+    pub has_map: bool = false
+    pub map_version: u64 = 0
+    pub map_cache_version: u64 = 0
+    pub cast_shadow: bool = false
+    pub shadow_map_width: f64 = 0.0
+    pub shadow_map_height: f64 = 0.0
+}
+
+/// `getRenderObjectData(renderObject)` cached record.
+pub struct RenderObjectData {
+    pub geometry_id: u64 = 0
+    pub geometry_version: u64 = 0
+    pub material_version: u64 = 0
+    pub attributes_dispose_version: u64 = 0
+    pub world_matrix: three.math.Matrix4 = three.math.Matrix4 {}
+    pub center: Option<three.math.Vector3> = .None
+    pub morph_target_influences: Option<Vec<f64>> = .None
+    pub output_target: u64 = 0
+    pub output_target_version: u64 = 0
+    pub environment_intensity: f64 = 1.0
+    pub environment_rotation: three.math.Euler = three.math.Euler.default()
+    pub environment_version: Option<u64> = .None
+    pub lights: Vec<LightObserverData> = Vec.new()
+    pub bundle_version: Option<u64> = .None
+    pub instance_matrix_id: u64 = 0
+    pub instance_matrix_version: u64 = 0
+    pub instance_color_id: Option<u64> = .None
+    pub instance_color_version: Option<u64> = .None
+    pub morph_texture_version: Option<u64> = .None
+}
+
+/// Caller-supplied facts for `getRenderObjectData` / `equals` (replaces the live
+/// render object graph; see file header).
+pub struct RenderObjectState {
+    pub geometry_id: u64 = 0
+    pub attributes_dispose_version: u64 = 0
+    pub world_matrix: three.math.Matrix4 = three.math.Matrix4 {}
+    pub center: Option<three.math.Vector3> = .None
+    pub morph_target_influences: Option<Vec<f64>> = .None
+    pub output_target: u64 = 0
+    pub output_target_width: f64 = 0.0
+    pub output_target_height: f64 = 0.0
+    pub environment_intensity: f64 = 1.0
+    pub environment_rotation: three.math.Euler = three.math.Euler.default()
+    pub environment_version: Option<u64> = .None
+    pub environment_present: bool = false
+    pub material_env_map_present: bool = false
+    pub lights: Vec<LightObserverData> = Vec.new()
+    pub bundle_version: Option<u64> = .None
+    pub bundle_present: bool = false
+    pub material_key: u64 = 0
+    pub material_properties: Vec<str> = Vec.new()
+    pub material_values: Vec<PropertySnapshot> = Vec.new()
+    pub object_is_instanced_mesh: bool = false
+    pub instance_matrix_id: u64 = 0
+    pub instance_matrix_version: u64 = 0
+    pub instance_color_id: Option<u64> = .None
+    pub instance_color_version: Option<u64> = .None
+    pub morph_texture_version: Option<u64> = .None
+}
+
+/// `needsRefresh` inputs that come from the node frame / object flags.
+@derive(Copy)
+pub struct NodeFrameInputs {
+    pub renderer_mrt_has_velocity: bool = false
+    pub object_is_instanced_mesh: bool = false
+    pub instance_matrix_usage: i64 = three.constants.StaticDrawUsage
+    pub has_instance_color: bool = false
+    pub instance_color_usage: i64 = three.constants.StaticDrawUsage
+    pub object_static: bool = false
+    pub bundle_present: bool = false
+    pub bundle_static: bool = false
+}
+
+pub struct NodeMaterialObserver {
+    pub render_objects: std.Map<u64, RenderObjectData> = std.Map.new()
+    pub has_node: bool = false
+    pub has_animation: bool = false
+    pub refresh_uniforms: Vec<str> = Vec.new()
+    pub render_id: u64 = 0
+    pub geometry_cache: std.Map<u64, GeometryData> = std.Map.new()
+    pub material_cache: std.Map<u64, MaterialData> = std.Map.new()
+    pub texture_cache: std.Map<u64, TextureData> = std.Map.new()
+    pub output_target_cache: std.Map<u64, OutputTargetData> = std.Map.new()
+    pub lights_cache: std.Map<u64, Vec<LightObserverData>> = std.Map.new()
+    pub lights_cache_render_id: std.Map<u64, i64> = std.Map.new()
+}
+
+/// `new NodeMaterialObserver()` default (no node, no animation, refresh list filled).
+pub fn NodeMaterialObserver.default() -> NodeMaterialObserver {
+    return NodeMaterialObserver { refresh_uniforms: refresh_uniforms() }
+}
+
+/// `containsNode(builder)` — any node slot on `nm` (or a builder context override flag).
+pub fn NodeMaterialObserver.contains_node(nm: NodeMaterial, context_has_node: bool) -> bool {
+    if context_has_node == true { return true }
+    return nm.get_node_children().len() > 0u64
+}
+
+/// `new NodeMaterialObserver(builder)`.
+pub fn NodeMaterialObserver.new(nm: NodeMaterial, object_is_skinned_mesh: bool, context_has_node: bool) -> NodeMaterialObserver {
+    return NodeMaterialObserver {
+        has_node: NodeMaterialObserver.contains_node(nm, context_has_node),
+        has_animation: object_is_skinned_mesh,
+        refresh_uniforms: refresh_uniforms(),
+    }
+}
+
+/// `firstInitialization(renderObject)` — true the first time the render object is seen
+/// (and caches its initial data).
+pub fn NodeMaterialObserver.first_initialization(mut o: NodeMaterialObserver, render_object_key: u64, state: RenderObjectState, geometry: three.core.BufferGeometry) -> bool {
+    if o.render_objects.get_view(render_object_key).is_some() {
+        return false
+    }
+    let data = o.get_render_object_data(render_object_key, state, geometry)
+    o.render_objects.insert(render_object_key, data)
+    return true
+}
+
+/// `hasDynamicInstancing(object)`.
+pub fn NodeMaterialObserver.has_dynamic_instancing(object_is_instanced_mesh: bool, instance_matrix_usage: i64, has_instance_color: bool, instance_color_usage: i64) -> bool {
+    return object_is_instanced_mesh == true && (instance_matrix_usage == three.constants.DynamicDrawUsage || (has_instance_color == true && instance_color_usage == three.constants.DynamicDrawUsage))
+}
+
+/// `needsVelocity(renderer)` — `renderer.getMRT()` non-null and has `'velocity'`.
+pub fn NodeMaterialObserver.needs_velocity(mrt_has_velocity: bool) -> bool {
+    return mrt_has_velocity
+}
+
+/// `getOutputTargetData(outputTarget, renderContext)`.
+pub fn NodeMaterialObserver.get_output_target_data(mut o: NodeMaterialObserver, output_target: u64, width: f64, height: f64) -> OutputTargetData {
+    match o.output_target_cache.get_view(output_target) {
+        .Some(v) => {
+            let data: OutputTargetData = v.to_owned()
+            if data.width != width || data.height != height {
+                let updated = OutputTargetData { version: data.version + 1u64, width: width, height: height }
+                o.output_target_cache.insert(output_target, updated)
+                return updated
+            }
+            return data
+        }
+        .None => {
+            let data = OutputTargetData { version: 0u64, width: width, height: height }
+            o.output_target_cache.insert(output_target, data)
+            return data
+        }
+    }
+}
+
+/// `getAttributesData(attributes)` over a geometry's plain + interleaved attributes.
+pub fn NodeMaterialObserver.get_attributes_data(geometry: three.core.BufferGeometry) -> std.Map<str, AttributeData> {
+    let out: std.Map<str, AttributeData> = std.Map.new()
+    let keys = geometry.attributes.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i].clone()
+        match geometry.getAttribute(name.clone()) {
+            .Some(attr) => {
+                out.insert(name.clone(), AttributeData {
+                    id: three.renderers.common.attributeSignature(name, attr),
+                    version: attr.version,
+                })
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let ikeys = geometry.interleavedAttributes.keys_view()
+    let j: u64 = 0
+    while j < ikeys.len() {
+        let name = ikeys[j].clone()
+        match geometry.interleavedAttributes.get_view(name.clone()) {
+            .Some(v) => {
+                let iba: three.core.InterleavedBufferAttribute = v.to_owned()
+                out.insert(name.clone(), AttributeData {
+                    id: nmo_hash_str(iba.data.uuid),
+                    version: iba.data.version,
+                })
+            }
+            .None => {}
+        }
+        j += 1
+    }
+    return out
+}
+
+fn nmo_index_id(geometry: three.core.BufferGeometry) -> Option<u64> {
+    match geometry.getIndex() {
+        .Some(idx) => return .Some(three.renderers.common.attributeSignature("index", idx))
+        .None => return .None
+    }
+}
+
+fn nmo_index_version(geometry: three.core.BufferGeometry) -> Option<u64> {
+    match geometry.getIndex() {
+        .Some(idx) => return .Some(idx.version)
+        .None => return .None
+    }
+}
+
+/// `getGeometryData(geometry)` — cached geometry record (creates it on first use).
+pub fn NodeMaterialObserver.get_geometry_data(mut o: NodeMaterialObserver, geometry: three.core.BufferGeometry) -> GeometryData {
+    let key = geometry.id
+    match o.geometry_cache.get_view(key) {
+        .Some(v) => return v.to_owned(),
+        .None => {}
+    }
+    let data = GeometryData {
+        render_id: -1,
+        version: 0u64,
+        attributes: NodeMaterialObserver.get_attributes_data(geometry),
+        index_id: nmo_index_id(geometry),
+        index_version: nmo_index_version(geometry),
+        draw_range: GeometryDrawRange { start: geometry.drawRange.start, count: geometry.drawRange.count },
+    }
+    o.geometry_cache.insert(key, data.clone())
+    return data
+}
+
+/// Bumps the cached geometry version (replaces the JS `dispose` event listener).
+pub fn NodeMaterialObserver.bump_geometry_version(mut o: NodeMaterialObserver, geometry_id: u64) {
+    match o.geometry_cache.get_view(geometry_id) {
+        .Some(v) => {
+            let data: GeometryData = v.to_owned()
+            data.version += 1u64
+            o.geometry_cache.insert(geometry_id, data)
+        }
+        .None => {}
+    }
+}
+
+/// `getTextureData(texture)` — cached texture record (creates it on first use).
+pub fn NodeMaterialObserver.get_texture_data(mut o: NodeMaterialObserver, texture_id: u64) -> TextureData {
+    match o.texture_cache.get_view(texture_id) {
+        .Some(v) => return v.to_owned(),
+        .None => {}
+    }
+    let data = TextureData { version: 0u64 }
+    o.texture_cache.insert(texture_id, data)
+    return data
+}
+
+/// Bumps the cached texture version (replaces the JS `dispose` event listener).
+pub fn NodeMaterialObserver.bump_texture_version(mut o: NodeMaterialObserver, texture_id: u64) {
+    match o.texture_cache.get_view(texture_id) {
+        .Some(v) => {
+            let data: TextureData = v.to_owned()
+            let updated = TextureData { version: data.version + 1u64 }
+            o.texture_cache.insert(texture_id, updated)
+        }
+        .None => {}
+    }
+}
+
+/// `getMaterialData(material)` — cached material record built from the caller's
+/// `properties` / `values` snapshot vectors.
+pub fn NodeMaterialObserver.get_material_data(mut o: NodeMaterialObserver, material_key: u64, properties: Vec<str>, values: Vec<PropertySnapshot>) -> MaterialData {
+    match o.material_cache.get_view(material_key) {
+        .Some(v) => return v.to_owned(),
+        .None => {}
+    }
+    let props: Vec<str> = Vec.new()
+    for p in properties { props.push(p.clone()) }
+    let vals: Vec<PropertySnapshot> = Vec.new()
+    for v in values { vals.push(v.clone()) }
+    let data = MaterialData { render_id: -1, version: 0u64, properties: props, values: vals }
+    o.material_cache.insert(material_key, data.clone())
+    return data
+}
+
+/// `equalsMaterialData(material, materialData)` — compares the cached `values` with the
+/// current `values`, updating the cache in place; true when unchanged.
+pub fn NodeMaterialObserver.equals_material_data(mut values: Vec<PropertySnapshot>, current: Vec<PropertySnapshot>) -> bool {
+    let mut_unchanged = true
+    let n = values.len()
+    let m = if current.len() < n { current.len() } else { n }
+    let i: u64 = 0
+    while i < m {
+        if PropertySnapshot.equals(values[i], current[i]) == false {
+            values[i] = current[i].clone()
+            mut_unchanged = false
+        }
+        i += 1
+    }
+    return mut_unchanged
+}
+
+/// `getLightsData(materialLights, lights)` — one record per light that has a projected
+/// map and/or a shadow map.
+pub fn NodeMaterialObserver.get_lights_data(inputs: Vec<LightObserverInput>) -> Vec<LightObserverData> {
+    let out: Vec<LightObserverData> = Vec.new()
+    let i: u64 = 0
+    while i < inputs.len() {
+        let input = inputs[i]
+        let data = LightObserverData {}
+        let has_any = false
+        if input.is_spot_light == true && input.has_map == true {
+            data.has_map = true
+            data.map = input.map_version
+            data.cache_version = input.map_cache_version
+            has_any = true
+        }
+        if input.cast_shadow == true {
+            data.has_shadow = true
+            data.shadow_map_width = input.shadow_map_width
+            data.shadow_map_height = input.shadow_map_height
+            has_any = true
+        }
+        if has_any == true { out.push(data) }
+        i += 1
+    }
+    return out
+}
+
+/// `getLights(lightsNode, renderId)` — cached lights data for a lights-node key.
+pub fn NodeMaterialObserver.get_lights(mut o: NodeMaterialObserver, lights_key: u64, render_id: i64, inputs: Vec<LightObserverInput>) -> Vec<LightObserverData> {
+    match o.lights_cache_render_id.get_view(lights_key) {
+        .Some(v) => {
+            if v.to_owned() == render_id {
+                match o.lights_cache.get_view(lights_key) {
+                    .Some(lv) => return lv.to_owned(),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let data = NodeMaterialObserver.get_lights_data(inputs)
+    o.lights_cache_render_id.insert(lights_key, render_id)
+    o.lights_cache.insert(lights_key, data.clone())
+    return data
+}
+
+/// `getRenderObjectData(renderObject)` — cached render-object record (creates it on
+/// first use from `state`).
+pub fn NodeMaterialObserver.get_render_object_data(mut o: NodeMaterialObserver, render_object_key: u64, state: RenderObjectState, geometry: three.core.BufferGeometry) -> RenderObjectData {
+    match o.render_objects.get_view(render_object_key) {
+        .Some(v) => return v.to_owned(),
+        .None => {}
+    }
+    let geometry_data = o.get_geometry_data(geometry)
+    let material_data = o.get_material_data(state.material_key, state.material_properties.clone(), state.material_values.clone())
+    let output_target_data = o.get_output_target_data(state.output_target, state.output_target_width, state.output_target_height)
+    let env_version: Option<u64> = match state.environment_version {
+        .Some(v) => .Some(o.get_texture_data(v).version)
+        .None => .None
+    }
+    let data = RenderObjectData {
+        geometry_id: state.geometry_id,
+        geometry_version: geometry_data.version,
+        material_version: material_data.version,
+        attributes_dispose_version: state.attributes_dispose_version,
+        world_matrix: state.world_matrix.clone(),
+        center: state.center.clone(),
+        morph_target_influences: state.morph_target_influences.clone(),
+        output_target: state.output_target,
+        output_target_version: output_target_data.version,
+        environment_intensity: state.environment_intensity,
+        environment_rotation: state.environment_rotation.clone(),
+        environment_version: env_version,
+        lights: state.lights.clone(),
+        bundle_version: state.bundle_version,
+        instance_matrix_id: state.instance_matrix_id,
+        instance_matrix_version: state.instance_matrix_version,
+        instance_color_id: state.instance_color_id,
+        instance_color_version: state.instance_color_version,
+        morph_texture_version: state.morph_texture_version,
+    }
+    o.render_objects.insert(render_object_key, data.clone())
+    return data
+}
+
+/// Geometry attribute / index / draw-range diff used by `equals` (bumps the geometry
+/// version when something changed and the geometry was not yet checked for `render_id`).
+pub fn NodeMaterialObserver.update_geometry_data(mut o: NodeMaterialObserver, geometry: three.core.BufferGeometry, render_id: i64) -> GeometryData {
+    let data = o.get_geometry_data(geometry)
+    if data.render_id == render_id { return data }
+    data.render_id = render_id
+    let mut_changed = false
+    let fresh = NodeMaterialObserver.get_attributes_data(geometry)
+    let stored_keys: Vec<str> = Vec.new()
+    let sk = data.attributes.keys_view()
+    let i: u64 = 0
+    while i < sk.len() {
+        stored_keys.push(sk[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < stored_keys.len() {
+        let name = stored_keys[j].clone()
+        match fresh.get_view(name.clone()) {
+            .Some(fv) => {
+                let cur: AttributeData = fv.to_owned()
+                match data.attributes.get_view(name.clone()) {
+                    .Some(sv) => {
+                        let old: AttributeData = sv.to_owned()
+                        if old.id != cur.id || old.version != cur.version {
+                            data.attributes.insert(name.clone(), cur)
+                            mut_changed = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {
+                let _ = data.attributes.remove(name.clone())
+                mut_changed = true
+            }
+        }
+        j += 1
+    }
+    if stored_keys.len() != fresh.len() {
+        data.attributes = fresh
+        mut_changed = true
+    }
+    let cur_index_id = nmo_index_id(geometry)
+    let cur_index_version = nmo_index_version(geometry)
+    if data.index_id != cur_index_id || data.index_version != cur_index_version {
+        data.index_id = cur_index_id
+        data.index_version = cur_index_version
+        mut_changed = true
+    }
+    if data.draw_range.start != geometry.drawRange.start || data.draw_range.count != geometry.drawRange.count {
+        data.draw_range = GeometryDrawRange { start: geometry.drawRange.start, count: geometry.drawRange.count }
+        mut_changed = true
+    }
+    if mut_changed == true { data.version += 1u64 }
+    o.geometry_cache.insert(geometry.id, data.clone())
+    return data
+}
+
+/// `equals(renderObject, lightsData, renderId)` — true when the cached render-object
+/// state still matches `state` / `geometry` / material snapshots.
+pub fn NodeMaterialObserver.equals(mut o: NodeMaterialObserver, render_object_key: u64, state: RenderObjectState, geometry: three.core.BufferGeometry, render_id: i64) -> bool {
+    let data = o.get_render_object_data(render_object_key, state.clone(), geometry)
+    if data.world_matrix.equals(state.world_matrix) != true {
+        data.world_matrix = state.world_matrix.clone()
+        o.render_objects.insert(render_object_key, data)
+        return false
+    }
+    // material
+    let material_data = o.get_material_data(state.material_key, state.material_properties.clone(), state.material_values.clone())
+    if material_data.render_id != render_id {
+        material_data.render_id = render_id
+        let cur: Vec<PropertySnapshot> = state.material_values.clone()
+        if NodeMaterialObserver.equals_material_data(mut material_data.values, cur) == false {
+            material_data.version += 1u64
+        }
+        o.material_cache.insert(state.material_key, material_data.clone())
+    }
+    if data.material_version != material_data.version {
+        data.material_version = material_data.version
+        o.render_objects.insert(render_object_key, data)
+        return false
+    }
+    // output target
+    let output_target_data = o.get_output_target_data(state.output_target, state.output_target_width, state.output_target_height)
+    if data.output_target_version != output_target_data.version {
+        data.output_target_version = output_target_data.version
+        o.render_objects.insert(render_object_key, data)
+        return false
+    }
+    // geometry id
+    if data.geometry_id != state.geometry_id {
+        data.geometry_id = state.geometry_id
+        data.geometry_version = o.get_geometry_data(geometry).version
+        o.render_objects.insert(render_object_key, data)
+        return false
+    }
+    let geometry_data = o.update_geometry_data(geometry, render_id)
+    if data.geometry_version != geometry_data.version {
+        data.geometry_version = geometry_data.version
+        o.render_objects.insert(render_object_key, data)
+        return false
+    }
+    // morph target influences
+    let stored_morph = data.morph_target_influences.clone()
+    if stored_morph is .Some(stored) {
+        if state.morph_target_influences is .Some(current) {
+            let mut_morph_changed = false
+            let n = stored.len()
+            let m = if current.len() < n { current.len() } else { n }
+            let i: u64 = 0
+            while i < m {
+                if stored[i] != current[i] {
+                    stored[i] = current[i]
+                    mut_morph_changed = true
+                }
+                i += 1
+            }
+            if mut_morph_changed == true {
+                data.morph_target_influences = .Some(stored.clone())
+                o.render_objects.insert(render_object_key, data)
+                return false
+            }
+        }
+    }
+    // instanced mesh
+    if state.object_is_instanced_mesh == true {
+        if data.instance_matrix_id != state.instance_matrix_id || data.instance_matrix_version != state.instance_matrix_version || data.instance_color_id != state.instance_color_id || data.instance_color_version != state.instance_color_version || data.morph_texture_version != state.morph_texture_version {
+            data.instance_matrix_id = state.instance_matrix_id
+            data.instance_matrix_version = state.instance_matrix_version
+            data.instance_color_id = state.instance_color_id
+            data.instance_color_version = state.instance_color_version
+            data.morph_texture_version = state.morph_texture_version
+            o.render_objects.insert(render_object_key, data)
+            return false
+        }
+    }
+    // lights
+    if data.lights.len() > 0u64 {
+        let n = if state.lights.len() < data.lights.len() { state.lights.len() } else { data.lights.len() }
+        let i: u64 = 0
+        while i < n {
+            let old = data.lights[i]
+            let cur = state.lights[i]
+            if old.has_map != cur.has_map || old.map != cur.map || old.cache_version != cur.cache_version || old.has_shadow != cur.has_shadow || old.shadow_map_width != cur.shadow_map_width || old.shadow_map_height != cur.shadow_map_height {
+                data.lights[i] = cur
+                o.render_objects.insert(render_object_key, data)
+                return false
+            }
+            i += 1
+        }
+    }
+    // scene environment (only when the material has no envMap of its own)
+    if state.environment_present == true && state.material_env_map_present == false {
+        let environment_version: Option<u64> = match state.environment_version {
+            .Some(v) => .Some(o.get_texture_data(v).version)
+            .None => .None
+        }
+        if data.environment_intensity != state.environment_intensity || data.environment_rotation.equals(state.environment_rotation) == false || data.environment_version != environment_version {
+            data.environment_intensity = state.environment_intensity
+            data.environment_rotation = state.environment_rotation.clone()
+            data.environment_version = environment_version
+            o.render_objects.insert(render_object_key, data)
+            return false
+        }
+    }
+    // center
+    let stored_center_opt = data.center.clone()
+    if stored_center_opt is .Some(stored_center) {
+        if state.center is .Some(current_center) {
+            if stored_center.equals(current_center) == false {
+                data.center = .Some(current_center.clone())
+                o.render_objects.insert(render_object_key, data)
+                return false
+            }
+        }
+    }
+    if state.bundle_present == true {
+        data.bundle_version = state.bundle_version
+    }
+    o.render_objects.insert(render_object_key, data)
+    return true
+}
+
+/// `needsRefresh(renderObject, nodeFrame)` — returns a `RenderObjectRefreshType_*`
+/// constant (`NONE`, `SHARED` or `FULL`).
+pub fn NodeMaterialObserver.needs_refresh(
+    mut o: NodeMaterialObserver,
+    render_object_key: u64,
+    state: RenderObjectState,
+    geometry: three.core.BufferGeometry,
+    frame: NodeFrameInputs,
+    render_id: u64
+) -> i64 {
+    if o.has_node == true || o.has_animation == true || NodeMaterialObserver.has_dynamic_instancing(frame.object_is_instanced_mesh, frame.instance_matrix_usage, frame.has_instance_color, frame.instance_color_usage) == true || o.first_initialization(render_object_key, state.clone(), geometry) == true || NodeMaterialObserver.needs_velocity(frame.renderer_mrt_has_velocity) == true {
+        return three.constants.RenderObjectRefreshType_FULL
+    }
+    let mut_refresh_type: i64 = three.constants.RenderObjectRefreshType_NONE
+    if o.render_id != render_id {
+        o.render_id = render_id
+        mut_refresh_type = three.constants.RenderObjectRefreshType_SHARED
+    }
+    let data = o.get_render_object_data(render_object_key, state.clone(), geometry)
+    if data.output_target != state.output_target {
+        data.output_target = state.output_target
+        o.render_objects.insert(render_object_key, data.clone())
+        mut_refresh_type = three.constants.RenderObjectRefreshType_FULL
+    }
+    if data.attributes_dispose_version != state.attributes_dispose_version {
+        mut_refresh_type = three.constants.RenderObjectRefreshType_FULL
+    }
+    let is_static = frame.object_static == true
+    let is_bundle = frame.bundle_present == true && frame.bundle_static == true && data.bundle_version == state.bundle_version
+    if is_static == true || is_bundle == true {
+        return mut_refresh_type
+    }
+    if o.equals(render_object_key, state, geometry, render_id.to_i64()) == false {
+        mut_refresh_type = three.constants.RenderObjectRefreshType_FULL
+    }
+    return mut_refresh_type
+}
