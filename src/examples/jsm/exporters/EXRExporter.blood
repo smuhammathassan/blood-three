@@ -1,14 +1,26 @@
 /// Port of three/examples/jsm/exporters/EXRExporter.js (three.js r189dev).
-/// OpenEXR (uncompressed / RLE / ZIP / PIZ) export of render targets and DataTextures.
+/// OpenEXR export of `DataTexture` (RGBA, FloatType / HalfFloatType) with NONE, RLE,
+/// ZIPS and ZIP compression.
 ///
-/// Port notes (gap):
-/// - The JS exporter reads pixels through a `WebGLRenderer` / `WebGPURenderer` render
-///   target (`readRenderTargetPixelsAsync`, float render targets) or a `DataTexture`, and
-///   compresses with fflate (zlib) plus a PIZ/Huffman encoder. Blood has no WebGL/WebGPU
-///   renderer bridge or fflate dependency in this layer, and `DataTexture` pixel storage
-///   is not modeled as typed float buffers, so the encoder is not ported.
-/// - This file keeps the compression constants and option struct; `parse` returns
-///   `.None` ("EXR encoding requires a renderer / texture pixel bridge").
+/// Port notes:
+/// - Pixel storage: `texture.source.data` is a `Vec<u8>`; FloatType expects
+///   `width * height * 4 * 4` little-endian f32 bytes, HalfFloatType expects
+///   `width * height * 4 * 2` little-endian f16 bytes (the byte layout of Float32Array /
+///   Uint16Array in three.js). `parse(texture, options)` returns `.None` where three.js
+///   throws (unsupported type/format, empty or mismatched data) or where the encoder is
+///   not ported (renderer/render-target variant, PIZ compression).
+/// - Half-float conversion uses `three.extras.DataUtils.toHalfFloat` / `fromHalfFloat`
+///   (three.js `DataUtils`).
+/// - Header, channel order (A, B, G, R), scanline flip, RLE and the ZIP predictor/reorder
+///   are exact ports of `reorganizeDataBuffer`, `reorderAndPredict`, `compressRLE`,
+///   `fillHeader` and `fillData`.
+/// - ZIP/ZIPS deflate: three.js calls `fflate.zlibSync` (dynamic Huffman). Blood has no
+///   fflate dependency; this port writes a valid RFC 1950 zlib stream with one fixed-Huffman
+///   RFC 1951 deflate block and greedy LZ77 matches (hash chains, 32 KiB window, max match
+///   258). The decoded bytes are identical to three.js; the compressed bytes differ from
+///   fflate's dynamic-Huffman output. As in three.js, a block whose compressed size is not
+///   smaller than the raw block is stored raw.
+/// - PIZ (compression 4) is not ported (wavelet + Huffman encoder); `parse` returns `.None`.
 namespace three.examples.exporters
 
 pub const EXR_NO_COMPRESSION: u64 = 0u64
@@ -16,6 +28,9 @@ pub const EXR_RLE_COMPRESSION: u64 = 1u64
 pub const EXR_ZIPS_COMPRESSION: u64 = 2u64
 pub const EXR_ZIP_COMPRESSION: u64 = 3u64
 pub const EXR_PIZ_COMPRESSION: u64 = 4u64
+
+pub const EXR_MAGIC: u64 = 20000630u64
+pub const EXR_HEADER_SIZE: u64 = 331u64
 
 pub struct EXRExporterOptions {
     pub compression: u64 = 3u64
@@ -26,8 +41,504 @@ pub fn EXRExporterOptions.new() -> EXRExporterOptions {
     return EXRExporterOptions {}
 }
 
-/// three.js `parse( renderer | dataTexture, options )` — not ported (see file header).
-pub fn EXRExporter.parse(options: EXRExporterOptions) -> Option<Vec<u8>> {
-    let _ = options
-    return .None
+fn exr_push_u32(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u32_le((v & 0xffffffffu64).to_u32())
+}
+
+fn exr_push_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u32_le((v & 0xffffffffu64).to_u32())
+    b.push_u32_le(((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+fn exr_push_f32(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u32_le(std.f32.to_bits(v.to_f32()))
+}
+
+/// `setString`: bytes of `s` followed by a NUL terminator.
+fn exr_push_cstr(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+fn exr_read_u16(b: [u8], off: u64) -> u64 {
+    return b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64)
+}
+
+fn exr_read_u32(b: [u8], off: u64) -> u64 {
+    return b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64) | (b[off + 2u64].to_u64() << 16u64) | (b[off + 3u64].to_u64() << 24u64)
+}
+
+fn exr_write_u16(mut out: Vec<u8>, off: u64, v: u64) {
+    out[off] = (v & 0xffu64).to_u8()
+    out[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+}
+
+fn exr_write_u32(mut out: Vec<u8>, off: u64, v: u64) {
+    out[off] = (v & 0xffu64).to_u8()
+    out[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    out[off + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    out[off + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+}
+
+/// `decodeFloat16` (three.js `DataUtils.fromHalfFloat` equivalent).
+fn exr_decode_half(bits: u64) -> f64 {
+    return three.extras.DataUtils.fromHalfFloat((bits & 0xffffu64).to_u32())
+}
+
+/// `setFloat16` / `setFloat32` value writer into a byte buffer.
+fn exr_set_value(mut out: Vec<u8>, off: u64, dataType: u64, v: f64) {
+    if dataType == 1u64 {
+        let h = three.extras.DataUtils.toHalfFloat(v)
+        exr_write_u16(mut out, off, h.to_u64() & 0xffffu64)
+    } else {
+        let bits = std.f32.to_bits(v.to_f32()).to_u64()
+        exr_write_u32(mut out, off, bits)
+    }
+}
+
+fn exr_read_value(b: [u8], off: u64, inputIsFloat: bool) -> f64 {
+    if inputIsFloat {
+        let bits = exr_read_u32(b, off).to_u32()
+        return std.f32.from_bits(bits).to_f64()
+    }
+    return exr_decode_half(exr_read_u16(b, off))
+}
+
+/// `reorganizeDataBuffer`: flips scanlines and writes channels in A, B, G, R order.
+fn exr_reorganize(inBuf: [u8], width: u64, height: u64, inputIsFloat: bool, dataType: u64) -> Vec<u8> {
+    let dataSize: u64 = 2u64 * dataType
+    let total = width * height * 4u64 * dataSize
+    let out = Vec.new<u8>()
+    let mut zi: u64 = 0u64
+    while zi < total {
+        out.push(0u8)
+        zi += 1u64
+    }
+    let mut y: u64 = 0u64
+    while y < height {
+        let mut x: u64 = 0u64
+        while x < width {
+            let elem = (y * width + x) * 4u64
+            let inOff = elem * dataSize
+            let r = exr_read_value(inBuf, inOff, inputIsFloat)
+            let g = exr_read_value(inBuf, inOff + dataSize, inputIsFloat)
+            let b = exr_read_value(inBuf, inOff + 2u64 * dataSize, inputIsFloat)
+            let a = exr_read_value(inBuf, inOff + 3u64 * dataSize, inputIsFloat)
+            let line = (height - y - 1u64) * width * 4u64 * dataSize
+            // A at channel slot 0, B at 1, G at 2, R at 3 (cOffset = 1 for 4 channels).
+            exr_set_value(mut out, line + x * dataSize, dataType, a)
+            exr_set_value(mut out, line + width * dataSize + x * dataSize, dataType, b)
+            exr_set_value(mut out, line + 2u64 * width * dataSize + x * dataSize, dataType, g)
+            exr_set_value(mut out, line + 3u64 * width * dataSize + x * dataSize, dataType, r)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    return out
+}
+
+/// `reorderAndPredict`: byte shuffle (even bytes first, odd bytes second) + delta predictor.
+fn exr_reorder_and_predict(data: [u8]) -> Vec<u8> {
+    let len = data.len()
+    let tmp = Vec.new<u8>()
+    let mut zi: u64 = 0u64
+    while zi < len {
+        tmp.push(0u8)
+        zi += 1u64
+    }
+    if len == 0u64 { return tmp }
+    let stop = len - 1u64
+    let mut t1: u64 = 0u64
+    let mut t2: u64 = (len + 1u64) / 2u64
+    let mut s: u64 = 0u64
+    while true {
+        if s > stop { break }
+        tmp[t1] = data[s]
+        t1 += 1u64
+        s += 1u64
+        if s > stop { break }
+        tmp[t2] = data[s]
+        t2 += 1u64
+        s += 1u64
+    }
+    let mut p: u64 = tmp[0].to_u64()
+    let mut t: u64 = 1u64
+    while t < len {
+        let cur = tmp[t].to_u64()
+        let d = (cur.to_i64() - p.to_i64() + 384i64) & 255i64
+        p = cur
+        tmp[t] = d.to_u8()
+        t += 1u64
+    }
+    return tmp
+}
+
+/// `compressRLE`.
+fn exr_compress_rle(data: [u8]) -> Vec<u8> {
+    let tmp = exr_reorder_and_predict(data)
+    let out = Vec.new<u8>()
+    let end = tmp.len()
+    let mut runs: u64 = 0u64
+    let mut rune: u64 = 1u64
+    while runs < end {
+        let mut count: u64 = 0u64
+        while rune < end && tmp[runs] == tmp[rune] && count < 127u64 {
+            rune += 1u64
+            count += 1u64
+        }
+        if count >= 2u64 {
+            out.push(count.to_u8())
+            out.push(tmp[runs])
+            runs = rune
+        } else {
+            count += 1u64
+            while rune < end && ((rune + 1u64 >= end || tmp[rune] != tmp[rune + 1u64]) || (rune + 2u64 >= end || tmp[rune + 1u64] != tmp[rune + 2u64])) && count < 127u64 {
+                count += 1u64
+                rune += 1u64
+            }
+            out.push((256u64 - count).to_u8())
+            while runs < rune {
+                out.push(tmp[runs])
+                runs += 1u64
+            }
+        }
+        rune += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// zlib (RFC 1950) + fixed-Huffman deflate (RFC 1951) with greedy LZ77
+// ---------------------------------------------------------------------------
+
+struct ExrBitWriter {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    bitbuf: u64 = 0u64,
+    bitcnt: u64 = 0u64,
+}
+
+fn exr_bits_push(mut w: ExrBitWriter, v: u64, n: u64) {
+    if n == 0u64 { return }
+    let mask = (1u64 << n) - 1u64
+    w.bitbuf = w.bitbuf | ((v & mask) << w.bitcnt)
+    w.bitcnt += n
+    while w.bitcnt >= 8u64 {
+        w.out.push_byte((w.bitbuf & 0xffu64).to_u8())
+        w.bitbuf = w.bitbuf >> 8u64
+        w.bitcnt -= 8u64
+    }
+}
+
+/// Writes a Huffman code MSB-first into the LSB-first bit stream.
+fn exr_bits_push_code(mut w: ExrBitWriter, code: u64, n: u64) {
+    let mut r: u64 = 0u64
+    let mut i: u64 = 0u64
+    while i < n {
+        r = (r << 1u64) | ((code >> i) & 1u64)
+        i += 1u64
+    }
+    exr_bits_push(mut w, r, n)
+}
+
+fn exr_fixed_lit(mut w: ExrBitWriter, sym: u64) {
+    if sym <= 143u64 {
+        exr_bits_push_code(mut w, 0x30u64 + sym, 8u64)
+    } else if sym <= 255u64 {
+        exr_bits_push_code(mut w, 0x190u64 + (sym - 144u64), 9u64)
+    } else if sym <= 279u64 {
+        exr_bits_push_code(mut w, sym - 256u64, 7u64)
+    } else {
+        exr_bits_push_code(mut w, 0xc0u64 + (sym - 280u64), 8u64)
+    }
+}
+
+const EXR_LEN_BASE: [u64; 29] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 13u64, 15u64, 17u64, 19u64, 23u64, 27u64, 31u64, 35u64, 43u64, 51u64, 59u64, 67u64, 83u64, 99u64, 115u64, 131u64, 163u64, 195u64, 227u64, 258u64]
+const EXR_LEN_EXTRA: [u64; 29] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 1u64, 1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 2u64, 3u64, 3u64, 3u64, 3u64, 4u64, 4u64, 4u64, 4u64, 5u64, 5u64, 5u64, 5u64, 0u64]
+const EXR_DIST_BASE: [u64; 30] = [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 9u64, 13u64, 17u64, 25u64, 33u64, 49u64, 65u64, 97u64, 129u64, 193u64, 257u64, 385u64, 513u64, 769u64, 1025u64, 1537u64, 2049u64, 3073u64, 4097u64, 6145u64, 8193u64, 12289u64, 16385u64, 24577u64]
+const EXR_DIST_EXTRA: [u64; 30] = [0u64, 0u64, 0u64, 0u64, 1u64, 1u64, 2u64, 2u64, 3u64, 3u64, 4u64, 4u64, 5u64, 5u64, 6u64, 6u64, 7u64, 7u64, 8u64, 8u64, 9u64, 9u64, 10u64, 10u64, 11u64, 11u64, 12u64, 12u64, 13u64, 13u64]
+
+fn exr_emit_match(mut w: ExrBitWriter, len: u64, dist: u64) {
+    // length code
+    let mut li: u64 = 28u64
+    let mut k: u64 = 0u64
+    while k < 29u64 {
+        if len < EXR_LEN_BASE[k + 1u64] || k == 28u64 {
+            li = k
+            break
+        }
+        k += 1u64
+    }
+    exr_fixed_lit(mut w, 257u64 + li)
+    if EXR_LEN_EXTRA[li] > 0u64 {
+        exr_bits_push(mut w, len - EXR_LEN_BASE[li], EXR_LEN_EXTRA[li])
+    }
+    // distance code (5-bit fixed code, MSB-first)
+    let mut di: u64 = 29u64
+    let mut d: u64 = 0u64
+    while d < 30u64 {
+        if dist < EXR_DIST_BASE[d + 1u64] || d == 29u64 {
+            di = d
+            break
+        }
+        d += 1u64
+    }
+    exr_bits_push_code(mut w, di, 5u64)
+    if EXR_DIST_EXTRA[di] > 0u64 {
+        exr_bits_push(mut w, dist - EXR_DIST_BASE[di], EXR_DIST_EXTRA[di])
+    }
+}
+
+/// Raw deflate stream: one final fixed-Huffman block with greedy LZ77 matches.
+fn exr_deflate_fixed(data: [u8]) -> Vec<u8> {
+    let w = ExrBitWriter {}
+    exr_bits_push(mut w, 1u64, 1u64) // BFINAL = 1
+    exr_bits_push(mut w, 1u64, 2u64) // BTYPE = 01 (fixed Huffman)
+
+    let n = data.len()
+    let mut head = Vec.new<i64>()
+    let mut hi: u64 = 0u64
+    while hi < 32768u64 {
+        head.push(-1i64)
+        hi += 1u64
+    }
+    let mut prev = Vec.new<i64>()
+    let mut pi: u64 = 0u64
+    while pi < 32768u64 {
+        prev.push(-1i64)
+        pi += 1u64
+    }
+
+    let mut pos: u64 = 0u64
+    while pos < n {
+        let mut bestLen: u64 = 0u64
+        let mut bestDist: u64 = 0u64
+        if pos + 3u64 <= n {
+            let h = ((data[pos].to_u64() << 10u64) ^ (data[pos + 1u64].to_u64() << 5u64) ^ data[pos + 2u64].to_u64()) & 0x7fffu64
+            let mut cur: i64 = head[h]
+            let mut chain: u64 = 0u64
+            while cur >= 0i64 && chain < 48u64 {
+                let cpos = cur.to_u64()
+                let dist = pos - cpos
+                if dist > 32768u64 { break }
+                if data[cpos + bestLen] == data[pos + bestLen] {
+                    let maxLen = std.u64.min(258u64, n - pos)
+                    let mut l: u64 = 0u64
+                    while l < maxLen && data[cpos + l] == data[pos + l] {
+                        l += 1u64
+                    }
+                    if l > bestLen {
+                        bestLen = l
+                        bestDist = dist
+                        if l >= 258u64 { break }
+                    }
+                }
+                cur = prev[cpos & 0x7fffi64]
+                chain += 1u64
+            }
+            prev[pos & 0x7fffu64] = head[h]
+            head[h] = pos.to_i64()
+        }
+        if bestLen >= 3u64 {
+            exr_emit_match(mut w, bestLen, bestDist)
+            // Insert the skipped positions into the hash chains.
+            let mut k: u64 = 1u64
+            while k < bestLen {
+                let p2 = pos + k
+                if p2 + 3u64 <= n {
+                    let h2 = ((data[p2].to_u64() << 10u64) ^ (data[p2 + 1u64].to_u64() << 5u64) ^ data[p2 + 2u64].to_u64()) & 0x7fffu64
+                    prev[p2 & 0x7fffu64] = head[h2]
+                    head[h2] = p2.to_i64()
+                }
+                k += 1u64
+            }
+            pos += bestLen
+        } else {
+            exr_fixed_lit(mut w, data[pos].to_u64())
+            pos += 1u64
+        }
+    }
+    exr_fixed_lit(mut w, 256u64) // end-of-block
+    if w.bitcnt > 0u64 {
+        w.out.push_byte((w.bitbuf & 0xffu64).to_u8())
+    }
+    return w.out.into_vec()
+}
+
+fn exr_adler32(data: [u8]) -> u64 {
+    let mut a: u64 = 1u64
+    let mut b: u64 = 0u64
+    let mut i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        a = (a + data[i].to_u64()) % 65521u64
+        b = (b + a) % 65521u64
+        i += 1u64
+    }
+    return (b << 16u64) | a
+}
+
+/// `fflate.zlibSync( data )` replacement: zlib wrapper (0x78 0x01) + fixed-Huffman deflate.
+fn exr_zlib_sync(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    out.push_bytes(exr_deflate_fixed(data))
+    let ad = exr_adler32(data)
+    out.push_byte(((ad >> 24u64) & 0xffu64).to_u8())
+    out.push_byte(((ad >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((ad >> 8u64) & 0xffu64).to_u8())
+    out.push_byte((ad & 0xffu64).to_u8())
+    return out.into_vec()
+}
+
+/// `compressZIP`: reorder + predict, then zlib deflate.
+fn exr_compress_zip(data: [u8]) -> Vec<u8> {
+    let tmp = exr_reorder_and_predict(data)
+    return exr_zlib_sync(tmp)
+}
+
+// ---------------------------------------------------------------------------
+// parse
+// ---------------------------------------------------------------------------
+
+/// three.js `new EXRExporter().parse( dataTexture, options )`.
+/// Returns `.None` for unsupported inputs (see file header) and for PIZ compression.
+pub fn EXRExporter.parse(texture: three.textures.DataTexture, options: EXRExporterOptions) -> Option<Vec<u8>> {
+    let tex = texture.texture
+    let ty = tex.type
+    if ty != three.constants.FloatType && ty != three.constants.HalfFloatType { return .None }
+    if tex.format != three.constants.RGBAFormat { return .None }
+    let compression = options.compression
+    if compression > EXR_PIZ_COMPRESSION { return .None }
+    if compression == EXR_PIZ_COMPRESSION { return .None }
+
+    let src = tex.source
+    let width = src.width.to_u64()
+    let height = src.height.to_u64()
+    if width == 0u64 || height == 0u64 { return .None }
+    let inputIsFloat = ty == three.constants.FloatType
+    let expectedLen = width * height * 4u64 * (if inputIsFloat { 4u64 } else { 2u64 })
+    if src.data.len() != expectedLen { return .None }
+
+    let dataType: u64 = if options.type == "float" { 2u64 } else { 1u64 }
+    let dataSize: u64 = 2u64 * dataType
+    let blockLines: u64 = if compression == EXR_ZIP_COMPRESSION { 16u64 } else { 1u64 }
+    let numBlocks = (height + blockLines - 1u64) / blockLines
+
+    let raw = exr_reorganize(src.data, width, height, inputIsFloat, dataType)
+    let blockSize = width * 4u64 * blockLines * dataSize
+
+    // compressData
+    let chunks = Vec.new<Vec<u8>>()
+    let mut totalSize: u64 = 0u64
+    let mut bi: u64 = 0u64
+    while bi < numBlocks {
+        let start = blockSize * bi
+        let endRaw = blockSize * (bi + 1u64)
+        let end = std.u64.min(endRaw, raw.len())
+        let arr = raw[start..end].to_vec()
+        let mut block = arr.clone()
+        if compression == EXR_RLE_COMPRESSION {
+            block = exr_compress_rle(arr)
+        } else if compression == EXR_ZIPS_COMPRESSION || compression == EXR_ZIP_COMPRESSION {
+            block = exr_compress_zip(arr)
+        }
+        if block.len() >= arr.len() {
+            block = arr
+        }
+        totalSize += block.len()
+        chunks.push(block)
+        bi += 1u64
+    }
+
+    // fillHeader + fillData
+    let tableSize = numBlocks * 8u64
+    let headerSize = EXR_HEADER_SIZE
+    let out = std.bytes.Bytes.new()
+
+    exr_push_u32(mut out, EXR_MAGIC)
+    exr_push_u32(mut out, 2u64) // version, flags
+
+    // compression
+    exr_push_cstr(mut out, "compression")
+    exr_push_cstr(mut out, "compression")
+    exr_push_u32(mut out, 1u64)
+    out.push_byte(compression.to_u8())
+    // screenWindowCenter
+    exr_push_cstr(mut out, "screenWindowCenter")
+    exr_push_cstr(mut out, "v2f")
+    exr_push_u32(mut out, 8u64)
+    exr_push_u32(mut out, 0u64)
+    exr_push_u32(mut out, 0u64)
+    // screenWindowWidth
+    exr_push_cstr(mut out, "screenWindowWidth")
+    exr_push_cstr(mut out, "float")
+    exr_push_u32(mut out, 4u64)
+    exr_push_f32(mut out, 1.0)
+    // pixelAspectRatio
+    exr_push_cstr(mut out, "pixelAspectRatio")
+    exr_push_cstr(mut out, "float")
+    exr_push_u32(mut out, 4u64)
+    exr_push_f32(mut out, 1.0)
+    // lineOrder
+    exr_push_cstr(mut out, "lineOrder")
+    exr_push_cstr(mut out, "lineOrder")
+    exr_push_u32(mut out, 1u64)
+    out.push_byte(0u8)
+    // dataWindow
+    exr_push_cstr(mut out, "dataWindow")
+    exr_push_cstr(mut out, "box2i")
+    exr_push_u32(mut out, 16u64)
+    exr_push_u32(mut out, 0u64)
+    exr_push_u32(mut out, 0u64)
+    exr_push_u32(mut out, width - 1u64)
+    exr_push_u32(mut out, height - 1u64)
+    // displayWindow
+    exr_push_cstr(mut out, "displayWindow")
+    exr_push_cstr(mut out, "box2i")
+    exr_push_u32(mut out, 16u64)
+    exr_push_u32(mut out, 0u64)
+    exr_push_u32(mut out, 0u64)
+    exr_push_u32(mut out, width - 1u64)
+    exr_push_u32(mut out, height - 1u64)
+    // channels (chlist)
+    exr_push_cstr(mut out, "channels")
+    exr_push_cstr(mut out, "chlist")
+    exr_push_u32(mut out, 4u64 * 18u64 + 1u64)
+    let names: [str; 4] = ["A", "B", "G", "R"]
+    let mut ci: u64 = 0u64
+    while ci < 4u64 {
+        exr_push_cstr(mut out, names[ci])
+        exr_push_u32(mut out, dataType) // pixel type
+        exr_push_u32(mut out, 0u64) // pLinear
+        exr_push_u32(mut out, 1u64) // xSampling
+        exr_push_u32(mut out, 1u64) // ySampling
+        ci += 1u64
+    }
+    out.push_byte(0u8) // end of chlist
+    out.push_byte(0u8) // end of header
+
+    // offset table
+    let mut sum = headerSize + tableSize
+    let mut oi: u64 = 0u64
+    while oi < numBlocks {
+        exr_push_u64(mut out, sum)
+        sum += chunks[oi].len() + 8u64
+        oi += 1u64
+    }
+    // chunks
+    let mut yi: u64 = 0u64
+    while yi < numBlocks {
+        exr_push_u32(mut out, yi * blockLines)
+        exr_push_u32(mut out, chunks[yi].len())
+        out.push_bytes(chunks[yi])
+        yi += 1u64
+    }
+    let _ = totalSize
+    return .Some(out.into_vec())
+}
+
+/// Convenience wrapper taking the embedded `Texture`.
+pub fn EXRExporter.parseTexture(texture: three.textures.Texture, options: EXRExporterOptions) -> Option<Vec<u8>> {
+    return EXRExporter.parse(three.textures.DataTexture { texture: texture }, options)
 }
