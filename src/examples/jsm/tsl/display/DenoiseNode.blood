@@ -519,6 +519,40 @@ priv fn dn_load_value(input: three.nodes.TextureNode, q: three.nodes.Node, cover
     return three.nodes.vec4_4(value.rgb().x(), value.rgb().y(), value.rgb().z(), a_out)
 }
 
+/// One fullscreen quad pass of `_filter` / `_renderTemporal` (`_quadMesh.material = ...;
+/// renderer.setRenderTarget( target ); _quadMesh.render( renderer )` in JS). `kind` is
+/// `"temporal"`, `"prepare"`, `"filter"` or `"resolve"`; `targetKind` names the render
+/// target slot (`"historyCurrent"`, `"prepare"`, `"target0"`, `"target1"`,
+/// `"renderTarget"`, `"output"`); `colorTexture` / `auxTexture` are the target's
+/// texture ids (textures[0] / textures[1]).
+pub struct DenoiseQuadPass {
+    pub kind: str = ""
+    pub materialName: str = ""
+    pub materialReady: bool = false
+    pub targetKind: str = ""
+    pub colorTexture: u64 = 0
+    pub auxTexture: u64 = 0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub step: i64 = 0
+    pub final: bool = false
+    pub direct: bool = false
+    pub blurDeviation: bool = false
+}
+
+/// Ordered GPU work produced by `DenoiseNode.updateBeforeWithCamera` (JS
+/// `updateBefore( frame )` → `_renderTemporal` + `_filter`).
+pub struct DenoisePassPlan {
+    pub passes: Vec<DenoiseQuadPass> = Vec.new()
+    pub temporalPass: bool = false
+    pub preparePass: bool = false
+    pub filterPasses: u64 = 0u64
+    pub resolvePass: bool = false
+    pub historySwapped: bool = false
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
 pub struct DenoiseNode {
     pub node: three.nodes.Node = three.nodes.Node.new("vec4")
     pub inputNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
@@ -583,6 +617,23 @@ pub struct DenoiseNode {
     pub _prepareMaterial: Option<three.materials.nodes.NodeMaterial> = .None
     pub _filterMaterials: Vec<Option<three.materials.nodes.NodeMaterial>> = Vec.new()
     pub _resolveMaterial: Option<three.materials.nodes.NodeMaterial> = .None
+    /// Plan returned by the most recent `updateBefore` call.
+    pub lastPlan: DenoisePassPlan = DenoisePassPlan {}
+    pub temporalPasses: u64 = 0u64
+    pub preparePasses: u64 = 0u64
+    pub filterPasses: u64 = 0u64
+    pub resolvePasses: u64 = 0u64
+    pub historySwaps: u64 = 0u64
+}
+
+/// Assign consecutive texture ids starting at `base` to a target's texture slots.
+priv fn dn_with_ids(move rt: three.core.RenderTarget, base: u64) -> three.core.RenderTarget {
+    let i = 0u64
+    while i < rt.textures.len() {
+        rt.textures[i] = base + i
+        i += 1u64
+    }
+    return rt.clone()
 }
 
 /// `new DenoiseNode( inputNode, options = {} )`. Validation errors are recorded in
@@ -635,14 +686,21 @@ pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptio
         _error: match err { .Some(e) => e.clone(), .None => "" }
     }
     // ---- render target layouts ----
+    // Every target gets distinct texture ids (three.js targets own distinct Texture
+    // objects; ping-pong and history swaps are only observable with unique ids).
     let values: Vec<str> = Vec.new()
     values.push("value")
     if alpha { values.push("alpha") }
     let guides: Vec<str> = Vec.new()
     guides.push("depth")
     if options.roughness.is_some() { guides.push("normalSpecular") } else { guides.push("normal") }
-    d._targets.push(denoise_create_target(values.clone()))
-    d._targets.push(denoise_create_target(values.clone()))
+    let mutNextId = 1u64
+    let t0 = dn_with_ids(denoise_create_target(values.clone()), mutNextId)
+    mutNextId += t0.textures.len()
+    let t1 = dn_with_ids(denoise_create_target(values.clone()), mutNextId)
+    mutNextId += t1.textures.len()
+    d._targets.push(t0)
+    d._targets.push(t1)
     let filter_slots: Vec<Option<three.materials.nodes.NodeMaterial>> = Vec.new()
     let fi: u64 = 0u64
     while fi < 4u64 {
@@ -653,7 +711,9 @@ pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptio
     if screenSpace {
         let out_layout: Vec<str> = Vec.new()
         out_layout.push("output")
-        d._renderTarget = .Some(denoise_create_target(out_layout))
+        let outRt = dn_with_ids(denoise_create_target(out_layout), mutNextId)
+        mutNextId += outRt.textures.len()
+        d._renderTarget = .Some(outRt)
         let need_prepare = temporal == false || (alpha && ! direct)
         if need_prepare {
             let pl: Vec<str> = Vec.new()
@@ -663,15 +723,19 @@ pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptio
                 for v in values { pl.push(v.clone()) }
                 for g in guides { pl.push(g.clone()) }
             }
-            d._prepareTarget = .Some(denoise_create_target(pl))
+            let pt = dn_with_ids(denoise_create_target(pl), mutNextId)
+            mutNextId += pt.textures.len()
+            d._prepareTarget = .Some(pt)
         }
         if temporal {
             let hl: Vec<str> = Vec.new()
             hl.push("color")
             hl.push("fast")
             for g in guides { hl.push(g.clone()) }
-            let h0 = denoise_create_target(hl.clone())
-            let h1 = denoise_create_target(hl.clone())
+            let h0 = dn_with_ids(denoise_create_target(hl.clone()), mutNextId)
+            mutNextId += h0.textures.len()
+            let h1 = dn_with_ids(denoise_create_target(hl.clone()), mutNextId)
+            mutNextId += h1.textures.len()
             let hs: Vec<three.core.RenderTarget> = Vec.new()
             hs.push(h0.clone())
             hs.push(h1.clone())
@@ -737,11 +801,270 @@ pub fn DenoiseNode.reset(mut d: DenoiseNode) {
     d._historyValid.value = .Bool(false)
 }
 
-/// `updateBefore( frame )` — returns true when the renderer should re-filter.
+/// Texture id at `index` of a render target (`0` when the slot does not exist).
+priv fn dn_tex_id(rt: three.core.RenderTarget, index: u64) -> u64 {
+    if index < rt.textures.len() { return rt.textures[index] }
+    return 0u64
+}
+
+/// Rebind a texture node to another texture node's texture (value + compact kind).
+priv fn dn_bind_tex(mut tn: three.nodes.TextureNode, src: three.nodes.TextureNode) -> three.nodes.TextureNode {
+    tn.value = src.value.clone()
+    tn.sync()
+    return tn
+}
+
+/// `_renderTemporal( renderer )` state machine: swaps `_historyTargets`, rebinds the
+/// history / current / guide texture nodes, updates the jitter / view-height /
+/// footprint / camera uniforms from `camera`, appends the temporal quad pass (into the
+/// new current history target) and copies the current camera matrices into the
+/// previous-frame uniforms (`_historyValid = true`).
+priv fn dn_render_temporal(mut d: DenoiseNode, mut plan: DenoisePassPlan, camera: Option<three.examples.utils.ReprojectionCamera>) -> DenoisePassPlan {
+    match d._historyTargets.clone() {
+        .Some(hs) => {
+            if hs.len() < 2u64 { return plan }
+            let a = hs[0].clone()
+            let b = hs[1].clone()
+            hs[0] = b.clone()
+            hs[1] = a.clone()
+            d._historyTargets = .Some(hs.clone())
+            let current = hs[0].clone()
+            let previous = hs[1].clone()
+            d._historyColor = denoise_rt_texture(previous.clone(), 0u64, "color")
+            d._historyFast = denoise_rt_texture(previous.clone(), 1u64, "fast")
+            d._historyDepth = denoise_rt_texture(previous.clone(), 2u64, "depth")
+            d._historyNormal = denoise_rt_texture(previous.clone(), 3u64, "normal")
+            d._currentColor = denoise_rt_texture(current.clone(), 0u64, "color")
+            d._currentFast = denoise_rt_texture(current.clone(), 1u64, "fast")
+            d._guideDepth = denoise_rt_texture(current.clone(), 2u64, "depth")
+            d._guideNormal = denoise_rt_texture(current.clone(), 3u64, "normal")
+            match camera.clone() {
+                .Some(cam) => {
+                    let e = cam.projectionMatrix.elements
+                    let isOrtho = cam.isOrthographicCamera
+                    let sizeY = match d._size.value { .Vec2(v) => v.y, _ => 0.0 }
+                    d._isOrtho = isOrtho
+                    d._viewHeight.value = .F64(denoise_view_height(e))
+                    d._footprintScale.value = .F64(denoise_footprint_scale(e, isOrtho, sizeY))
+                    // _jitterDelta = oldJitter - newJitter (in uv)
+                    let j = denoise_jitter_value(e, isOrtho)
+                    let old = d._jitter.clone()
+                    d._jitterDelta.value = .Vec2(three.math.Vector2 { x: old.x - j[0], y: old.y - j[1] })
+                    d._jitter = three.math.Vector2 { x: j[0], y: j[1] }
+                    d._cameraWorldMatrix.value = .Mat4(cam.matrixWorld.clone())
+                }
+                .None => {}
+            }
+            plan.temporalPass = true
+            plan.historySwapped = true
+            d.temporalPasses += 1u64
+            d.historySwaps += 1u64
+            plan.passes.push(DenoiseQuadPass {
+                kind: "temporal",
+                materialName: "Denoise.temporal",
+                materialReady: d._temporalMaterial.is_some(),
+                targetKind: "historyCurrent",
+                colorTexture: dn_tex_id(current.clone(), 0u64),
+                auxTexture: dn_tex_id(current.clone(), 1u64),
+                width: plan.width,
+                height: plan.height,
+                step: 0i64,
+                final: false,
+                direct: false,
+                blurDeviation: false
+            })
+            match camera.clone() {
+                .Some(cam) => {
+                    d._previousViewMatrix.value = .Mat4(cam.matrixWorldInverse.clone())
+                    d._previousProjectionMatrix.value = .Mat4(cam.projectionMatrix.clone())
+                    d._previousProjectionMatrixInverse.value = .Mat4(cam.projectionMatrixInverse.clone())
+                }
+                .None => {}
+            }
+            d._historyValid.value = .Bool(true)
+        }
+        .None => {}
+    }
+    return plan
+}
+
+/// `_filter( renderer, width, height )` as an ordered quad-pass plan (JS
+/// `_renderTemporal` + prepare / filter / resolve passes and `_textureNode` update).
+pub fn DenoiseNode.filterPlan(mut d: DenoiseNode, width: f64, height: f64, camera: Option<three.examples.utils.ReprojectionCamera>) -> DenoisePassPlan {
+    let plan = DenoisePassPlan { width: width, height: height }
+    let screenSpace = d.positionNode.is_none()
+    d.setSize(width, height)
+    if d.temporal {
+        plan = dn_render_temporal(mut d, mut plan.clone(), camera.clone())
+    }
+    let iterations = d.iterations
+    if screenSpace {
+        let prepareTarget = match d._prepareTarget.clone() { .Some(t) => .Some(t), .None => .None }
+        match prepareTarget.clone() {
+            .Some(pt) => {
+                plan.preparePass = true
+                d.preparePasses += 1u64
+                plan.passes.push(DenoiseQuadPass {
+                    kind: "prepare",
+                    materialName: "Denoise.prepare",
+                    materialReady: d._prepareMaterial.is_some(),
+                    targetKind: "prepare",
+                    colorTexture: dn_tex_id(pt.clone(), 0u64),
+                    auxTexture: dn_tex_id(pt.clone(), 1u64),
+                    width: width,
+                    height: height,
+                    step: 0i64,
+                    final: false,
+                    direct: false,
+                    blurDeviation: false
+                })
+            }
+            .None => {}
+        }
+        let i: u64 = 0u64
+        while i < iterations {
+            let source = if i > 0u64 {
+                d._targets[(i - 1u64) % 2u64].clone()
+            } else {
+                match prepareTarget.clone() {
+                    .Some(pt) => pt,
+                    .None => match d._historyTargets.clone() {
+                        .Some(hs) => if hs.len() > 0u64 { hs[0].clone() } else { d._targets[0].clone() },
+                        .None => d._targets[0].clone()
+                    }
+                }
+            }
+            let direct = d._direct && d.alpha && i == 0u64
+            let final = i == iterations - 1u64
+            let srcValueKind = if d.coverage { "value" } else { "value" }
+            d._input = dn_bind_tex(mut d._input.clone(), denoise_rt_texture(source.clone(), 0u64, srcValueKind))
+            if d.alpha && ! direct {
+                let alphaSrc = denoise_rt_texture(source.clone(), 1u64, "alpha")
+                match d._inputAlpha.clone() {
+                    .Some(t) => { d._inputAlpha = .Some(dn_bind_tex(mut t, alphaSrc)) },
+                    .None => { d._inputAlpha = .Some(alphaSrc) }
+                }
+            }
+            let step = denoise_step_value(d.quality.clone(), i)
+            d._step.value = .F64(step.to_f64())
+            let blurDeviation = i == 0u64 && prepareTarget.is_none() && ! d._direct
+            d._blurDeviation.value = .Bool(blurDeviation)
+            let target = if final {
+                match d._renderTarget.clone() { .Some(t) => t, .None => d._targets[i % 2u64].clone() }
+            } else {
+                d._targets[i % 2u64].clone()
+            }
+            let targetKind = if final { "renderTarget" } else if i % 2u64 == 0u64 { "target0" } else { "target1" }
+            plan.filterPasses += 1u64
+            d.filterPasses += 1u64
+            plan.passes.push(DenoiseQuadPass {
+                kind: "filter",
+                materialName: if final { "Denoise.final" } else { "Denoise.filter" },
+                materialReady: true,
+                targetKind: targetKind,
+                colorTexture: dn_tex_id(target.clone(), 0u64),
+                auxTexture: dn_tex_id(target.clone(), 1u64),
+                width: width,
+                height: height,
+                step: step,
+                final: final,
+                direct: direct,
+                blurDeviation: blurDeviation
+            })
+            i += 1u64
+        }
+    } else {
+        // texture space: prepare -> filter ping-pong -> resolve
+        let t0 = d._targets[0].clone()
+        plan.preparePass = true
+        d.preparePasses += 1u64
+        plan.passes.push(DenoiseQuadPass {
+            kind: "prepare",
+            materialName: "Denoise.prepare",
+            materialReady: d._prepareMaterial.is_some(),
+            targetKind: "target0",
+            colorTexture: dn_tex_id(t0.clone(), 0u64),
+            auxTexture: dn_tex_id(t0.clone(), 1u64),
+            width: width,
+            height: height,
+            step: 0i64,
+            final: false,
+            direct: false,
+            blurDeviation: false
+        })
+        let i: u64 = 0u64
+        while i < iterations {
+            let srcTarget = d._targets[i % 2u64].clone()
+            let dstTarget = d._targets[(i + 1u64) % 2u64].clone()
+            d._input = dn_bind_tex(mut d._input.clone(), denoise_rt_texture(srcTarget.clone(), 0u64, "value"))
+            let step = denoise_step_value(d.quality.clone(), i)
+            d._step.value = .F64(step.to_f64())
+            plan.filterPasses += 1u64
+            d.filterPasses += 1u64
+            plan.passes.push(DenoiseQuadPass {
+                kind: "filter",
+                materialName: "Denoise.filter",
+                materialReady: true,
+                targetKind: if (i + 1u64) % 2u64 == 0u64 { "target0" } else { "target1" },
+                colorTexture: dn_tex_id(dstTarget.clone(), 0u64),
+                auxTexture: dn_tex_id(dstTarget.clone(), 1u64),
+                width: width,
+                height: height,
+                step: step,
+                final: false,
+                direct: false,
+                blurDeviation: false
+            })
+            i += 1u64
+        }
+        let lastRead = d._targets[iterations % 2u64].clone()
+        d._input = dn_bind_tex(mut d._input.clone(), denoise_rt_texture(lastRead.clone(), 0u64, "value"))
+        let outTarget = match d._renderTarget.clone() {
+            .Some(t) => t,
+            .None => d._targets[(iterations + 1u64) % 2u64].clone()
+        }
+        plan.resolvePass = true
+        d.resolvePasses += 1u64
+        plan.passes.push(DenoiseQuadPass {
+            kind: "resolve",
+            materialName: "Denoise.resolve",
+            materialReady: d._resolveMaterial.is_some(),
+            targetKind: "output",
+            colorTexture: dn_tex_id(outTarget.clone(), 0u64),
+            auxTexture: dn_tex_id(outTarget.clone(), 1u64),
+            width: width,
+            height: height,
+            step: 0i64,
+            final: true,
+            direct: false,
+            blurDeviation: false
+        })
+        // `_textureNode.value = _getOutput().texture`
+        let outTexId = dn_tex_id(outTarget.clone(), 0u64)
+        d._textureNode.textureValue = outTexId
+        d._textureNode.node.kind = .PassTexture { passNodeId: d._textureNode.passNodeId, textureValue: outTexId }
+    }
+    return plan
+}
+
+/// `updateBefore( frame )` with the camera snapshot (`_renderTemporal` reads the
+/// projection / world matrices): runs the state machine, stores the plan in
+/// `lastPlan` and returns it. `textureNeedsUpdate` is cleared when work ran.
+pub fn DenoiseNode.updateBeforeWithCamera(mut d: DenoiseNode, width: f64, height: f64, camera: Option<three.examples.utils.ReprojectionCamera>) -> DenoisePassPlan {
+    if d.autoUpdate == false && d.textureNeedsUpdate == false {
+        return DenoisePassPlan { width: width, height: height }
+    }
+    let plan = d.filterPlan(width, height, camera)
+    d.lastPlan = plan.clone()
+    d.textureNeedsUpdate = false
+    return plan
+}
+
+/// `updateBefore( frame )` — returns true when the filter chain ran (plan in `lastPlan`).
 pub fn DenoiseNode.updateBefore(mut d: DenoiseNode, width: f64, height: f64) -> bool {
     if d.autoUpdate == false && d.textureNeedsUpdate == false { return false }
-    d.setSize(width, height)
-    d.textureNeedsUpdate = false
+    let plan = d.updateBeforeWithCamera(width, height, .None)
+    let _ = plan
     return true
 }
 
