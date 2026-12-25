@@ -1,21 +1,49 @@
 /// Port of three/examples/jsm/loaders/LWOLoader.js and the LWO2 half of
 /// three/examples/jsm/loaders/lwo/IFFParser.js + LWO2Parser.js (three.js r189dev):
-/// the big-endian IFF reader, the `FORM`/`LWO2` header, `LAYR`, `PNTS`, `POLS` and
-/// basic `SURF` colour chunks, plus a `BufferGeometry` builder.
+/// the big-endian IFF reader, the `FORM`/`LWO2` header, `LAYR`, `PNTS`, `POLS`,
+/// `VMAP`/`VMAD`, `TAGS`/`PTAG`, `SURF` colour chunks, plus the full `LWOTreeParser`
+/// / `MaterialParser` / `GeometryParser` assembly shared with LWO3.
 ///
 /// Port notes / deviations:
 /// - `LWOReader` is `DataViewReader` (big-endian reads, 4-char ID tags, zero-terminated
 ///   strings, variable-length indices, float32 arrays).
 /// - `parse_lwo2(buffer) -> Result<LWOTree, str>` walks the top-level LWO2 chunks and
 ///   collects layers (`name`, `pivot`, `parent`, points, polygons, uv map `TXUV`
-///   channel, `SURF` colour/diffuse). Node-graph material parsing (LWO3 `SURF` /
-///   `NCON` / `ATTR` / `STIL` textures), `CLIP` textures, envelopes, discontinuous UVs,
-///   morph targets, LWO3 chunk layouts and the `LWOTreeParser` material/mesh assembly
-///   (`MeshPhongMaterial` / `MeshStandardMaterial` / `Points` / `LineSegments`) are
-///   not ported (documented gaps).
-/// - `LWOLoader.parse(buffer)` returns `LWOTree { format, layers, materials }`;
-///   `LWOLayer.build_geometry()` emits positions and UVs (when `uvs` exist) with
-///   n-gon fan triangulation.
+///   channel, `MORF`/`SPOT` morph targets, `SURF` colour/diffuse).
+/// - LWO3: `parse_lwo3(buffer)` (`lwo/LWO3Parser.blood`) walks the LWO3 FORM tree into
+///   an `LWO3Tree` (layers + surface node graph + clips); `parse_lwo3_result` turns
+///   that tree into materials + meshes with the same `MaterialParser` rules as JS
+///   (`lwo3_build_material`: connections `NCON`, texture nodes `Color`/`Roughness`/
+///   `Specular`/`Luminous`/`Metallic`/`Transparency`/`Alpha`/`Normal`/`Bump`, attribute
+///   image maps `IMAP`/`WRAP`/`IMAG` + `CLIP`/`STIL`, `MeshPhongMaterial` /
+///   `MeshStandardMaterial` / `MeshPhysicalMaterial`, env map, side/smooth).
+/// - `parse_lwo(buffer, modelName)` / `LWOLoader.parse(buffer)` dispatch on the FORM
+///   type and return `LWOParseResult { format, materials, meshes, all_meshes }`:
+///   `materials` is the flat `Material` list (JS `materials`), `meshes` the root
+///   `Mesh`/`Points`/`LineSegments` objects (JS `meshes`), `all_meshes` every layer
+///   mesh (including children attached by `LAYR.parent`). Each `LWOMesh` keeps
+///   `object` (the `Object3D`), `geometry`, `material` (first material base copy),
+///   `material_names` (`geometry.userData.matNames`), `pivot` and `kind`.
+/// - `GeometryParser`: indexed `BufferGeometry` (position + index + groups +
+///   computed normals + `uv` + morph attributes). `splitIndices` splits quads into
+///   two tris and n-gons (>4) into a fan (JS warns); `parseGroups` builds
+///   `geometry.groups` + `matNames` from `TAGS`/`PTAG`; `parseUVs` merges every
+///   `TXUV` map (later maps overwrite earlier ones, like the JS loop); `VMAD`
+///   discontinuous UVs are parsed into `LWO3Tree.discontinuousUVs` but not applied
+///   (JS `parseUVs` only reads `layer.uvs`).
+/// - Deviations from JS: no `TextureLoader` in Blood, so textures are placeholder
+///   `Texture` values named by their file path (wrap modes / colorSpace / mapping are
+///   applied; no pixels). `Material` is a single base material per mesh (Blood `Mesh`
+///   holds one material; groups carry the material index and `LWOParseResult.materials`
+///   the full list). A texture node without `fileName` is skipped instead of aborting
+///   `parseTextureNodes` (JS returns undefined). When an LWO3 `SURF` has no `Material`
+///   connection the surface's own LWO2-style attributes are used (JS would throw).
+///   `parseGroups` treats a material index pair mapped to index 0 as found (JS
+///   truthiness check would duplicate it). `getSmooth` uses the `smooth` attribute's
+///   boolean value; `normalScale` is applied when the texture node amplitude is
+///   non-zero (JS checks `!== undefined`). `mesh.pivot` is stored on `LWOMesh.pivot`.
+/// - Not ported: `LWOLoader.load` (FileLoader; use `parse`), `getUint64` low-word
+///   order quirk (LWOReader reads high word first, as LWO3Parser documents).
 namespace three.examples.loaders
 
 pub struct LWOReader {
@@ -152,6 +180,14 @@ pub struct LWOUVMap {
     pub uvs: Vec<f64> = Vec.new()
 }
 
+/// `layer.morphTargets[name]` (`VMAP` `MORF` relative / `SPOT` absolute).
+pub struct LWOMorphTarget {
+    pub name: str = ""
+    pub indices: Vec<u32> = Vec.new()
+    pub points: Vec<f64> = Vec.new()
+    pub type: str = "relative"
+}
+
 pub struct LWOLayer {
     pub number: u64 = 0u64
     pub flags: u64 = 0u64
@@ -163,6 +199,7 @@ pub struct LWOLayer {
     pub polygon_type: str = "face"
     pub surface_index: Vec<i64> = Vec.new()
     pub uvs: Vec<LWOUVMap> = Vec.new()
+    pub morphTargets: Vec<LWOMorphTarget> = Vec.new()
 }
 
 pub struct LWOSurface {
@@ -182,6 +219,7 @@ pub struct LWOLayerBuilder {
     pub layer: LWOLayer = LWOLayer {}
     pub surface_index: Vec<i64> = Vec.new()
     pub uvs: Vec<LWOUVMap> = Vec.new()
+    pub morphTargets: Vec<LWOMorphTarget> = Vec.new()
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +335,17 @@ pub fn parse_lwo2(buffer: [u8]) -> Result<LWOTree, str> {
                         uv.uvs.push(r.getFloat32())
                     }
                     tree.layers[li].uvs.push(uv)
+                } else if (vtype == "MORF" || vtype == "SPOT") && tree.layers.len() > 0u64 {
+                    // parseMorphTargets: VX index + xyz (z -> -z), MORF relative / SPOT absolute.
+                    let li = tree.layers.len() - 1u64
+                    let mt = LWOMorphTarget { name: name.clone(), type: if vtype == "MORF" { "relative".clone() } else { "absolute".clone() } }
+                    while r.offset < finalOffset {
+                        mt.indices.push(r.getVariableLengthIndex())
+                        mt.points.push(r.getFloat32())
+                        mt.points.push(r.getFloat32())
+                        mt.points.push(-r.getFloat32())
+                    }
+                    tree.layers[li].morphTargets.push(mt)
                 }
             }
             r.setOffset(finalOffset)
@@ -327,18 +376,19 @@ pub fn parse_lwo2(buffer: [u8]) -> Result<LWOTree, str> {
             tree.materials.push(s)
             mut_currentSurface = (tree.materials.len() - 1u64).to_i64()
         } else if blockID == "PTAG" {
-            // polygon tag mapping: 2 bytes type, 2 bytes dimension, tags
-            let li = tree.layers.len() - 1u64
+            // PTAG { type[ID4], ( poly[VX], tag[U2] ) * }: SURF tags are 1-based SURF indices.
             if tree.layers.len() > 0u64 {
-                let _t = r.getUint16()
-                let _dim = r.getUint16()
-                let mut_i: u64 = 0u64
-                while r.offset + 2u64 <= dataEnd {
-                    let tag = r.getUint16().to_u64()
-                    if tree.layers[li].surface_index.len() <= mut_i {
-                        tree.layers[li].surface_index.push(tag.to_i64() - 1i64)
+                let li = tree.layers.len() - 1u64
+                let ptype = r.getIDTag()
+                if ptype == "SURF" {
+                    while r.offset + 4u64 <= dataEnd {
+                        let polyIndex = r.getVariableLengthIndex().to_u64()
+                        let tag = r.getUint16().to_u64()
+                        while tree.layers[li].surface_index.len() <= polyIndex {
+                            tree.layers[li].surface_index.push(-1i64)
+                        }
+                        tree.layers[li].surface_index[polyIndex] = tag.to_i64() - 1i64
                     }
-                    mut_i += 1u64
                 }
             }
             r.setOffset(dataEnd)
@@ -415,6 +465,937 @@ pub fn LWOLayer.build_geometry(layer: LWOLayer) -> LWOGeometry {
     return out
 }
 
+// ---------------------------------------------------------------------------
+// LWOTreeParser / MaterialParser / GeometryParser (shared LWO2 + LWO3 assembly)
+// ---------------------------------------------------------------------------
+
+/// One parsed material: base `Material` copy plus the colour/map needed when a
+/// layer is `points` or `lines` (JS converts to `PointsMaterial`/`LineBasicMaterial`).
+pub struct LWOMaterialEntry {
+    pub name: str = ""
+    pub material: three.materials.Material = three.materials.Material.new()
+    pub color: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub map: Option<three.textures.Texture> = .None
+}
+
+/// Intermediate `MaterialParser` parameter bag (JS `params` / `maps` objects).
+pub struct LWOMaterialData {
+    pub name: str = ""
+    pub side: i64 = three.constants.BackSide
+    pub flatShading: bool = true
+    pub color: three.math.Color = three.math.Color.new(1.0, 1.0, 1.0)
+    pub opacity: f64 = 1.0
+    pub transparent: bool = false
+    pub bumpScale: f64 = 1.0
+    pub clearcoat: f64 = 0.0
+    pub clearcoatRoughness: f64 = 0.0
+    pub hasClearcoat: bool = false
+    pub emissive: three.math.Color = three.math.Color.new(0.0, 0.0, 0.0)
+    pub emissiveIntensity: f64 = 1.0
+    pub hasEmissive: bool = false
+    /// `maps.emissive` was set by a `Luminous Color` texture node (JS `maps.emissive`).
+    pub emissiveSetByMaps: bool = false
+    pub roughness: f64 = 1.0
+    pub metalness: f64 = 0.0
+    pub hasRoughness: bool = false
+    pub hasMetalness: bool = false
+    pub refractionRatio: f64 = 0.98
+    pub reflectivity: f64 = 1.0
+    pub hasReflectivity: bool = false
+    pub combine: i64 = three.constants.MultiplyOperation
+    pub specular: three.math.Color = three.math.Color.new(0.005605391624202723, 0.005605391624202723, 0.005605391624202723)
+    pub hasSpecular: bool = false
+    pub shininess: f64 = 30.0
+    pub normalScale: three.math.Vector2 = three.math.Vector2.new(1.0, 1.0)
+    pub map: Option<three.textures.Texture> = .None
+    pub aoMap: Option<three.textures.Texture> = .None
+    pub roughnessMap: Option<three.textures.Texture> = .None
+    pub metalnessMap: Option<three.textures.Texture> = .None
+    pub specularMap: Option<three.textures.Texture> = .None
+    pub emissiveMap: Option<three.textures.Texture> = .None
+    pub alphaMap: Option<three.textures.Texture> = .None
+    pub normalMap: Option<three.textures.Texture> = .None
+    pub bumpMap: Option<three.textures.Texture> = .None
+    pub envMap: Option<three.textures.Texture> = .None
+    pub envMapMapping: i64 = three.constants.EquirectangularReflectionMapping
+}
+
+/// `MaterialParser.loadTexture(path)`: placeholder texture named by its path.
+fn lwo_load_texture(path: str) -> Option<three.textures.Texture> {
+    if path == "" { return .None }
+    let tex = three.textures.Texture.default()
+    tex.name = path.clone()
+    return .Some(tex)
+}
+
+/// `getWrappingType(num)`: 0 Reset / 3 Edge -> ClampToEdge, 1 Repeat, 2 Mirror.
+fn lwo_wrapping_type(num: u64) -> i64 {
+    if num == 1u64 { return three.constants.RepeatWrapping }
+    if num == 2u64 { return three.constants.MirroredRepeatWrapping }
+    return three.constants.ClampToEdgeWrapping
+}
+
+fn lwo_attr_index(attrs: Vec<LWO3NodeAttr>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+fn lwo_attr_value(attrs: Vec<LWO3NodeAttr>, name: str, def: f64) -> f64 {
+    let idx = lwo_attr_index(attrs, name)
+    if idx >= 0i64 { return attrs[idx.to_u64()].value }
+    return def
+}
+
+fn lwo_attr_value3(attrs: Vec<LWO3NodeAttr>, name: str) -> [f64; 3] {
+    let idx = lwo_attr_index(attrs, name)
+    if idx >= 0i64 { return attrs[idx.to_u64()].value3 }
+    return [0.0, 0.0, 0.0]
+}
+
+/// `getNodeByRefName(refName, nodes)`: index into `surface.nodes`, or -1.
+fn lwo3_find_node(nodes: Vec<LWO3Node>, refName: str) -> i64 {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].refName == refName { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+/// `getTexturePathByIndex(index)`: top-level `CLIP`/`STIL` fileName for `index`.
+fn lwo3_texture_path_by_index(textures: Vec<LWO3Clip>, index: u32) -> str {
+    let i: u64 = 0u64
+    while i < textures.len() {
+        if textures[i].index == index { return textures[i].fileName.clone() }
+        i += 1u64
+    }
+    return ""
+}
+
+struct LWOMapNode {
+    pub slot: str = ""
+    pub node: i64 = -1i64
+}
+
+fn lwo_color_from3(arr: [f64; 3]) -> three.math.Color {
+    let c = three.math.Color.new(1.0, 1.0, 1.0)
+    c.fromArray(arr, 0u64)
+    return c.clone()
+}
+
+fn lwo_color_hex_srgb(hex: f64) -> three.math.Color {
+    let c = three.math.Color.new(1.0, 1.0, 1.0)
+    c.setHexSrgb(hex)
+    return c.clone()
+}
+
+/// `MaterialParser.parseAttributeImageMaps(attributes, textures, maps)`.
+fn lwo3_parse_attribute_image_maps(attrs: Vec<LWO3NodeAttr>, textures: Vec<LWO3Clip>, mut d: LWOMaterialData) {
+    let ai: u64 = 0u64
+    while ai < attrs.len() {
+        let attrName = attrs[ai].name.clone()
+        if attrs[ai].maps.len() > 0u64 {
+            let mapData = attrs[ai].maps[0u64]
+            let path = lwo3_texture_path_by_index(textures, mapData.imageIndex)
+            if path != "" {
+                let texOpt = lwo_load_texture(path)
+                if texOpt is .Some(t0) {
+                    let t = t0.clone()
+                    if mapData.hasWrap {
+                        t.wrapS = lwo_wrapping_type(mapData.wrapW)
+                        t.wrapT = lwo_wrapping_type(mapData.wrapH)
+                    }
+                    if attrName == "Color" {
+                        t.colorSpace = three.constants.SRGBColorSpace.clone()
+                        d.map = .Some(t.clone())
+                    } else if attrName == "Diffuse" {
+                        d.aoMap = .Some(t.clone())
+                    } else if attrName == "Roughness" {
+                        d.roughnessMap = .Some(t.clone())
+                        d.roughness = 1.0
+                    } else if attrName == "Specular" {
+                        t.colorSpace = three.constants.SRGBColorSpace.clone()
+                        d.specularMap = .Some(t.clone())
+                        d.specular = lwo_color_hex_srgb(16777215.0)
+                        d.hasSpecular = true
+                    } else if attrName == "Luminosity" {
+                        t.colorSpace = three.constants.SRGBColorSpace.clone()
+                        d.emissiveMap = .Some(t.clone())
+                        d.emissive = lwo_color_hex_srgb(8421504.0)
+                        d.hasEmissive = true
+                    } else if attrName == "Metallic" {
+                        d.metalnessMap = .Some(t.clone())
+                        d.metalness = 1.0
+                        d.hasMetalness = true
+                    } else if attrName == "Transparency" || attrName == "Alpha" {
+                        d.alphaMap = .Some(t.clone())
+                        d.transparent = true
+                    } else if attrName == "Normal" {
+                        d.normalMap = .Some(t.clone())
+                    } else if attrName == "Bump" {
+                        d.bumpMap = .Some(t.clone())
+                    }
+                }
+            }
+        }
+        ai += 1u64
+    }
+}
+
+/// `MaterialParser.parseTextureNodes(textureNodes)`.
+fn lwo3_parse_texture_nodes(nodes: Vec<LWO3Node>, mapNodes: Vec<LWOMapNode>, mut d: LWOMaterialData) {
+    let mi: u64 = 0u64
+    while mi < mapNodes.len() {
+        let slot = mapNodes[mi].slot.clone()
+        let ni = mapNodes[mi].node
+        if ni >= 0i64 && ni.to_u64() < nodes.len() {
+            let node = nodes[ni.to_u64()].clone()
+            let path = node.fileName.clone()
+            if path != "" {
+                let texOpt = lwo_load_texture(path)
+                if texOpt is .Some(t0) {
+                    let t = t0.clone()
+                    t.wrapS = lwo_wrapping_type(node.widthWrappingMode.to_u64())
+                    t.wrapT = lwo_wrapping_type(node.heightWrappingMode.to_u64())
+                    if slot == "Color" {
+                        t.colorSpace = three.constants.SRGBColorSpace.clone()
+                        d.map = .Some(t.clone())
+                    } else if slot == "Roughness" {
+                        d.roughnessMap = .Some(t.clone())
+                        d.roughness = 1.0
+                        d.hasRoughness = true
+                    } else if slot == "Specular" {
+                        t.colorSpace = three.constants.SRGBColorSpace.clone()
+                        d.specularMap = .Some(t.clone())
+                        d.specular = lwo_color_hex_srgb(16777215.0)
+                        d.hasSpecular = true
+                    } else if slot == "Luminous" {
+                        t.colorSpace = three.constants.SRGBColorSpace.clone()
+                        d.emissiveMap = .Some(t.clone())
+                        d.emissive = lwo_color_hex_srgb(8421504.0)
+                        d.hasEmissive = true
+                    } else if slot == "Luminous Color" {
+                        d.emissive = lwo_color_hex_srgb(8421504.0)
+                        d.hasEmissive = true
+                        d.emissiveSetByMaps = true
+                    } else if slot == "Metallic" {
+                        d.metalnessMap = .Some(t.clone())
+                        d.metalness = 1.0
+                        d.hasMetalness = true
+                    } else if slot == "Transparency" || slot == "Alpha" {
+                        d.alphaMap = .Some(t.clone())
+                        d.transparent = true
+                    } else if slot == "Normal" {
+                        d.normalMap = .Some(t.clone())
+                        if node.amplitude != 0.0 {
+                            d.normalScale = three.math.Vector2.new(node.amplitude, node.amplitude)
+                        }
+                    } else if slot == "Bump" {
+                        d.bumpMap = .Some(t.clone())
+                    }
+                }
+            }
+        }
+        mi += 1u64
+    }
+    // LWO BSDF materials can have both spec and rough, but this is not valid in three
+    if d.roughnessMap is .Some(_) && d.specularMap is .Some(_) {
+        d.specularMap = .None
+    }
+}
+
+/// `MaterialParser.parseAttributes(attributes, maps)` (physical -> standard -> phong order).
+fn lwo3_parse_attributes(attrs: Vec<LWO3NodeAttr>, mut d: LWOMaterialData) {
+    // don't use color data if color map is present
+    if lwo_attr_index(attrs, "Color") >= 0i64 && d.map is .None {
+        d.color = lwo_color_from3(lwo_attr_value3(attrs, "Color"))
+    } else {
+        d.color = three.math.Color.new(1.0, 1.0, 1.0)
+    }
+
+    if lwo_attr_index(attrs, "Transparency") >= 0i64 && lwo_attr_value(attrs, "Transparency", 0.0) != 0.0 {
+        d.opacity = 1.0 - lwo_attr_value(attrs, "Transparency", 0.0)
+        d.transparent = true
+    }
+
+    if lwo_attr_index(attrs, "Bump Height") >= 0i64 {
+        d.bumpScale = lwo_attr_value(attrs, "Bump Height", 0.0) * 0.1
+    }
+
+    // parsePhysicalAttributes
+    if lwo_attr_index(attrs, "Clearcoat") >= 0i64 {
+        d.hasClearcoat = true
+        let cc = lwo_attr_value(attrs, "Clearcoat", 0.0)
+        if cc > 0.0 {
+            d.clearcoat = cc
+            if lwo_attr_index(attrs, "Clearcoat Gloss") >= 0i64 {
+                d.clearcoatRoughness = 0.5 * (1.0 - lwo_attr_value(attrs, "Clearcoat Gloss", 0.0))
+            }
+        }
+    }
+
+    // parseStandardAttributes
+    if lwo_attr_index(attrs, "Luminous") >= 0i64 {
+        d.emissiveIntensity = lwo_attr_value(attrs, "Luminous", 0.0)
+        if lwo_attr_index(attrs, "Luminous Color") >= 0i64 && !d.emissiveSetByMaps {
+            d.emissive = lwo_color_from3(lwo_attr_value3(attrs, "Luminous Color"))
+            d.hasEmissive = true
+        } else {
+            d.emissive = lwo_color_hex_srgb(8421504.0)
+            d.hasEmissive = true
+        }
+    }
+    if lwo_attr_index(attrs, "Roughness") >= 0i64 {
+        d.hasRoughness = true
+        if d.roughnessMap is .None {
+            d.roughness = lwo_attr_value(attrs, "Roughness", 1.0)
+        }
+    }
+    if lwo_attr_index(attrs, "Metallic") >= 0i64 {
+        if d.metalnessMap is .None {
+            d.metalness = lwo_attr_value(attrs, "Metallic", 0.0)
+            d.hasMetalness = true
+        }
+    }
+
+    // parsePhongAttributes
+    if lwo_attr_index(attrs, "Refraction Index") >= 0i64 {
+        d.refractionRatio = 0.98 / lwo_attr_value(attrs, "Refraction Index", 1.0)
+    }
+    if lwo_attr_index(attrs, "Diffuse") >= 0i64 {
+        d.color.multiplyScalar(lwo_attr_value(attrs, "Diffuse", 1.0))
+    }
+    if lwo_attr_index(attrs, "Reflection") >= 0i64 {
+        d.reflectivity = lwo_attr_value(attrs, "Reflection", 0.0)
+        d.combine = three.constants.AddOperation
+        d.hasReflectivity = true
+    }
+    if lwo_attr_index(attrs, "Luminosity") >= 0i64 {
+        d.emissiveIntensity = lwo_attr_value(attrs, "Luminosity", 0.0)
+        if d.emissiveMap is .None && d.map is .None {
+            d.emissive = d.color.clone()
+        } else {
+            d.emissive = lwo_color_hex_srgb(8421504.0)
+        }
+        d.hasEmissive = true
+    }
+    // parse specular if there is no roughness - we will interpret the material as 'Phong'
+    if lwo_attr_index(attrs, "Roughness") < 0i64 && lwo_attr_index(attrs, "Specular") >= 0i64 && d.specularMap is .None {
+        let specVal = lwo_attr_value(attrs, "Specular", 0.0)
+        let spec = three.math.Color.new(specVal, specVal, specVal)
+        if lwo_attr_index(attrs, "Color Highlight") >= 0i64 {
+            let scaled = d.color.clone()
+            scaled.multiplyScalar(specVal)
+            spec.lerp(scaled, lwo_attr_value(attrs, "Color Highlight", 0.0))
+        }
+        d.specular = spec.clone()
+        d.hasSpecular = true
+    }
+    if d.hasSpecular && lwo_attr_index(attrs, "Glossiness") >= 0i64 {
+        d.shininess = 7.0 + std.f64.pow(2.0, lwo_attr_value(attrs, "Glossiness", 0.0) * 12.0 + 2.0)
+    }
+}
+
+/// `MaterialParser.parseEnvMap(connections, maps, attributes)`.
+fn lwo3_parse_env_map(envPath: str, mut d: LWOMaterialData) {
+    if envPath == "" { return }
+    let envOpt = lwo_load_texture(envPath)
+    if envOpt is .Some(e0) {
+        let envMap = e0.clone()
+        if d.transparent && d.opacity < 0.999 {
+            d.envMapMapping = three.constants.EquirectangularRefractionMapping
+            // Reflectivity and refraction mapping don't work well together in Phong
+            if d.hasReflectivity {
+                d.reflectivity = 1.0
+                d.combine = three.constants.MultiplyOperation
+                d.hasReflectivity = false
+            }
+            if d.hasMetalness {
+                d.metalness = 1.0
+            }
+            d.opacity = 1.0
+        } else {
+            d.envMapMapping = three.constants.EquirectangularReflectionMapping
+        }
+        d.envMap = .Some(envMap.clone())
+    }
+}
+
+/// `MaterialParser.parseMaterial(materialData, name, textures)` for one LWO3 surface.
+fn lwo3_build_material(s: LWO3Surface, tree: LWO3Tree) -> LWOMaterialData {
+    let d = LWOMaterialData {}
+    d.name = s.name.clone()
+
+    // getSide(attributes): 0/1 -> BackSide, 2 -> FrontSide, 3 -> DoubleSide; absent -> BackSide
+    let sideIdx = lwo_attr_index(s.attributes, "side")
+    if sideIdx >= 0i64 {
+        let sv = s.attributes[sideIdx.to_u64()].intValue
+        if sv == 2i64 { d.side = three.constants.FrontSide }
+        else if sv == 3i64 { d.side = three.constants.DoubleSide }
+        else { d.side = three.constants.BackSide }
+    } else {
+        d.side = three.constants.BackSide
+    }
+
+    // getSmooth(attributes): SMAN sets attributes.smooth = maxSmoothingAngle >= 0
+    let smoothIdx = lwo_attr_index(s.attributes, "smooth")
+    if smoothIdx >= 0i64 {
+        d.flatShading = s.attributes[smoothIdx.to_u64()].value == 0.0
+    } else {
+        d.flatShading = true
+    }
+
+    // parseConnections(connections, nodes)
+    let mut_matNode: i64 = -1i64
+    let mut_matName = ""
+    let mut_envPath = ""
+    let ci: u64 = 0u64
+    while ci < s.connections.len() {
+        if s.connections[ci].input == "Material" {
+            let ni = lwo3_find_node(s.nodes, s.connections[ci].inputNode)
+            if ni >= 0i64 {
+                mut_matNode = ni
+                mut_envPath = s.nodes[ni.to_u64()].fileName.clone()
+                mut_matName = s.connections[ci].inputNode.clone()
+            }
+        }
+        ci += 1u64
+    }
+
+    let mapNodes = Vec.new<LWOMapNode>()
+    if mut_matName != "" {
+        let cj: u64 = 0u64
+        while cj < s.connections.len() {
+            if s.connections[cj].name == mut_matName {
+                let ni = lwo3_find_node(s.nodes, s.connections[cj].inputNode)
+                if ni >= 0i64 {
+                    mapNodes.push(LWOMapNode { slot: s.connections[cj].input.clone(), node: ni })
+                }
+            }
+            cj += 1u64
+        }
+    }
+
+    // Material node attributes; fall back to the surface's LWO2-style attributes when
+    // the surface has no `Material` connection.
+    let mut_attrs: Vec<LWO3NodeAttr> = if mut_matNode >= 0i64 { s.nodes[mut_matNode.to_u64()].attributes.clone() } else { s.attributes.clone() }
+
+    lwo3_parse_texture_nodes(s.nodes, mapNodes, mut d)
+    lwo3_parse_attribute_image_maps(mut_attrs, tree.textures, mut d)
+    lwo3_parse_attributes(mut_attrs, mut d)
+    lwo3_parse_env_map(mut_envPath, mut d)
+    return d
+}
+
+/// `new materialType(params)` for the parameter bag.
+fn lwo_material_from_data(d: LWOMaterialData) -> three.materials.Material {
+    let isPhysical = d.hasClearcoat && d.clearcoat > 0.0
+    if isPhysical {
+        let m = three.materials.MeshPhysicalMaterial.new()
+        m.standard.material.name = d.name.clone()
+        m.standard.material.type = "MeshPhysicalMaterial".clone()
+        m.standard.material.side = d.side
+        m.standard.material.opacity = d.opacity
+        m.standard.material.transparent = d.transparent
+        m.standard.flatShading = d.flatShading
+        m.standard.color.copyFrom(d.color)
+        m.standard.bumpScale = d.bumpScale
+        m.standard.emissive.copyFrom(d.emissive)
+        m.standard.emissiveIntensity = d.emissiveIntensity
+        m.standard.roughness = d.roughness
+        m.standard.metalness = d.metalness
+        m.standard.normalScale.copyFrom(d.normalScale)
+        m.standard.map = d.map.clone()
+        m.standard.aoMap = d.aoMap.clone()
+        m.standard.roughnessMap = d.roughnessMap.clone()
+        m.standard.metalnessMap = d.metalnessMap.clone()
+        m.standard.emissiveMap = d.emissiveMap.clone()
+        m.standard.alphaMap = d.alphaMap.clone()
+        m.standard.normalMap = d.normalMap.clone()
+        m.standard.bumpMap = d.bumpMap.clone()
+        m.standard.envMap = d.envMap.clone()
+        m.standard.envMapRotation = m.standard.envMapRotation.clone()
+        m.clearcoat = d.clearcoat
+        m.clearcoatRoughness = d.clearcoatRoughness
+        return m.standard.material.clone()
+    }
+    if d.hasRoughness {
+        let m = three.materials.MeshStandardMaterial.new()
+        m.material.name = d.name.clone()
+        m.material.type = "MeshStandardMaterial".clone()
+        m.material.side = d.side
+        m.material.opacity = d.opacity
+        m.material.transparent = d.transparent
+        m.flatShading = d.flatShading
+        m.color.copyFrom(d.color)
+        m.bumpScale = d.bumpScale
+        m.emissive.copyFrom(d.emissive)
+        m.emissiveIntensity = d.emissiveIntensity
+        m.roughness = d.roughness
+        m.metalness = d.metalness
+        m.normalScale.copyFrom(d.normalScale)
+        m.map = d.map.clone()
+        m.aoMap = d.aoMap.clone()
+        m.roughnessMap = d.roughnessMap.clone()
+        m.metalnessMap = d.metalnessMap.clone()
+        m.emissiveMap = d.emissiveMap.clone()
+        m.alphaMap = d.alphaMap.clone()
+        m.normalMap = d.normalMap.clone()
+        m.bumpMap = d.bumpMap.clone()
+        m.envMap = d.envMap.clone()
+        return m.material.clone()
+    }
+    let m = three.materials.MeshPhongMaterial.new()
+    m.material.name = d.name.clone()
+    m.material.type = "MeshPhongMaterial".clone()
+    m.material.side = d.side
+    m.material.opacity = d.opacity
+    m.material.transparent = d.transparent
+    m.flatShading = d.flatShading
+    m.color.copyFrom(d.color)
+    m.bumpScale = d.bumpScale
+    m.emissive.copyFrom(d.emissive)
+    m.emissiveIntensity = d.emissiveIntensity
+    m.refractionRatio = d.refractionRatio
+    m.reflectivity = d.reflectivity
+    m.combine = d.combine
+    m.specular.copyFrom(d.specular)
+    m.shininess = d.shininess
+    m.normalScale.copyFrom(d.normalScale)
+    m.map = d.map.clone()
+    m.aoMap = d.aoMap.clone()
+    m.specularMap = d.specularMap.clone()
+    m.emissiveMap = d.emissiveMap.clone()
+    m.alphaMap = d.alphaMap.clone()
+    m.normalMap = d.normalMap.clone()
+    m.bumpMap = d.bumpMap.clone()
+    m.envMap = d.envMap.clone()
+    return m.material.clone()
+}
+
+/// `MaterialParser.parse()` for LWO3: one entry per surface (in SURF order).
+pub fn lwo3_material_entries(tree: LWO3Tree) -> Vec<LWOMaterialEntry> {
+    let entries = Vec.new<LWOMaterialEntry>()
+    let i: u64 = 0u64
+    while i < tree.surfaces.len() {
+        let s = tree.surfaces[i].clone()
+        let d = lwo3_build_material(s, tree)
+        let base = lwo_material_from_data(d)
+        entries.push(LWOMaterialEntry {
+            name: d.name.clone(),
+            material: base.clone(),
+            color: d.color.clone(),
+            map: d.map.clone()
+        })
+        i += 1u64
+    }
+    return entries
+}
+
+/// `MaterialParser.parseMaterialLwo2(materialData, name)`: MeshPhongMaterial from
+/// `SURF` COLR/DIFF (attributes.side / attributes.smooth are not parsed for LWO2 here).
+pub fn lwo2_material_entries(tree: LWOTree) -> Vec<LWOMaterialEntry> {
+    let entries = Vec.new<LWOMaterialEntry>()
+    let i: u64 = 0u64
+    while i < tree.materials.len() {
+        let s = tree.materials[i].clone()
+        let ph = three.materials.MeshPhongMaterial.new()
+        ph.material.name = s.name.clone()
+        ph.material.type = "MeshPhongMaterial".clone()
+        ph.material.side = three.constants.BackSide
+        ph.flatShading = true
+        let c = three.math.Color.new(1.0, 1.0, 1.0)
+        if s.has_color { c.fromArray(s.color, 0u64) }
+        c.multiplyScalar(s.diffuse)
+        ph.color.copyFrom(c)
+        let base = three.materials.Material.new()
+        base.to_copy(ph.material)
+        base.type = "MeshPhongMaterial".clone()
+        entries.push(LWOMaterialEntry { name: s.name.clone(), material: base.clone(), color: c.clone(), map: .None })
+        i += 1u64
+    }
+    return entries
+}
+
+fn lwo_find_material(entries: Vec<LWOMaterialEntry>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+/// `LWOTreeParser.getMaterials(namesArray, type)`: per-tag materials, converted to
+/// `PointsMaterial`/`LineBasicMaterial` for `points`/`lines` layers.
+pub fn lwo_get_materials(names: Vec<str>, geomType: str, entries: Vec<LWOMaterialEntry>) -> Vec<three.materials.Material> {
+    let out = Vec.new<three.materials.Material>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let idx = lwo_find_material(entries, names[i])
+        if idx < 0i64 {
+            out.push(three.materials.Material.new())
+            i += 1u64
+            continue
+        }
+        let entry = entries[idx.to_u64()].clone()
+        if geomType == "points" {
+            let pm = three.materials.PointsMaterial.new()
+            pm.material.to_copy(entry.material)
+            pm.material.type = "PointsMaterial".clone()
+            pm.color.copyFrom(entry.color)
+            pm.size = 0.1
+            pm.map = entry.map.clone()
+            out.push(pm.material.clone())
+        } else if geomType == "lines" {
+            let lm = three.materials.LineBasicMaterial.new()
+            lm.material.to_copy(entry.material)
+            lm.material.type = "LineBasicMaterial".clone()
+            lm.color.copyFrom(entry.color)
+            lm.map = entry.map.clone()
+            out.push(lm.material.clone())
+        } else {
+            out.push(entry.material.clone())
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// `GeometryParser.parse(geoData, layer)` output.
+pub struct LWOLayerGeometry {
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    /// `geometry.userData.matNames`: material names per group index.
+    pub matNames: Vec<str> = Vec.new()
+    pub geomType: str = "face"
+}
+
+struct LWOGroupsState {
+    pub pairTags: Vec<str> = Vec.new()
+    pub pairIdx: Vec<u64> = Vec.new()
+    pub matNames: Vec<str> = Vec.new()
+    pub indexNum: u64 = 0u64
+}
+
+/// `parseGroups` indexPairs lookup: existing index for `tag`, else a new group index.
+fn lwo_group_index(mut st: LWOGroupsState, tag: str) -> u64 {
+    let k: u64 = 0u64
+    while k < st.pairTags.len() {
+        if st.pairTags[k] == tag { return st.pairIdx[k] }
+        k += 1u64
+    }
+    let idx = st.indexNum
+    st.pairTags.push(tag.clone())
+    st.pairIdx.push(idx)
+    while st.matNames.len() <= st.indexNum { st.matNames.push("".clone()) }
+    st.matNames[st.indexNum] = tag.clone()
+    st.indexNum += 1u64
+    return idx
+}
+
+fn lwo_tag_at(tags: Vec<str>, idx: i64) -> str {
+    if idx >= 0i64 && idx.to_u64() < tags.len() { return tags[idx.to_u64()].clone() }
+    return ""
+}
+
+/// `GeometryParser.parse(geoData, layer)` + `splitIndices` + `parseGroups` +
+/// `computeVertexNormals` + `parseUVs` + `parseMorphTargets`.
+pub fn lwo_build_layer_geometry(layer: LWOLayer, tags: Vec<str>) -> LWOLayerGeometry {
+    let out = LWOLayerGeometry { geomType: layer.polygon_type.clone() }
+    let g = out.geometry
+    g.setAttribute("position", three.core.BufferAttribute.new(.F64(layer.points.clone()), 3u64, false))
+
+    // splitIndices: tris/lines/points as-is, quads -> 2 tris, n-gons -> fan
+    let indices = Vec.new<u64>()
+    let triMats = Vec.new<i64>()
+    let pi: u64 = 0u64
+    while pi < layer.polygons.len() {
+        let dim = layer.polygons[pi].len()
+        let matIdx: i64 = if pi < layer.surface_index.len() { layer.surface_index[pi] } else { -1i64 }
+        if dim < 4u64 {
+            let k: u64 = 0u64
+            while k < dim {
+                indices.push(layer.polygons[pi][k])
+                k += 1u64
+            }
+            triMats.push(matIdx)
+        } else if dim == 4u64 {
+            indices.push(layer.polygons[pi][0u64])
+            indices.push(layer.polygons[pi][1u64])
+            indices.push(layer.polygons[pi][2u64])
+            triMats.push(matIdx)
+            indices.push(layer.polygons[pi][0u64])
+            indices.push(layer.polygons[pi][2u64])
+            indices.push(layer.polygons[pi][3u64])
+            triMats.push(matIdx)
+        } else {
+            let k: u64 = 1u64
+            while k + 1u64 < dim {
+                indices.push(layer.polygons[pi][0u64])
+                indices.push(layer.polygons[pi][k])
+                indices.push(layer.polygons[pi][k + 1u64])
+                triMats.push(matIdx)
+                k += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    g.setIndexArray(indices.clone())
+
+    // parseGroups
+    let elemSize: u64 = if out.geomType == "lines" { 2u64 } else if out.geomType == "points" { 1u64 } else { 3u64 }
+    let gs = LWOGroupsState {}
+    let mut_prevMat: i64 = 0i64
+    let mut_havePrev = false
+    let mut_prevStart: u64 = 0u64
+    let mut_count: u64 = 0u64
+    let mut_matIdx: i64 = 0i64
+    let ti: u64 = 0u64
+    while ti < triMats.len() {
+        let m = triMats[ti]
+        mut_matIdx = m
+        if ti == 0u64 { gs.matNames.push(lwo_tag_at(tags, m)) }
+        if !mut_havePrev {
+            mut_prevMat = m
+            mut_havePrev = true
+        }
+        if m != mut_prevMat {
+            let curIndex = lwo_group_index(mut gs, lwo_tag_at(tags, mut_prevMat))
+            g.addGroup(mut_prevStart, mut_count, .Some(curIndex))
+            mut_prevStart += mut_count
+            mut_prevMat = m
+            mut_count = 0u64
+        }
+        mut_count += elemSize
+        ti += 1u64
+    }
+    if g.groups.len() > 0u64 {
+        let curIndex = lwo_group_index(mut gs, lwo_tag_at(tags, mut_matIdx))
+        g.addGroup(mut_prevStart, mut_count, .Some(curIndex))
+    }
+    out.matNames = gs.matNames.clone()
+
+    g.computeVertexNormals()
+
+    // parseUVs: zero-filled UVs for all points, then every TXUV map overwrites its indices
+    let posCount = layer.points.len() / 3u64
+    let remappedUVs = Vec.filled<f64>(posCount * 2u64, 0.0)
+    let ui: u64 = 0u64
+    while ui < layer.uvs.len() {
+        let uv = layer.uvs[ui].clone()
+        let j: u64 = 0u64
+        while j < uv.uvIndices.len() {
+            let i = uv.uvIndices[j].to_u64()
+            if i * 2u64 + 1u64 < remappedUVs.len() && j * 2u64 + 1u64 < uv.uvs.len() {
+                remappedUVs[i * 2u64] = uv.uvs[j * 2u64]
+                remappedUVs[i * 2u64 + 1u64] = uv.uvs[j * 2u64 + 1u64]
+            }
+            j += 1u64
+        }
+        ui += 1u64
+    }
+    g.setAttribute("uv", three.core.BufferAttribute.new(.F64(remappedUVs.clone()), 2u64, false))
+
+    // parseMorphTargets
+    if layer.morphTargets.len() > 0u64 {
+        let posArr: Vec<f64> = layer.points.clone()
+        let list = Vec.new<three.core.BufferAttribute>()
+        let mi: u64 = 0u64
+        while mi < layer.morphTargets.len() {
+            let mt = layer.morphTargets[mi].clone()
+            let remapped = posArr.clone()
+            let j: u64 = 0u64
+            while j < mt.indices.len() {
+                let i = mt.indices[j].to_u64()
+                if i * 3u64 + 2u64 < remapped.len() && j * 3u64 + 2u64 < mt.points.len() {
+                    if mt.type == "relative" {
+                        remapped[i * 3u64] += mt.points[j * 3u64]
+                        remapped[i * 3u64 + 1u64] += mt.points[j * 3u64 + 1u64]
+                        remapped[i * 3u64 + 2u64] += mt.points[j * 3u64 + 2u64]
+                    } else {
+                        remapped[i * 3u64] = mt.points[j * 3u64]
+                        remapped[i * 3u64 + 1u64] = mt.points[j * 3u64 + 1u64]
+                        remapped[i * 3u64 + 2u64] = mt.points[j * 3u64 + 2u64]
+                    }
+                }
+                j += 1u64
+            }
+            let attr = three.core.BufferAttribute.new(.F64(remapped.clone()), 3u64, false)
+            attr.name = mt.name.clone()
+            list.push(attr.clone())
+            mi += 1u64
+        }
+        g.morphAttributes.insert("position".clone(), list)
+    }
+    g.morphTargetsRelative = false
+
+    return out
+}
+
+/// One assembled layer: the `Mesh`/`Points`/`LineSegments` object plus its parts.
+pub struct LWOMesh {
+    pub name: str = ""
+    pub kind: str = "Mesh"
+    pub layer_number: u64 = 0u64
+    pub object: three.core.Object3D = three.core.Object3D.new_default()
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub material: three.materials.Material = three.materials.Material.new()
+    pub material_names: Vec<str> = Vec.new()
+    pub pivot: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+/// `LWOLoader.parse` result: JS `{ meshes, materials }` (+ `format` / all layers).
+pub struct LWOParseResult {
+    pub format: str = ""
+    pub materials: Vec<three.materials.Material> = Vec.new()
+    /// Root meshes (`layer.parent === -1`), with child layers attached to `object`.
+    pub meshes: Vec<LWOMesh> = Vec.new()
+    /// Every layer mesh in layer order (standalone, without attached children).
+    pub all_meshes: Vec<LWOMesh> = Vec.new()
+}
+
+/// `LWOTreeParser.parseLayers()` + `parseMesh()` for a list of layers.
+pub fn lwo_assemble_layers(
+    layers: Vec<LWOLayer>,
+    tags: Vec<str>,
+    entries: Vec<LWOMaterialEntry>,
+    modelName: str,
+    format: str
+) -> LWOParseResult {
+    let result = LWOParseResult { format: format.clone() }
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        result.materials.push(entries[ei].material.clone())
+        ei += 1u64
+    }
+
+    let built = Vec.new<LWOMesh>()
+    let li: u64 = 0u64
+    while li < layers.len() {
+        let layer = layers[li].clone()
+        let gr = lwo_build_layer_geometry(layer.clone(), tags)
+        let mats = lwo_get_materials(gr.matNames, gr.geomType, entries)
+        let base = three.materials.Material.new()
+        if mats.len() > 0u64 { base.to_copy(mats[0u64]) }
+
+        let mesh = LWOMesh {}
+        mesh.layer_number = layer.number
+        mesh.geometry = gr.geometry.clone()
+        mesh.material = base.clone()
+        mesh.material_names = gr.matNames.clone()
+        if gr.geomType == "points" {
+            mesh.kind = "Points".clone()
+            let p = three.objects.Points.new(gr.geometry.clone(), base.clone())
+            mesh.object = p.object.clone()
+        } else if gr.geomType == "lines" {
+            mesh.kind = "LineSegments".clone()
+            let l = three.objects.LineSegments.new(gr.geometry.clone(), base.clone())
+            mesh.object = l.line.object.clone()
+        } else {
+            mesh.kind = "Mesh".clone()
+            let m = three.objects.Mesh.new(gr.geometry.clone(), base.clone())
+            mesh.object = m.object.clone()
+        }
+        let name = if layer.name != "" { layer.name.clone() } else { "${modelName}_layer_${layer.number}" }
+        mesh.name = name.clone()
+        mesh.object.name = name.clone()
+        mesh.pivot = layer.pivot
+        built.push(mesh)
+        li += 1u64
+    }
+
+    // hierarchy: attach children to `meshes[layer.parent]`; walk in reverse so
+    // descendants are attached before their ancestors are cloned into the roots.
+    let mut_i: u64 = built.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let parent = layers[mut_i].parent
+        if parent >= 0i64 {
+            let pj = lwo_find_layer_mesh(built, parent.to_u64())
+            if pj >= 0i64 {
+                let childObj = built[mut_i].object.clone()
+                built[pj.to_u64()].object.add(childObj)
+            }
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < built.len() {
+        let parent = layers[ri].parent
+        if parent < 0i64 || lwo_find_layer_mesh(built, parent.to_u64()) < 0i64 {
+            result.meshes.push(built[ri].clone())
+        }
+        result.all_meshes.push(built[ri].clone())
+        ri += 1u64
+    }
+    return result
+}
+
+fn lwo_find_layer_mesh(built: Vec<LWOMesh>, number: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < built.len() {
+        if built[i].layer_number == number { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+fn parse_lwo2_result(buffer: [u8], modelName: str) -> Result<LWOParseResult, str> {
+    match parse_lwo2(buffer) {
+        .Ok(tree) => {
+            let entries = lwo2_material_entries(tree)
+            let tags = Vec.new<str>()
+            let mi: u64 = 0u64
+            while mi < tree.materials.len() {
+                tags.push(tree.materials[mi].name.clone())
+                mi += 1u64
+            }
+            return .Ok(lwo_assemble_layers(tree.layers.clone(), tags, entries, modelName, "LWO2".clone()))
+        }
+        .Err(e) => return .Err(e)
+    }
+}
+
+fn parse_lwo3_result(buffer: [u8], modelName: str) -> Result<LWOParseResult, str> {
+    match parse_lwo3(buffer) {
+        .Ok(tree) => {
+            let entries = lwo3_material_entries(tree)
+            let layers = tree.layers.clone()
+            let mt: u64 = 0u64
+            while mt < tree.morphTargets.len() {
+                let m = tree.morphTargets[mt].clone()
+                if m.layer < layers.len() {
+                    layers[m.layer.to_u64()].morphTargets.push(LWOMorphTarget {
+                        name: m.name.clone(),
+                        indices: m.indices.clone(),
+                        points: m.points.clone(),
+                        type: m.type.clone()
+                    })
+                }
+                mt += 1u64
+            }
+            return .Ok(lwo_assemble_layers(layers, tree.tags.clone(), entries, modelName, "LWO3".clone()))
+        }
+        .Err(e) => return .Err(e)
+    }
+}
+
+/// `IFFParser.parse` + `LWOTreeParser.parse`: dispatch on the FORM type ("LWO3" /
+/// "LWO2") and assemble meshes + materials.
+pub fn parse_lwo(buffer: [u8], modelName: str) -> Result<LWOParseResult, str> {
+    let fmt = parse_lwo_format(buffer)
+    if fmt == "LWO3" { return parse_lwo3_result(buffer, modelName) }
+    if fmt == "LWO2" { return parse_lwo2_result(buffer, modelName) }
+    // missing FORM -> Err; unknown FORM type -> empty result carrying the format tag
+    match parse_lwo2(buffer) {
+        .Ok(tree) => return .Ok(LWOParseResult { format: tree.format.clone() }),
+        .Err(e) => return .Err(e)
+    }
+}
+
 pub struct LWOLoader {
     pub loader: three.loaders.Loader = three.loaders.Loader.default()
 }
@@ -427,7 +1408,12 @@ pub fn LWOLoader.default() -> LWOLoader {
     return LWOLoader {}
 }
 
-/// `LWOLoader.parse(iffBuffer, path, modelName)` -> `LWOTree`.
-pub fn LWOLoader.parse(loader: LWOLoader, buffer: [u8]) -> Result<LWOTree, str> {
-    return parse_lwo2(buffer)
+/// `LWOLoader.parse(iffBuffer, path, modelName)` with the default model name.
+pub fn LWOLoader.parse(loader: LWOLoader, buffer: [u8]) -> Result<LWOParseResult, str> {
+    return parse_lwo(buffer, "model".clone())
+}
+
+/// `LWOLoader.parse(iffBuffer, path, modelName)`.
+pub fn LWOLoader.parseNamed(loader: LWOLoader, buffer: [u8], modelName: str) -> Result<LWOParseResult, str> {
+    return parse_lwo(buffer, modelName)
 }
