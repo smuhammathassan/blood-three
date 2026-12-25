@@ -1,0 +1,433 @@
+/// Port of three/examples/jsm/loaders/UltraHDRLoader.js (three.js r189dev).
+/// Android Ultra HDR JPEG loader: JPEG marker scan, XMP (APP1) and ISO 21496-1 (APP2)
+/// gainmap metadata parsing, MPF primary/gainmap image extraction, and the HDR gainmap
+/// pixel math (`_applyGainmapToSDR`).
+///
+/// Port notes:
+/// - `_applyGainmapToSDR` in JS decodes the primary and gainmap JPEGs with
+///   `createImageBitmap( new Blob(...) )` and reads pixels through a 2D canvas. Blood has
+///   no DOM/codecs, so JPEG decoding is a host hook:
+///     `decode_jpeg: Option<fn(Vec<u8>) -> Result<UltraHDRJpeg, str>>`
+///   where `UltraHDRJpeg { width, height, data: Vec<u8> }` is RGBA8 (sRGB) like
+///   `getImageData().data`. `parse(buffer, decode_jpeg)` runs the full pipeline
+///   synchronously and returns `UltraHDRData`; `parse_metadata(buffer)` and
+///   `extract_images(buffer)` are the pure parts usable without any codec.
+/// - XMP is parsed with `parse_xml` (XmlValue.blood): `rdf:Description` attribute lookup
+///   mirrors `getElementsByTagName('rdf:Description')[0].getAttribute('hdrgm:...')`.
+///   `Container:Directory` (the newer HDR container descriptor form) is detected and
+///   left unsupported exactly like the empty branch in JS.
+/// - `SRGB_TO_LINEAR` table is computed by `ultrahdr_srgb_to_linear`.
+/// - Data is returned as half-float `u16` (`data_half`, HalfFloatType) or `f32`
+///   (`data`, FloatType), like HDRLoader. Default type is HalfFloatType.
+namespace three.examples.loaders
+
+pub struct UltraHDRMetadata {
+    pub version: Option<str> = .None
+    pub baseRenditionIsHDR: Option<bool> = .None
+    pub gainMapMin: Option<f64> = .None
+    pub gainMapMax: Option<f64> = .None
+    pub gamma: Option<f64> = .None
+    pub offsetSDR: Option<f64> = .None
+    pub offsetHDR: Option<f64> = .None
+    pub hdrCapacityMin: Option<f64> = .None
+    pub hdrCapacityMax: Option<f64> = .None
+}
+
+pub struct UltraHDRJpeg {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub data: Vec<u8> = Vec.new()
+}
+
+pub struct UltraHDRImages {
+    pub hasPrimary: bool = false
+    pub hasGainmap: bool = false
+    pub primary: Vec<u8> = Vec.new()
+    pub gainmap: Vec<u8> = Vec.new()
+}
+
+pub struct UltraHDRData {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub data_half: Vec<u16> = Vec.new()
+    pub data: Vec<f32> = Vec.new()
+    pub data_type: i64 = three.constants.HalfFloatType
+    pub format: i64 = three.constants.RGBAFormat
+}
+
+pub struct UltraHDRLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub type_: i64 = three.constants.HalfFloatType
+}
+
+pub fn UltraHDRLoader.new(manager: three.loaders.LoadingManager) -> UltraHDRLoader {
+    return UltraHDRLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn UltraHDRLoader.default() -> UltraHDRLoader { return UltraHDRLoader {} }
+
+pub fn UltraHDRLoader.setPath(mut l: UltraHDRLoader, path: str) { l.loader.setPath(path) }
+pub fn UltraHDRLoader.setResourcePath(mut l: UltraHDRLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn UltraHDRLoader.setCrossOrigin(mut l: UltraHDRLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn UltraHDRLoader.setWithCredentials(mut l: UltraHDRLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn UltraHDRLoader.setRequestHeader(mut l: UltraHDRLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn UltraHDRLoader.setPriority(mut l: UltraHDRLoader, value: str) { l.loader.setPriority(value) }
+pub fn UltraHDRLoader.setCache(mut l: UltraHDRLoader, value: str) { l.loader.setCache(value) }
+
+/// `setDataType( value )`.
+pub fn UltraHDRLoader.setDataType(mut l: UltraHDRLoader, value: i64) {
+    l.type_ = value
+}
+
+// ---------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------
+
+fn uhdr_be_i32(data: [u8], at: u64) -> i64 {
+    let v = read_u32_be(data, at).to_u64()
+    return v.to_u64().to_i64()
+}
+
+fn uhdr_be_u32(data: [u8], at: u64) -> u64 {
+    return read_u32_be(data, at).to_u64()
+}
+
+fn uhdr_log2(x: f64) -> f64 {
+    return std.f64.log2(x)
+}
+
+/// `_parseISOMetadata( data, metadata )` — `data` is the ISO payload after the namespace.
+pub fn UltraHDRLoader.parse_iso_metadata(mut metadata: UltraHDRMetadata, data: [u8]) {
+    let mut_offset: u64 = 4u64
+    let flags = if mut_offset < data.len() { data[mut_offset].to_u64() } else { 0u64 }
+    mut_offset += 1u64
+    let backward_direction = (flags & 0x4u64) != 0u64
+    let use_common_denominator = (flags & 0x8u64) != 0u64
+    let mut_gain_min: f64 = 0.0
+    let mut_gain_max: f64 = 0.0
+    let mut_gamma: f64 = 0.0
+    let mut_offset_sdr: f64 = 0.0
+    let mut_offset_hdr: f64 = 0.0
+    let mut_cap_min: f64 = 0.0
+    let mut_cap_max: f64 = 0.0
+    if use_common_denominator {
+        let common = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        let base_n = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        mut_cap_min = uhdr_log2(base_n.to_f64() / common.to_f64())
+        let alt_n = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        mut_cap_max = uhdr_log2(alt_n.to_f64() / common.to_f64())
+        let gmin_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_gain_min = gmin_n / common.to_f64()
+        let gmax_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_gain_max = gmax_n / common.to_f64()
+        let gamma_n = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        mut_gamma = gamma_n.to_f64() / common.to_f64()
+        let osdr_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_offset_sdr = (osdr_n / common.to_f64()) * 255.0
+        let ohdr_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_offset_hdr = (ohdr_n / common.to_f64()) * 255.0
+    } else {
+        let base_n = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        let base_d = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        mut_cap_min = uhdr_log2(base_n.to_f64() / base_d.to_f64())
+        let alt_n = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        let alt_d = uhdr_be_u32(data, mut_offset)
+        mut_offset += 4u64
+        mut_cap_max = uhdr_log2(alt_n.to_f64() / alt_d.to_f64())
+        let gmin_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        let gmin_d = uhdr_be_u32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_gain_min = gmin_n / gmin_d
+        let gmax_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        let gmax_d = uhdr_be_u32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_gain_max = gmax_n / gmax_d
+        let gamma_n = uhdr_be_u32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        let gamma_d = uhdr_be_u32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_gamma = gamma_n / gamma_d
+        let osdr_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        let osdr_d = uhdr_be_u32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        mut_offset_sdr = (osdr_n / osdr_d) * 255.0
+        let ohdr_n = uhdr_be_i32(data, mut_offset).to_f64()
+        mut_offset += 4u64
+        let ohdr_d = uhdr_be_u32(data, mut_offset).to_f64()
+        mut_offset_hdr = (ohdr_n / ohdr_d) * 255.0
+    }
+    metadata.version = .Some("1.0")
+    metadata.baseRenditionIsHDR = .Some(backward_direction)
+    metadata.gainMapMin = .Some(mut_gain_min)
+    metadata.gainMapMax = .Some(mut_gain_max)
+    metadata.gamma = .Some(mut_gamma)
+    metadata.offsetSDR = .Some(mut_offset_sdr)
+    metadata.offsetHDR = .Some(mut_offset_hdr)
+    metadata.hdrCapacityMin = .Some(mut_cap_min)
+    metadata.hdrCapacityMax = .Some(mut_cap_max)
+}
+
+fn uhdr_attr(e: XmlElement, name: str) -> Option<str> {
+    return XmlElement.attr(e, name)
+}
+
+/// `_parseXMPMetadata( xmpDataString, metadata )`.
+pub fn UltraHDRLoader.parse_xmp_metadata(mut metadata: UltraHDRMetadata, xmpDataString: str) {
+    let lt = find(xmpDataString.clone(), "<")
+    let gt = find(xmpDataString.clone(), ">")
+    let mut_xml: str = ""
+    if lt is .Some(a) && gt is .Some(b) && b >= a {
+        mut_xml = substring(xmpDataString, a.to_i64(), b.to_i64() + 1i64)
+    }
+    let rootOpt = xu_parse(mut_xml)
+    if rootOpt is .None { return }
+    let root = rootOpt ?? XmlElement {}
+    let dirs = XmlElement.descendants(root.clone(), "Container:Directory")
+    if dirs.len() > 0u64 {
+        return
+    }
+    let descs = XmlElement.descendants(root, "rdf:Description")
+    if descs.len() == 0u64 { return }
+    let node = descs[0u64]
+    metadata.version = uhdr_attr(node.clone(), "hdrgm:Version")
+    metadata.baseRenditionIsHDR = .Some(uhdr_attr(node.clone(), "hdrgm:BaseRenditionIsHDR") == .Some("True"))
+    let gmin = uhdr_attr(node.clone(), "hdrgm:GainMapMin") ?? "0.0"
+    let gmax = uhdr_attr(node.clone(), "hdrgm:GainMapMax") ?? "1.0"
+    let gamma = uhdr_attr(node.clone(), "hdrgm:Gamma") ?? "1.0"
+    let osdr = uhdr_attr(node.clone(), "hdrgm:OffsetSDR") ?? "0"
+    let ohdr = uhdr_attr(node.clone(), "hdrgm:OffsetHDR") ?? "0"
+    let cmin = uhdr_attr(node.clone(), "hdrgm:HDRCapacityMin") ?? "0.0"
+    let cmax = uhdr_attr(node, "hdrgm:HDRCapacityMax") ?? "1.0"
+    metadata.gainMapMin = .Some(parse_float(gmin))
+    metadata.gainMapMax = .Some(parse_float(gmax))
+    metadata.gamma = .Some(parse_float(gamma))
+    metadata.offsetSDR = .Some(parse_float(osdr) / (1.0 / 64.0))
+    metadata.offsetHDR = .Some(parse_float(ohdr) / (1.0 / 64.0))
+    metadata.hdrCapacityMin = .Some(parse_float(cmin))
+    metadata.hdrCapacityMax = .Some(parse_float(cmax))
+}
+
+// ---------------------------------------------------------------------------
+// JPEG marker scan + MPF extraction
+// ---------------------------------------------------------------------------
+
+struct UHDRSection {
+    pub sectionType: u8 = 0u8
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub sectionOffset: u64 = 0u64
+}
+
+fn uhdr_scan_sections(bytes: [u8]) -> Vec<UHDRSection> {
+    let sections = Vec.new<UHDRSection>()
+    let mut_offset: u64 = 0u64
+    let n = bytes.len()
+    while mut_offset + 1u64 < n {
+        if bytes[mut_offset] != 0xffu8 {
+            mut_offset += 1u64
+            continue
+        }
+        let marker_type = bytes[mut_offset + 1u64]
+        if marker_type == 0xd8u8 {
+            sections.push(UHDRSection { sectionType: marker_type, start: mut_offset, end: mut_offset + 2u64, sectionOffset: mut_offset + 2u64 })
+            mut_offset += 2u64
+            continue
+        }
+        if marker_type == 0xe0u8 || marker_type == 0xe1u8 || marker_type == 0xe2u8 {
+            let segment_length = (bytes[mut_offset + 2u64].to_u64() << 8u64) | bytes[mut_offset + 3u64].to_u64()
+            let segment_end = mut_offset + 2u64 + segment_length
+            sections.push(UHDRSection { sectionType: marker_type, start: mut_offset, end: segment_end, sectionOffset: mut_offset + 2u64 })
+            mut_offset = segment_end
+            continue
+        }
+        if marker_type >= 0xc0u8 && marker_type <= 0xfeu8 && marker_type != 0xd9u8 && (marker_type < 0xd0u8 || marker_type > 0xd7u8) {
+            let segment_length = (bytes[mut_offset + 2u64].to_u64() << 8u64) | bytes[mut_offset + 3u64].to_u64()
+            mut_offset += 2u64 + segment_length
+            continue
+        }
+        mut_offset += 2u64
+    }
+    return sections
+}
+
+fn uhdr_slice(bytes: [u8], start: u64, len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        if start + i < bytes.len() { v.push(bytes[start + i]) } else { v.push(0u8) }
+        i += 1u64
+    }
+    return v
+}
+
+/// Extracts metadata + primary/gainmap JPEG byte ranges from an UltraHDR buffer.
+pub fn UltraHDRLoader.scan(buffer: [u8]) -> Result<(UltraHDRMetadata, UltraHDRImages), str> {
+    let metadata = UltraHDRMetadata {}
+    let images = UltraHDRImages {}
+    let bytes = buffer
+    let sections = uhdr_scan_sections(bytes)
+    for i in 0..sections.len() {
+        let sec = sections[i]
+        if sec.sectionType == 0xe1u8 {
+            let xml_bytes = uhdr_slice(bytes, sec.start, sec.end - sec.start)
+            let xmp = std.text.from_utf8(xml_bytes) ?? ""
+            UltraHDRLoader.parse_xmp_metadata(mut metadata, xmp)
+        } else if sec.sectionType == 0xe2u8 {
+            let sec_len = sec.end - sec.start
+            let sec2 = uhdr_slice(bytes, sec.start, sec_len)
+            let iso_name = "urn:iso:std:iso:ts:21496:-1"
+            let iso_len = iso_name.len() + 1u64 // includes NUL
+            let mut_is_iso = sec_len >= iso_len + 2u64
+            if mut_is_iso {
+                for j in 0..iso_name.len() {
+                    if sec2[2u64 + j] != iso_name.byte(j) { mut_is_iso = false; break }
+                }
+                if sec2[2u64 + iso_name.len()] != 0u8 { mut_is_iso = false }
+            }
+            if mut_is_iso {
+                let iso_data = uhdr_slice(sec2, 2u64 + iso_len, sec_len - 2u64 - iso_len)
+                UltraHDRLoader.parse_iso_metadata(mut metadata, iso_data)
+                continue
+            }
+            // MPF: sectionData is a DataView over section[2..]
+            let sd = uhdr_slice(sec2, 2u64, sec_len - 2u64)
+            let section_header = read_u32_be(sd, 2u64)
+            if section_header == 0x4d504600u32 {
+                let little = read_u32_le(sd, 6u64) == 0x49492a00u32
+                let mpf_off = 60u64
+                let primary_size = if little { read_u32_le(sd, mpf_off).to_u64() } else { read_u32_be(sd, mpf_off).to_u64() }
+                let primary_off = if little { read_u32_le(sd, mpf_off + 4u64).to_u64() } else { read_u32_be(sd, mpf_off + 4u64).to_u64() }
+                let gainmap_size = if little { read_u32_le(sd, mpf_off + 16u64).to_u64() } else { read_u32_be(sd, mpf_off + 16u64).to_u64() }
+                let gainmap_off = (if little { read_u32_le(sd, mpf_off + 20u64).to_u64() } else { read_u32_be(sd, mpf_off + 20u64).to_u64() }) + sec.sectionOffset + 6u64
+                images.primary = uhdr_slice(bytes, primary_off, primary_size)
+                images.gainmap = uhdr_slice(bytes, gainmap_off, gainmap_size)
+                images.hasPrimary = true
+                images.hasGainmap = true
+            }
+        }
+    }
+    if metadata.version is .None {
+        return .Err("THREE.UltraHDRLoader: Not a valid UltraHDR image")
+    }
+    return .Ok { value: (metadata, images) }
+}
+
+/// `_srgbToLinear( value )` on 0..255 sRGB values.
+pub fn UltraHDRLoader.srgb_to_linear(value: f64) -> f64 {
+    if value < 10.31475 { return value * 0.000303527 }
+    if value < 1024.0 {
+        let idx = value.to_u64()
+        return std.f64.pow(idx.to_f64() * 0.003717127 + 0.0521327014, 2.4)
+    }
+    return std.f64.pow(value * 0.003717127 + 0.0521327014, 2.4)
+}
+
+/// `_applyGainmapToSDR(...)` pixel math on decoded RGBA8 SDR + gainmap images.
+pub fn UltraHDRApplyGainmap(
+    metadata: UltraHDRMetadata,
+    sdr: UltraHDRJpeg,
+    gainmap: UltraHDRJpeg,
+    data_type: i64
+) -> Result<UltraHDRData, str> {
+    let sdr_width = sdr.width
+    let sdr_height = sdr.height
+    if sdr_height == 0u64 || gainmap.height == 0u64 {
+        return .Err("THREE.UltraHDRLoader Error: Aspect ratio mismatch between SDR and Gainmap images")
+    }
+    let sdr_aspect = sdr_width.to_f64() / sdr_height.to_f64()
+    let gainmap_aspect = gainmap.width.to_f64() / gainmap.height.to_f64()
+    if sdr_aspect != gainmap_aspect {
+        return .Err("THREE.UltraHDRLoader Error: Aspect ratio mismatch between SDR and Gainmap images")
+    }
+    let gmin = metadata.gainMapMin ?? 0.0
+    let gmax = metadata.gainMapMax ?? 1.0
+    let gamma = metadata.gamma ?? 1.0
+    let offset_sdr = metadata.offsetSDR ?? 0.0
+    let offset_hdr = metadata.offsetHDR ?? 0.0
+    let cap_min = metadata.hdrCapacityMin ?? 0.0
+    let cap_max = metadata.hdrCapacityMax ?? 1.0
+    let max_display_boost = std.f64.pow(1.8, cap_max * 0.5)
+    let unclamped_weight = (std.f64.log2(max_display_boost) - cap_min) / (cap_max - cap_min)
+    let mut_weight = unclamped_weight
+    if mut_weight > 1.0 { mut_weight = 1.0 }
+    if mut_weight < 0.0 { mut_weight = 0.0 }
+    let inv_gamma = 1.0 / gamma
+    let use_gamma_one = gamma == 1.0
+    let is_half = data_type == three.constants.HalfFloatType
+    let out = UltraHDRData { width: sdr_width, height: sdr_height, data_type: data_type }
+    let data_len = sdr.data.len()
+    let default_half: u16 = 15360u16 // 1.0 in half float
+    for i in 0..data_len {
+        if is_half { out.data_half.push(default_half) } else { out.data.push(1.0f32) }
+    }
+    let mut_i: u64 = 0u64
+    while mut_i + 4u64 <= data_len {
+        for c in 0..3u64 {
+            let idx = mut_i + c
+            let sdr_value = sdr.data[idx].to_f64()
+            let gm_idx = if idx < gainmap.data.len() { idx } else { gainmap.data.len() - 1u64 }
+            let gainmap_value = gainmap.data[gm_idx].to_f64() * 0.00392156862745098
+            let log_recovery = if use_gamma_one { gainmap_value } else { std.f64.pow(gainmap_value, inv_gamma) }
+            let log_boost = gmin + (gmax - gmin) * log_recovery
+            let boost_term = log_boost * mut_weight
+            let hdr_value = (sdr_value + offset_sdr) * (if boost_term == 0.0 { 1.0 } else { std.f64.pow(2.0, boost_term) }) - offset_hdr
+            let mut_linear = UltraHDRLoader.srgb_to_linear(hdr_value)
+            if mut_linear < 0.0 { mut_linear = 0.0 }
+            if mut_linear > 65504.0 { mut_linear = 65504.0 }
+            if is_half {
+                out.data_half[idx] = three.extras.toHalfFloat(mut_linear).to_u16()
+            } else {
+                out.data[idx] = mut_linear.to_f32()
+            }
+        }
+        mut_i += 4u64
+    }
+    return .Ok { value: out }
+}
+
+/// `parse( buffer, onLoad )` with a host JPEG decoder hook (RGBA8 pixels).
+pub fn UltraHDRLoader.parse(
+    l: UltraHDRLoader,
+    buffer: [u8],
+    decode_jpeg: Option<fn(Vec<u8>) -> Result<UltraHDRJpeg, str>>
+) -> Result<UltraHDRData, str> {
+    let scanned = UltraHDRLoader.scan(buffer)
+    if scanned is .Err {
+        return match scanned { .Ok(_) => .Err(""), .Err(e) => .Err(e.clone()) }
+    }
+    let metaAndImgs = match scanned { .Ok(v) => v, .Err(_) => (UltraHDRMetadata {}, UltraHDRImages {}) }
+    let metadata = metaAndImgs.0
+    let images = metaAndImgs.1
+    if !images.hasPrimary || !images.hasGainmap {
+        return .Err("THREE.UltraHDRLoader: Could not parse UltraHDR images")
+    }
+    if decode_jpeg is .None {
+        return .Err("THREE.UltraHDRLoader: JPEG decoding requires a host decode_jpeg hook (createImageBitmap is not ported).")
+    }
+    let dec = decode_jpeg ?? uhdr_no_decoder
+    let sdr_r = dec(images.primary.clone())
+    if sdr_r is .Err { return match sdr_r { .Ok(_) => .Err(""), .Err(e) => .Err(e.clone()) } }
+    let gm_r = dec(images.gainmap.clone())
+    if gm_r is .Err { return match gm_r { .Ok(_) => .Err(""), .Err(e) => .Err(e.clone()) } }
+    let sdr = match sdr_r { .Ok(v) => v, .Err(_) => UltraHDRJpeg {} }
+    let gm = match gm_r { .Ok(v) => v, .Err(_) => UltraHDRJpeg {} }
+    return UltraHDRApplyGainmap(metadata, sdr, gm, l.type_)
+}
+
+fn uhdr_no_decoder(data: Vec<u8>) -> Result<UltraHDRJpeg, str> {
+    return .Err("THREE.UltraHDRLoader: no JPEG decoder")
+}

@@ -1,17 +1,19 @@
 /// Port of three/examples/jsm/transpiler/TSLEncoder.js (three.js r189dev).
 /// Emits three.js TSL (three/tsl) JavaScript source from a transpiler AST.
 ///
-/// Port status: SURFACE (documented gap).
-/// - The emitter (`emit`, `emitExpression`, `emitBody`, `emitTernary`,
-///   `emitConditional`, `emitLoop`, `emitSwitch`, `emitFor*`, `emitWhile`,
-///   `emitVariables`, `emitVarying`, `emitStructDefinition`, `emitFunction`,
-///   `emitOverloadingFunction`, `emitUniform`, `emitComment`, `emitExtraLine`,
-///   `isVariableUsed`, `addImport`) builds JavaScript source strings with sets/maps
-///   of imports, overloadings and per-block state, and its output is JS source that
-///   imports from `three/tsl` (a JS module namespace object). It is not ported.
-/// - PORTED: the operator/unary tables (`opLib`, `unaryLib`, `textureLookupFunctions`)
-///   and pure lookup helpers `opName`, `unaryName`, `isTextureLookup`, which are the
-///   data half of `emitExpression`.
+/// Port notes:
+/// - JS `TSLEncoder` is a class with `tab` / `imports` / `global` / `overloadings` /
+///   `iife` / `reference` / `block` state. Here `TSLEncoder` holds that state and the
+///   arena `Ast` is passed to every emit call (`emit`, `emitExpression`, ...).
+/// - `addImport(name)` cannot test `TSL[name] !== undefined` without the JS module
+///   namespace, so every non-global first segment is imported (the JS check only
+///   filters names that are not TSL exports; user functions are in `global`).
+/// - `program.structTypes.has(type)` becomes `TSLEncoder.structs`, filled from the
+///   top-level `.StructDefinition` statements in `emit()`.
+/// - Numbers are formatted with `numToStr` (integers without a decimal point,
+///   fractions with up to 12 decimals) rather than JS's shortest round-trip repr.
+/// - `block` (the current switch case node) is `Option<u64>`.
+/// - Errors cannot throw: the first unknown-node failure sets `failed` / `error`.
 namespace three.examples.transpiler
 
 /// `opLib`: binary/assignment operator -> TSL method name.
@@ -113,4 +115,1082 @@ priv fn tslContains(arr: Vec<str>, v: str) -> bool {
         i += 1u64
     }
     return false
+}
+
+// ---------------------------------------------------------------------------
+// Number formatting
+// ---------------------------------------------------------------------------
+
+/// JS number-to-string for emitted literals: integral values print without a
+/// decimal point, fractions print with up to 12 decimals (trailing zeros trimmed).
+pub fn numToStr(x: f64) -> str {
+    if std.f64.is_nan() { return "NaN" }
+    if x == std.f64.INF { return "Infinity" }
+    if x == -std.f64.INF { return "-Infinity" }
+    if x == std.f64.floor(x) && std.f64.abs(x) < 1e15 {
+        let s = ""
+        std.text.push_i64(mut s, x.to_i64())
+        return s
+    }
+    let s = ""
+    std.text.push_f64(mut s, x, 12u8)
+    let mut_out = s
+    if mut_out.contains(".") {
+        while mut_out.ends_with("0") {
+            mut_out = mut_out[0..mut_out.len() - 1u64].clone()
+        }
+        if mut_out.ends_with(".") {
+            mut_out.push("0")
+        }
+    }
+    return mut_out
+}
+
+// ---------------------------------------------------------------------------
+// Encoder state
+// ---------------------------------------------------------------------------
+
+pub struct TSLOverloading {
+    pub name: str = ""
+    pub nodes: Vec<u64> = Vec.new<u64>()
+}
+
+/// JS `TSLEncoder` instance state. `ast` is passed explicitly to every emit call.
+pub struct TSLEncoder {
+    pub tab: str = ""
+    pub imports: Vec<str> = Vec.new<str>()
+    pub global: Vec<str> = Vec.new<str>()
+    pub overloadings: Vec<TSLOverloading> = Vec.new()
+    pub structs: Vec<str> = Vec.new()
+    pub iife: bool = false
+    pub reference: bool = false
+    pub block: Option<u64> = .None
+    pub failed: bool = false
+    pub error: str = ""
+}
+
+pub fn TSLEncoder.new() -> TSLEncoder {
+    return TSLEncoder {}
+}
+
+/// `addImport(name)`: imports the first dotted segment. The JS `TSL[name] !== undefined`
+/// check is dropped (every non-global name is treated as a TSL export).
+pub fn TSLEncoder.addImport(mut e: TSLEncoder, name: str) {
+    let head = tslHead(name)
+    if !tslContains(e.global, head.clone()) && !tslContains(e.imports, head.clone()) {
+        e.imports.push(head)
+    }
+}
+
+fn tslForceImport(mut e: TSLEncoder, name: str) {
+    if !tslContains(e.imports, name.clone()) {
+        e.imports.push(name)
+    }
+}
+
+fn tslEmitFail(mut e: TSLEncoder, msg: str) -> str {
+    if !e.failed {
+        e.failed = true
+        e.error = msg.clone()
+    }
+    return ""
+}
+
+/// Find the root `.Program` node of an arena AST (last node that is a Program).
+pub fn tslFindProgram(ast: Ast) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < ast.nodes.len() {
+        match ast.nodes[i].kind {
+            .Program { .. } => { found = .Some(i) },
+            _ => {}
+        }
+        i += 1u64
+    }
+    return found
+}
+
+/// Convenience: `new TSLEncoder().emit(ast)`.
+pub fn encodeTSL(ast: Ast) -> str {
+    let e = TSLEncoder.new()
+    let root = tslFindProgram(ast) ?? 0u64
+    return TSLEncoder.emit(mut e, ast, root)
+}
+
+fn tslIsComment(ast: Ast, node: u64) -> bool {
+    match ast.nodes[node].kind {
+        .Comment { .. } => { return true },
+        _ => {}
+    }
+    return false
+}
+
+fn tslIsSwitchCase(ast: Ast, node: u64) -> bool {
+    match ast.nodes[node].kind {
+        .SwitchCase { .. } => { return true },
+        _ => {}
+    }
+    return false
+}
+
+fn tslBodyIndex(body: [u64], node: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < body.len() {
+        if body[i] == node { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+/// `isVariableUsed(node, varName)`: walks the subtree looking for an Accessor.
+pub fn tslIsVariableUsed(ast: Ast, node: u64, varName: str) -> bool {
+    match ast.nodes[node].kind.clone() {
+        .Accessor { property } => {
+            if property == varName { return true }
+        },
+        _ => {}
+    }
+    let kids = ast.children(node)
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if tslIsVariableUsed(ast, kids[i], varName.clone()) { return true }
+        i += 1u64
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Emitters
+// ---------------------------------------------------------------------------
+
+/// `emitUniform(node)`.
+pub fn TSLEncoder.emitUniform(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    match ast.nodes[node].kind.clone() {
+        .Uniform { type, name } => {
+            let code = "const ${name} = "
+            e.global.push(name.clone())
+            if e.reference {
+                e.addImport("reference")
+                return "${code}reference( 'value', '${type}', uniforms[ '${name}' ] )"
+            }
+            if type == "texture" {
+                e.addImport("texture")
+                return "${code}texture(  )"
+            } else if type == "cubeTexture" {
+                e.addImport("cubeTexture")
+                return "${code}cubeTexture(  )"
+            } else if type == "texture3D" {
+                e.addImport("texture3D")
+                return "${code}texture3D(  )"
+            }
+            e.addImport("uniform")
+            return "${code}uniform( '${type}' )"
+        },
+        _ => {}
+    }
+    return ""
+}
+
+/// `emitExpression(node)`.
+pub fn tslEmitExpression(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let code = ""
+    match ast.nodes[node].kind.clone() {
+        .Accessor { property } => {
+            if ast.nodes[node].linker.reference is .None {
+                e.addImport(property.clone())
+            }
+            code = property
+        },
+        .Number { value, .. } => { code = numToStr(value) },
+        .String { value } => { code = "'${value}'" },
+        .Operator { op, left, right } => {
+            let opFn = tslOpName(op.clone()) ?? op.clone()
+            let l = tslEmitExpression(mut e, ast, left)
+            let r = tslEmitExpression(mut e, ast, right)
+            if ast.isNumericExpression(node) {
+                return "${l} ${op} ${r}"
+            }
+            if isPrimitive(l.clone()) {
+                code = "${opFn}( ${l}, ${r} )"
+                e.addImport(opFn)
+            } else if opFn == "." {
+                code = "${l}${opFn}${r}"
+            } else {
+                code = "${l}.${opFn}( ${r} )"
+            }
+        },
+        .FunctionCall { name, params } => {
+            let pstrs = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < params.len() {
+                pstrs.push(tslEmitExpression(mut e, ast, params[i]))
+                i += 1u64
+            }
+            let joined = std.text.join(pstrs.view_of(), ", ")
+            if name == "array" {
+                e.addImport("array")
+                code = "array( [ ${joined} ] )"
+            } else if isTextureLookup(name.clone()) {
+                let p0 = if pstrs.len() > 0u64 { pstrs[0].clone() } else { "" }
+                let p1 = if pstrs.len() > 1u64 { pstrs[1].clone() } else { "" }
+                code = "${p0}.sample( ${p1} )"
+                if name == "texture" || name == "texture2D" || name == "texture3D" || name == "textureCube" {
+                    if pstrs.len() == 3u64 {
+                        code = "${code}.bias( ${pstrs[2]} )"
+                    }
+                } else if name == "textureLod" {
+                    let p2 = if pstrs.len() > 2u64 { pstrs[2].clone() } else { "" }
+                    code = "${code}.level( ${p2} )"
+                } else if name == "textureGrad" {
+                    let p2 = if pstrs.len() > 2u64 { pstrs[2].clone() } else { "" }
+                    let p3 = if pstrs.len() > 3u64 { pstrs[3].clone() } else { "" }
+                    code = "${code}.grad( ${p2}, ${p3} )"
+                } else if name == "texelFetch" {
+                    code = "${code}.setSampler( false )"
+                }
+            } else {
+                e.addImport(name.clone())
+                let paramsStr = if pstrs.len() > 0u64 { " ${joined} " } else { "" }
+                code = "${name}(${paramsStr})"
+            }
+        },
+        .Return { value } => {
+            code = "return"
+            match value {
+                .Some(v) => {
+                    let vs = tslEmitExpression(mut e, ast, v)
+                    code = "${code} ${vs}"
+                },
+                .None => {}
+            }
+        },
+        .Discard => {
+            e.addImport("Discard")
+            code = "Discard()"
+        },
+        .Break => {
+            e.addImport("Break")
+            code = "Break()"
+        },
+        .Continue => {
+            e.addImport("Continue")
+            code = "Continue()"
+        },
+        .AccessorElements { object, elements } => {
+            code = tslEmitExpression(mut e, ast, object)
+            let i: u64 = 0u64
+            while i < elements.len() {
+                let el = elements[i]
+                match ast.nodes[el].kind.clone() {
+                    .StaticElement { value } => {
+                        let vs = tslEmitExpression(mut e, ast, value)
+                        code = "${code}.${vs}"
+                    },
+                    .DynamicElement { value } => {
+                        let vs = tslEmitExpression(mut e, ast, value)
+                        if isPrimitive(vs.clone()) {
+                            code = "${code}[ ${vs} ]"
+                        } else {
+                            code = "${code}.element( ${vs} )"
+                        }
+                    },
+                    _ => {}
+                }
+                i += 1u64
+            }
+        },
+        .DynamicElement { value } => { code = tslEmitExpression(mut e, ast, value) },
+        .StaticElement { value } => { code = tslEmitExpression(mut e, ast, value) },
+        .For { .. } => { code = tslEmitFor(mut e, ast, node) },
+        .While { .. } => { code = tslEmitWhile(mut e, ast, node) },
+        .Switch { .. } => { code = tslEmitSwitch(mut e, ast, node) },
+        .VariableDeclaration { .. } => { code = tslEmitVariables(mut e, ast, node, true) },
+        .Uniform { .. } => { code = e.emitUniform(ast, node) },
+        .Varying { .. } => { code = tslEmitVarying(mut e, ast, node) },
+        .StructDefinition { .. } => { code = tslEmitStructDefinition(mut e, ast, node) },
+        .Ternary { .. } => { code = tslEmitTernary(mut e, ast, node) },
+        .Conditional { .. } => { code = tslEmitConditional(mut e, ast, node) },
+        .Unary { op, expression, after } => {
+            let mut_isNegNumber = false
+            let mut_numType = ""
+            let mut_numValue = 0.0
+            if op == "-" {
+                match ast.nodes[expression].kind.clone() {
+                    .Number { value, type } => {
+                        mut_isNegNumber = true
+                        mut_numType = type
+                        mut_numValue = value
+                    },
+                    _ => {}
+                }
+            }
+            if mut_isNegNumber {
+                code = "- ${numToStr(mut_numValue)}"
+                if mut_numType != "float" {
+                    code = "${mut_numType}( ${code} )"
+                    e.addImport(mut_numType)
+                }
+            } else {
+                let mut_type = tslUnaryName(op.clone()) ?? op.clone()
+                if ast.hasAssignment(node) {
+                    if !after && (op == "++" || op == "--") {
+                        mut_type = "${mut_type}Before"
+                    }
+                }
+                let exp = tslEmitExpression(mut e, ast, expression)
+                if isPrimitive(exp.clone()) {
+                    e.addImport(mut_type.clone())
+                    code = "${mut_type}( ${exp} )"
+                } else {
+                    code = "${exp}.${mut_type}()"
+                }
+            }
+        },
+        .Comment { comment } => { code = comment },
+        _ => {
+            return tslEmitFail(mut e, "THREE.TSLEncoder: Unknown AST node type")
+        }
+    }
+    return code
+}
+
+/// `emitTernary(node)`: `select( cond, left, right )`.
+fn tslEmitTernary(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    match ast.nodes[node].kind.clone() {
+        .Ternary { cond, left, right } => {
+            let condStr = tslEmitExpression(mut e, ast, cond)
+            let leftStr = tslEmitExpression(mut e, ast, left)
+            let rightStr = tslEmitExpression(mut e, ast, right)
+            e.addImport("select")
+            return "select( ${condStr}, ${leftStr}, ${rightStr} )"
+        },
+        _ => {}
+    }
+    return ""
+}
+
+/// `emitConditional(node)`.
+fn tslEmitConditional(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let condStr = ""
+    let body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .Conditional { cond, body: b, .. } => {
+            match cond {
+                .Some(c) => { condStr = tslEmitExpression(mut e, ast, c) },
+                .None => {}
+            }
+            body = b
+        },
+        _ => { return "" }
+    }
+    let bodyStr = tslEmitBody(mut e, ast, body.view_of())
+    let mut_ifStr = "If( ${condStr}, () => {\n${bodyStr}\n${e.tab}} )"
+    let mut_current = node
+    let guard: u64 = 0u64
+    while guard < 4096u64 {
+        guard += 1u64
+        let mut_elseId: Option<u64> = .None
+        match ast.nodes[mut_current].kind.clone() {
+            .Conditional { elseConditional, .. } => { mut_elseId = elseConditional },
+            _ => { break }
+        }
+        match mut_elseId {
+            .Some(ec) => {
+                match ast.nodes[ec].kind.clone() {
+                    .Conditional { cond, body: eb, .. } => {
+                        let elseBodyStr = tslEmitBody(mut e, ast, eb.view_of())
+                        match cond {
+                            .Some(c) => {
+                                let elseCondStr = tslEmitExpression(mut e, ast, c)
+                                mut_ifStr = "${mut_ifStr}.ElseIf( ${elseCondStr}, () => {\n${elseBodyStr}\n${e.tab}} )"
+                            },
+                            .None => {
+                                mut_ifStr = "${mut_ifStr}.Else( () => {\n${elseBodyStr}\n${e.tab}} )"
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+                mut_current = ec
+            },
+            .None => { break }
+        }
+    }
+    tslForceImport(mut e, "If")
+    return mut_ifStr
+}
+
+/// `emitExtraLine(statement, body)`.
+fn tslEmitExtraLine(ast: Ast, statement: u64, body: [u64]) -> str {
+    match tslBodyIndex(body, statement) {
+        .Some(index) => {
+            if index == 0u64 { return "" }
+            let previous = body[index - 1u64]
+            match ast.nodes[statement].kind {
+                .Return { .. } => { return "\n" },
+                _ => {}
+            }
+            let lastExp = ast.isExpression(previous)
+            let currExp = ast.isExpression(statement)
+            if lastExp != currExp || (!lastExp && !currExp) { return "\n" }
+            return ""
+        },
+        .None => { return "" }
+    }
+}
+
+/// `emitComment(statement, body)`.
+fn tslEmitComment(e: TSLEncoder, ast: Ast, statement: u64, body: [u64]) -> str {
+    let comment = ""
+    match ast.nodes[statement].kind.clone() {
+        .Comment { comment: c } => { comment = c },
+        _ => { return "" }
+    }
+    let mut_output = ""
+    match tslBodyIndex(body, statement) {
+        .Some(index) => {
+            if index > 0u64 && ast.isExpression(body[index - 1u64]) {
+                mut_output.push("\n")
+            }
+            mut_output.push(e.tab)
+            mut_output.push(tslStrReplace(comment, "\n", "\n${e.tab}"))
+            mut_output.push("\n")
+            if index + 1u64 < body.len() && ast.isExpression(body[index + 1u64]) {
+                mut_output.push("\n")
+            }
+        },
+        .None => {
+            mut_output.push(e.tab)
+            mut_output.push(comment)
+            mut_output.push("\n")
+        }
+    }
+    return mut_output
+}
+
+/// `emitBody(body)`.
+pub fn tslEmitBody(mut e: TSLEncoder, ast: Ast, body: [u64]) -> str {
+    let code = ""
+    e.tab.push("\t")
+    let i: u64 = 0u64
+    while i < body.len() {
+        let statement = body[i]
+        code.push(tslEmitExtraLine(ast, statement, body))
+        if tslIsComment(ast, statement) {
+            code.push(tslEmitComment(e, ast, statement, body))
+            i += 1u64
+            continue
+        }
+        if e.block is .Some {
+            let b = e.block ?? 0u64
+            if tslIsSwitchCase(ast, b) {
+                match ast.nodes[statement].kind {
+                    .Break => { i += 1u64; continue },
+                    _ => {}
+                }
+            }
+        }
+        code.push(e.tab)
+        code.push(tslEmitExpression(mut e, ast, statement))
+        if !code.ends_with("}") {
+            code.push(";")
+        }
+        code.push("\n")
+        i += 1u64
+    }
+    if code.len() > 0u64 {
+        code = code[0..code.len() - 1u64].clone()
+    }
+    if e.tab.len() > 0u64 {
+        e.tab = e.tab[0..e.tab.len() - 1u64].clone()
+    }
+    return code
+}
+
+/// `emitLoop(node)`: the `Loop( { start, end, ... }, ( { i } ) => { ... } )` form.
+fn tslEmitLoop(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_initId: u64 = 0u64
+    let mut_condId: u64 = 0u64
+    let mut_afterId: u64 = 0u64
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .For { initialization, condition, afterthought, body } => {
+            mut_initId = initialization ?? 0u64
+            mut_condId = condition ?? 0u64
+            mut_afterId = afterthought ?? 0u64
+            mut_body = body
+        },
+        _ => { return "" }
+    }
+    let mut_name = ""
+    let mut_type = ""
+    let mut_start = ""
+    match ast.nodes[mut_initId].kind.clone() {
+        .VariableDeclaration { value, name, type, .. } => {
+            mut_name = name
+            mut_type = type
+            match value {
+                .Some(v) => { mut_start = tslEmitExpression(mut e, ast, v) },
+                .None => {}
+            }
+        },
+        _ => {}
+    }
+    let mut_end = ""
+    let mut_condition = ""
+    match ast.nodes[mut_condId].kind.clone() {
+        .Operator { op, right, .. } => {
+            mut_condition = op
+            mut_end = tslEmitExpression(mut e, ast, right)
+        },
+        _ => {}
+    }
+    let nameParam = if mut_name != "i" { ", name: '${mut_name}'" } else { "" }
+    let typeParam = if mut_type != "int" { ", type: '${mut_type}'" } else { "" }
+    let conditionParam = if mut_condition != "<" { ", condition: '${mut_condition}'" } else { "" }
+    let mut_updateParam = ""
+    match ast.nodes[mut_afterId].kind.clone() {
+        .Unary { op, .. } => {
+            if op != "++" {
+                mut_updateParam = ", update: '${op}'"
+            }
+        },
+        .Operator { op, right, .. } => {
+            let _ = op
+            let mut_isSimple = false
+            match ast.nodes[right].kind {
+                .Accessor { .. } => { mut_isSimple = true },
+                .Number { .. } => { mut_isSimple = true },
+                _ => {}
+            }
+            if mut_isSimple {
+                let rs = tslEmitExpression(mut e, ast, right)
+                mut_updateParam = ", update: ${rs}"
+            } else {
+                let as_ = tslEmitExpression(mut e, ast, mut_afterId)
+                mut_updateParam = ", update: ( { i } ) => ${as_}"
+            }
+        },
+        _ => {}
+    }
+    let loopParams = if mut_start == "0" && nameParam == "" && typeParam == "" && conditionParam == "" && mut_updateParam == "" {
+        mut_end.clone()
+    } else {
+        "{ start: ${mut_start}, end: ${mut_end}${nameParam}${typeParam}${conditionParam}${mut_updateParam} }"
+    }
+    let mut_isUsed = false
+    let bi: u64 = 0u64
+    while bi < mut_body.len() {
+        if tslIsVariableUsed(ast, mut_body[bi], mut_name.clone()) {
+            mut_isUsed = true
+            break
+        }
+        bi += 1u64
+    }
+    let callbackParams = if mut_isUsed { "( { ${mut_name} } ) =>" } else { "() =>" }
+    let loopStr = "Loop( ${loopParams}, ${callbackParams} {\n\n"
+    loopStr.push(tslEmitBody(mut e, ast, mut_body.view_of()))
+    loopStr.push("\n\n")
+    loopStr.push(e.tab)
+    loopStr.push("} )")
+    tslForceImport(mut e, "Loop")
+    return loopStr
+}
+
+/// `emitSwitch(switchNode)`.
+fn tslEmitSwitch(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_disc = 0u64
+    let mut_cases = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .Switch { discriminant, cases } => {
+            mut_disc = discriminant
+            mut_cases = cases
+        },
+        _ => { return "" }
+    }
+    let discriminantString = tslEmitExpression(mut e, ast, mut_disc)
+    e.tab.push("\t")
+    let mut_switchString = "Switch( ${discriminantString} )\n${e.tab}"
+    let previousBlock = e.block
+    let ci: u64 = 0u64
+    while ci < mut_cases.len() {
+        let caseId = mut_cases[ci]
+        e.block = .Some(caseId)
+        match ast.nodes[caseId].kind.clone() {
+            .SwitchCase { body, conditions, isDefault } => {
+                if !isDefault {
+                    let condStrs = Vec.new<str>()
+                    match conditions {
+                        .Some(cs) => {
+                            let k: u64 = 0u64
+                            while k < cs.len() {
+                                condStrs.push(tslEmitExpression(mut e, ast, cs[k]))
+                                k += 1u64
+                            }
+                        },
+                        .None => {}
+                    }
+                    let caseBodyString = tslEmitBody(mut e, ast, body.view_of())
+                    let condJoin = std.text.join(condStrs.view_of(), ", ")
+                    mut_switchString = "${mut_switchString}.Case( ${condJoin}, () => {\n${caseBodyString}\n${e.tab}} )"
+                } else {
+                    let caseBodyString = tslEmitBody(mut e, ast, body.view_of())
+                    mut_switchString = "${mut_switchString}.Default( () => {\n${caseBodyString}\n${e.tab}} )"
+                }
+            },
+            _ => {}
+        }
+        ci += 1u64
+    }
+    e.block = previousBlock
+    if e.tab.len() > 0u64 {
+        e.tab = e.tab[0..e.tab.len() - 1u64].clone()
+    }
+    tslForceImport(mut e, "Switch")
+    return mut_switchString
+}
+
+/// `emitFor(node)`: `Loop` for the canonical counted loop, else `emitForWhile`.
+fn tslEmitFor(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_initId: u64 = 0u64
+    let mut_condId: u64 = 0u64
+    let mut_afterId: u64 = 0u64
+    match ast.nodes[node].kind.clone() {
+        .For { initialization, condition, afterthought, .. } => {
+            mut_initId = initialization ?? 0u64
+            mut_condId = condition ?? 0u64
+            mut_afterId = afterthought ?? 0u64
+        },
+        _ => {}
+    }
+    let mut_initName = ""
+    let mut_initIsVar = false
+    match ast.nodes[mut_initId].kind.clone() {
+        .VariableDeclaration { name, next, .. } => {
+            mut_initName = name
+            if next is .None { mut_initIsVar = true }
+        },
+        _ => {}
+    }
+    let mut_condOk = false
+    match ast.nodes[mut_condId].kind.clone() {
+        .Operator { left, .. } => {
+            match ast.nodes[left].kind.clone() {
+                .Accessor { property } => { mut_condOk = property == mut_initName },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    let mut_afterOk = false
+    match ast.nodes[mut_afterId].kind.clone() {
+        .Unary { expression, .. } => {
+            match ast.nodes[expression].kind.clone() {
+                .Accessor { property } => { mut_afterOk = property == mut_initName },
+                _ => {}
+            }
+        },
+        .Operator { left, .. } => {
+            match ast.nodes[left].kind.clone() {
+                .Accessor { property } => { mut_afterOk = property == mut_initName },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    if mut_initIsVar && mut_condOk && mut_afterOk {
+        return tslEmitLoop(mut e, ast, node)
+    }
+    return tslEmitForWhile(mut e, ast, node)
+}
+
+/// `emitForWhile(node)`.
+fn tslEmitForWhile(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_initId: u64 = 0u64
+    let mut_condId: u64 = 0u64
+    let mut_afterId: u64 = 0u64
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .For { initialization, condition, afterthought, body } => {
+            mut_initId = initialization ?? 0u64
+            mut_condId = condition ?? 0u64
+            mut_afterId = afterthought ?? 0u64
+            mut_body = body
+        },
+        _ => { return "" }
+    }
+    let initialization = tslEmitExpression(mut e, ast, mut_initId)
+    let condition = tslEmitExpression(mut e, ast, mut_condId)
+    let afterthought = tslEmitExpression(mut e, ast, mut_afterId)
+    e.tab.push("\t")
+    let mut_forStr = "{\n\n${e.tab}${initialization};\n\n"
+    mut_forStr.push("${e.tab}Loop( ${condition}, () => {\n\n")
+    mut_forStr.push(tslEmitBody(mut e, ast, mut_body.view_of()))
+    mut_forStr.push("\n\n")
+    mut_forStr.push("${e.tab}\t${afterthought};\n\n")
+    mut_forStr.push("${e.tab}} )\n\n")
+    if e.tab.len() > 0u64 {
+        e.tab = e.tab[0..e.tab.len() - 1u64].clone()
+    }
+    mut_forStr.push("${e.tab}}")
+    tslForceImport(mut e, "Loop")
+    return mut_forStr
+}
+
+/// `emitDoWhile(node)`.
+fn tslEmitDoWhile(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_condition = 0u64
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .While { condition, body, .. } => {
+            mut_condition = condition
+            mut_body = body
+        },
+        _ => { return "" }
+    }
+    let condition = tslEmitExpression(mut e, ast, mut_condition)
+    let body = tslEmitBody(mut e, ast, mut_body.view_of())
+    let mut_loopStr = "Loop( () => {\n\n${body}\n\n${e.tab}\tIf( ${condition}.not(), () => {\n\n${e.tab}\t\tBreak();\n\n${e.tab}\t} );\n\n"
+    mut_loopStr.push(e.tab)
+    mut_loopStr.push("} )")
+    tslForceImport(mut e, "Loop")
+    tslForceImport(mut e, "If")
+    tslForceImport(mut e, "Break")
+    return mut_loopStr
+}
+
+/// `emitWhile(node)`.
+fn tslEmitWhile(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_condition = 0u64
+    let mut_body = Vec.new<u64>()
+    let mut_doWhile = false
+    match ast.nodes[node].kind.clone() {
+        .While { condition, body, doWhile } => {
+            mut_condition = condition
+            mut_body = body
+            mut_doWhile = doWhile
+        },
+        _ => { return "" }
+    }
+    if mut_doWhile {
+        return tslEmitDoWhile(mut e, ast, node)
+    }
+    let condition = tslEmitExpression(mut e, ast, mut_condition)
+    let mut_whileStr = "Loop( ${condition}, () => {\n\n"
+    mut_whileStr.push(tslEmitBody(mut e, ast, mut_body.view_of()))
+    mut_whileStr.push("\n\n")
+    mut_whileStr.push(e.tab)
+    mut_whileStr.push("} )")
+    tslForceImport(mut e, "Loop")
+    return mut_whileStr
+}
+
+/// `emitVariables(node, isRoot = true)`.
+pub fn tslEmitVariables(mut e: TSLEncoder, ast: Ast, node: u64, isRoot: bool) -> str {
+    let mut_name = ""
+    let mut_type = ""
+    let mut_value: Option<u64> = .None
+    let mut_next: Option<u64> = .None
+    match ast.nodes[node].kind.clone() {
+        .VariableDeclaration { name, type, value, next, .. } => {
+            mut_name = name
+            mut_type = type
+            mut_value = value
+            mut_next = next
+        },
+        _ => { return "" }
+    }
+    let mut_varStr = if isRoot { "const " } else { "" }
+    mut_varStr.push(mut_name.clone())
+    match mut_value {
+        .Some(v) => {
+            let mut_valueStr = tslEmitExpression(mut e, ast, v)
+            if ast.isNumericExpression(v) {
+                mut_valueStr = "${mut_type}( ${mut_valueStr} )"
+                e.addImport(mut_type.clone())
+            }
+            mut_varStr.push(" = ")
+            mut_varStr.push(mut_valueStr)
+        },
+        .None => {
+            if tslContains(e.structs, mut_type.clone()) {
+                mut_varStr.push(" = ${mut_type}()")
+            } else {
+                mut_varStr.push(" = property( '${mut_type}' )")
+                e.addImport("property")
+            }
+        }
+    }
+    match mut_next {
+        .Some(nx) => {
+            mut_varStr.push(", ")
+            mut_varStr.push(tslEmitVariables(mut e, ast, nx, false))
+        },
+        .None => {}
+    }
+    if ast.nodes[node].needsToVar {
+        mut_varStr.push(".toVar()")
+    }
+    return mut_varStr
+}
+
+/// `emitVarying(node)`.
+fn tslEmitVarying(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    match ast.nodes[node].kind.clone() {
+        .Varying { type, name } => {
+            e.addImport("varying")
+            e.addImport(type.clone())
+            return "const ${name} = varying( ${type}(), '${name}' )"
+        },
+        _ => {}
+    }
+    return ""
+}
+
+/// `emitStructDefinition(node)`.
+fn tslEmitStructDefinition(mut e: TSLEncoder, ast: Ast, node: u64) -> str {
+    match ast.nodes[node].kind.clone() {
+        .StructDefinition { name, members } => {
+            e.addImport("struct")
+            let mut_structString = "const ${name} = struct( {\n"
+            let i: u64 = 0u64
+            while i < members.len() {
+                let member = members[i]
+                mut_structString.push("${e.tab}\t${member.name}: '${member.type}'")
+                if i != members.len() - 1u64 {
+                    mut_structString.push(",\n")
+                }
+                i += 1u64
+            }
+            mut_structString.push("\n${e.tab}}, '${name}' )")
+            return mut_structString
+        },
+        _ => {}
+    }
+    return ""
+}
+
+/// `emitOverloadingFunction(nodes)`.
+fn tslEmitOverloadingFunction(mut e: TSLEncoder, ast: Ast, nodes: [u64]) -> str {
+    let mut_name = ""
+    if nodes.len() > 0u64 {
+        match ast.nodes[nodes[0]].kind.clone() {
+            .FunctionDeclaration { name, .. } => { mut_name = name },
+            _ => {}
+        }
+    }
+    e.addImport("overloadingFn")
+    let prefix = if !e.iife { "export " } else { "" }
+    let names = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        names.push("${mut_name}_${i}")
+        i += 1u64
+    }
+    return "${prefix}const ${mut_name} =  overloadingFn( [ ${std.text.join(names.view_of(), ", ")} ] );\n"
+}
+
+/// `emitFunction(node)`.
+pub fn tslEmitFunction(mut e: TSLEncoder, mut ast: Ast, node: u64) -> str {
+    let mut_name = ""
+    let mut_type = ""
+    let mut_params = Vec.new<u64>()
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .FunctionDeclaration { name, type, params, body } => {
+            mut_name = name
+            mut_type = type
+            mut_params = params
+            mut_body = body
+        },
+        _ => { return "" }
+    }
+    let params = Vec.new<str>()
+    let inputs = Vec.new<str>()
+    let mutableParams = Vec.new<u64>()
+    let mut_hasPointer = false
+    let pi: u64 = 0u64
+    while pi < mut_params.len() {
+        let pid = mut_params[pi]
+        match ast.nodes[pid].kind.clone() {
+            .FunctionParameter { type: ptype, name: pname, qualifier, .. } => {
+                let mut_pname = pname.clone()
+                if ast.nodes[pid].linker.assignments.len() > 0u64 {
+                    mut_pname = "${pname}_immutable"
+                    mutableParams.push(pid)
+                }
+                match qualifier {
+                    .Some(q) => {
+                        if q == "inout" || q == "out" {
+                            mut_hasPointer = true
+                        }
+                    },
+                    .None => {}
+                }
+                inputs.push("${pname}: '${ptype}'")
+                params.push(mut_pname)
+            },
+            _ => {}
+        }
+        pi += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < mutableParams.len() {
+        let pid = mutableParams[mi]
+        match ast.nodes[pid].kind.clone() {
+            .FunctionParameter { type: ptype, name: pname, .. } => {
+                let acc = ast.accessor("${pname}_immutable")
+                let mv = ast.variableDeclaration(ptype, pname, .Some(acc), .None, true)
+                ast.nodes[mv].parent = ast.nodes[pid].parent
+                ast.nodes[mv].linker.assignments.push(mv)
+                ast.nodes[mv].needsToVar = true
+                gd_unshiftBody(mut ast, node, mv)
+            },
+            _ => {}
+        }
+        mi += 1u64
+    }
+    // body may have grown by the prepended mutable-parameter copies
+    match ast.nodes[node].kind.clone() {
+        .FunctionDeclaration { body, .. } => { mut_body = body },
+        _ => {}
+    }
+    let paramsStr = if params.len() > 0u64 { " [ ${std.text.join(params.view_of(), ", ")} ] " } else { "" }
+    let bodyStr = tslEmitBody(mut e, ast, mut_body.view_of())
+    let mut_fnName = mut_name.clone()
+    let mut_overloadingNodes: Option<Vec<u64>> = .None
+    match tslOverloadingIndex(e, mut_name.clone()) {
+        .Some(oi) => {
+            let ol = e.overloadings[oi].nodes.clone()
+            if ol.len() > 1u64 {
+                let index = tslBodyIndex(ol.view_of(), node) ?? 0u64
+                mut_fnName = "${mut_fnName}_${index}"
+                if index == ol.len() - 1u64 {
+                    mut_overloadingNodes = .Some(ol)
+                }
+            }
+        },
+        .None => {}
+    }
+    let prefix = if !e.iife { "export " } else { "" }
+    let mut_funcStr = "${prefix}const ${mut_fnName} =  Fn( (${paramsStr}) => {\n${bodyStr}\n${e.tab}}"
+    if ast.nodes[node].layout && !mut_hasPointer {
+        let inputsStr = if inputs.len() > 0u64 { "${std.text.join(inputs.view_of(), ", ")}, " } else { "" }
+        mut_funcStr.push(", { ${inputsStr}return: '${mut_type}' }")
+    }
+    mut_funcStr.push(" );\n")
+    e.addImport("Fn")
+    e.global.push(mut_name.clone())
+    match mut_overloadingNodes {
+        .Some(ol) => {
+            mut_funcStr.push("\n")
+            mut_funcStr.push(tslEmitOverloadingFunction(mut e, ast, ol.view_of()))
+        },
+        .None => {}
+    }
+    return mut_funcStr
+}
+
+fn tslOverloadingIndex(e: TSLEncoder, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.overloadings.len() {
+        if e.overloadings[i].name == name { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+/// `emit(ast)`: emits the whole program (header, imports, statements, footer).
+pub fn TSLEncoder.emit(mut e: TSLEncoder, mut ast: Ast, root: u64) -> str {
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[root].kind.clone() {
+        .Program { body } => { mut_body = body },
+        _ => { return "" }
+    }
+    // collect overloadings and struct names
+    let si: u64 = 0u64
+    while si < mut_body.len() {
+        let st = mut_body[si]
+        match ast.nodes[st].kind.clone() {
+            .FunctionDeclaration { name, .. } => {
+                match tslOverloadingIndex(e, name.clone()) {
+                    .Some(oi) => { e.overloadings[oi].nodes.push(st) },
+                    .None => {
+                        let nodes = Vec.new<u64>()
+                        nodes.push(st)
+                        e.overloadings.push(TSLOverloading { name: name, nodes: nodes })
+                    }
+                }
+            },
+            .StructDefinition { name, .. } => { e.structs.push(name) },
+            _ => {}
+        }
+        si += 1u64
+    }
+    let mut_code = "\n"
+    if e.iife {
+        e.tab.push("\t")
+    }
+    let i: u64 = 0u64
+    while i < mut_body.len() {
+        let statement = mut_body[i]
+        mut_code.push(tslEmitExtraLine(ast, statement, mut_body.view_of()))
+        if tslIsComment(ast, statement) {
+            mut_code.push(tslEmitComment(e, ast, statement, mut_body.view_of()))
+            i += 1u64
+            continue
+        }
+        let mut_isFn = false
+        match ast.nodes[statement].kind {
+            .FunctionDeclaration { .. } => { mut_isFn = true },
+            _ => {}
+        }
+        if mut_isFn {
+            mut_code.push(e.tab)
+            mut_code.push(tslEmitFunction(mut e, mut ast, statement))
+        } else {
+            mut_code.push(e.tab)
+            mut_code.push(tslEmitExpression(mut e, ast, statement))
+            mut_code.push(";\n")
+        }
+        i += 1u64
+    }
+    let imports = std.text.join(e.imports.view_of(), ", ")
+    let exports = std.text.join(e.global.view_of(), ", ")
+    let mut_header = "// Three.js Transpiler r${three.constants.REVISION}\n\n"
+    let mut_footer = ""
+    if e.iife {
+        mut_header.push("( function ( TSL, uniforms ) {\n\n")
+        if e.imports.len() > 0u64 {
+            mut_header.push("\tconst { ${imports} } = TSL;\n")
+        }
+        if e.global.len() > 0u64 {
+            mut_footer.push("\treturn { ${exports} };\n")
+        }
+        mut_footer.push("\n} );")
+    } else {
+        if e.imports.len() > 0u64 {
+            mut_header.push("import { ${imports} } from 'three/tsl';\n")
+        }
+    }
+    return "${mut_header}${mut_code}${mut_footer}"
+}
+
+/// Plain substring replace (all occurrences) used for comment re-indentation.
+pub fn tslStrReplace(s: str, find: str, repl: str) -> str {
+    let out = ""
+    let n = s.len()
+    let m = find.len()
+    if m == 0u64 { return s.clone() }
+    let i: u64 = 0u64
+    while i < n {
+        if i + m <= n && s[i..i + m] == find {
+            out.push(repl.clone())
+            i += m
+            continue
+        }
+        out.push(s[i..i + 1u64].clone())
+        i += 1u64
+    }
+    return out
 }
