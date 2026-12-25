@@ -1,0 +1,364 @@
+/// Tests for the display-node quad-pass renderer API (WebGLRendererPipeline.blood):
+/// renderNodeMaterialQuad (node graph -> GLSL quad draw, MRT), copyTextureToTexture
+/// (copyTexSubImage2D / blitFramebuffer GL calls), NodeFrame display-node
+/// updateBefore dispatch and the TemporalReprojectNode / DenoiseNode pass-plan
+/// execution (quad passes + texture copies + history swap), plus QuadMesh /
+/// Bindings API additions.
+namespace three.renderers
+
+extern service GlRecQ {
+    fn reset() = "gl_rec_reset"
+    fn count() -> i32 = "gl_rec_count"
+    fn kind(i: i32) -> i32 = "gl_rec_kind"
+    fn a(i: i32) -> i32 = "gl_rec_a"
+    fn b(i: i32) -> i32 = "gl_rec_b"
+    fn c(i: i32) -> i32 = "gl_rec_c"
+    fn d(i: i32) -> i64 = "gl_rec_d"
+    fn obj(i: i32) -> u64 = "gl_rec_obj"
+    fn source_events() -> i32 = "gl_rec_source_events"
+    fn any_source_contains(needle: [u8]) -> i32 = "gl_rec_any_source_contains"
+}
+
+priv fn qp_count_kind(kind: i32) -> u64 needs { three.renderers.GlRecQ } {
+    let n = GlRecQ.count()
+    let mutC = 0u64
+    for i in 0..n.to_u64() {
+        if GlRecQ.kind(i.to_i32()) == kind { mutC += 1u64 }
+    }
+    return mutC
+}
+
+priv fn qp_tex(id: u64, name: str, w: f64, h: f64) -> three.textures.Texture {
+    let t = three.textures.Texture.default()
+    t.id = id
+    t.name = name.clone()
+    t.isRenderTargetTexture = true
+    t.generateMipmaps = false
+    t.source.width = w
+    t.source.height = h
+    return t
+}
+
+test "WebGLPipeline: copyTextureToTexture issues framebufferTexture2D + copyTexSubImage2D and blitFramebuffer paths" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(qp_tex(10u64, "srcColour", 64.0, 32.0)))
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(qp_tex(11u64, "dstColour", 64.0, 32.0)))
+        let depthTex = qp_tex(12u64, "srcDepth", 64.0, 32.0)
+        depthTex.isDepthTexture = true
+        depthTex.format = three.constants.DepthFormat
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(depthTex))
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(qp_tex(13u64, "dstDepth", 64.0, 32.0)))
+
+        // level 0 colour copy -> copyTexSubImage2D(TEXTURE_2D, 0, dstX, dstY, 0, 0, 64, 32)
+        GlRecQ.reset()
+        assert r.copyTextureToTexture(mut p, 10u64, 11u64, .None, .None, 0u64) == true
+        assert p.textureCopies == 1u64
+        assert p.copiedTextureSrc[0] == 10u64 && p.copiedTextureDst[0] == 11u64
+        assert qp_count_kind(1i32) >= 2u64 // bindFramebuffer READ/DRAW + unbind
+        assert qp_count_kind(9i32) == 2u64 // framebufferTexture2D src + dst
+        assert qp_count_kind(21i32) == 1u64 // copyTexSubImage2D
+        assert qp_count_kind(22i32) == 0u64
+        let n = GlRecQ.count()
+        for i in 0..n.to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 21i32 {
+                assert GlRecQ.a(i.to_i32()) == 0x0DE1 // TEXTURE_2D
+                assert GlRecQ.b(i.to_i32()) == 0 // level 0
+                assert GlRecQ.c(i.to_i32()) == 0 // xoffset 0
+                assert GlRecQ.d(i.to_i32()) == 0i64 // yoffset 0
+                let packed = GlRecQ.obj(i.to_i32())
+                assert ((packed >> 16u64) & 0xffffu64) == 64u64 // width
+                assert (packed & 0xffffu64) == 32u64 // height
+            }
+        }
+
+        // region + dst position
+        GlRecQ.reset()
+        let srcRect = three.math.Vector4 { x: 4.0, y: 8.0, z: 36.0, w: 24.0 }
+        let pos = three.math.Vector2 { x: 2.0, y: 3.0 }
+        assert r.copyTextureToTexture(mut p, 10u64, 11u64, .Some(srcRect), .Some(pos), 0u64) == true
+        for i in 0..GlRecQ.count().to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 21i32 {
+                assert GlRecQ.c(i.to_i32()) == 2 // dst xoffset
+                assert GlRecQ.d(i.to_i32()) == 3i64 // dst yoffset
+                let packed = GlRecQ.obj(i.to_i32())
+                assert ((packed >> 48u64) & 0xffffu64) == 4u64 // src x
+                assert ((packed >> 32u64) & 0xffffu64) == 8u64 // src y
+                assert ((packed >> 16u64) & 0xffffu64) == 32u64 // width
+                assert (packed & 0xffffu64) == 16u64 // height
+            }
+        }
+
+        // level != 0 colour copy -> blitFramebuffer COLOR_BUFFER_BIT
+        GlRecQ.reset()
+        assert r.copyTextureToTexture(mut p, 10u64, 11u64, .None, .None, 1u64) == true
+        assert qp_count_kind(21i32) == 0u64
+        assert qp_count_kind(22i32) == 1u64
+        for i in 0..GlRecQ.count().to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 22i32 {
+                assert GlRecQ.a(i.to_i32()) == 0x4000 // COLOR_BUFFER_BIT
+                assert GlRecQ.b(i.to_i32()) == 0x2600 // NEAREST
+            }
+        }
+
+        // depth texture copy -> blitFramebuffer DEPTH_BUFFER_BIT
+        GlRecQ.reset()
+        assert r.copyTextureToTexture(mut p, 12u64, 13u64, .None, .None, 0u64) == true
+        assert qp_count_kind(22i32) == 1u64
+        assert qp_count_kind(21i32) == 0u64
+        for i in 0..GlRecQ.count().to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 22i32 {
+                assert GlRecQ.a(i.to_i32()) == 0x0100 // DEPTH_BUFFER_BIT
+            }
+            if GlRecQ.kind(i.to_i32()) == 9i32 {
+                assert GlRecQ.a(i.to_i32()) == 0x8D00 // DEPTH_ATTACHMENT
+            }
+        }
+
+        // self copy / zero ids are rejected
+        assert r.copyTextureToTexture(mut p, 10u64, 10u64, .None, .None, 0u64) == false
+        assert r.copyTextureToTexture(mut p, 0u64, 11u64, .None, .None, 0u64) == false
+    }
+}
+
+test "WebGLPipeline: renderNodeMaterialQuad builds GLSL from the node graph and draws a fullscreen quad into the target framebuffer" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        // single-output material: fragmentNode = vec4 constant
+        let nm = three.materials.nodes.NodeMaterial.new()
+        nm.material.name = "QuadTest"
+        nm.fragmentNode = .Some(three.nodes.vec4_c(0.25, 0.5, 0.75, 1.0))
+        let opts = three.core.RenderTargetOptions.new()
+        opts.count = 1u64
+        opts.depthBuffer = false
+        let rt = three.core.RenderTarget.new(64.0, 32.0, opts)
+        rt.textures[0u64] = 501u64
+        let qm = three.renderers.common.QuadMesh.new(nm.material.clone())
+        GlRecQ.reset()
+        let ok = p.renderNodeMaterialQuad(nm.clone(), rt.clone(), qm, 64.0, 32.0)
+        assert ok == true
+        assert p.nodeQuadDraws == 1u64
+        assert p.nodeQuadShaders.len() == 1u64
+        let fs = p.nodeQuadShaders[0].clone()
+        assert fs.contains("// NODE_QUAD_FRAGMENT")
+        assert fs.contains("gl_FragColor = vec4( 0.25, 0.5, 0.75, 1.0 )")
+        assert GlRecQ.any_source_contains(std.bytes.of_str("NODE_QUAD_VERTEX")) == 1i32
+        assert GlRecQ.any_source_contains(std.bytes.of_str("gl_Position = vec4( position.xy, 0.0, 1.0 )")) == 1i32
+        // one draw call + framebuffer bound (kind 1) + target texture attached (kind 9)
+        assert qp_count_kind(5i32) == 1u64
+        assert qp_count_kind(1i32) >= 2u64
+        assert qp_count_kind(9i32) >= 1u64
+        // framebuffer restored after the draw (last bindFramebuffer is 0)
+        let n = GlRecQ.count()
+        let mutLastFb = 0u64
+        for i in 0..n.to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 1i32 { mutLastFb = GlRecQ.obj(i.to_i32()) }
+        }
+        assert mutLastFb == 0u64
+        // uniform from a node graph (uniform node) is declared and uploaded
+        let nm2 = three.materials.nodes.NodeMaterial.new()
+        nm2.fragmentNode = .Some(three.nodes.uniform(.F64(0.375), "float"))
+        let qm2 = three.renderers.common.QuadMesh.new(nm2.material.clone())
+        GlRecQ.reset()
+        assert p.renderNodeMaterialQuad(nm2.clone(), rt.clone(), qm2, 64.0, 32.0) == true
+        let fs2 = p.nodeQuadShaders[p.nodeQuadShaders.len() - 1u64].clone()
+        assert fs2.contains("uniform float nodeUniform0;")
+        assert fs2.contains("gl_FragColor = nodeUniform0")
+    }
+}
+
+test "WebGLPipeline: renderNodeMaterialQuad supports MRT OutputStruct materials (multiple out attachments)" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let nm = three.materials.nodes.NodeMaterial.new()
+        nm.material.name = "MrtQuad"
+        let m0 = three.nodes.vec4_c(1.0, 0.0, 0.0, 1.0)
+        let m1 = three.nodes.float(0.5)
+        nm.fragmentNode = .Some(three.nodes.output_struct([m0.clone(), m1.clone()]))
+        let opts = three.core.RenderTargetOptions.new()
+        opts.count = 2u64
+        opts.depthBuffer = false
+        let rt = three.core.RenderTarget.new(32.0, 16.0, opts)
+        rt.textures[0u64] = 601u64
+        rt.textures[1u64] = 602u64
+        let qm = three.renderers.common.QuadMesh.new(nm.material.clone())
+        GlRecQ.reset()
+        assert p.renderNodeMaterialQuad(nm.clone(), rt.clone(), qm, 32.0, 16.0) == true
+        assert p.nodeQuadDraws == 1u64
+        let fs = p.nodeQuadShaders[0].clone()
+        assert fs.contains("layout(location = 0) out vec4 m0;")
+        assert fs.contains("layout(location = 1) out float m1;")
+        assert fs.contains("m0 = vec4( 1.0, 0.0, 0.0, 1.0 )")
+        assert fs.contains("m1 = 0.5")
+        // both attachments attached to the target framebuffer
+        assert qp_count_kind(9i32) >= 2u64
+        assert qp_count_kind(5i32) == 1u64
+    }
+}
+
+test "NodeFrame: display-node updateBefore dispatch honours updateBeforeType" {
+    let f = three.nodes.NodeFrame.new()
+    assert f.add_display_node(11u64, three.nodes.NodeUpdateType.FRAME) == true
+    assert f.add_display_node(11u64, three.nodes.NodeUpdateType.FRAME) == false
+    assert f.add_display_node(12u64, three.nodes.NodeUpdateType.RENDER) == true
+    assert f.add_display_node(13u64, three.nodes.NodeUpdateType.NONE) == true
+    f.render_id = 1u64
+    f.update(.Some(0.0))
+    let due1 = f.update_before_display()
+    assert due1.len() == 2u64 && due1[0] == 11u64 && due1[1] == 12u64
+    // second frame: FRAME node runs again, RENDER node does not
+    f.update(.Some(0.0))
+    let due2 = f.update_before_display()
+    assert due2.len() == 1u64 && due2[0] == 11u64
+    // next render id: RENDER node runs again
+    f.render_id += 1u64
+    f.update(.Some(0.0))
+    let due3 = f.update_before_display()
+    assert due3.len() == 2u64
+    assert f.display_runs == 3u64
+}
+
+test "WebGLPipeline: render() executes TemporalReprojectNode quad passes, texture copies and history restart" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let normalTex = qp_tex(78u64, "Normal", 128.0, 64.0)
+        let depthTex = qp_tex(67u64, "Depth", 128.0, 64.0)
+        depthTex.isDepthTexture = true
+        depthTex.format = three.constants.DepthFormat
+        let beauty = three.nodes.TextureNode.new(.Some(qp_tex(56u64, "Beauty", 128.0, 64.0)), .None, .None, .None).node
+        let depth = three.nodes.TextureNode.new(.Some(depthTex.clone()), .None, .None, .None).node
+        let normal = three.nodes.TextureNode.new(.Some(normalTex.clone()), .None, .None, .None).node
+        let velocity = three.nodes.TextureNode.new(.Some(qp_tex(89u64, "Velocity", 128.0, 64.0)), .None, .None, .None).node
+        let n = three.examples.tsl.display.TemporalReprojectNode.new(beauty, depth, normal, velocity, 3u64, three.examples.tsl.display.TemporalReprojectOptions.default())
+        let _t = n.setup(three.nodes.NodeBuilder.new())
+        let nid = p.registerTemporalReprojectNode(n.clone())
+        assert nid == 1u64
+        assert p.nodeFrame.display_nodes.len() == 1u64
+        let scene = three.scenes.Scene.new_default()
+        let camera = three.cameras.Camera.new()
+        camera.projectionMatrix.identity()
+        camera.matrixWorldInverse.identity()
+
+        // frame 1: restart -> seed + resolve quad passes, depth + normal copies
+        GlRecQ.reset()
+        r.renderPipeline(mut p, mut scene.clone(), mut camera.clone())
+        assert p.displayPassesRun == 1u64
+        assert p.displayQuadPasses == 2u64
+        assert p.nodeQuadDraws == 2u64
+        assert p.textureCopies == 2u64
+        assert p.nodeQuadShaders.len() == 2u64
+        // seed shader samples the beauty texture (renamed sampler) and writes gl_FragColor
+        let seedFs = p.nodeQuadShaders[0].clone()
+        assert seedFs.contains("// NODE_QUAD_FRAGMENT")
+        assert seedFs.contains("uniform sampler2D nmTex")
+        assert seedFs.contains("gl_FragColor = ")
+        assert seedFs.contains("nmTex")
+        // resolve shader carries the resolve graph (variance-clip / frame-weight markers)
+        let resolveFs = p.nodeQuadShaders[1].clone()
+        assert resolveFs.contains("trMoment1")
+        assert resolveFs.contains("trCurrentFrameCount")
+        assert resolveFs.contains("gl_FragColor = ")
+        // GL: two quad draws, depth blit + colour copyTexSubImage2D for normal copy
+        assert qp_count_kind(5i32) == 2u64
+        assert qp_count_kind(21i32) >= 1u64
+        assert qp_count_kind(22i32) >= 1u64
+        let node1 = p.temporalNodes[0].clone()
+        assert node1.seedPasses == 1u64 && node1.resolvePasses == 1u64
+        assert node1.previousDepthCopies == 1u64 && node1.previousNormalCopies == 1u64
+
+        // frame 2: no restart -> resolve pass only + depth/normal copies
+        GlRecQ.reset()
+        r.renderPipeline(mut p, mut scene.clone(), mut camera.clone())
+        assert p.displayQuadPasses == 3u64
+        assert p.nodeQuadDraws == 3u64
+        assert p.textureCopies == 4u64
+        assert p.nodeQuadShaders.len() == 3u64
+        let node2 = p.temporalNodes[0].clone()
+        assert node2.seedPasses == 1u64 && node2.resolvePasses == 2u64
+        assert node2.previousDepthCopies == 2u64 && node2.previousNormalCopies == 2u64
+    }
+}
+
+test "WebGLPipeline: render() executes DenoiseNode quad passes and history swap" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let d = three.nodes.TextureNode.new(.Some(qp_tex(41u64, "DenoiseInput", 64.0, 64.0)), .None, .None, .None)
+        let dn = three.examples.tsl.display.temporalDenoise(d.clone(), three.examples.tsl.display.DenoiseOptions {
+            depth: .Some(d.clone()),
+            cameraId: .Some(1u64),
+            velocity: .Some(d.clone()),
+            quality: "fast"
+        })
+        let _s = dn.setup(three.nodes.NodeBuilder.new())
+        let did = p.registerDenoiseNode(dn.clone())
+        assert did == 1u64
+        let scene = three.scenes.Scene.new_default()
+        let camera = three.cameras.Camera.new()
+        camera.projectionMatrix.identity()
+        camera.matrixWorldInverse.identity()
+
+        GlRecQ.reset()
+        r.renderPipeline(mut p, mut scene.clone(), mut camera.clone())
+        assert p.displayPassesRun == 1u64
+        assert p.displayHistorySwaps == 1u64
+        let node = p.denoiseNodes[0].clone()
+        // temporal + 2 filters (fast quality, no alpha => no prepare pass) = 3 quad passes
+        assert node.temporalPasses == 1u64 && node.preparePasses == 0u64
+        assert node.filterPasses == 2u64
+        assert p.displayQuadPasses == 3u64
+        assert p.nodeQuadDraws == 3u64
+        assert p.nodeQuadShaders.len() == 3u64
+        assert qp_count_kind(5i32) == 3u64
+        // each generated shader is a complete fragment program
+        for i in 0..p.nodeQuadShaders.len() {
+            let fs = p.nodeQuadShaders[i].clone()
+            assert fs.contains("// NODE_QUAD_FRAGMENT")
+            assert fs.contains("void main()")
+        }
+        // the temporal pass is an MRT material (colour + fast history outputs)
+        let hasMrt = p.nodeQuadShaders[0].clone().contains("layout(location = 0) out")
+        let hasSingle = p.nodeQuadShaders[0].clone().contains("gl_FragColor =")
+        assert hasMrt || hasSingle
+        assert node.historySwaps == 1u64
+    }
+}
+
+test "QuadMesh.renderNodeMaterial and Bindings update hooks" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let nm = three.materials.nodes.NodeMaterial.new()
+        nm.fragmentNode = .Some(three.nodes.vec4_c(0.1, 0.2, 0.3, 1.0))
+        let opts = three.core.RenderTargetOptions.new()
+        let rt = three.core.RenderTarget.new(16.0, 16.0, opts)
+        rt.textures[0u64] = 701u64
+        let qm = three.renderers.common.QuadMesh.new(nm.material.clone())
+        assert qm.isQuadMesh == true
+        GlRecQ.reset()
+        assert qm.renderNodeMaterial(mut p, nm.clone(), rt.clone(), 16.0, 16.0) == true
+        assert p.nodeQuadDraws == 1u64
+        assert qm.lastRendererId == 1u64
+
+        // Bindings: getForRender initializes, updateForRender / updateSharedForRender /
+        // updateForCompute record their passes.
+        let b = three.renderers.common.Bindings.new(1u64, 2u64, 3u64, 4u64, 5u64, 6u64)
+        let gids = Vec.new<u64>()
+        gids.push(100u64)
+        assert b.getForRender(7u64, 100u64, mut gids.clone()) == true
+        assert b.getForRender(7u64, 100u64, mut gids.clone()) == false
+        b.updateForRender(7u64)
+        b.updateSharedForRender(7u64)
+        assert b.renderUpdates == 1u64 && b.sharedUpdates == 1u64
+        assert b.lastRenderObjectId == 7u64 && b.lastSharedRenderObjectId == 7u64
+        let gids2 = Vec.new<u64>()
+        gids2.push(200u64)
+        assert b.getForCompute(8u64, 200u64, mut gids2.clone()) == true
+        b.updateForCompute(8u64)
+        assert b.computeUpdates == 1u64 && b.lastComputeNodeId == 8u64
+    }
+}

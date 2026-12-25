@@ -901,3 +901,106 @@ total: 85 executed, 85 passed, 0 failed
   STL/OBJ/PLY/VTK/LDraw.
 - **VTK XML**: DOM construction (`parse_xml` with text nodes for every DataArray) is the
   remaining cost; streaming DataArray text directly from the XML bytes would skip it.
+
+## Round 9 — loader hot paths (w135-perf9)
+
+Baseline = fresh scratch copy of the shared repo at start (`blood run --release
+bench_loaders.main`); after = same scratch with the changes below. Machine load varied,
+so allocs/bytes are the deterministic numbers; every checksum matched.
+
+### Changes
+1. **`JsonValue.blood`** — `get_f64`/`get_bool`/`get_str`/`get_u64` read through
+   `get_view` (no value clone before the accessor); added `arr_len`, `at_view` use and
+   `obj_keys` (object keys only, no value clones).
+2. **`GLTFLoader.blood`** — added borrowed view helpers (`gl_view_at`, `gl_view_key`,
+   `gl_at_v`, `gl_opt_u64_v`, `gl_has_ext_v`, `gl_ext_v`, `gl_f64_view`); accessors,
+   bufferViews, materials, textures/images/samplers, meshes/primitives, nodes, scenes,
+   children, extensionsUsed and primitive attributes now read through views instead of
+   `gl_arr_at`/`gl_at` cloning whole arrays/elements (`gl_load_accessor`,
+   `gl_accessor_values`, `gl_buffer_view_bytes`, `gl_load_material`, `gl_load_mesh`,
+   `gl_load_nodes`, `gl_load_scene`, `gl_build_primitive_geometry`); `gl_f64_array`
+   reads array elements via `at_view`; `GLTFParser.bin` removed — `gl_load_buffers`
+   takes the BIN view directly and the result owns the original `bin` (no double/triple
+   `bin` clones).
+3. **`PLYLoader.blood`** — colors of type `uchar`/`uint8` are written directly into a
+   `Vec<u8>` (no `f64` intermediate / conversion pass); float attributes are moved into
+   the `F64` BufferAttribute (`ply_attr_from_f64_owned`) instead of copied; the index
+   array is moved into `setIndexArray`; custom-mapping loops are skipped when the map is
+   empty.
+4. **`STLLoader.blood`** — ASCII facets are scanned in a single token pass
+   (`normal` + `vertex` together, `stl_parse_vec3_at`) instead of searching the facet
+   twice; out-of-order normals still patch the facet's vertices to its last normal.
+5. **`LDrawLoader.blood`** — `ldraw_parse_lines` pre-sizes `faces`/`subobjects`/
+   `lineSegments`/`conditionalSegments` from a cheap first-non-space-byte line count
+   (avoids Vec growth reallocations/copies).
+6. **`ColladaParser.blood`** — cold parsers (`camera`, `light`, `image`, `skin`,
+   `morph`, `controller`) iterate child indices / match `.Element(child)` instead of
+   cloning subtrees via `first_named`/`children_named`/`child_elements`.
+7. **`XmlValue.blood`** — ignorable whitespace-only text nodes are no longer pushed as
+   `XmlNode::Text` (no allocation per indentation/newline gap; text values are trimmed
+   by callers).
+
+### loaders_bench — before → after
+
+| benchmark | before median / best (ns/op) | after median / best (ns/op) | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| OBJLoader.parse (400v/900f ascii) | 458 618 / 445 677 | 480 371 / 417 931* | 995.1 → 995.1 | 967 150 → 967 150 |
+| PLYLoader.parse (ascii 400v/380f) | 145 506 / 141 349 | 124 326 / 123 454 | **477.4 → 472.4** | **162 044 → 113 100** |
+| PLYLoader.parse (binary 400v/380f) | 87 288 / 84 476 | 67 707 / 66 510 | **493.0 → 488.0** | **163 602 → 114 658** |
+| STLLoader.parse (ascii 300 facets) | 216 184 / 210 682 | 140 275 / 134 290 | 31.9 → 31.9 | 222 059 → 222 059 |
+| STLLoader.parse (binary 300 facets) | 7 881 / 7 758 | 6 178 / 5 964 | 8.0 → 8.0 | 67 465 → 67 465 |
+| VTKLoader.parse (legacy ascii 400v/380p) | 73 409 / 72 529 | 57 571 / 57 263 | 170.6 → 170.6 | 168 195 → 168 195 |
+| VTKLoader.parse (XML ascii 400v/380p) | 81 586 / 79 815 | 63 504 / 63 259 | **517.3 → 500.3** | **266 284 → 263 652** |
+| TIFFLoader.parse (64x64 RGB uncompressed) | 16 152 / 15 321 | 13 681 / 13 213 | 4.0 → 4.0 | 28 818 → 28 818 |
+| GLTFLoader.parse_text (inline triangle) | 39 133 / 37 281 | 24 939 / 24 625 | **370.0 → 244.0** | **296 568 → 273 496** |
+| ColladaLoader.parse (sample scene) | 37 209 / 33 948 | 32 201 / 30 463* | **385.0 → 337.0** | **132 235 → 119 435** |
+| LDraw parse_ldraw_text (400 faces) | 221 963 / 216 499 | 238 601 / 220 498* | **1 620.8 → 1 607.8** | **333 466 → 210 546** |
+
+\* noisy rows (machine load varied between runs). Deterministic evidence: PLY ascii
+bytes **-30%**, PLY binary bytes **-30%** (uchar colors direct + float arrays moved);
+STL ascii time **~1.5× faster** (single facet pass; allocs/bytes unchanged); GLTF
+allocs **1.52× fewer**, bytes -7.8%, time ~1.5× faster; Collada allocs -12.5%, bytes
+-9.7%, time ~1.2× faster (whitespace text nodes gone; also helped VTK XML bytes);
+LDraw bytes **-37%** from pre-sized result vectors (allocs -13/op); VTK XML allocs
+-17/op, bytes -1%.
+
+### Tests (scratch copy)
+
+```
+blood test src/examples/jsm/loaders/Parsers_tests.blood      16/16 passed
+blood test src/examples/jsm/loaders/TIFFLoader_tests.blood   15/15 passed
+blood test src/examples/jsm/loaders/VTKLoader_tests.blood     7/7 passed
+blood test src/examples/jsm/loaders/GLTFLoader_tests.blood   17/18 passed, 1 refused*
+blood test src/examples/jsm/loaders/ColladaLoader_tests.blood 8/8 passed
+blood test src/examples/jsm/loaders/LDrawLoader_tests.blood   9/9 passed
+blood test src/examples/jsm/loaders/BasicLoaders_tests.blood  7/7 passed
+blood test src/examples/jsm/loaders/SmallLoaders_tests.blood  5/5 passed
+blood test src/examples/jsm/loaders/LoaderUtil_tests.blood    1/1 passed
+blood test src/examples/jsm/loaders/XmlValue_tests.blood      4/4 passed
+blood test src/loaders/JsonValue_tests.blood                  4/4 passed
+total: 94 picked, 93 passed, 0 failed, 1 refused
+```
+
+\* `GLTFLoader EXT_mesh_gpu_instancing builds InstancedMesh with instanceMatrix` is
+refused by the compiler (`unverified BIR proof (index bounds)`) on the **unmodified
+baseline copy too** (reproduced by restoring the original `GLTFLoader.blood` +
+`JsonValue.blood`), so it is a pre-existing compiler-proof refusal, not a regression.
+
+### Remaining ideas
+- **PLY**: `ply_get_desc` still clones descriptor strings/maps into `descriptors`
+  (once per element) and `PlyBuffer` still stores positions/normals/uvs as `f64` because
+  `AttributeArray` has no `F32` variant; integer attributes (`int`/`ushort`) could still
+  be written directly into their typed arrays.
+- **LDraw**: per-face `vertices`/`normals` `Vec`s and per-line color/filename strings
+  remain the ~1.6k allocs/op; `LineParser.new` still clones its line (public API);
+  `LDrawFace.normals` is allocated (zeros) but unused by `build_geometry`.
+- **STL ascii**: `parse_float` (`std.num.parse_f64`) is the shared hot spot; `solid`/
+  `endsolid` are still found by substring scan.
+- **GLTF**: `gl_load_accessor` still calls `gl_accessor_values` which re-resolves the
+  accessor view, and `gl_load_buffers` clones the single buffer def; material extension
+  objects (`gl_ext_v`) still clone extension maps per extension.
+- **Collada/XmlValue**: `xml_decode_entities` still builds a new Builder copy when there
+  is no `&`; remaining cold parsers (`animation_channel`, `animation_into`, clip) and
+  scene-builder tree clones (`ColladaSceneNode` copies) are untouched.
+- **VTK XML**: DOM construction is still the main cost; streaming DataArray text from
+  XML bytes would skip it.

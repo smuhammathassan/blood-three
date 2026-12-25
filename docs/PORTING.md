@@ -921,7 +921,8 @@ Status by area, with the remaining partial ports called out:
   `ShadowFilterNode`, `IESSpotLightNode`, `ProjectorLightNode`, `RectAreaLightNode`,
   `PointShadowNode`, `Hash`/`RangeNode`, `PMREMNode.setup`, `ClippingNode`),
   Denoise/TemporalReproject/ReprojectedBeauty full (w124: ordered quad-pass/copy
-  plans from `updateBefore`; host still executes the quads/copies), perf round 6 landed (w108).
+  plans from `updateBefore`; w134: renderer executes the quads/copies via
+  `renderNodeMaterialQuad` / `copyTextureToTexture` during `renderPipeline`), perf round 6 landed (w108).
   Open: `DynamicLightsNode` batching inverted / data nodes never given lights,
   `PMREMNode` 2D texture + placeholder uv, `LightsNode` `.RectArea`
   `float32_filterable`, `build_node` does not call `LightsNode.setup`, `TSLCore`
@@ -950,10 +951,15 @@ Status by area, with the remaining partial ports called out:
   now does the same (history 1/2, resolve 3/4, previous depth 5, previous normal 6 —
   unique per node role, so history ≠ resolve and the normal→previous copy writes to a
   distinct previous-normal texture, never onto the current normal). The quad draws /
-  texture copies themselves remain
-  host-driven: Blood has no working display quad-pass executor (see
-  [renderer-webgl.md](renderer-webgl.md) "Display-node quad passes" for the exact
-  renderer API needed).
+  texture copies are now executed by the WebGL pipeline (w134): `NodeFrame`
+  display-node `updateBefore` dispatch, `renderNodeMaterialQuad` (NodeMaterial node
+  graph → GLSL / uniforms / textures / MRT framebuffer fullscreen quad),
+  `copyTextureToTexture` (`copyTexSubImage2D` / `blitFramebuffer`) and
+  `TemporalReprojectNode.executePlan` / `DenoiseNode.executePlan` run the planned
+  passes and copies during `renderPipeline`; `QuadMesh.renderNodeMaterial` and
+  `Bindings.updateFor*` are wired too (see [renderer-webgl.md](renderer-webgl.md)
+  "Display-node quad passes"). Remaining limits: `executePlan` passes no camera
+  snapshot (`camera = None`), and the recording stub is the only exercised backend.
 - **Loaders / exporters** — 73/73 loader files, 309/309 tests; w106/w118 upgraded
   VRML (tokenizer/parser/node builders, Billboard/Fog/Sensors/Sound/Script,
   VRML1.0 basics), 3MF (beam-lattice/implicit/textures), KTX2 (Zstd hook), DRACO

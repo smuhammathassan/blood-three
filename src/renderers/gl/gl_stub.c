@@ -872,7 +872,13 @@ void gl_texImage2DSource(GlContext ctx, int32_t target, int32_t level, int32_t i
 void gl_texImage3D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t depth, int32_t border, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texSubImage2DSource(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t format, int32_t kind, uint64_t source) {}
-void gl_copyTexSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t x, int32_t y, int32_t width, int32_t height) {}
+// kind 21 copyTexSubImage2D: a=target, b=level, c=xoffset, d=yoffset,
+// obj = (x<<48)|(y<<32)|(width<<16)|height (16-bit fields).
+void gl_copyTexSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)ctx;
+    uint64_t packed = ((uint64_t)(x & 0xffff) << 48) | ((uint64_t)(y & 0xffff) << 32) | ((uint64_t)(width & 0xffff) << 16) | (uint64_t)(height & 0xffff);
+    gl_rec_push(21, target, level, xoffset, yoffset, packed);
+}
 void gl_copyTexSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t zoffset, int32_t x, int32_t y, int32_t width, int32_t height) {}
 void gl_texSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t zoffset, int32_t width, int32_t height, int32_t depth, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texElementSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t x, int32_t y, uint64_t image, int32_t width, int32_t height) {}
@@ -892,7 +898,13 @@ void gl_framebufferTextureLayer(GlContext ctx, int32_t target, int32_t attachmen
 void gl_readBuffer(GlContext ctx, int32_t src) {}
 void gl_renderbufferStorage(GlContext ctx, int32_t target, int32_t internalformat, int32_t width, int32_t height) {}
 void gl_renderbufferStorageMultisample(GlContext ctx, int32_t target, int32_t samples, int32_t internalformat, int32_t width, int32_t height) {}
-void gl_blitFramebuffer(GlContext ctx, int32_t src_x0, int32_t src_y0, int32_t src_x1, int32_t src_y1, int32_t dst_x0, int32_t dst_y0, int32_t dst_x1, int32_t dst_y1, int32_t mask, int32_t filter) {}
+// kind 22 blitFramebuffer: a=mask, b=filter, c=src_x0, d=src_y0,
+// obj = (src_x1<<48)|(src_y1<<32)|(dst_x0<<16)|dst_y0 (16-bit fields).
+void gl_blitFramebuffer(GlContext ctx, int32_t src_x0, int32_t src_y0, int32_t src_x1, int32_t src_y1, int32_t dst_x0, int32_t dst_y0, int32_t dst_x1, int32_t dst_y1, int32_t mask, int32_t filter) {
+    (void)ctx;
+    uint64_t packed = ((uint64_t)(src_x1 & 0xffff) << 48) | ((uint64_t)(src_y1 & 0xffff) << 32) | ((uint64_t)(dst_x0 & 0xffff) << 16) | (uint64_t)(dst_y0 & 0xffff);
+    gl_rec_push(22, mask, filter, src_x0, src_y0, packed);
+}
 void gl_invalidateFramebuffer(GlContext ctx, int32_t target, int32_t* attachments, size_t attachments_len) {}
 void gl_drawBuffers(GlContext ctx, int32_t* buffers, size_t buffers_len) { (void)ctx; gl_rec_push(10, (int32_t)buffers_len, 0, 0, 0, (buffers_len > 0 && buffers) ? (uint64_t)buffers[0] : 0); }
 uint64_t gl_createBuffer(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0xB000ull + (gl_rec_next_buf++)) : 0ull; }

@@ -364,36 +364,54 @@ WebGL renderer layer is:
 - **Facade push-back** — only `shadowMap` settings and `background.premultipliedAlpha`
   are pushed facade → pipeline before a frame; mutations to the other facade mirrors
   (`r.state`, `r.programCache`, …) are not forwarded.
-- **Display-node quad passes (TSL display nodes)** — `TemporalReprojectNode` and
-  `DenoiseNode` produce complete ordered pass plans from their `updateBefore` state
-  machines (`TemporalReprojectPassPlan.passes` / `.copies`, `DenoisePassPlan.passes`
-  with material names, target kinds and texture ids), but the renderer cannot execute
-  them yet: `NodeFrame` never dispatches display nodes' `updateBefore`, `QuadMesh.render`
-  is a no-op stub, and `WebGLRendererPipeline` has no `NodeMaterial` path (no
-  fragment-graph → GLSL assembly, no `NodeUniform` upload, no multi-attachment render
-  target framebuffer for `count > 1`). Exact API needed:
-  1. `renderNodeMaterialQuad( material: NodeMaterial, target: RenderTarget, width, height )`
-     — assemble the material's `fragmentNode` via `NodeBuilder` into a fullscreen-triangle
-     fragment program (precision/defines/uniform declarations, `screenCoordinate` →
-     `gl_FragCoord`, `uv()` varying, `outputStruct` → MRT `layout(location = N) out vec4`),
-     bind the target framebuffer with all `count` colour attachments (and the depth
-     texture when present), upload the graph's `NodeUniform`s, draw one quad and restore
-     the previous target/viewport/material cache (the existing `drawFullscreenQuad` helper
-     and `ensureOutputTargetFramebuffer` only cover single-texture `ShaderMaterial`s).
-  2. `copyTextureToTexture( srcTextureId, dstTextureId )` for `accumulate` resolve→history
-     and previous-depth/normal copies (a `copyTexSubImage2D` / `blitFramebuffer` path;
-     only the WebGL-fallback backend has `copyTextureToTexture`, the recording pipeline
-     has none). The previous-normal / previous-depth nodes are bound to distinct previous
-     textures (TemporalReprojectNode ids: history 1/2, resolve 3/4, previous depth 5,
-     previous normal 6; DenoiseNode targets get consecutive ids from `dn_with_ids`), so
-     the planned copies are never self-copies — until a renderer copy exists the host
-     must execute them. Note `DenoiseNode.updateBefore(w, h)` runs with no camera
-     (jitter/view-height/footprint/previous-matrix updates are skipped); use
-     `updateBeforeWithCamera` when a camera snapshot is available.
-  3. Renderer-state save/restore (`RendererUtils.resetRendererState` /
-     `restoreRendererState`) and per-pass `setRenderTarget` / viewport around the plan.
-  Adding this is a new renderer feature (not a minimal hook), so the pipeline was left
-  untouched and the plans are the node-side contract.
+- **Display-node quad passes (TSL display nodes)** — implemented (w134). The
+  WebGL pipeline now executes display-node pass plans:
+  1. `WebGLRenderer.renderNodeMaterialQuad( p, material_node, target, quad_mesh,
+     width, height )` (pipeline method `WebGLPipeline.renderNodeMaterialQuad` with
+     the same arguments) — `buildNodeQuadShader` builds the material's GLSL from its
+     node graph (`fragmentNode` directly, or `NodeMaterial.build_with_builder` for a
+     full node material): builder `NodeUniform`s become `uniform` declarations +
+     `ShaderMaterial` uniform values, sampled `TextureNode`s become `nmTex<N>`
+     samplers bound to their texture ids (original names with spaces/slashes are
+     rewritten), `OutputStruct` graphs become MRT `layout(location = N) out` outputs
+     with GLSL3, everything else writes `gl_FragColor`. The generated program is
+     registered as a `ShaderMaterial` and drawn with `drawFullscreenQuad` into
+     `ensureNodeTargetFramebuffer( target )` (all `count` colour attachments + the
+     depth texture when present), restoring framebuffer / viewport / material caches.
+  2. `WebGLRenderer.copyTextureToTexture( p, srcTextureId, dstTextureId, srcRegion,
+     dstPosition, level )` (pipeline wrapper without the renderer) — render-target /
+     depth textures are copied GPU-side via the scratch `_srcFramebuffer` /
+     `_dstFramebuffer`: `framebufferTexture2D` + `copyTexSubImage2D` for level-0
+     colour copies, `blitFramebuffer( COLOR_BUFFER_BIT )` for level != 0 and
+     `blitFramebuffer( DEPTH_BUFFER_BIT )` for depth textures; `srcRegion` is
+     `Vector4( minX, minY, maxX, maxY )`, `dstPosition` `Vector2( x, y )`. GL stub
+     records the calls as event kinds 21 (`copyTexSubImage2D`) / 22
+     (`blitFramebuffer`). CPU-data upload paths (DataTexture/CompressedTexture source
+     without render-target properties) are not implemented — only GPU-side copies.
+  3. `NodeFrame.update_before_display()` — display nodes registered via
+     `add_display_node( id, updateBeforeType )` are scheduled with the FRAME / RENDER /
+     OBJECT bookkeeping and return the due ids. `WebGLPipeline.registerTemporalReprojectNode`
+     / `registerDenoiseNode` register a node with `p.nodeFrame`;
+     `renderPipeline` calls `WebGLRenderer.updateNodeFrameDisplayNodes` before the
+     shadow / scene passes, which runs `TemporalReprojectNode.executePlan` /
+     `DenoiseNode.executePlan` (state machine + `renderNodeMaterialQuad` for every
+     planned pass + `copyTextureToTexture` for every planned copy) at the drawing
+     buffer size. History rebinding / ping-pong swap state is applied by the state
+     machine; counters: `p.displayPassesRun`, `p.displayQuadPasses`,
+     `p.displayTextureCopies`, `p.displayHistorySwaps`, `p.nodeQuadDraws`,
+     `p.nodeQuadShaders`, `p.textureCopies`, `p.copiedTextureSrc/Dst`.
+  4. `QuadMesh.renderNodeMaterial( pipeline, material_node, target, width, height )`
+     binds the material and draws through `renderNodeMaterialQuad`; `QuadMesh.render`
+     still only records the renderer id. `Bindings.updateForRender` /
+     `updateForCompute` / `updateSharedForRender` record their passes and counters
+     (`renderUpdates`, `computeUpdates`, `sharedUpdates`, last ids).
+  Limitations: `executePlan` passes `camera = None` to the display nodes (jitter /
+  view-height / footprint / previous-matrix updates that need a camera snapshot are
+  skipped; call `updateBeforeWithCamera` directly with a snapshot when needed); the
+  renderer camera is not converted to a `ReprojectionCamera`; display materials are
+  built with an empty `NodeMaterialBuildOptions` (no lights / PBR variants for
+  `fragmentNode`-only display graphs); only the recording stub (no real GL driver)
+  has been exercised.
 - **PMREM background** — covered by the recording-stub test `PMREM background:
   ENVMAP_TYPE_PMREM define, PMREM handle bound at box draw, lod uniforms`
   (`WebGLRendererPmrem_tests.blood`): a PMREM cube `scene.backgroundTexture` is bound
