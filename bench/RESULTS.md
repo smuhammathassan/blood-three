@@ -439,3 +439,135 @@ pipeline", WebGLRendererPipeline_tests.blood:451) and the one refusal
 with the HEAD sources (other agents' in-flight renderer changes), and
 WebGLRendererShadowGpu_tests.blood currently references an undefined `shadowTargetView`
 in the shared tree; neither is caused by this round.
+
+## Round 5 — math/geometry/raycast/animation hot loops (typed-array fast paths, binding cache)
+
+Machine was quiet during this round (load ≈ 4–5, not shared with heavy compiles), so the
+absolute ns/op values are much lower than in Rounds 1–4 (e.g. `Vector3.add` ≈ 1.0 ns,
+`Mesh.raycast box hit` ≈ 10 µs at the Round 5 baseline instead of ~77 µs). Both the
+before and after columns below are from the same quiet period; untouched suites
+(math, scene) were re-run and differ only by load noise (math rows are within ±3 %,
+`Quaternion.slerp (near)` row is bench noise — see note below).
+
+### What was changed (formulas untouched, all checksums identical)
+
+1. **`src/core/BufferGeometry.blood` — typed-array fast paths for bounds + normals.**
+   - `geom_box_from_attribute` (used by `computeBoundingBox` and `computeBoundingSphere`):
+     when the position attribute is a non-normalized `.F64` array with `itemSize >= 3`,
+     the loop reads the backing `Vec<f64>` directly (one variant dispatch per call instead
+     of three `getX/getY/getZ` dispatches + normalized checks + `index*itemSize` per vertex).
+   - `computeBoundingSphere` radius loop: same direct-array loop (`dx*dx + dy*dy + dz*dz`
+     with the same operand order as `distanceToSquared`).
+   - `computeVertexNormals`: new `geom_accum_normals_indexed` / `geom_accum_normals_nonindexed`
+     / `geom_normalize_normals_owned` helpers write the owned normal `Vec<f64>` directly
+     (same cross-product operand order and same A/B/C write order as the generic loop, so
+     degenerate shared-vertex triangles behave identically). The generic `getX/setXYZ`
+     loops remain as the fallback for non-F64 or normalized attributes.
+2. **`src/core/BufferAttribute.blood` — `applyMatrix4`, `applyNormalMatrix`,
+   `transformDirection`** got the same `.F64`/`itemSize == 3`/non-normalized fast path
+   (one variant dispatch per attribute instead of per component; used by
+   `BufferGeometry.applyMatrix4/translate/rotate/scale/center`).
+3. **`src/objects/Mesh.blood` — raycast fast path.**
+   - `_computeIntersections`: for plain float positions with no morph targets, the
+     triangle loop reads `pv[a*3 …]` directly, and for `U16` / `U32` index arrays
+     (`mesh_scan_indexed_u16` / `mesh_scan_indexed_u32`) reads the index `Vec` directly
+     instead of `index.getX(i)` per corner. Other index types / non-F64 positions /
+     morph targets fall through to the original loop.
+   - The ray/triangle test (`ray.intersectTriangle`) now runs inline in the fast loop;
+     the hit-record build (barycoord, uv, uv1, normal, face normal, group material) moved
+     to `mesh_fill_hit` / `mesh_emit_hit`, which only run for triangles that actually hit
+     and pass near/far. `Mesh.raycast` no longer initialises a throw-away identity matrix
+     before copying `matrixWorld`.
+4. **`src/animation/AnimationAction.blood` / `AnimationMixer.blood` — per-track binding
+   index cache.** `AnimationAction.bindingCache: Vec<u64>` memoises
+   `findBindingForTrack`'s `(rootKey, track path)` string scan result (`std.u64.MAX` =
+   unresolved). Every path that reorders/shrinks `mixer.bindings` goes through
+   `swapBindings` / `truncateBindings`, which call `invalidateBindingCaches` so cached
+   indices can never go stale (pushing a new binding at the end leaves indices valid).
+5. **`src/examples/jsm/utils/BufferGeometryUtils.blood` — `mergeVertices`.**
+   Quantisation loop reads a plain float attribute array directly; `bgu_remap_attribute`
+   copies `.F64 → .F64` directly (both keep the generic fallbacks).
+
+### geometry_bench — before → after (ns/op, quiet machine)
+
+| benchmark | before median / best | after median / best | speed-up (best) |
+|---|---:|---:|---:|
+| SphereGeometry(32x16).computeVertexNormals | 85 494 / 84 180 | 17 643 / 17 441 | **4.8×** |
+| BoxGeometry(8^3).computeVertexNormals | 71 171 / 68 007 | 14 405 / 14 014 | **4.9×** |
+| SphereGeometry(32x16).computeBoundingBox | 8 303 / 7 936 | 1 238 / 1 223 | **6.5×** |
+| SphereGeometry(32x16).computeBoundingSphere | 11 658 / 11 382 | 2 113 / 2 075 | **5.5×** |
+| mergeVertices(Box 4^3 non-indexed) | 37 840 / 36 320 | 23 955 / 23 793 | **1.5×** |
+| BoxGeometry.new(1,1,1,1,1,1) | 668 / 660 | 637 / 611 | unchanged (noise) |
+| BoxGeometry.new(2,2,2,8,8,8) | 6 048 / 5 942 | 5 940 / 5 852 | unchanged (noise) |
+| SphereGeometry.default() (32x16) | 14 463 / 13 732 | 13 719 / 13 363 | unchanged (noise) |
+| SphereGeometry.new(64x32) | 82 343 / 64 222 | 52 594 / 51 290 | unchanged code (noise) |
+
+### raycast_bench — before → after (ns/op, quiet machine)
+
+| benchmark | before median / best | after median / best | speed-up (best) |
+|---|---:|---:|---:|
+| Mesh.raycast box(4^3) hit | 10 668 / 10 306 | 4 030 / 3 911 | **2.6×** |
+| Mesh.raycast box(4^3) 16-ray grid (per 16 rays) | 155 448 / 151 108 | 51 699 / 49 610 | **3.0×** |
+| Mesh.raycast sphere(32x16) hit | 49 976 / 49 599 | 13 767 / 13 684 | **3.6×** |
+| Mesh.raycast box(4^3) miss (bounding sphere) | 17.1 / 16.7 | 15.7 / 15.7 | unchanged (early out) |
+| Mesh.raycast box(4^3) near miss (bounding box) | 16.8 / 16.8 | 15.8 / 15.7 | unchanged |
+| Raycaster.intersectObject (no hook) | 7.6 / 5.7 | 4.8 / 4.6 | unchanged (walk/sort only, noise) |
+
+### animation_bench — before → after (ns/op, quiet machine)
+
+| benchmark | before median / best | after median / best | allocs/op | note |
+|---|---:|---:|---:|---|
+| AnimationMixer.update (10-track rig) | 1 008 / 952 | 549 / 515 | 0.002 → 0.002 | **~1.85×** (untouched rows drifted ~0.84× with load, so ~1.5× from the cache) |
+| AnimationMixer.update (1 vector track) | 66.9 / 64.9 | 53.0 / 50.6 | 0.000 → 0.000 | cache skips the binding scan |
+| AnimationMixer.update (1 quaternion track) | 196.3 / 195.5 | 157.0 / 152.9 | 0.000 → 0.000 | dominated by `slerpFlat` trig |
+| Interpolant.evaluate (linear) | 10.5 / 10.3 | 9.2 / 8.7 | 0 → 0 | not modified (load drift) |
+| Interpolant.evaluate (quaternionLinear) | 86.6 / 85.5 | 68.7 / 67.8 | 0 → 0 | not modified (load drift) |
+| PropertyMixer.accumulate+apply (vector) | 25.8 / 25.5 | 21.6 / 21.5 | 0 → 0 | not modified (load drift) |
+
+### alloc_bench — before → after (deterministic columns unchanged)
+
+| benchmark | allocs/op | bytes/op | median ns/op before → after |
+|---|---:|---:|---|
+| SphereGeometry(32x16).computeVertexNormals | 2.02 → 2.02 | 27 091 → 27 091 | 89 120 → 17 720 |
+| SphereGeometry(32x16).computeBoundingSphere | 0.005 → 0.005 | 36.7 → 36.7 | 13 994 → 2 252 |
+| Mesh.raycast box(4^3) hit | 0.028 → 0.028 | 50.2 → 50.2 | 11 131 → 4 060 |
+| (all other rows) | unchanged | unchanged | lower only by machine load |
+
+### math / scene (no code changes this round)
+
+`src/math/*` (Vector3, Matrix4, Matrix3, Quaternion, Box3, Frustum, Sphere) and
+`src/core/Object3D.blood` were inspected; the hot methods were already allocation-free
+leaf code. Two experiments were tried and reverted because they gave no measurable gain:
+passing the parent world matrix as a slice in `Object3D.updateWorldMatrixFromParent`
+(2 192 → 2 192 ns for the 129-node tree) and inlining `Matrix4.compose` into
+`Object3D.updateMatrix` (~4 %, within noise). `Quaternion.slerp (near, lerp+normalize)`
+is actually exercising the **far** (acos+3·sin) branch: the bench's `setFromAxisAngle`
+quaternions use an unnormalised axis, so `dot ≈ 0.98 < 0.9995`. `acos`/`sin` are ~6–9 ns
+here, and the 2× difference vs `Quaternion.slerp` is simply two `slerp` calls per
+iteration (both benches take the same branch).
+
+### Tests
+
+```
+blood test src/math src/core src/objects src/animation src/geometries \
+           src/examples/jsm/utils/BufferGeometryUtils_tests.blood
+  ok listed=0 picked=648 executed=7 passed=648 failed=0 skipped=0 refused=0 cached=641
+```
+
+(All 648 cases passed; a broader `src/examples/jsm/utils` run picks up two pre-existing
+`refused` definitions in `ShadowMapViewerGPU.blood` unrelated to this round.)
+
+### Remaining ideas
+
+- `Object3D.updateMatrixWorld` still costs ~16 ns/node; `updateMatrix` → `Matrix4.compose`
+  is a non-inlined call chain per node. A compiler-side always-inline hint (or a
+  `Matrix4.composeElements` helper) would be needed to flatten it.
+- `Mesh.raycast`: `getVertexAttribute` (uv / normal / uv1) still does a string-keyed map
+  lookup per corner on each hit triangle; hits are rare so this only matters for dense
+  hit sets (e.g. many overlapping meshes).
+- `BufferGeometry.applyMatrix4` still clones the position/normal/tangent attributes out
+  of the `attributes` map and writes them back (`std.Map` has no mutable borrow); a
+  `get_mut`-style map API would remove one full array copy per call.
+- `Quaternion.slerp` far branch recomputes `sin(theta)` twice via the two `sin(...)/sin`
+  divisions; could share one reciprocal (`s = sin(s0*theta) * invSin`), but that changes
+  rounding slightly, so it was left alone.
