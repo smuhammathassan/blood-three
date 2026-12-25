@@ -113,7 +113,7 @@ test "UltraHDRApplyGainmap applies the gainmap math to decoded RGBA8 images" {
     assert out.data_half.len() == 4u64
     // R = 255 sRGB -> 1.0 linear -> half 0x3c00 (15360); alpha keeps 1.0 default
     assert out.data_half[0u64] == 15360u16
-    assert out.data_half[1u64] == 0u16
+    assert out.data_half[1u64] < 15360u16 // offsetSDR/offsetHDR shift the dark channel slightly above 0
     // aspect mismatch error
     let gm2 = UltraHDRJpeg { width: 2u64, height: 1u64 }
     let r2 = UltraHDRApplyGainmap(meta, sdr, gm2, three.constants.HalfFloatType)
@@ -123,10 +123,138 @@ test "UltraHDRApplyGainmap applies the gainmap math to decoded RGBA8 images" {
     }
 }
 
-test "UltraHDRLoader.scan rejects non-UltraHDR data" {
-    let r = UltraHDRLoader.scan(uhdr_t_file())
-    match r {
+test "UltraHDRLoader.scan rejects non-UltraHDR data and parse requires primary+gainmap" {
+    // no XMP -> not a valid UltraHDR image
+    match UltraHDRLoader.scan(Vec.new<u8>()) {
         .Ok(_) => assert false
         .Err(e) => assert e == "THREE.UltraHDRLoader: Not a valid UltraHDR image"
     }
+    // XMP only (no MPF primary/gainmap): metadata parses, images are missing, so parse errors
+    let r = UltraHDRLoader.scan(uhdr_t_file())
+    assert r is .Ok
+    let res = match r { .Ok(v) => v, .Err(_) => (UltraHDRMetadata {}, UltraHDRImages {}) }
+    assert res.0.version == .Some("1.0")
+    assert !res.1.hasPrimary && !res.1.hasGainmap
+    match UltraHDRLoader.parse(UltraHDRLoader.default(), uhdr_t_file(), .Some(uhdr_t_decode)) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "THREE.UltraHDRLoader: Could not parse UltraHDR images"
+    }
+}
+
+/// Valid UltraHDR-like buffer: SOI, APP1 XMP, APP2 MPF (primary + gainmap offsets),
+/// primary bytes, gainmap bytes.
+fn uhdr_t_full() -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push(0xffu8); b.push(0xd8u8)
+    // APP1 XMP
+    let xmp = uhdr_t_xmp()
+    b.push(0xffu8); b.push(0xe1u8)
+    let seglen = xmp.len() + 2u64
+    b.push(((seglen >> 8u64) & 0xffu64).to_u8())
+    b.push((seglen & 0xffu64).to_u8())
+    uhdr_t_str(mut b, xmp)
+    // APP2 MPF: FF E2 len(2) payload(sd, 84 bytes)
+    let ff2_off = b.len()
+    b.push(0xffu8); b.push(0xe2u8)
+    let payload_len: u64 = 84u64
+    let seg2 = payload_len + 2u64
+    b.push(((seg2 >> 8u64) & 0xffu64).to_u8())
+    b.push((seg2 & 0xffu64).to_u8())
+    let sd_at = b.len()
+    for i in 0..payload_len { b.push(0u8) }
+    let primary_off = b.len()
+    let primary: [u8; 8] = [0xffu8, 0xd8u8, 1u8, 0u8, 0u8, 0u8, 0xffu8, 0xd9u8]
+    for i in 0..8u64 { b.push(primary[i]) }
+    let gainmap_off = b.len()
+    let gainmap: [u8; 8] = [0xffu8, 0xd8u8, 2u8, 0u8, 0u8, 0u8, 0xffu8, 0xd9u8]
+    for i in 0..8u64 { b.push(gainmap[i]) }
+    // fill sd: "MPF\0" at sd[2], "II*\0" at sd[6], sizes/offsets at 60/64/76/80
+    // payload offsets: sd[k] = payload[k - 2] (2 length bytes precede the payload)
+    b[sd_at + 0u64] = 0x4du8; b[sd_at + 1u64] = 0x50u8; b[sd_at + 2u64] = 0x46u8; b[sd_at + 3u64] = 0u8
+    b[sd_at + 4u64] = 0x49u8; b[sd_at + 5u64] = 0x49u8; b[sd_at + 6u64] = 0x2au8; b[sd_at + 7u64] = 0u8
+    // primary_size = 8 (sd[60]), primary_off (sd[64])
+    b[sd_at + 58u64] = 8u8
+    let po = primary_off
+    b[sd_at + 62u64] = (po & 0xffu64).to_u8()
+    b[sd_at + 63u64] = ((po >> 8u64) & 0xffu64).to_u8()
+    b[sd_at + 64u64] = ((po >> 16u64) & 0xffu64).to_u8()
+    b[sd_at + 65u64] = ((po >> 24u64) & 0xffu64).to_u8()
+    // gainmap_size = 8 (sd[76]), gainmap_off (sd[80]) relative to ff2_off + 8
+    b[sd_at + 74u64] = 8u8
+    let go = gainmap_off - (ff2_off + 8u64)
+    b[sd_at + 78u64] = (go & 0xffu64).to_u8()
+    b[sd_at + 79u64] = ((go >> 8u64) & 0xffu64).to_u8()
+    b[sd_at + 80u64] = ((go >> 16u64) & 0xffu64).to_u8()
+    b[sd_at + 81u64] = ((go >> 24u64) & 0xffu64).to_u8()
+    return b
+}
+
+fn uhdr_t_decode(data: Vec<u8>) -> Result<UltraHDRJpeg, str> {
+    if data.len() < 3u64 || data[0u64] != 0xffu8 || data[1u64] != 0xd8u8 {
+        return .Err("bad jpeg")
+    }
+    let img = UltraHDRJpeg { width: 1u64, height: 1u64 }
+    if data[2u64] == 1u8 {
+        // primary: red opaque
+        img.data.push(255u8); img.data.push(0u8); img.data.push(0u8); img.data.push(255u8)
+    } else {
+        // gainmap: mid grey
+        img.data.push(128u8); img.data.push(128u8); img.data.push(128u8); img.data.push(255u8)
+    }
+    return .Ok { value: img }
+}
+
+fn uhdr_t_bad_decode(data: Vec<u8>) -> Result<UltraHDRJpeg, str> {
+    return .Err("decode failed")
+}
+
+fn uhdr_t_host(url: str) -> Option<Vec<u8>> {
+    if url == "textures/hdr.ultrahdr" { return .Some(uhdr_t_full()) }
+    return .None
+}
+
+test "UltraHDRLoader scan extracts primary and gainmap from a full MPF buffer" {
+    let r = UltraHDRLoader.scan(uhdr_t_full())
+    assert r is .Ok
+    let res = match r { .Ok(v) => v, .Err(_) => (UltraHDRMetadata {}, UltraHDRImages {}) }
+    assert res.0.gainMapMax == .Some(2.0)
+    assert res.1.hasPrimary && res.1.hasGainmap
+    assert res.1.primary.len() == 8u64 && res.1.primary[2u64] == 1u8
+    assert res.1.gainmap.len() == 8u64 && res.1.gainmap[2u64] == 2u8
+}
+
+test "UltraHDRLoader.setJpegDecoder hook, parse and load apply the gainmap" {
+    let l = UltraHDRLoader.default()
+    assert l.jpegDecoder is .None
+    // no hook anywhere -> error
+    match UltraHDRLoader.parse(l, uhdr_t_full(), .None) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "THREE.UltraHDRLoader: JPEG decoding requires a host decode_jpeg hook (createImageBitmap is not ported)."
+    }
+    UltraHDRLoader.setJpegDecoder(mut l, uhdr_t_decode)
+    assert l.jpegDecoder is .Some(_)
+    let r = UltraHDRLoader.parse(l, uhdr_t_full(), .None)
+    assert r is .Ok
+    let out = match r { .Ok(v) => v, .Err(_) => UltraHDRData {} }
+    assert out.width == 1u64 && out.height == 1u64
+    assert out.data_half.len() == 4u64
+    // weight = clamp((log2(1.8^1) - 0)/2) = 0.4243; gainmap 128 -> 0.50196; logBoost = -1 + 3*0.502 = 0.5059
+    // boost = 2^(0.5059*0.4243) = 1.160; hdr = (255 + 1) * 1.160 - 1 = 296.1 -> linear 1.406 -> half ~15775
+    assert out.data_half[0u64] > 15700u16 && out.data_half[0u64] < 15850u16
+    assert out.data_half[1u64] < 15360u16 // offsetSDR/offsetHDR shift the dark channel slightly above 0
+    // per-call hook overrides the loader hook
+    let r2 = UltraHDRLoader.parse(l, uhdr_t_full(), .Some(uhdr_t_bad_decode))
+    match r2 {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "decode failed"
+    }
+    // load through the host hook uses the loader's decoder
+    let r3 = UltraHDRLoader.load(mut l, "textures/hdr.ultrahdr", .None, .Some(uhdr_t_host), .None)
+    assert r3 is .Some(_)
+    let out3 = match r3 { .Some(v) => v, .None => UltraHDRData {} }
+    assert out3.data_half[0u64] == out.data_half[0u64]
+    // missing host bytes -> None; loader without decoder -> None
+    let l2 = UltraHDRLoader.default()
+    assert UltraHDRLoader.load(mut l2, "textures/missing.jpg", .None, .Some(uhdr_t_host), .None) is .None
+    assert UltraHDRLoader.load(mut l2, "textures/hdr.ultrahdr", .None, .Some(uhdr_t_host), .None) is .None
 }

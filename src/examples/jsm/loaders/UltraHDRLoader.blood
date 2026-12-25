@@ -58,6 +58,8 @@ pub struct UltraHDRData {
 pub struct UltraHDRLoader {
     pub loader: three.loaders.Loader = three.loaders.Loader.default()
     pub type_: i64 = three.constants.HalfFloatType
+    /// Host JPEG decoder hook (replaces `createImageBitmap`): raw JPEG bytes -> RGBA8.
+    pub jpegDecoder: Option<fn(Vec<u8>) -> Result<UltraHDRJpeg, str>> = .None
 }
 
 pub fn UltraHDRLoader.new(manager: three.loaders.LoadingManager) -> UltraHDRLoader {
@@ -77,6 +79,15 @@ pub fn UltraHDRLoader.setCache(mut l: UltraHDRLoader, value: str) { l.loader.set
 /// `setDataType( value )`.
 pub fn UltraHDRLoader.setDataType(mut l: UltraHDRLoader, value: i64) {
     l.type_ = value
+}
+
+/// `setJpegDecoder( fn )` — attaches the host JPEG decoder hook used for the primary
+/// and gainmap images (Blood-only; replaces `createImageBitmap`/canvas).
+pub fn UltraHDRLoader.setJpegDecoder(
+    mut l: UltraHDRLoader,
+    f: fn(Vec<u8>) -> Result<UltraHDRJpeg, str>
+) {
+    l.jpegDecoder = .Some(f)
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +298,12 @@ pub fn UltraHDRLoader.scan(buffer: [u8]) -> Result<(UltraHDRMetadata, UltraHDRIm
     for i in 0..sections.len() {
         let sec = sections[i]
         if sec.sectionType == 0xe1u8 {
-            let xml_bytes = uhdr_slice(bytes, sec.start, sec.end - sec.start)
+            // payload after the marker and the 2-byte length (the JS passes marker +
+            // length through TextDecoder, whose U+FFFD replacements are skipped by the
+            // '<'..'>' extraction in parse_xmp_metadata; decoding the payload directly
+            // avoids losing the XMP when the bytes are not valid UTF-8).
+            let xml_start = sec.sectionOffset + 2u64
+            let xml_bytes = uhdr_slice(bytes, xml_start, sec.end - xml_start)
             let xmp = std.text.from_utf8(xml_bytes) ?? ""
             UltraHDRLoader.parse_xmp_metadata(mut metadata, xmp)
         } else if sec.sectionType == 0xe2u8 {
@@ -311,7 +327,7 @@ pub fn UltraHDRLoader.scan(buffer: [u8]) -> Result<(UltraHDRMetadata, UltraHDRIm
             let sd = uhdr_slice(sec2, 2u64, sec_len - 2u64)
             let section_header = read_u32_be(sd, 2u64)
             if section_header == 0x4d504600u32 {
-                let little = read_u32_le(sd, 6u64) == 0x49492a00u32
+                let little = read_u32_be(sd, 6u64) == 0x49492a00u32
                 let mpf_off = 60u64
                 let primary_size = if little { read_u32_le(sd, mpf_off).to_u64() } else { read_u32_be(sd, mpf_off).to_u64() }
                 let primary_off = if little { read_u32_le(sd, mpf_off + 4u64).to_u64() } else { read_u32_be(sd, mpf_off + 4u64).to_u64() }
@@ -419,10 +435,11 @@ pub fn UltraHDRLoader.parse(
     if !images.hasPrimary || !images.hasGainmap {
         return .Err("THREE.UltraHDRLoader: Could not parse UltraHDR images")
     }
-    if decode_jpeg is .None {
+    let hook = if decode_jpeg is .Some(_) { decode_jpeg } else { l.jpegDecoder }
+    if hook is .None {
         return .Err("THREE.UltraHDRLoader: JPEG decoding requires a host decode_jpeg hook (createImageBitmap is not ported).")
     }
-    let dec = decode_jpeg ?? uhdr_no_decoder
+    let dec = hook ?? uhdr_no_decoder
     let sdr_r = dec(images.primary.clone())
     if sdr_r is .Err { return match sdr_r { .Ok(_) => .Err(""), .Err(e) => .Err(e.clone()) } }
     let gm_r = dec(images.gainmap.clone())
@@ -430,6 +447,38 @@ pub fn UltraHDRLoader.parse(
     let sdr = match sdr_r { .Ok(v) => v, .Err(_) => UltraHDRJpeg {} }
     let gm = match gm_r { .Ok(v) => v, .Err(_) => UltraHDRJpeg {} }
     return UltraHDRApplyGainmap(metadata, sdr, gm, l.type_)
+}
+
+/// `load(url, onLoad, host, decode_jpeg)`: reads the Ultra HDR JPEG through the host
+/// byte hook (FileLoader arraybuffer), runs `parse` (per-call decoder hook, else the
+/// loader's `jpegDecoder`) and returns the decoded `UltraHDRData`. LoadingManager
+/// itemStart/itemEnd/itemError are tracked like the JS `load`.
+pub fn UltraHDRLoader.load(
+    mut l: UltraHDRLoader,
+    url: str,
+    onLoad: Option<fn(UltraHDRData)>,
+    host: Option<fn(str) -> Option<Vec<u8>>>,
+    decode_jpeg: Option<fn(Vec<u8>) -> Result<UltraHDRJpeg, str>>
+) -> Option<UltraHDRData> {
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(bytes) {
+            match UltraHDRLoader.parse(l, bytes, decode_jpeg) {
+                .Ok(d) => {
+                    if onLoad is .Some(cb) { cb(d.clone()) }
+                    l.loader.manager.itemEnd(resolved)
+                    return .Some(d)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .None
 }
 
 fn uhdr_no_decoder(data: Vec<u8>) -> Result<UltraHDRJpeg, str> {

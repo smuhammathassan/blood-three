@@ -14,6 +14,12 @@ extern service GlRecPmrem {
     fn d(i: i32) -> i64 = "gl_rec_d"
     fn obj(i: i32) -> u64 = "gl_rec_obj"
     fn any_source_contains(needle: [u8]) -> i32 = "gl_rec_any_source_contains"
+    fn uniform_value(name: [u8], index: i32) -> f64 = "gl_rec_uniform_value"
+}
+
+priv fn pm_uniform(name: str, index: i32) -> f64 needs { GlRecPmrem } {
+    let bytes = std.bytes.of_str(name)
+    return GlRecPmrem.uniform_value(bytes, index)
 }
 
 priv fn pm_cam(id: u64) -> three.cameras.Camera {
@@ -107,6 +113,40 @@ priv fn pm_bound_handle(n: u64, target: i32, handle: u64) -> u64 needs { GlRecPm
     return c
 }
 
+/// Number of draw calls (drawArrays / drawElements / instanced variants) at which `handle`
+/// is the most recently bound texture on `target`. Unlike a raw bind count this is NOT
+/// satisfied by setupRenderTarget's bindTextureNoUnit: the handle must still be bound when
+/// a draw is issued.
+priv fn pm_handle_bound_at_draw(n: u64, target: i32, handle: u64) -> u64 needs { GlRecPmrem } {
+    let mutLast: u64 = 0u64
+    let c = 0u64
+    for i in 0..n {
+        let k = GlRecPmrem.kind(i.to_i32())
+        if k == 2 && GlRecPmrem.a(i.to_i32()) == target {
+            mutLast = GlRecPmrem.obj(i.to_i32())
+        } else if k >= 5 && k <= 8 {
+            if mutLast == handle && handle != 0u64 { c += 1u64 }
+        }
+    }
+    return c
+}
+
+priv fn pm_bound_handle_after_index(n: u64, target: i32, handle: u64, after: i64) -> u64 needs { GlRecPmrem } {
+    let c = 0u64
+    for i in 0..n {
+        if i.to_i64() > after && GlRecPmrem.kind(i.to_i32()) == 2 && GlRecPmrem.a(i.to_i32()) == target && GlRecPmrem.obj(i.to_i32()) == handle { c += 1u64 }
+    }
+    return c
+}
+
+priv fn pm_last_kind_index(n: u64, kind: i32) -> i64 needs { GlRecPmrem } {
+    let mutLast: i64 = - 1i64
+    for i in 0..n {
+        if GlRecPmrem.kind(i.to_i32()) == kind { mutLast = i.to_i64() }
+    }
+    return mutLast
+}
+
 test "PMREM equirect scene.environment generates cube PMREM target and binds it as sampler" {
     provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecPmrem } {
         let r = WebGLRenderer.new_default()
@@ -166,13 +206,36 @@ test "PMREM equirect scene.environment generates cube PMREM target and binds it 
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMEquirectangularToCubemap")) == 1i32
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMGGXConvolution")) == 1i32
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMGGXIntegration")) == 1i32
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
-        // the raw source texture id is never bound directly (only uploaded handles)
-        let mutRaw = 0u64
-        for i in 0..n {
-            if GlRecPmrem.kind(i.to_i32()) == 2 && (GlRecPmrem.obj(i.to_i32()) == 600u64) { mutRaw += 1u64 }
+        // the generated PMREM cube handle is bound as samplerCube at the main mesh draw
+        // (not merely at setupRenderTarget), i.e. after the last PMREM pass draw
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
+        let lastPmremDraw = pm_last_kind_index(n, 5)
+        assert lastPmremDraw >= 0i64
+        assert pm_bound_handle_after_index(n, 0x8513, target.glTexture, lastPmremDraw) >= 1u64
+        // emitted program defines + per-lod PMREM uniforms
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_TYPE_PMREM")) == 1i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_MAX_LOD 5.0")) == 1i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_SIZE 256.0")) == 1i32
+        // last GGX lod is 2 (lods 3..5 use the integration material): roughness = 1 - sqrt(1 - 2/5)
+        let rLod2 = 1.0 - std.f64.sqrt(1.0 - 2.0 / 5.0)
+        let expectedLodBias = std.f64.log2(256.0) + 0.5 * std.f64.log2(6.0 / (256.0 * std.f64.pow(rLod2, 4.0))) + 0.5
+        assert(std.f64.abs(pm_uniform("lodBias", 0) - expectedLodBias) < 1e-6)
+        // last written roughness is lod 5 -> 1.0; integration uniforms sourceLod=4, sourceSize=16
+        assert(std.f64.abs(pm_uniform("roughness", 0) - 1.0) < 1e-6)
+        assert(std.f64.abs(pm_uniform("sourceLod", 0) - 4.0) < 1e-6)
+        assert(std.f64.abs(pm_uniform("sourceSize", 0) - 16.0) < 1e-6)
+        // the 2D equirect source's GL handle is never bound to the samplerCube target at a draw
+        let srcHandle = match r.pipeline.textures.properties.lookup(600u64) {
+            .Some(tp) => tp.webglTexture,
+            .None => 0u64
         }
-        assert mutRaw == 0u64
+        assert srcHandle != 0u64 && srcHandle != target.glTexture
+        assert pm_handle_bound_at_draw(n, 0x8513, srcHandle) == 0u64
+        // and its uniform value is the generated PMREM id, never the raw source id
+        match u.value {
+            .I64(v) => assert v.to_u64() != 600u64 && v.to_u64() == target.textureId,
+            _ => assert false
+        }
     }
 }
 
@@ -199,7 +262,8 @@ test "PMREM cube scene.environment generates via cubemap copy pass" {
         let n = GlRecPmrem.count().to_u64()
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMCubemapToCubemap")) == 1i32
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMGGXConvolution")) == 1i32
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
+        assert pm_bound_handle_after_index(n, 0x8513, target.glTexture, pm_last_kind_index(n, 5)) >= 1u64
         // second frame reuses the cached PMREM (no new generation)
         let before = r.pipeline.pmremDraws
         r.render(mut scene, mut camera)
@@ -355,9 +419,14 @@ test "PMREM fromSceneGpu captures a Box scene through CubeCamera into the source
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMSphericalGaussianBlur")) == 1i32
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMGGXConvolution")) == 1i32
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("PMREMGGXIntegration")) == 1i32
-        // source cube target and generated PMREM cube are bound as samplerCube
-        assert pm_bound_handle(n, 0x8513, source.glTexture) >= 1u64
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
+        // the source cube target is bound as samplerCube at the blur/convolution draws
+        // (after the 6 Box capture draws); the generated PMREM target is the render
+        // output here and is never sampled during the passes (only setup-bound)
+        assert pm_handle_bound_at_draw(n, 0x8513, source.glTexture) >= 1u64
+        let lastCaptureDraw = pm_last_kind_index(n, 6)
+        assert lastCaptureDraw >= 0i64
+        assert pm_bound_handle_after_index(n, 0x8513, source.glTexture, lastCaptureDraw) >= 1u64
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) == 0u64
         // caller render target / background state restored
         assert r.getRenderTarget() is .None
         assert scene.background is .Some(_)
@@ -430,8 +499,8 @@ test "backgroundBlurriness generates blurred cube background, binds it and regen
         let n = GlRecPmrem.count().to_u64()
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("BackgroundBlurCubemapToCubemap")) == 1i32
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("BackgroundBlur")) == 1i32
-        // background draw binds the blurred cube handle as samplerCube
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
+        // background box draw binds the blurred cube handle as samplerCube at a draw
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
         // second frame: cache hit, no regeneration, no new blur draws
         let drawsBefore = r.pipeline.backgroundBlurDraws
         r.render(mut scene, mut camera)
@@ -484,7 +553,7 @@ test "backgroundBlurriness generates from an equirect background via equirect co
         assert draw.kind == .Box && draw.textureId == entry.targetTextureId
         let n = GlRecPmrem.count().to_u64()
         assert GlRecPmrem.any_source_contains(std.bytes.of_str("BackgroundBlurEquirectangularToCubemap")) == 1i32
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
         // blurriness 0 -> no blur generation, source texture resolved via environments
         scene.backgroundBlurriness = 0.0
         let before = r.pipeline.backgroundBlurGenerations
@@ -526,7 +595,12 @@ test "material.envMap equirect generates PMREM and binds the generated cube as e
             _ => assert false
         }
         let n = GlRecPmrem.count().to_u64()
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
+        // Standard material: PMREM generated + PMREM defines, bound at the main mesh draw
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
+        assert pm_bound_handle_after_index(n, 0x8513, target.glTexture, pm_last_kind_index(n, 5)) >= 1u64
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_TYPE_PMREM")) == 1i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_MAX_LOD 5.0")) == 1i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_SIZE 256.0")) == 1i32
     }
 }
 
@@ -575,7 +649,7 @@ test "equirect background without blur generates cube target, binds cube handle 
         assert draw.textureId == genId && draw.textureId != 1300u64
         assert r.pipeline.backgroundTextureId == genId
         assert draw.backgroundIntensity == 0.6
-        assert pm_bound_handle(n, 0x8513, target.glTexture) >= 1u64
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
         // registered in environments.cubeMaps (three.js cubeMaps.set)
         assert r.pipeline.environments.cubeMaps.contains(1300u64)
         assert (r.pipeline.environments.cubeMaps.get(1300u64) ?? 0u64) == genId
@@ -623,5 +697,170 @@ test "equirect background without blur generates cube target, binds cube handle 
         let entry4 = r.pipeline.backgroundCubeEntries.get(1300u64) ?? three.webgl.BackgroundCubeEntry {}
         let target4 = r.pipeline.backgroundCubeTargets.get(entry4.targetTextureId) ?? three.extras.PMREMCubeTarget {}
         assert target4.texture.mapping == three.constants.CubeRefractionMapping
+    }
+}
+
+test "Lambert material with own equirect envMap converts to a cube target and binds it as samplerCube" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecPmrem } {
+        let r = WebGLRenderer.new_default()
+        let scene = three.scenes.Scene.new_default()
+        scene.object.id = 1u64
+        let camera = pm_cam(2u64)
+        let box = three.geometries.BoxGeometry.new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        let mat = three.materials.MeshLambertMaterial.new()
+        mat.material.id = 40u64
+        let env = pm_equirect(1400u64, 1024.0, 512.0)
+        mat.envMap = .Some(env.clone())
+        let mesh = three.objects.Mesh.new(box.geometry, mat.material.clone())
+        mesh.object.id = 12u64
+        mesh.object.frustumCulled = false
+        scene.object.add(mesh.object.clone())
+        r.pipeline.registerMeshLambert(mesh, mat)
+        GlRecPmrem.reset()
+        r.render(mut scene, mut camera)
+
+        // three.js usePMREM = false for Lambert with its own envMap -> environments.getCube ->
+        // WebGLCubeRenderTarget.fromEquirectangularTexture (NOT the PMREM generator)
+        assert r.pipeline.pmremGenerations == 0u64
+        assert r.pipeline.pmremFallbacks == 0u64
+        assert r.pipeline.backgroundCubeGenerations == 1u64
+        assert r.pipeline.backgroundCubeDraws == 6u64
+        assert r.pipeline.backgroundCubePasses == 1u64
+        assert r.pipeline.environments.cubeMaps.contains(1400u64)
+        let genId = r.pipeline.environments.cubeMaps.get(1400u64) ?? 0u64
+        assert genId != 0u64 && genId != 1400u64
+        let target = r.pipeline.backgroundCubeTargets.get(genId) ?? three.extras.PMREMCubeTarget {}
+        assert target.allocated && target.width == 512.0 && target.glTexture != 0u64
+        assert target.texture.isCubeTexture && target.texture.isRenderTargetTexture
+        assert target.texture.mapping == three.constants.CubeReflectionMapping
+        // material envMap uniform is the generated cube texture id, never the 2D source
+        let pi = r.pipeline.materialPropsIndex(40u64) ?? 0u64
+        let u = r.pipeline.materialProps[pi].uniforms.get("envMap") ?? three.core.Uniform.new("envMap", .F64(0.0))
+        match u.value {
+            .I64(v) => assert v.to_u64() == genId && v.to_u64() != 1400u64,
+            _ => assert false
+        }
+        let n = GlRecPmrem.count().to_u64()
+        // cube copy pass compiled from the CubemapFromEquirect shader
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("CubemapFromEquirect")) == 1i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("equirectUv")) == 1i32
+        // program uses the cube sampler (not PMREM)
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_TYPE_CUBE")) == 1i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_TYPE_PMREM")) == 0i32
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("samplerCube envMap")) == 1i32
+        // the generated cube handle is the samplerCube bound at the main mesh draw
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
+        let lastMeshDraw = pm_last_kind_index(n, 6)
+        assert lastMeshDraw >= 0i64
+        // the raw 2D equirect source GL handle is never bound to the samplerCube target at a draw
+        let srcHandle = match r.pipeline.textures.properties.lookup(1400u64) {
+            .Some(tp) => tp.webglTexture,
+            .None => 0u64
+        }
+        assert srcHandle != 0u64 && srcHandle != target.glTexture
+        assert pm_handle_bound_at_draw(n, 0x8513, srcHandle) == 0u64
+
+        // second frame: cube cache hit, no new cube draws
+        let drawsBefore = r.pipeline.backgroundCubeDraws
+        r.render(mut scene, mut camera)
+        assert r.pipeline.backgroundCubeGenerations == 1u64
+        assert r.pipeline.backgroundCubeDraws == drawsBefore
+        let pi2 = r.pipeline.materialPropsIndex(40u64) ?? 0u64
+        let u2 = r.pipeline.materialProps[pi2].uniforms.get("envMap") ?? three.core.Uniform.new("envMap", .F64(0.0))
+        match u2.value {
+            .I64(v) => assert v.to_u64() == genId,
+            _ => assert false
+        }
+    }
+}
+
+test "MeshBasic material with own equirect envMap gets cube conversion and envMap uniform" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecPmrem } {
+        let r = WebGLRenderer.new_default()
+        let scene = three.scenes.Scene.new_default()
+        scene.object.id = 1u64
+        let camera = pm_cam(2u64)
+        let box = three.geometries.BoxGeometry.new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        let mat = three.materials.MeshBasicMaterial.new()
+        mat.material.id = 41u64
+        let env = pm_equirect(1500u64, 1024.0, 512.0)
+        mat.envMap = .Some(env.clone())
+        let mesh = three.objects.Mesh.new(box.geometry, mat.material.clone())
+        mesh.object.id = 13u64
+        mesh.object.frustumCulled = false
+        scene.object.add(mesh.object.clone())
+        r.pipeline.registerMeshBasic(mesh, mat)
+        GlRecPmrem.reset()
+        r.render(mut scene, mut camera)
+        assert r.pipeline.pmremGenerations == 0u64
+        assert r.pipeline.backgroundCubeGenerations == 1u64
+        let genId = r.pipeline.environments.cubeMaps.get(1500u64) ?? 0u64
+        assert genId != 0u64 && genId != 1500u64
+        let target = r.pipeline.backgroundCubeTargets.get(genId) ?? three.extras.PMREMCubeTarget {}
+        assert target.glTexture != 0u64 && target.texture.isCubeTexture
+        let pi = r.pipeline.materialPropsIndex(41u64) ?? 0u64
+        let u = r.pipeline.materialProps[pi].uniforms.get("envMap") ?? three.core.Uniform.new("envMap", .F64(0.0))
+        match u.value {
+            .I64(v) => assert v.to_u64() == genId,
+            _ => assert false
+        }
+        let n = GlRecPmrem.count().to_u64()
+        assert pm_handle_bound_at_draw(n, 0x8513, target.glTexture) >= 1u64
+        assert GlRecPmrem.any_source_contains(std.bytes.of_str("#define ENVMAP_TYPE_CUBE")) == 1i32
+    }
+}
+
+test "PMREM fallback counter increments for unready environment textures" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecPmrem } {
+        // Standard material with an unready equirect envMap
+        let r = WebGLRenderer.new_default()
+        let scene = three.scenes.Scene.new_default()
+        scene.object.id = 1u64
+        let camera = pm_cam(2u64)
+        let box = three.geometries.BoxGeometry.new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        let mat = three.materials.MeshStandardMaterial.new()
+        mat.material.id = 50u64
+        let env = pm_equirect(1600u64, 1024.0, 512.0)
+        env.source.height = 0.0
+        mat.envMap = .Some(env.clone())
+        let mesh = three.objects.Mesh.new(box.geometry, mat.material.clone())
+        mesh.object.id = 14u64
+        mesh.object.frustumCulled = false
+        scene.object.add(mesh.object.clone())
+        r.pipeline.registerMeshStandard(mesh, mat)
+        GlRecPmrem.reset()
+        r.render(mut scene, mut camera)
+        assert r.pipeline.pmremGenerations == 0u64
+        assert r.pipeline.pmremDraws == 0u64
+        assert r.pipeline.pmremFallbacks == 1u64
+        // the unready source id is not bound as a PMREM texture
+        let pi = r.pipeline.materialPropsIndex(50u64) ?? 0u64
+        let u = r.pipeline.materialProps[pi].uniforms.get("envMap") ?? three.core.Uniform.new("envMap", .F64(1.0))
+        match u.value {
+            .I64(v) => assert v.to_u64() == 0u64,
+            _ => assert false
+        }
+
+        // Lambert scene.environment (PMREM consumer) with an unready equirect
+        let r2 = WebGLRenderer.new_default()
+        let scene2 = three.scenes.Scene.new_default()
+        scene2.object.id = 1u64
+        let camera2 = pm_cam(2u64)
+        let box2 = three.geometries.BoxGeometry.new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        let mat2 = three.materials.MeshLambertMaterial.new()
+        mat2.material.id = 51u64
+        let mesh2 = three.objects.Mesh.new(box2.geometry, mat2.material.clone())
+        mesh2.object.id = 15u64
+        mesh2.object.frustumCulled = false
+        scene2.object.add(mesh2.object.clone())
+        r2.pipeline.registerMeshLambert(mesh2, mat2)
+        let env2 = pm_equirect(1601u64, 1024.0, 512.0)
+        env2.source.height = 0.0
+        scene2.environment = .Some(env2.clone())
+        GlRecPmrem.reset()
+        r2.render(mut scene2, mut camera2)
+        assert r2.pipeline.pmremGenerations == 0u64
+        assert r2.pipeline.pmremFallbacks == 1u64
+        assert r2.pipeline.environmentTextureId == 0u64
     }
 }
