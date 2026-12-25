@@ -1,0 +1,936 @@
+/// Port of three/examples/jsm/loaders/lwo/IFFParser.js (three.js r189dev).
+/// Big-endian IFF chunk-tree parser for LightWave objects: `DataViewReader` (as
+/// `IFFReader`), the `IFFTree` model (`materials`, `layers`, `tags`, `textures`,
+/// `objectTags`, `format`), `parseTopForm`, `parseForm` and every LWO2/LWO3 form and
+/// chunk helper used by `LWO2Parser.blood`.
+///
+/// Port notes / deviations:
+/// - JS keeps live object references (`currentForm`, `currentNode`, `currentSurface`,
+///   `currentLayer`, `tree.materials[name]`) and mutates them in place. Blood value types
+///   cannot alias, so `IFFParser` keeps working copies (`currentForm`, `currentNode`,
+///   `currentSurface`, `currentLayerIndex`, `currentTextureIndex`) plus a small
+///   `formKind` state, and `sync()` writes them back into `tree` after every block.
+/// - The `Debugger` class is console-only and is omitted.
+/// - `LWO3Parser` dispatch lives in `LWO3Parser.blood` (block classifier + payload
+///   decoders); `IFFParser.parse` loops `LWO2Parser.parseBlock` for `LWO2` forms and
+///   leaves `LWO3` trees with only the top `FORM` header + any forms handled here.
+///   LWO3 node-graph assembly remains a documented gap.
+/// - `printBuffer` / `console.warn` diagnostics are dropped.
+namespace three.examples.loaders.lwo
+
+pub const IFF_FORM_TREE: i64 = 0i64
+pub const IFF_FORM_SURFACE: i64 = 1i64
+pub const IFF_FORM_NODE: i64 = 2i64
+pub const IFF_FORM_TEXTURE: i64 = 3i64
+pub const IFF_FORM_ATTR: i64 = 4i64
+pub const IFF_FORM_MAP: i64 = 5i64
+
+fn iff_read_u16_be(d: [u8], o: u64) -> u16 {
+    return ((d[o].to_u16() << 8u16) | d[o + 1u64].to_u16())
+}
+
+fn iff_read_u32_be(d: [u8], o: u64) -> u32 {
+    return (d[o].to_u32() << 24u32) | (d[o + 1u64].to_u32() << 16u32) | (d[o + 2u64].to_u32() << 8u32) | d[o + 3u64].to_u32()
+}
+
+fn iff_read_f32_be(d: [u8], o: u64) -> f64 {
+    let bits = iff_read_u32_be(d, o)
+    return std.f32.from_bits(bits).to_f64()
+}
+
+fn iff_read_f64_be(d: [u8], o: u64) -> f64 {
+    let hi = iff_read_u32_be(d, o).to_u64()
+    let lo = iff_read_u32_be(d, o + 4u64).to_u64()
+    return std.f64.from_bits((hi << 32u64) | lo)
+}
+
+fn iff_string_offset(s: str) -> u64 {
+    let n = s.len() + 1u64
+    return n + (n % 2u64)
+}
+
+/// `DataViewReader` of IFFParser.js.
+pub struct IFFReader {
+    pub data: Vec<u8> = Vec.new()
+    pub offset: u64 = 0u64
+}
+
+pub fn IFFReader.new(buffer: [u8]) -> IFFReader {
+    let d = Vec.with_capacity<u8>(buffer.len())
+    let i: u64 = 0u64
+    while i < buffer.len() {
+        d.push(buffer[i])
+        i += 1u64
+    }
+    return IFFReader { data: d, offset: 0u64 }
+}
+
+pub fn IFFReader.size(r: IFFReader) -> u64 {
+    return r.data.len()
+}
+
+/// `setOffset(offset)`: JS ignores offsets <= 0 or >= byteLength.
+pub fn IFFReader.setOffset(mut r: IFFReader, offset: u64) {
+    if offset > 0u64 && offset < r.data.len() {
+        r.offset = offset
+    }
+}
+
+pub fn IFFReader.endOfFile(r: IFFReader) -> bool {
+    return r.offset >= r.data.len()
+}
+
+pub fn IFFReader.skip(mut r: IFFReader, length: u64) {
+    r.offset += length
+}
+
+pub fn IFFReader.getUint8(mut r: IFFReader) -> u8 {
+    if r.offset >= r.data.len() { return 0u8 }
+    let v = r.data[r.offset]
+    r.offset += 1u64
+    return v
+}
+
+pub fn IFFReader.getUint16(mut r: IFFReader) -> u16 {
+    if r.offset + 2u64 > r.data.len() { r.offset = r.data.len(); return 0u16 }
+    let v = iff_read_u16_be(r.data, r.offset)
+    r.offset += 2u64
+    return v
+}
+
+pub fn IFFReader.getInt32(mut r: IFFReader) -> i32 {
+    if r.offset + 4u64 > r.data.len() { r.offset = r.data.len(); return 0i32 }
+    let v = iff_read_u32_be(r.data, r.offset).to_i32()
+    r.offset += 4u64
+    return v
+}
+
+pub fn IFFReader.getUint32(mut r: IFFReader) -> u32 {
+    if r.offset + 4u64 > r.data.len() { r.offset = r.data.len(); return 0u32 }
+    let v = iff_read_u32_be(r.data, r.offset)
+    r.offset += 4u64
+    return v
+}
+
+/// `getUint64()`: low word first, `high * 0x100000000 + low`.
+pub fn IFFReader.getUint64(mut r: IFFReader) -> u64 {
+    let low = r.getUint32().to_u64()
+    let high = r.getUint32().to_u64()
+    return high * 4294967296u64 + low
+}
+
+pub fn IFFReader.getFloat32(mut r: IFFReader) -> f64 {
+    if r.offset + 4u64 > r.data.len() { r.offset = r.data.len(); return 0.0 }
+    let v = iff_read_f32_be(r.data, r.offset)
+    r.offset += 4u64
+    return v
+}
+
+pub fn IFFReader.getFloat32Array(mut r: IFFReader, size: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(size)
+    let i: u64 = 0u64
+    while i < size {
+        out.push(r.getFloat32())
+        i += 1u64
+    }
+    return out
+}
+
+pub fn IFFReader.getFloat64(mut r: IFFReader) -> f64 {
+    if r.offset + 8u64 > r.data.len() { r.offset = r.data.len(); return 0.0 }
+    let v = iff_read_f64_be(r.data, r.offset)
+    r.offset += 8u64
+    return v
+}
+
+pub fn IFFReader.getFloat64Array(mut r: IFFReader, size: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(size)
+    let i: u64 = 0u64
+    while i < size {
+        out.push(r.getFloat64())
+        i += 1u64
+    }
+    return out
+}
+
+/// `getVariableLengthIndex()`: 0xFF escapes to a 3-byte index, else 2 bytes.
+pub fn IFFReader.getVariableLengthIndex(mut r: IFFReader) -> u64 {
+    let firstByte = r.getUint8()
+    if firstByte == 255u8 {
+        let a = r.getUint8().to_u64()
+        let b = r.getUint8().to_u64()
+        let c = r.getUint8().to_u64()
+        return a * 65536u64 + b * 256u64 + c
+    }
+    return firstByte.to_u64() * 256u64 + r.getUint8().to_u64()
+}
+
+/// `getIDTag()` = `getString(4)`.
+pub fn IFFReader.getIDTag(mut r: IFFReader) -> str {
+    return r.getString_size(4u64)
+}
+
+/// `getString(size)` with an explicit size (reads exactly `size` bytes).
+pub fn IFFReader.getString_size(mut r: IFFReader, size: u64) -> str {
+    if size == 0u64 { return "" }
+    let start = r.offset
+    let end = if start + size > r.data.len() { r.data.len() } else { start + size }
+    let b = Vec.with_capacity<u8>(end - start)
+    let i = start
+    while i < end {
+        b.push(r.data[i])
+        i += 1u64
+    }
+    r.skip(size)
+    return std.text.from_utf8(b) ?? ""
+}
+
+/// `getString()`: zero-terminated string; length includes the NUL and is padded to even.
+pub fn IFFReader.getString(mut r: IFFReader) -> str {
+    let start = r.offset
+    let mut_end = start
+    while mut_end < r.data.len() && r.data[mut_end] != 0u8 {
+        mut_end += 1u64
+    }
+    let b = Vec.with_capacity<u8>(mut_end - start)
+    let i = start
+    while i < mut_end {
+        b.push(r.data[i])
+        i += 1u64
+    }
+    let mut_length = mut_end - start
+    mut_length += 1u64
+    mut_length += mut_length % 2u64
+    r.skip(mut_length)
+    return std.text.from_utf8(b) ?? ""
+}
+
+/// `getStringArray(size)`: split on NUL, drop empty entries.
+pub fn IFFReader.getStringArray(mut r: IFFReader, size: u64) -> Vec<str> {
+    let a = r.getString_size(size)
+    let out = Vec.new<str>()
+    let cur = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < a.len() {
+        let c = a.byte(i)
+        if c == 0u8 {
+            let s = cur.to_str()
+            if s.len() > 0u64 { out.push(s) }
+            cur = std.text.Builder.new()
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1u64
+    }
+    let last = cur.to_str()
+    if last.len() > 0u64 { out.push(last) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tree model
+// ---------------------------------------------------------------------------
+
+pub struct IFFNode {
+    pub name: str = ""
+    pub description: str = ""
+    pub comment: str = ""
+    pub channelName: str = ""
+    pub wrap_w: u64 = 0u64
+    pub wrap_h: u64 = 0u64
+    pub imageIndex: i64 = -1i64
+    pub referenceObject: str = ""
+    pub referenceObjectID: u64 = 0u64
+    pub referenceTextureIndex: u64 = 0u64
+    pub referenceTextureName: str = ""
+    pub disabled: u64 = 0u64
+    pub realName: str = ""
+    pub refName: str = ""
+    pub nodeName: Vec<str> = Vec.new()
+    pub inputNodeName: Vec<str> = Vec.new()
+    pub inputName: Vec<str> = Vec.new()
+    pub inputOutputName: Vec<str> = Vec.new()
+    pub fileName: str = ""
+    pub textureChannel: str = ""
+    pub value: f64 = 0.0
+    pub value3: [f64; 3] = [0.0, 0.0, 0.0]
+    pub UVChannel: str = ""
+    pub widthWrappingMode: u64 = 0u64
+    pub heightWrappingMode: u64 = 0u64
+    pub mipMapLevel: f64 = 0.0
+    pub position: [f64; 3] = [0.0, 0.0, 0.0]
+    pub rotation: [f64; 3] = [0.0, 0.0, 0.0]
+    pub scale: [f64; 3] = [0.0, 0.0, 0.0]
+    pub center: [f64; 3] = [0.0, 0.0, 0.0]
+    pub falloff: [f64; 3] = [0.0, 0.0, 0.0]
+    pub amplitude: f64 = 0.0
+    pub uTiles: f64 = 0.0
+    pub vTiles: f64 = 0.0
+    pub ints: std.Map<str, i64> = std.Map.new()
+    pub extra: std.Map<str, str> = std.Map.new()
+    pub maps: Vec<IFFNode> = Vec.new()
+    pub attributesList: Vec<IFFNode> = Vec.new()
+}
+
+pub struct IFFSurfaceAttributes {
+    pub smooth: bool = false
+    pub has_smooth: bool = false
+    pub color: [f64; 3] = [0.5, 0.5, 0.5]
+    pub has_color: bool = false
+    pub luminosity: f64 = 0.0
+    pub has_luminosity: bool = false
+    pub specular: f64 = 0.0
+    pub has_specular: bool = false
+    pub diffuse: f64 = 1.0
+    pub has_diffuse: bool = false
+    pub reflection: f64 = 0.0
+    pub has_reflection: bool = false
+    pub glossiness: f64 = 0.0
+    pub has_glossiness: bool = false
+    pub opacity: f64 = 1.0
+    pub has_opacity: bool = false
+    pub bumpStrength: f64 = 0.0
+    pub has_bumpStrength: bool = false
+    pub side: u64 = 0u64
+    pub has_side: bool = false
+    pub reflectionMap: i64 = -1i64
+    pub has_reflectionMap: bool = false
+    pub refractionMap: i64 = -1i64
+    pub has_refractionMap: bool = false
+    pub refractiveIndex: f64 = 1.0
+    pub has_refractiveIndex: bool = false
+}
+
+pub struct IFFConnection {
+    pub from: str = ""
+    pub to: str = ""
+    pub fromOutput: str = ""
+    pub toInput: str = ""
+}
+
+pub struct IFFSurface {
+    pub name: str = ""
+    pub source: str = ""
+    pub inputName: str = ""
+    pub description: str = ""
+    pub comment: str = ""
+    pub channelName: str = ""
+    pub surfaceShaderName: str = ""
+    pub surfaceCustomAOVName: str = ""
+    pub attributes: IFFSurfaceAttributes = IFFSurfaceAttributes {}
+    pub connections: Vec<IFFConnection> = Vec.new()
+    pub nodes: std.Map<str, IFFNode> = std.Map.new()
+}
+
+pub struct IFFUVSet {
+    pub name: str = ""
+    pub uvIndices: Vec<u64> = Vec.new()
+    pub uvs: Vec<f64> = Vec.new()
+}
+
+pub struct IFFDiscontinuousUVSet {
+    pub name: str = ""
+    pub uvIndices: Vec<u64> = Vec.new()
+    pub polyIndices: Vec<u64> = Vec.new()
+    pub uvs: Vec<f64> = Vec.new()
+}
+
+pub struct IFFMorphTarget {
+    pub name: str = ""
+    pub indices: Vec<u64> = Vec.new()
+    pub points: Vec<f64> = Vec.new()
+    pub type: str = "absolute"
+}
+
+pub struct IFFGeometry {
+    pub type: str = ""
+    pub vertexIndices: Vec<u64> = Vec.new()
+    pub polygonDimensions: Vec<u64> = Vec.new()
+    pub points: Vec<f64> = Vec.new()
+    pub materialIndices: Vec<u64> = Vec.new()
+    pub has_materialIndices: bool = false
+}
+
+pub struct IFFLayer {
+    pub number: u64 = 0u64
+    pub flags: u64 = 0u64
+    pub pivot: [f64; 3] = [0.0, 0.0, 0.0]
+    pub name: str = ""
+    pub parent: i64 = -1i64
+    pub geometry: Option<IFFGeometry> = .None
+    pub uvs: std.Map<str, IFFUVSet> = std.Map.new()
+    pub discontinuousUVs: std.Map<str, IFFDiscontinuousUVSet> = std.Map.new()
+    pub morphTargets: std.Map<str, IFFMorphTarget> = std.Map.new()
+}
+
+pub struct IFFTexture {
+    pub index: u64 = 0u64
+    pub fileName: str = ""
+}
+
+pub struct IFFTree {
+    pub format: str = ""
+    pub materials: Vec<IFFSurface> = Vec.new()
+    pub layers: Vec<IFFLayer> = Vec.new()
+    pub tags: Vec<str> = Vec.new()
+    pub textures: Vec<IFFTexture> = Vec.new()
+    pub objectTags: std.Map<str, str> = std.Map.new()
+}
+
+// ---------------------------------------------------------------------------
+// Parser state machine
+// ---------------------------------------------------------------------------
+
+pub struct IFFParser {
+    pub reader: IFFReader = IFFReader {}
+    pub tree: IFFTree = IFFTree {}
+    pub format: str = ""
+    pub currentLayerIndex: i64 = -1i64
+    pub currentPoints: Vec<f64> = Vec.new()
+    pub currentSurface: IFFSurface = IFFSurface {}
+    pub currentSurfaceIndex: i64 = -1i64
+    pub currentForm: IFFNode = IFFNode {}
+    pub currentNode: IFFNode = IFFNode {}
+    pub currentTextureIndex: i64 = -1i64
+    pub formKind: i64 = IFF_FORM_TREE
+    pub parentFormKind: i64 = IFF_FORM_TREE
+    pub currentFormEnd: u64 = 0u64
+}
+
+pub fn IFFParser.new() -> IFFParser {
+    return IFFParser {}
+}
+
+pub fn IFFParser.default() -> IFFParser {
+    return IFFParser {}
+}
+
+/// Writes working copies back into the tree (value-semantics replacement for JS aliases).
+pub fn IFFParser.sync(mut p: IFFParser) {
+    if p.currentSurfaceIndex >= 0i64 {
+        let idx = p.currentSurfaceIndex.to_u64()
+        if idx < p.tree.materials.len() {
+            p.tree.materials[idx] = p.currentSurface.clone()
+        }
+    }
+    if p.currentTextureIndex >= 0i64 {
+        let idx = p.currentTextureIndex.to_u64()
+        if idx < p.tree.textures.len() {
+            if p.currentForm.fileName != "" { p.tree.textures[idx].fileName = p.currentForm.fileName.clone() }
+        }
+    }
+}
+
+pub fn iff_sync_form(mut p: IFFParser) {
+    if p.formKind == IFF_FORM_SURFACE {
+        p.currentSurface.description = p.currentForm.description.clone()
+        p.currentSurface.comment = p.currentForm.comment.clone()
+        p.currentSurface.channelName = p.currentForm.channelName.clone()
+    } else if p.formKind == IFF_FORM_NODE {
+        p.currentNode = p.currentForm.clone()
+    } else if p.formKind == IFF_FORM_MAP {
+        if p.currentForm.maps.len() > 0u64 {
+            let last = p.currentForm.maps.len() - 1u64
+            p.currentForm.maps[last] = p.currentForm.clone()
+        }
+    }
+}
+
+/// `parse(buffer)`: parse top form then walk blocks.
+pub fn IFFParser.parse(mut p: IFFParser, buffer: [u8]) -> IFFTree {
+    p.reader = IFFReader.new(buffer)
+    p.tree = IFFTree {}
+    p.format = ""
+    p.currentLayerIndex = -1i64
+    p.currentSurfaceIndex = -1i64
+    p.currentTextureIndex = -1i64
+    p.formKind = IFF_FORM_TREE
+    p.parentFormKind = IFF_FORM_TREE
+    p.currentFormEnd = 0u64
+    p.parseTopForm()
+    if p.format == "LWO2" {
+        while !p.reader.endOfFile() {
+            LWO2Parser.parseBlock(mut p)
+        }
+    }
+    p.sync()
+    return p.tree.clone()
+}
+
+pub fn IFFParser.parseTopForm(mut p: IFFParser) {
+    let topForm = p.reader.getIDTag()
+    if topForm != "FORM" {
+        return
+    }
+    let length = p.reader.getUint32()
+    let typ = p.reader.getIDTag()
+    if typ == "LWO2" || typ == "LWO3" {
+        p.tree.format = typ.clone()
+        p.format = typ.clone()
+    }
+}
+
+pub fn IFFParser.parseForm(mut p: IFFParser, length: u64) {
+    let typ = p.reader.getIDTag()
+    if iff_is_skipped_form(typ) {
+        p.skipForm(length)
+    } else if iff_is_noop_form(typ) {
+        // META/NNDS/... only advance the debugger
+    } else if iff_is_texture_attr_form(typ) {
+        p.parseTextureNodeAttribute(typ)
+    } else if typ == "ENVL" {
+        p.parseEnvelope(length)
+    } else if typ == "CLIP" {
+        if p.format == "LWO2" {
+            p.parseForm(length)
+        } else {
+            p.parseClip(length)
+        }
+    } else if typ == "STIL" {
+        p.parseImage()
+    } else if typ == "XREF" {
+        p.reader.skip(8u64)
+        p.currentForm.referenceTextureIndex = p.reader.getUint32().to_u64()
+        p.currentForm.referenceTextureName = p.reader.getString()
+    } else if typ == "IMST" {
+        p.parseImageStateForm()
+    } else if typ == "SURF" {
+        p.parseSurfaceForm(length)
+    } else if typ == "VALU" {
+        p.parseValueForm()
+    } else if typ == "NTAG" {
+        p.parseSubNode(length)
+    } else if typ == "ATTR" || typ == "SATR" {
+        p.setupForm(IFF_FORM_ATTR, length)
+    } else if typ == "NCON" {
+        p.parseConnections(length)
+    } else if typ == "SSHA" {
+        p.parentFormKind = p.formKind
+        p.formKind = IFF_FORM_SURFACE
+        p.setupForm(IFF_FORM_SURFACE, length)
+    } else if typ == "SSHD" {
+        p.setupForm(IFF_FORM_ATTR, length)
+    } else if typ == "ENTR" {
+        p.parseEntryForm(length)
+    } else if typ == "IMAP" {
+        p.parseImageMap(length)
+    } else if typ == "TAMP" {
+        p.parseXVAL("amplitude", length)
+    } else if typ == "TMAP" {
+        p.setupForm(IFF_FORM_MAP, length)
+    } else if typ == "CNTR" {
+        p.parseXVAL3("center", length)
+    } else if typ == "SIZE" {
+        p.parseXVAL3("scale", length)
+    } else if typ == "ROTA" {
+        p.parseXVAL3("rotation", length)
+    } else {
+        p.parseUnknownForm(typ, length)
+    }
+}
+
+fn iff_is_skipped_form(t: str) -> bool {
+    let ids = [
+        "ISEQ", "ANIM", "STCC", "VPVL", "VPRM", "NROT", "WRPW", "WRPH", "FUNC", "FALL",
+        "OPAC", "GRAD", "ENVS", "VMOP", "VMBG", "OMAX", "STEX", "CKBG", "CKEY", "VMLA", "VMLB"
+    ]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == t { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn iff_is_noop_form(t: str) -> bool {
+    let ids = ["META", "NNDS", "NODS", "NDTA", "ADAT", "AOVS", "BLOK", "IBGC", "IOPC", "IIMG", "TXTR"]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == t { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn iff_is_texture_attr_form(t: str) -> bool {
+    let ids = ["IFAL", "ISCL", "IPOS", "IROT", "IBMP", "IUTD", "IVTD"]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == t { return true }
+        i += 1u64
+    }
+    return false
+}
+
+pub fn IFFParser.setupForm(mut p: IFFParser, kind: i64, length: u64) {
+    p.currentFormEnd = p.reader.offset + length
+    p.parentFormKind = p.formKind
+    p.formKind = kind
+}
+
+pub fn IFFParser.skipForm(mut p: IFFParser, length: u64) {
+    if length > 4u64 { p.reader.skip(length - 4u64) }
+}
+
+pub fn IFFParser.parseUnknownForm(mut p: IFFParser, typ: str, length: u64) {
+    if length > 4u64 { p.reader.skip(length - 4u64) }
+}
+
+pub fn IFFParser.parseSurfaceForm(mut p: IFFParser, length: u64) {
+    p.reader.skip(8u64)
+    let name = p.reader.getString()
+    let surface = IFFSurface { name: name.clone(), inputName: name.clone(), source: p.reader.getString() }
+    p.tree.materials.push(surface.clone())
+    p.currentSurface = surface
+    p.currentSurfaceIndex = (p.tree.materials.len() - 1u64).to_i64()
+    p.currentForm = IFFNode {}
+    p.parentFormKind = IFF_FORM_TREE
+    p.formKind = IFF_FORM_SURFACE
+    p.currentFormEnd = p.reader.offset + length
+}
+
+pub fn IFFParser.parseSurfaceLwo2(mut p: IFFParser, length: u64) {
+    let name = p.reader.getString()
+    let surface = IFFSurface { name: name.clone(), inputName: name.clone(), source: p.reader.getString() }
+    p.tree.materials.push(surface.clone())
+    p.currentSurface = surface
+    p.currentSurfaceIndex = (p.tree.materials.len() - 1u64).to_i64()
+    p.currentForm = IFFNode {}
+    p.parentFormKind = IFF_FORM_TREE
+    p.formKind = IFF_FORM_SURFACE
+    p.currentFormEnd = p.reader.offset + length
+}
+
+pub fn IFFParser.parseSubNode(mut p: IFFParser, length: u64) {
+    p.reader.skip(8u64)
+    let name = p.reader.getString()
+    let node = IFFNode { name: name.clone() }
+    p.currentForm = node.clone()
+    p.currentNode = node
+    p.formKind = IFF_FORM_NODE
+    p.parentFormKind = IFF_FORM_SURFACE
+    p.currentFormEnd = p.reader.offset + length
+}
+
+pub fn IFFParser.parseConnections(mut p: IFFParser, length: u64) {
+    p.currentFormEnd = p.reader.offset + length
+    p.parentFormKind = p.formKind
+    p.formKind = IFF_FORM_ATTR
+}
+
+pub fn IFFParser.parseEntryForm(mut p: IFFParser, length: u64) {
+    p.reader.skip(8u64)
+    let _name = p.reader.getString()
+    if p.currentNode.attributesList.len() > 0u64 {
+        p.currentForm = p.currentNode.attributesList[0].clone()
+    } else {
+        p.currentForm = IFFNode {}
+    }
+    p.setupForm(IFF_FORM_ATTR, length)
+}
+
+pub fn IFFParser.parseValueForm(mut p: IFFParser) {
+    p.reader.skip(8u64)
+    let valueType = p.reader.getString()
+    if valueType == "double" {
+        p.currentForm.value = p.reader.getUint64().to_f64()
+    } else if valueType == "int" {
+        p.currentForm.value = p.reader.getUint32().to_f64()
+    } else if valueType == "vparam" {
+        p.reader.skip(24u64)
+        p.currentForm.value = p.reader.getFloat64()
+    } else if valueType == "vparam3" {
+        p.reader.skip(24u64)
+        let v = p.reader.getFloat64Array(3u64)
+        if v.len() >= 3u64 { p.currentForm.value3 = [v[0], v[1], v[2]] }
+    }
+}
+
+pub fn IFFParser.parseImageStateForm(mut p: IFFParser) {
+    p.reader.skip(8u64)
+    p.currentForm.mipMapLevel = p.reader.getFloat32()
+}
+
+pub fn IFFParser.parseImageMap(mut p: IFFParser, length: u64) {
+    p.currentFormEnd = p.reader.offset + length
+    p.parentFormKind = p.formKind
+    p.currentForm.maps.push(IFFNode {})
+    p.formKind = IFF_FORM_MAP
+    p.reader.skip(10u64)
+}
+
+pub fn IFFParser.parseTextureNodeAttribute(mut p: IFFParser, typ: str) {
+    p.reader.skip(28u64)
+    p.reader.skip(20u64)
+    if typ == "ISCL" {
+        let v = p.reader.getFloat32Array(3u64)
+        if v.len() >= 3u64 { p.currentNode.scale = [v[0], v[1], v[2]] }
+    } else if typ == "IPOS" {
+        let v = p.reader.getFloat32Array(3u64)
+        if v.len() >= 3u64 { p.currentNode.position = [v[0], v[1], v[2]] }
+    } else if typ == "IROT" {
+        let v = p.reader.getFloat32Array(3u64)
+        if v.len() >= 3u64 { p.currentNode.rotation = [v[0], v[1], v[2]] }
+    } else if typ == "IFAL" {
+        let v = p.reader.getFloat32Array(3u64)
+        if v.len() >= 3u64 { p.currentNode.falloff = [v[0], v[1], v[2]] }
+    } else if typ == "IBMP" {
+        p.currentNode.amplitude = p.reader.getFloat32()
+    } else if typ == "IUTD" {
+        p.currentNode.uTiles = p.reader.getFloat32()
+    } else if typ == "IVTD" {
+        p.currentNode.vTiles = p.reader.getFloat32()
+    }
+    p.reader.skip(2u64)
+}
+
+pub fn IFFParser.parseEnvelope(mut p: IFFParser, length: u64) {
+    if length > 4u64 { p.reader.skip(length - 4u64) }
+}
+
+pub fn IFFParser.parseClip(mut p: IFFParser, length: u64) {
+    let tag = p.reader.getIDTag()
+    if tag == "FORM" {
+        p.reader.skip(16u64)
+        p.currentNode.fileName = p.reader.getString()
+        return
+    }
+    p.reader.setOffset(p.reader.offset - 4u64)
+    p.currentFormEnd = p.reader.offset + length
+    p.parentFormKind = p.formKind
+    p.reader.skip(8u64)
+    let index = p.reader.getUint32().to_u64()
+    p.tree.textures.push(IFFTexture { index: index })
+    p.currentTextureIndex = (p.tree.textures.len() - 1u64).to_i64()
+    p.currentForm = IFFNode {}
+    p.formKind = IFF_FORM_TEXTURE
+}
+
+pub fn IFFParser.parseClipLwo2(mut p: IFFParser, length: u64) {
+    let mut_texture = IFFTexture { index: p.reader.getUint32().to_u64(), fileName: "" }
+    let mut_guard: u64 = 0u64
+    while mut_guard < 4096u64 {
+        mut_guard += 1u64
+        let tag = p.reader.getIDTag()
+        let n_length = p.reader.getUint16().to_u64()
+        if tag == "STIL" {
+            mut_texture.fileName = p.reader.getString()
+            break
+        }
+        if n_length >= length {
+            break
+        }
+    }
+    p.tree.textures.push(mut_texture.clone())
+    p.currentTextureIndex = (p.tree.textures.len() - 1u64).to_i64()
+    p.currentForm = IFFNode { fileName: mut_texture.fileName.clone() }
+    p.formKind = IFF_FORM_TEXTURE
+    p.parentFormKind = IFF_FORM_TREE
+}
+
+pub fn IFFParser.parseImage(mut p: IFFParser) {
+    p.reader.skip(8u64)
+    p.currentForm.fileName = p.reader.getString()
+}
+
+pub fn IFFParser.parseXVAL(mut p: IFFParser, typ: str, length: u64) {
+    let endOffset = p.reader.offset + length - 4u64
+    p.reader.skip(8u64)
+    let val = p.reader.getFloat32()
+    if typ == "amplitude" { p.currentForm.amplitude = val }
+    p.reader.setOffset(endOffset)
+}
+
+pub fn IFFParser.parseXVAL3(mut p: IFFParser, typ: str, length: u64) {
+    let endOffset = p.reader.offset + length - 4u64
+    p.reader.skip(8u64)
+    let x = p.reader.getFloat32()
+    let y = p.reader.getFloat32()
+    let z = p.reader.getFloat32()
+    if typ == "center" {
+        p.currentForm.center = [x, y, z]
+    } else if typ == "scale" {
+        p.currentForm.scale = [x, y, z]
+    } else if typ == "rotation" {
+        p.currentForm.rotation = [x, y, z]
+    }
+    p.reader.setOffset(endOffset)
+}
+
+pub fn IFFParser.parseObjectTag(mut p: IFFParser) {
+    let tag = p.reader.getIDTag()
+    let s = p.reader.getString()
+    p.tree.objectTags.insert(tag.clone(), s.clone())
+}
+
+pub fn IFFParser.parseLayer(mut p: IFFParser, length: u64) {
+    let number = p.reader.getUint16().to_u64()
+    let flags = p.reader.getUint16().to_u64()
+    let pivot = p.reader.getFloat32Array(3u64)
+    let px = if pivot.len() > 0u64 { -pivot[0] } else { 0.0 }
+    let py = if pivot.len() > 1u64 { pivot[1] } else { 0.0 }
+    let pz = if pivot.len() > 2u64 { pivot[2] } else { 0.0 }
+    let name = p.reader.getString()
+    let layer = IFFLayer { number: number, flags: flags, pivot: [px, py, pz], name: name.clone() }
+    p.tree.layers.push(layer)
+    p.currentLayerIndex = (p.tree.layers.len() - 1u64).to_i64()
+    let parsedLength = 16u64 + iff_string_offset(name)
+    if parsedLength < length {
+        p.tree.layers[p.currentLayerIndex.to_u64()].parent = p.reader.getUint16().to_i64()
+    } else {
+        p.tree.layers[p.currentLayerIndex.to_u64()].parent = -1i64
+    }
+}
+
+pub fn IFFParser.parsePoints(mut p: IFFParser, length: u64) {
+    p.currentPoints = Vec.new<f64>()
+    let mut_i: u64 = 0u64
+    let limit = length / 4u64
+    while mut_i < limit {
+        let x = p.reader.getFloat32()
+        let y = p.reader.getFloat32()
+        let z = p.reader.getFloat32()
+        p.currentPoints.push(-x)
+        p.currentPoints.push(y)
+        p.currentPoints.push(z)
+        mut_i += 3u64
+    }
+}
+
+pub fn IFFParser.parseVertexMapping(mut p: IFFParser, length: u64, discontinuous: bool) {
+    let finalOffset = p.reader.offset + length
+    let channelName = p.reader.getString()
+    if p.reader.offset == finalOffset {
+        p.currentForm.UVChannel = channelName.clone()
+        return
+    }
+    p.reader.setOffset(p.reader.offset - iff_string_offset(channelName))
+    let typ = p.reader.getIDTag()
+    let _dim = p.reader.getUint16()
+    let name = p.reader.getString()
+    let mut_remaining = if length >= 6u64 + iff_string_offset(name) { length - 6u64 - iff_string_offset(name) } else { 0u64 }
+    if typ == "TXUV" {
+        p.parseUVMapping(name, finalOffset, discontinuous)
+    } else if typ == "MORF" || typ == "SPOT" {
+        p.parseMorphTargets(name, finalOffset, typ)
+    } else {
+        p.reader.skip(mut_remaining)
+    }
+}
+
+pub fn IFFParser.parseUVMapping(mut p: IFFParser, name: str, finalOffset: u64, discontinuous: bool) {
+    let uvIndices = Vec.new<u64>()
+    let polyIndices = Vec.new<u64>()
+    let uvs = Vec.new<f64>()
+    let mut_guard: u64 = 0u64
+    while p.reader.offset < finalOffset && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        uvIndices.push(p.reader.getVariableLengthIndex())
+        if discontinuous { polyIndices.push(p.reader.getVariableLengthIndex()) }
+        uvs.push(p.reader.getFloat32())
+        uvs.push(p.reader.getFloat32())
+    }
+    if p.currentLayerIndex < 0i64 { return }
+    let li = p.currentLayerIndex.to_u64()
+    if discontinuous {
+        let set = IFFDiscontinuousUVSet { name: name.clone(), uvIndices: uvIndices, polyIndices: polyIndices, uvs: uvs }
+        p.tree.layers[li].discontinuousUVs.insert(name.clone(), set.clone())
+    } else {
+        let set = IFFUVSet { name: name.clone(), uvIndices: uvIndices, uvs: uvs }
+        p.tree.layers[li].uvs.insert(name.clone(), set.clone())
+    }
+}
+
+pub fn IFFParser.parseMorphTargets(mut p: IFFParser, name: str, finalOffset: u64, typ: str) {
+    let indices = Vec.new<u64>()
+    let points = Vec.new<f64>()
+    let kind = if typ == "MORF" { "relative" } else { "absolute" }
+    let mut_guard: u64 = 0u64
+    while p.reader.offset < finalOffset && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        indices.push(p.reader.getVariableLengthIndex())
+        let x = p.reader.getFloat32()
+        let y = p.reader.getFloat32()
+        let z = p.reader.getFloat32()
+        points.push(x)
+        points.push(y)
+        points.push(-z)
+    }
+    if p.currentLayerIndex < 0i64 { return }
+    let li = p.currentLayerIndex.to_u64()
+    p.tree.layers[li].morphTargets.insert(name.clone(), IFFMorphTarget { name: name.clone(), indices: indices.clone(), points: points.clone(), type: kind.clone() })
+}
+
+pub fn IFFParser.parsePolygonList(mut p: IFFParser, length: u64) {
+    let finalOffset = p.reader.offset + length
+    let mut_type = p.reader.getIDTag()
+    let indices = Vec.new<u64>()
+    let polygonDimensions = Vec.new<u64>()
+    let mut_guard: u64 = 0u64
+    while p.reader.offset < finalOffset && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        let numverts = (p.reader.getUint16().to_u64()) & 1023u64
+        polygonDimensions.push(numverts)
+        let mut_j: u64 = 0u64
+        while mut_j < numverts {
+            indices.push(p.reader.getVariableLengthIndex())
+            mut_j += 1u64
+        }
+    }
+    if polygonDimensions.len() > 0u64 {
+        if polygonDimensions[0] == 1u64 {
+            mut_type = "points"
+        } else if polygonDimensions[0] == 2u64 {
+            mut_type = "lines"
+        }
+    }
+    let geometryData = IFFGeometry { type: mut_type, vertexIndices: indices, polygonDimensions: polygonDimensions, points: p.currentPoints.clone() }
+    if p.currentLayerIndex >= 0i64 {
+        let li = p.currentLayerIndex.to_u64()
+        p.tree.layers[li].geometry = .Some(geometryData)
+    }
+}
+
+pub fn IFFParser.parseTagStrings(mut p: IFFParser, length: u64) {
+    p.tree.tags = p.reader.getStringArray(length)
+}
+
+pub fn IFFParser.parsePolygonTagMapping(mut p: IFFParser, length: u64) {
+    let finalOffset = p.reader.offset + length
+    let typ = p.reader.getIDTag()
+    if typ == "SURF" {
+        p.parseMaterialIndices(finalOffset)
+    } else if length > 4u64 {
+        p.reader.skip(length - 4u64)
+    }
+}
+
+pub fn IFFParser.parseMaterialIndices(mut p: IFFParser, finalOffset: u64) {
+    if p.currentLayerIndex < 0i64 { return }
+    let li = p.currentLayerIndex.to_u64()
+    let mut_guard: u64 = 0u64
+    while p.reader.offset < finalOffset && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        let polygonIndex = p.reader.getVariableLengthIndex()
+        let materialIndex = p.reader.getUint16().to_u64()
+        if p.tree.layers[li].geometry is .Some(g0) {
+            let g = g0.clone()
+            g.materialIndices.push(polygonIndex)
+            g.materialIndices.push(materialIndex)
+            g.has_materialIndices = true
+            p.tree.layers[li].geometry = .Some(g)
+        }
+    }
+}
+
+pub fn IFFParser.parseUnknownCHUNK(mut p: IFFParser, blockID: str, length: u64) {
+    let data = p.reader.getString_size(length)
+    p.currentForm.extra.insert(blockID.clone(), data.clone())
+}
+
+/// Restores `currentForm = parentForm` when a form's data range has been consumed.
+pub fn IFFParser.endBlock(mut p: IFFParser) {
+    if p.reader.offset >= p.currentFormEnd {
+        p.formKind = p.parentFormKind
+    }
+}

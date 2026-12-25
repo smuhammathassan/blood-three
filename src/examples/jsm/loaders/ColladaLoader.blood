@@ -1,27 +1,45 @@
 /// Port of three/examples/jsm/loaders/ColladaLoader.js and the geometry / material /
-/// node / scene half of three/examples/jsm/loaders/collada/ColladaComposer.js
-/// (three.js r189dev).
+/// node / scene / animation / skinning / morph half of
+/// three/examples/jsm/loaders/collada/ColladaComposer.js (three.js r189dev).
 ///
 /// Port notes / deviations:
-/// - `ColladaLoader.parse(text, opts) -> Result<ColladaScene, str>` runs the ported
+/// - `ColladaLoader.parse(loader, text) -> Result<ColladaScene, str>` runs the ported
 ///   `ColladaParser` (ColladaParser.blood) and then builds:
-///   - geometries: `build_geometry` (positions / normals / uv / uv1 / color / skinIndex
-///     / skinWeight, groups per primitive, `triangles` / `polylist` / `polygons` /
-///     `lines` / `linestrips`; quads and n-gons are fan-triangulated by
-///     `build_geometry_data` like the JS `vcount`-driven builder),
-///   - materials: `build_material` -> `MeshPhongMaterial` (diffuse / emissive /
-///     specular / shininess / transparency / double-sided) — the full effects model
-///     (textures, bump/reflection/refraction, transparent-opaque modes, PBR extras) is
-///     not ported,
-///   - nodes: `build_node` -> `ColladaSceneNode` with `object: Object3D` (matrix /
-///     translate / rotate / scale transforms), optional mesh (`instance_geometry`,
-///     `instance_controller` -> skinned geometry built without skinning), camera
-///     (`instance_camera` -> `PerspectiveCamera`), light data and children,
+///   - geometries: `collada_build_geometry` (positions / normals / uv / uv1 / color /
+///     skinIndex / skinWeight, groups per primitive, `triangles` / `polylist` /
+///     `polygons` / `lines` / `linestrips`; quads and n-gons are fan-triangulated),
+///   - materials: `collada_build_material` -> `MeshPhongMaterial` (diffuse / emissive /
+///     specular / shininess / transparency / double-sided) plus effect textures
+///     (`diffuse` -> map, `emission` -> emissiveMap, `specular` -> specularMap,
+///     `bump` -> normalMap, `ambient` -> lightMap) resolved through
+///     `<sampler2D>`/`<surface>`/`<image>`; the texture is either supplied by the
+///     host callback `ColladaLoader.texture_loader` or a placeholder `Texture`
+///     whose `name` is the image path and whose source is empty (no DOM/Image),
+///   - nodes: `collada_build_node` -> `ColladaSceneNode` with `object: Object3D`
+///     (matrix / translate / rotate / scale transforms), mesh (`instance_geometry`),
+///     skinned mesh (`instance_controller` -> skin: skinIndex/skinWeight attributes,
+///     `Skeleton` with `Bone` values + inverse bind matrices, `bindMatrix`,
+///     `normalizeSkinWeights`), morph targets (morph controller ->
+///     `geometry.morphAttributes["position"]` as relative deltas +
+///     `ColladaMesh.morph_target_influences`), camera, light data, `instance_node`
+///     (referenced `library_nodes` node is built in place) and children. Every node
+///     gets a deterministic UUID (seeded RNG) so keyframe tracks can bind to it,
+///   - animations: Collada animations aggregated per node/sid/member (translate /
+///     rotate / scale / matrix channels, X/Y/Z/ANGLE/default members, STEP / LINEAR /
+///     BEZIER interpolation, array syntax) -> `VectorKeyframeTrack` /
+///     `QuaternionKeyframeTrack` named `<node.uuid>.position|quaternion|scale`;
+///     `library_animation_clips` -> one `AnimationClip` per clip, or a `"default"`
+///     clip when only animations exist,
 ///   - scene: the `visual_scene` referenced by `<scene>/<instance_visual_scene>`
-///     wrapped in a `Group` root (`ColladaScene.root`).
-/// - Not ported (documented gaps): animation clips / keyframe tracks, skinning
-///   binding (`Skeleton`), morph targets, `instance_node` / library_nodes references,
-///   effect textures (`TextureLoader` needs a host), kinematics/physics.
+///     wrapped in a `Group` root; Z_UP assets are rotated -PI/2 about X and the root
+///     is scaled by `asset.unit` like ColladaLoader.js.
+/// - Deviations: a node holds a single `instance_geometry` / `instance_controller` /
+///   `instance_camera` / `instance_light` (the parser models one each); only the
+///   first material of a primitive is applied (`MeshPhongMaterial` slot); pivot
+///   transform hierarchies (`rotatePivot` etc. -> `wrapWithTransformHierarchy`) are
+///   not built, so animation channels that target pivot sids are skipped; lines are
+///   still reported through `ColladaMesh.mesh_type` (no `LineSegments` value on the
+///   node); kinematics/physics remain unported.
 namespace three.examples.loaders
 
 pub struct ColladaMesh {
@@ -29,6 +47,21 @@ pub struct ColladaMesh {
     pub material: three.materials.MeshPhongMaterial = three.materials.MeshPhongMaterial {}
     pub material_keys: Vec<str> = Vec.new()
     pub mesh_type: str = "mesh"
+    /// Mirrors `Mesh.morphTargetInfluences` (three.js keeps it on the Mesh object).
+    pub morph_target_influences: Vec<f64> = Vec.new()
+    pub morph_target_names: Vec<str> = Vec.new()
+}
+
+pub struct ColladaSkinJoint {
+    pub name: str = ""
+    pub bone_inverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+}
+
+pub struct ColladaSkinBuild {
+    pub indices: Vec<f64> = Vec.new()
+    pub weights: Vec<f64> = Vec.new()
+    pub joints: Vec<ColladaSkinJoint> = Vec.new()
+    pub bind_matrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
 }
 
 pub struct ColladaSceneNode {
@@ -39,6 +72,11 @@ pub struct ColladaSceneNode {
     pub children: Vec<ColladaSceneNode> = Vec.new()
     pub collada_id: str = ""
     pub collada_name: str = ""
+    /// Skin data collected from `instance_controller`; resolved into `skeleton` /
+    /// `skinned_mesh` once the whole scene tree (and its bones) exists.
+    pub skin_build: Option<ColladaSkinBuild> = .None
+    pub skeleton: Option<three.objects.Skeleton> = .None
+    pub skinned_mesh: Option<three.objects.SkinnedMesh> = .None
 }
 
 pub struct ColladaScene {
@@ -51,6 +89,10 @@ pub struct ColladaScene {
 pub struct ColladaLoader {
     pub path: str = ""
     pub resourcePath: str = ""
+    /// Optional host texture callback: receives the `<init_from>` image path and
+    /// returns a ready `Texture` (e.g. loaded by the host). When absent or returning
+    /// `.None`, a placeholder `Texture` named after the image is created.
+    pub texture_loader: Option<fn(str) -> Option<three.textures.Texture>> = .None
 }
 
 pub fn ColladaLoader.new() -> ColladaLoader {
@@ -178,6 +220,12 @@ fn collada_f32_attr(v: Vec<f64>, item_size: u64) -> three.core.BufferAttribute {
 
 /// `buildGeometry(data)`: BufferGeometry from a ColladaGeometry.
 pub fn collada_build_geometry(g: ColladaGeometry) -> (three.core.BufferGeometry, Vec<str>, str) {
+    return collada_build_geometry_impl(g, .None)
+}
+
+/// Geometry builder with optional skin sources (`skinIndex` / `skinWeight`, stride 4)
+/// expanded through the primitive's VERTEX input like ColladaComposer.buildGeometryType.
+fn collada_build_geometry_impl(g: ColladaGeometry, skin: Option<(ColladaSource, ColladaSource)>) -> (three.core.BufferGeometry, Vec<str>, str) {
     let geometry = three.core.BufferGeometry.new()
     geometry.name = g.name.clone()
     let position = Vec.new<f64>()
@@ -185,6 +233,8 @@ pub fn collada_build_geometry(g: ColladaGeometry) -> (three.core.BufferGeometry,
     let uv = Vec.new<f64>()
     let uv1 = Vec.new<f64>()
     let color = Vec.new<f64>()
+    let skinIndex = Vec.new<f64>()
+    let skinWeight = Vec.new<f64>()
     let materialKeys = Vec.new<str>()
     let mut_start: u64 = 0u64
     let p: u64 = 0u64
@@ -206,6 +256,13 @@ pub fn collada_build_geometry(g: ColladaGeometry) -> (three.core.BufferGeometry,
                         .Some(src) => {
                             if key == "POSITION" {
                                 collada_build_geometry_data(prim.clone(), src, vin.offset, mut position, false)
+                                match skin.clone() {
+                                    .Some(pair) => {
+                                        collada_build_geometry_data(prim.clone(), pair.0, vin.offset, mut skinIndex, false)
+                                        collada_build_geometry_data(prim.clone(), pair.1, vin.offset, mut skinWeight, false)
+                                    }
+                                    .None => {}
+                                }
                             } else if key == "NORMAL" {
                                 collada_build_geometry_data(prim.clone(), src, vin.offset, mut normal, false)
                             } else if key == "COLOR" {
@@ -263,15 +320,13 @@ pub fn collada_build_geometry(g: ColladaGeometry) -> (three.core.BufferGeometry,
         p += 1u64
     }
     if position.len() > 0u64 {
-        let itemSize: u64 = 3u64
-        geometry.setAttribute("position", move collada_f32_attr(position, itemSize))
+        geometry.setAttribute("position", move collada_f32_attr(position, 3u64))
     }
     if normal.len() > 0u64 {
         geometry.setAttribute("normal", move collada_f32_attr(normal, 3u64))
     }
     if color.len() > 0u64 {
-        let cs: u64 = if g.sources.len() > 0u64 { 3u64 } else { 3u64 }
-        geometry.setAttribute("color", move collada_f32_attr(color, cs))
+        geometry.setAttribute("color", move collada_f32_attr(color, 3u64))
     }
     if uv.len() > 0u64 {
         geometry.setAttribute("uv", move collada_f32_attr(uv, 2u64))
@@ -279,13 +334,75 @@ pub fn collada_build_geometry(g: ColladaGeometry) -> (three.core.BufferGeometry,
     if uv1.len() > 0u64 {
         geometry.setAttribute("uv1", move collada_f32_attr(uv1, 2u64))
     }
+    if skinIndex.len() > 0u64 {
+        geometry.setAttribute("skinIndex", move collada_f32_attr(skinIndex, 4u64))
+    }
+    if skinWeight.len() > 0u64 {
+        geometry.setAttribute("skinWeight", move collada_f32_attr(skinWeight, 4u64))
+    }
     let meshType = if g.primitives.len() > 0u64 { g.primitives[0].prim_type.clone() } else { "mesh".clone() }
     return (geometry, materialKeys, meshType)
 }
 
 // ---------------------------------------------------------------------------
-// Material builder
+// Effect texture + material builders
 // ---------------------------------------------------------------------------
+
+fn collada_placeholder_texture(image: str) -> three.textures.Texture {
+    let t = three.textures.Texture.default()
+    t.name = image.clone()
+    return t
+}
+
+/// `getTexture(textureObject, colorSpace)`: resolve sampler -> surface -> image ->
+/// host texture (or placeholder), then apply wrap/offset/repeat from the `<texture>`
+/// extra technique (defaults: RepeatWrapping both axes).
+fn collada_build_effect_texture(doc: ColladaDocument, loader: ColladaLoader, eff: ColladaEffect, texture_id: str, param: ColladaEffectParameter, color_space: str) -> Option<three.textures.Texture> {
+    if texture_id.len() == 0u64 { return .None }
+    let mut_image_id = ""
+    if eff.samplers.contains(texture_id.clone()) {
+        let surface_sid = eff.samplers.get_cloned(texture_id.clone()) ?? ""
+        if eff.surfaces.contains(surface_sid.clone()) {
+            mut_image_id = eff.surfaces.get_cloned(surface_sid) ?? ""
+        }
+    } else {
+        mut_image_id = texture_id.clone()
+    }
+    if mut_image_id.len() == 0u64 { return .None }
+    let mut_image = ""
+    match collada_find_image(doc.clone(), mut_image_id.clone()) {
+        .Some(img) => { mut_image = img.init_from.clone() }
+        .None => {
+            // surface init_from may already be a path rather than an image id
+            if eff.samplers.contains(texture_id.clone()) { mut_image = mut_image_id.clone() }
+        }
+    }
+    if mut_image.len() == 0u64 { return .None }
+    let tex = match loader.texture_loader {
+        .Some(cb) => match cb(mut_image.clone()) {
+            .Some(t) => t,
+            .None => collada_placeholder_texture(mut_image.clone())
+        }
+        .None => collada_placeholder_texture(mut_image.clone())
+    }
+    if param.technique.len() > 0u64 {
+        let wrapU = param.technique.contains("wrapU".clone()) && (param.technique.get_cloned("wrapU".clone()) ?? 0.0) != 0.0
+        let wrapV = param.technique.contains("wrapV".clone()) && (param.technique.get_cloned("wrapV".clone()) ?? 0.0) != 0.0
+        let offsetU = param.technique.get_cloned("offsetU".clone()) ?? 0.0
+        let offsetV = param.technique.get_cloned("offsetV".clone()) ?? 0.0
+        let repeatU = param.technique.get_cloned("repeatU".clone()) ?? 1.0
+        let repeatV = param.technique.get_cloned("repeatV".clone()) ?? 1.0
+        tex.wrapS = if wrapU { three.constants.RepeatWrapping } else { three.constants.ClampToEdgeWrapping }
+        tex.wrapT = if wrapV { three.constants.RepeatWrapping } else { three.constants.ClampToEdgeWrapping }
+        tex.offset.set(offsetU, offsetV)
+        tex.repeat.set(repeatU, repeatV)
+    } else {
+        tex.wrapS = three.constants.RepeatWrapping
+        tex.wrapT = three.constants.RepeatWrapping
+    }
+    if color_space.len() > 0u64 { tex.colorSpace = color_space.clone() }
+    return .Some(tex)
+}
 
 fn collada_param_color(p: ColladaEffectParameter, fallback: three.math.Color) -> three.math.Color {
     if p.has_color && p.color.len() >= 3u64 {
@@ -296,24 +413,76 @@ fn collada_param_color(p: ColladaEffectParameter, fallback: three.math.Color) ->
     return fallback
 }
 
-/// `buildMaterial(data)`: MeshPhongMaterial from library.materials + library.effects.
+/// `buildMaterial(data)` without a texture host (textures become placeholders).
 pub fn collada_build_material(doc: ColladaDocument, id: str) -> three.materials.MeshPhongMaterial {
+    return collada_build_material_with_loader(doc, id, ColladaLoader.new())
+}
+
+/// `buildMaterial(data)`: MeshPhongMaterial from library.materials + library.effects
+/// including effect textures.
+pub fn collada_build_material_with_loader(doc: ColladaDocument, id: str, loader: ColladaLoader) -> three.materials.MeshPhongMaterial {
     let mat = three.materials.MeshPhongMaterial.new()
     match collada_find_material(doc.clone(), id) {
         .Some(m) => {
             mat.material.name = if m.name.len() > 0u64 { m.name.clone() } else { m.id.clone() }
-            match collada_find_effect(doc, m.url.clone()) {
+            match collada_find_effect(doc.clone(), m.url.clone()) {
                 .Some(eff) => {
-                    match eff.params.diffuse {
-                        .Some(d) => { mat.color = collada_param_color(d, mat.color.clone()) }
+                    match eff.params.diffuse.clone() {
+                        .Some(d) => {
+                            mat.color = collada_param_color(d.clone(), mat.color.clone())
+                            if d.texture_id.len() > 0u64 {
+                                match collada_build_effect_texture(doc.clone(), loader, eff.clone(), d.texture_id.clone(), d.clone(), three.constants.SRGBColorSpace) {
+                                    .Some(t) => { mat.map = .Some(t) }
+                                    .None => {}
+                                }
+                            }
+                        }
                         .None => {}
                     }
-                    match eff.params.emission {
-                        .Some(em) => { mat.emissive = collada_param_color(em, mat.emissive.clone()) }
+                    match eff.params.emission.clone() {
+                        .Some(em) => {
+                            mat.emissive = collada_param_color(em.clone(), mat.emissive.clone())
+                            if em.texture_id.len() > 0u64 {
+                                match collada_build_effect_texture(doc.clone(), loader, eff.clone(), em.texture_id.clone(), em.clone(), three.constants.SRGBColorSpace) {
+                                    .Some(t) => { mat.emissiveMap = .Some(t) }
+                                    .None => {}
+                                }
+                            }
+                        }
                         .None => {}
                     }
-                    match eff.params.specular {
-                        .Some(sp) => { mat.specular = collada_param_color(sp, mat.specular.clone()) }
+                    match eff.params.specular.clone() {
+                        .Some(sp) => {
+                            mat.specular = collada_param_color(sp.clone(), mat.specular.clone())
+                            if sp.texture_id.len() > 0u64 {
+                                match collada_build_effect_texture(doc.clone(), loader, eff.clone(), sp.texture_id.clone(), sp.clone(), "".clone()) {
+                                    .Some(t) => { mat.specularMap = .Some(t) }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    match eff.params.bump.clone() {
+                        .Some(bp) => {
+                            if bp.texture_id.len() > 0u64 {
+                                match collada_build_effect_texture(doc.clone(), loader, eff.clone(), bp.texture_id.clone(), bp.clone(), "".clone()) {
+                                    .Some(t) => { mat.normalMap = .Some(t) }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    match eff.params.ambient.clone() {
+                        .Some(am) => {
+                            if am.texture_id.len() > 0u64 {
+                                match collada_build_effect_texture(doc.clone(), loader, eff.clone(), am.texture_id.clone(), am.clone(), three.constants.SRGBColorSpace) {
+                                    .Some(t) => { mat.lightMap = .Some(t) }
+                                    .None => {}
+                                }
+                            }
+                        }
                         .None => {}
                     }
                     match eff.params.shininess {
@@ -333,6 +502,234 @@ pub fn collada_build_material(doc: ColladaDocument, id: str) -> three.materials.
         .None => {}
     }
     return mat
+}
+
+fn collada_resolve_material_id(bindings: Vec<(str, str)>, keys: Vec<str>) -> str {
+    if keys.len() > 0u64 {
+        let k: u64 = 0u64
+        while k < keys.len() {
+            let b: u64 = 0u64
+            while b < bindings.len() {
+                if bindings[b].0 == keys[k] { return bindings[b].1.clone() }
+                b += 1u64
+            }
+            k += 1u64
+        }
+    }
+    if bindings.len() > 0u64 { return bindings[0].1.clone() }
+    return "".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Skin builder
+// ---------------------------------------------------------------------------
+
+/// `buildSkin(data)`: per-vertex 4 joint indices + weights (sorted descending by
+/// weight), bindShapeMatrix (transposed into Matrix4 elements), and joints with
+/// inverse bind matrices.
+fn collada_build_skin(skin: ColladaSkin) -> ColladaSkinBuild {
+    let BONE_LIMIT: u64 = 4u64
+    let out = ColladaSkinBuild {}
+    let jointOffset = match collada_find_input(skin.inputs.clone(), "JOINT") {
+        .Some(i) => i.offset,
+        .None => 0u64
+    }
+    let weightOffset = match collada_find_input(skin.inputs.clone(), "WEIGHT") {
+        .Some(i) => i.offset,
+        .None => 1u64
+    }
+    let mut weights = Vec.new<f64>()
+    match collada_find_input(skin.inputs.clone(), "WEIGHT") {
+        .Some(wi) => {
+            match collada_find_source(skin.sources.clone(), wi.id.clone()) {
+                .Some(src) => { weights = src.array.clone() }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let mut jointSource = ColladaSource {}
+    match collada_find_vertex(skin.joints.clone(), "JOINT") {
+        .Some(jid) => {
+            match collada_find_source(skin.sources.clone(), jid) {
+                .Some(src) => { jointSource = src }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let mut inverseSource = ColladaSource {}
+    match collada_find_vertex(skin.joints.clone(), "INV_BIND_MATRIX") {
+        .Some(iid) => {
+            match collada_find_source(skin.sources.clone(), iid) {
+                .Some(src) => { inverseSource = src }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // vertex weights
+    let mut stride: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < skin.vcount.len() {
+        let jointCount = skin.vcount[vi].to_u64()
+        let idxs = Vec.new<f64>()
+        let wts = Vec.new<f64>()
+        let j: u64 = 0u64
+        while j < jointCount {
+            let atJ = stride + jointOffset
+            let atW = stride + weightOffset
+            if atJ < skin.v.len() && atW < skin.v.len() {
+                let skinIndex = skin.v[atJ]
+                let weightId = skin.v[atW].to_u64()
+                let skinWeight = if weightId < weights.len() { weights[weightId] } else { 0.0 }
+                idxs.push(skinIndex)
+                wts.push(skinWeight)
+            }
+            stride += 2u64
+            j += 1u64
+        }
+        // sort descending by weight
+        let a: u64 = 1u64
+        while a < wts.len() {
+            let keyW = wts[a]
+            let keyI = idxs[a]
+            let mut_b: i64 = a.to_i64() - 1i64
+            while mut_b >= 0i64 && wts[mut_b.to_u64()] < keyW {
+                let b = mut_b.to_u64()
+                wts[b + 1u64] = wts[b]
+                idxs[b + 1u64] = idxs[b]
+                mut_b -= 1i64
+            }
+            let ins = (mut_b + 1i64).to_u64()
+            wts[ins] = keyW
+            idxs[ins] = keyI
+            a += 1u64
+        }
+        let k: u64 = 0u64
+        while k < BONE_LIMIT {
+            if k < idxs.len() {
+                out.indices.push(idxs[k])
+                out.weights.push(wts[k])
+            } else {
+                out.indices.push(0.0)
+                out.weights.push(0.0)
+            }
+            k += 1u64
+        }
+        vi += 1u64
+    }
+    // bind matrix
+    if skin.bindShapeMatrix.len() >= 16u64 {
+        let arr: [f64; 16] = [
+            skin.bindShapeMatrix[0u64], skin.bindShapeMatrix[1u64], skin.bindShapeMatrix[2u64], skin.bindShapeMatrix[3u64],
+            skin.bindShapeMatrix[4u64], skin.bindShapeMatrix[5u64], skin.bindShapeMatrix[6u64], skin.bindShapeMatrix[7u64],
+            skin.bindShapeMatrix[8u64], skin.bindShapeMatrix[9u64], skin.bindShapeMatrix[10u64], skin.bindShapeMatrix[11u64],
+            skin.bindShapeMatrix[12u64], skin.bindShapeMatrix[13u64], skin.bindShapeMatrix[14u64], skin.bindShapeMatrix[15u64]
+        ]
+        let m = three.math.Matrix4.IDENTITY
+        m.fromArray(arr, 0u64)
+        m.transpose()
+        out.bind_matrix = m
+    }
+    // joints + inverse bind matrices
+    let jointCount = if jointSource.names.len() > 0u64 { jointSource.names.len() } else { jointSource.array.len() }
+    let ji: u64 = 0u64
+    while ji < jointCount {
+        let name = if ji < jointSource.names.len() { jointSource.names[ji].clone() } else { "" }
+        let m = three.math.Matrix4.IDENTITY
+        let off = ji * inverseSource.stride
+        if off + 16u64 <= inverseSource.array.len() {
+            let arr: [f64; 16] = [
+                inverseSource.array[off], inverseSource.array[off + 1u64], inverseSource.array[off + 2u64], inverseSource.array[off + 3u64],
+                inverseSource.array[off + 4u64], inverseSource.array[off + 5u64], inverseSource.array[off + 6u64], inverseSource.array[off + 7u64],
+                inverseSource.array[off + 8u64], inverseSource.array[off + 9u64], inverseSource.array[off + 10u64], inverseSource.array[off + 11u64],
+                inverseSource.array[off + 12u64], inverseSource.array[off + 13u64], inverseSource.array[off + 14u64], inverseSource.array[off + 15u64]
+            ]
+            m.fromArray(arr, 0u64)
+            m.transpose()
+        }
+        out.joints.push(ColladaSkinJoint { name: name, bone_inverse: m })
+        ji += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Morph target builder
+// ---------------------------------------------------------------------------
+
+/// Morph controller -> `geometry.morphAttributes["position"]` (deltas relative to the
+/// base positions, `morphTargetsRelative = true`) + influences (normalized when the
+/// controller method is `NORMALIZED`).
+fn collada_apply_morph(doc: ColladaDocument, morph: ColladaMorph, mut mesh: ColladaMesh) {
+    let baseAttr = match mesh.geometry.getAttribute("position") {
+        .Some(a) => a,
+        .None => return
+    }
+    let baseValues = match baseAttr.array {
+        .F64(a) => a.clone(),
+        _ => return
+    }
+    let mut targetIds = Vec.new<str>()
+    if morph.targets.contains("MORPH_TARGET".clone()) {
+        let tid = morph.targets.get_cloned("MORPH_TARGET".clone()) ?? ""
+        if morph.sources.contains(tid.clone()) {
+            let src = morph.sources.get_cloned(tid) ?? ColladaSource {}
+            targetIds = src.names.clone()
+        }
+    }
+    let mut weights = morph.weights.clone()
+    if morph.targets.contains("MORPH_WEIGHT".clone()) {
+        let wid = morph.targets.get_cloned("MORPH_WEIGHT".clone()) ?? ""
+        if morph.sources.contains(wid.clone()) {
+            let src = morph.sources.get_cloned(wid) ?? ColladaSource {}
+            if src.array.len() > 0u64 { weights = src.array.clone() }
+        }
+    }
+    if morph.method == "NORMALIZED" && weights.len() > 0u64 {
+        let sum = 0.0
+        let i: u64 = 0u64
+        while i < weights.len() { sum += weights[i]; i += 1u64 }
+        if sum != 0.0 {
+            let k: u64 = 0u64
+            while k < weights.len() { weights[k] = weights[k] / sum; k += 1u64 }
+        }
+    }
+    let attrs = Vec.new<three.core.BufferAttribute>()
+    let ti: u64 = 0u64
+    while ti < targetIds.len() {
+        let targetId = targetIds[ti].clone()
+        match collada_find_geometry(doc.clone(), targetId.clone()) {
+            .Some(tg) => {
+                let built = collada_build_geometry(tg)
+                let tpos = match built.0.getAttribute("position") {
+                    .Some(a) => a,
+                    .None => three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+                }
+                let tvals = match tpos.array {
+                    .F64(a) => a.clone(),
+                    _ => Vec.new<f64>()
+                }
+                let n = if tvals.len() < baseValues.len() { tvals.len() } else { baseValues.len() }
+                let delta = Vec.with_capacity<f64>(n)
+                let d: u64 = 0u64
+                while d < n {
+                    delta.push(tvals[d] - baseValues[d])
+                    d += 1u64
+                }
+                attrs.push(three.core.BufferAttribute.new(.F64(delta), 3u64, false))
+                mesh.morph_target_names.push(targetId)
+            }
+            .None => {}
+        }
+        ti += 1u64
+    }
+    if attrs.len() > 0u64 {
+        mesh.geometry.morphAttributes.insert("position".clone(), attrs)
+        mesh.geometry.morphTargetsRelative = true
+    }
+    mesh.morph_target_influences = weights
 }
 
 // ---------------------------------------------------------------------------
@@ -359,15 +756,6 @@ fn collada_apply_transforms(mut node: ColladaSceneNode, transforms: Vec<ColladaT
             }
             .Rotate(arr) => {
                 if arr.len() >= 4u64 {
-                    let e = three.math.Euler.new(
-                        three.math.degToRad(arr[0]),
-                        three.math.degToRad(arr[1]),
-                        three.math.degToRad(arr[2]),
-                        "XYZ"
-                    )
-                    let rm = three.math.Matrix4.IDENTITY
-                    rm.makeRotationFromEuler(e)
-                    // axis-angle form: (x, y, z, angle)
                     let axis = three.math.Vector3.new(arr[0], arr[1], arr[2])
                     let len = axis.length()
                     if len > 0.0 {
@@ -391,53 +779,85 @@ fn collada_apply_transforms(mut node: ColladaSceneNode, transforms: Vec<ColladaT
     node.object.applyMatrix4(m)
 }
 
-fn collada_build_node(doc: ColladaDocument, data: ColladaNode) -> ColladaSceneNode {
+fn collada_build_node(doc: ColladaDocument, data: ColladaNode, mut rng: std.rand.Rng) -> ColladaSceneNode {
     let node = ColladaSceneNode {
         collada_id: data.id.clone(),
         collada_name: data.name.clone()
     }
-    node.object.name = if data.name.len() > 0u64 { data.name.clone() } else { data.id.clone() }
+    node.object.uuid = three.math.generateUUID(mut rng)
+    let isJoint = data.node_type == "JOINT"
+    if isJoint {
+        node.object.type = "Bone"
+        node.object.name = if data.sid.len() > 0u64 {
+            data.sid.clone()
+        } else if data.name.len() > 0u64 {
+            data.name.clone()
+        } else {
+            data.id.clone()
+        }
+    } else {
+        node.object.name = if data.name.len() > 0u64 { data.name.clone() } else { data.id.clone() }
+    }
     collada_apply_transforms(mut node, data.transforms.clone())
     if data.instance_geometry is .Some(ig0) {
         let ig = ig0.clone()
         match collada_find_geometry(doc.clone(), ig.url.clone()) {
             .Some(g) => {
                 let built = collada_build_geometry(g)
-                let matId = if ig.materials.len() > 0u64 { ig.materials[0].1.clone() } else { "".clone() }
-                let mat = collada_build_material(doc.clone(), matId)
+                let matId = collada_resolve_material_id(ig.materials.clone(), built.1.clone())
+                let mat = collada_build_material_with_loader(doc.clone(), matId, ColladaLoader.new())
                 node.mesh = .Some(ColladaMesh {
                     geometry: built.0,
                     material: mat,
                     material_keys: built.1,
-                    mesh_type: built.2
+                    mesh_type: built.2,
+                    morph_target_influences: Vec.new(),
+                    morph_target_names: Vec.new()
                 })
                 node.object.type = "Mesh"
             }
             .None => {}
         }
-    } else if data.instance_controller is .Some(ctrlId) {
-        // controller -> skin -> geometry
-        let cid = ctrlId.clone()
-        let ci: u64 = 0u64
-        while ci < doc.library.controllers.len() {
-            let c = doc.library.controllers[ci].clone()
-            if c.id == cid {
+    } else if data.instance_controller is .Some(ic0) {
+        let ic = ic0.clone()
+        match collada_find_controller(doc.clone(), ic.url.clone()) {
+            .Some(c) => {
                 match collada_find_geometry(doc.clone(), c.skin_id.clone()) {
                     .Some(g) => {
-                        let built = collada_build_geometry(g)
-                        let mat = collada_build_material(doc.clone(), "".clone())
-                        node.mesh = .Some(ColladaMesh {
+                        let built: (three.core.BufferGeometry, Vec<str>, str)
+                        match c.skin.clone() {
+                            .Some(skin) => {
+                                let sb = collada_build_skin(skin)
+                                let idxSrc = ColladaSource { array: sb.indices.clone(), names: Vec.new(), stride: 4u64 }
+                                let wSrc = ColladaSource { array: sb.weights.clone(), names: Vec.new(), stride: 4u64 }
+                                built = collada_build_geometry_impl(g, .Some((idxSrc, wSrc)))
+                                node.skin_build = .Some(sb)
+                                node.object.type = "SkinnedMesh"
+                            }
+                            .None => {
+                                built = collada_build_geometry(g)
+                            }
+                        }
+                        let matId = collada_resolve_material_id(ic.materials.clone(), built.1.clone())
+                        let mat = collada_build_material_with_loader(doc.clone(), matId, ColladaLoader.new())
+                        let mut mesh = ColladaMesh {
                             geometry: built.0,
                             material: mat,
                             material_keys: built.1,
-                            mesh_type: built.2
-                        })
-                        node.object.type = "SkinnedMesh"
+                            mesh_type: built.2,
+                            morph_target_influences: Vec.new(),
+                            morph_target_names: Vec.new()
+                        }
+                        match c.morph.clone() {
+                            .Some(morph) => { collada_apply_morph(doc.clone(), morph, mut mesh) }
+                            .None => {}
+                        }
+                        node.mesh = .Some(mesh)
                     }
                     .None => {}
                 }
             }
-            ci += 1u64
+            .None => {}
         }
     }
     if data.instance_camera is .Some(camId) {
@@ -479,24 +899,816 @@ fn collada_build_node(doc: ColladaDocument, data: ColladaNode) -> ColladaSceneNo
             li += 1u64
         }
     }
+    // instance_node: build the referenced library node in place (three.js clones it)
+    if data.instance_node is .Some(refId) {
+        match collada_find_node(doc.clone(), refId.clone()) {
+            .Some(refNode) => {
+                node.children.push(collada_build_node(doc.clone(), refNode, mut rng))
+            }
+            .None => {}
+        }
+    }
     let i: u64 = 0u64
     while i < data.children.len() {
-        node.children.push(collada_build_node(doc.clone(), data.children[i].clone()))
+        node.children.push(collada_build_node(doc.clone(), data.children[i].clone(), mut rng))
         i += 1u64
     }
     return node
 }
 
-fn collada_build_visual_scene(doc: ColladaDocument, vs: ColladaVisualScene) -> ColladaSceneNode {
+fn collada_build_visual_scene(doc: ColladaDocument, vs: ColladaVisualScene, mut rng: std.rand.Rng) -> ColladaSceneNode {
     let root = ColladaSceneNode { collada_id: vs.id.clone(), collada_name: vs.name.clone() }
     root.object.type = "Group"
     root.object.name = if vs.name.len() > 0u64 { vs.name.clone() } else { vs.id.clone() }
     let i: u64 = 0u64
     while i < vs.nodes.len() {
-        root.children.push(collada_build_node(doc.clone(), vs.nodes[i].clone()))
+        root.children.push(collada_build_node(doc.clone(), vs.nodes[i].clone(), mut rng))
         i += 1u64
     }
     return root
+}
+
+// ---------------------------------------------------------------------------
+// Skeleton assembly (after the whole scene tree exists)
+// ---------------------------------------------------------------------------
+
+fn collada_collect_bones(node: ColladaSceneNode, mut out: Vec<(str, three.objects.Bone)>) {
+    if node.object.type == "Bone" {
+        out.push((node.object.name.clone(), three.objects.Bone { object: node.object.clone() }))
+    }
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        collada_collect_bones(node.children[i].clone(), mut out)
+        i += 1u64
+    }
+}
+
+fn collada_find_bone(bones: Vec<(str, three.objects.Bone)>, name: str) -> Option<three.objects.Bone> {
+    let i: u64 = 0u64
+    while i < bones.len() {
+        if bones[i].0 == name { return .Some(bones[i].1.clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn collada_assign_skeletons(mut node: ColladaSceneNode, bones: Vec<(str, three.objects.Bone)>) {
+    match node.skin_build.clone() {
+        .Some(sb) => {
+            let boneList = Vec.new<three.objects.Bone>()
+            let inverses = Vec.new<three.math.Matrix4>()
+            let i: u64 = 0u64
+            while i < sb.joints.len() {
+                let j = sb.joints[i].clone()
+                match collada_find_bone(bones.clone(), j.name.clone()) {
+                    .Some(b) => {
+                        boneList.push(b)
+                        inverses.push(j.bone_inverse)
+                    }
+                    .None => {}
+                }
+                i += 1u64
+            }
+            let skeleton = three.objects.Skeleton.new(move boneList, move inverses)
+            node.skeleton = .Some(skeleton.clone())
+            match node.skinned_mesh {
+                .Some(sm0) => {
+                    let sm = sm0.clone()
+                    three.objects.SkinnedMesh.bindWithMatrix(mut sm, skeleton, sb.bind_matrix)
+                    three.objects.SkinnedMesh.normalizeSkinWeights(mut sm)
+                    node.skinned_mesh = .Some(sm)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let c: u64 = 0u64
+    while c < node.children.len() {
+        let mut child = node.children[c].clone()
+        collada_assign_skeletons(mut child, bones.clone())
+        node.children[c] = child
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Animation builder
+// ---------------------------------------------------------------------------
+
+pub struct ColladaAnimComponent {
+    pub times: Vec<f64> = Vec.new()
+    pub values: Vec<f64> = Vec.new()
+    pub stride: u64 = 0u64
+    pub array_syntax: bool = false
+    pub indices: Vec<i64> = Vec.new()
+    pub interpolation: Vec<str> = Vec.new()
+    pub in_tangent: Vec<f64> = Vec.new()
+    pub out_tangent: Vec<f64> = Vec.new()
+    pub in_tangent_stride: u64 = 0u64
+    pub out_tangent_stride: u64 = 0u64
+}
+
+pub struct ColladaAnimEntry {
+    pub node_id: str = ""
+    pub sid: str = ""
+    pub member: str = ""
+    pub comp: ColladaAnimComponent = ColladaAnimComponent {}
+}
+
+fn collada_anim_source(anim: ColladaAnimation, id: str) -> Option<ColladaSource> {
+    if anim.sources.contains(id.clone()) { return .Some(anim.sources.get_cloned(id) ?? ColladaSource {}) }
+    return .None
+}
+
+/// `aggregateAnimationChannels`: flatten channel + sampler + sources into entries keyed
+/// by (node id, transform sid, member).
+fn collada_aggregate_animation(anim: ColladaAnimation) -> Vec<ColladaAnimEntry> {
+    let out = Vec.new<ColladaAnimEntry>()
+    let targets = anim.channels.keys()
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let target = targets[ti].clone()
+        let ch = anim.channels.get_cloned(target.clone()) ?? ColladaAnimationChannel {}
+        let mut sampler = ColladaAnimationSampler {}
+        if anim.samplers.contains(ch.sampler.clone()) {
+            sampler = anim.samplers.get_cloned(ch.sampler.clone()) ?? ColladaAnimationSampler {}
+        }
+        let inputId = sampler.inputs.get_cloned("INPUT".clone()) ?? ""
+        let outputId = sampler.inputs.get_cloned("OUTPUT".clone()) ?? ""
+        let inSrc = collada_anim_source(anim.clone(), inputId.clone())
+        let outSrc = collada_anim_source(anim.clone(), outputId.clone())
+        match inSrc {
+            .Some(is) => {
+                match outSrc {
+                    .Some(os) => {
+                        let comp = ColladaAnimComponent {}
+                        comp.times = is.array.clone()
+                        comp.values = os.array.clone()
+                        comp.stride = os.stride
+                        comp.array_syntax = ch.arraySyntax
+                        comp.indices = ch.indices.clone()
+                        let interpId = sampler.inputs.get_cloned("INTERPOLATION".clone()) ?? ""
+                        if interpId.len() > 0u64 {
+                            match collada_anim_source(anim.clone(), interpId) {
+                                .Some(src) => { comp.interpolation = src.names.clone() }
+                                .None => {}
+                            }
+                        }
+                        let inTanId = sampler.inputs.get_cloned("IN_TANGENT".clone()) ?? ""
+                        if inTanId.len() > 0u64 {
+                            match collada_anim_source(anim.clone(), inTanId) {
+                                .Some(src) => {
+                                    comp.in_tangent = src.array.clone()
+                                    comp.in_tangent_stride = src.stride
+                                }
+                                .None => {}
+                            }
+                        }
+                        let outTanId = sampler.inputs.get_cloned("OUT_TANGENT".clone()) ?? ""
+                        if outTanId.len() > 0u64 {
+                            match collada_anim_source(anim.clone(), outTanId) {
+                                .Some(src) => {
+                                    comp.out_tangent = src.array.clone()
+                                    comp.out_tangent_stride = src.stride
+                                }
+                                .None => {}
+                            }
+                        }
+                        let member = if ch.member.len() > 0u64 { ch.member.clone() } else { "default".clone() }
+                        out.push(ColladaAnimEntry {
+                            node_id: ch.id.clone(),
+                            sid: ch.sid.clone(),
+                            member: member,
+                            comp: comp
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        ti += 1u64
+    }
+    return out
+}
+
+fn collada_anim_entries_for(entries: Vec<ColladaAnimEntry>, node_id: str, sid: str) -> Vec<ColladaAnimEntry> {
+    let out = Vec.new<ColladaAnimEntry>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if e.node_id == node_id && e.sid == sid { out.push(e) }
+        i += 1u64
+    }
+    return out
+}
+
+fn collada_anim_get(entries: Vec<ColladaAnimEntry>, member: str) -> Option<ColladaAnimComponent> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].member == member { return .Some(entries[i].comp.clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn collada_anim_times(entries: Vec<ColladaAnimEntry>) -> Vec<f64> {
+    let all = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let m = e.member.clone()
+        if m == "X" || m == "Y" || m == "Z" || m == "ANGLE" || m == "default" {
+            let t: u64 = 0u64
+            while t < e.comp.times.len() {
+                let v = e.comp.times[t]
+                let mut_seen = false
+                let s: u64 = 0u64
+                while s < all.len() {
+                    if all[s] == v { mut_seen = true; break }
+                    s += 1u64
+                }
+                if !mut_seen { all.push(v) }
+                t += 1u64
+            }
+        }
+        i += 1u64
+    }
+    // sort ascending (insertion sort)
+    let a: u64 = 1u64
+    while a < all.len() {
+        let key = all[a]
+        let mut_b: i64 = a.to_i64() - 1i64
+        while mut_b >= 0i64 && all[mut_b.to_u64()] > key {
+            all[mut_b.to_u64() + 1u64] = all[mut_b.to_u64()]
+            mut_b -= 1i64
+        }
+        all[(mut_b + 1i64).to_u64()] = key
+        a += 1u64
+    }
+    return all
+}
+
+fn collada_eval_bezier(c: ColladaAnimComponent, i0: u64, i1: u64, t0: f64, t1: f64, time: f64) -> f64 {
+    let values = c.values
+    let inTangent = c.in_tangent
+    let outTangent = c.out_tangent
+    let tangentStride = if c.in_tangent_stride != 0u64 { c.in_tangent_stride } else { 1u64 }
+    let v0 = values[i0]
+    let v1 = values[i1]
+    let c0x: f64
+    let c0y: f64
+    let c1x: f64
+    let c1y: f64
+    if tangentStride == 2u64 {
+        c0x = outTangent[i0 * 2u64]
+        c0y = outTangent[i0 * 2u64 + 1u64]
+        c1x = inTangent[i1 * 2u64]
+        c1y = inTangent[i1 * 2u64 + 1u64]
+    } else {
+        c0x = t0 + (t1 - t0) / 3.0
+        c0y = outTangent[i0]
+        c1x = t1 - (t1 - t0) / 3.0
+        c1y = inTangent[i1]
+    }
+    let s = (time - t0) / (t1 - t0)
+    let iter: u64 = 0u64
+    while iter < 8u64 {
+        let s2 = s * s
+        let s3 = s2 * s
+        let oneMinusS = 1.0 - s
+        let oneMinusS2 = oneMinusS * oneMinusS
+        let oneMinusS3 = oneMinusS2 * oneMinusS
+        let bx = oneMinusS3 * t0 + 3.0 * oneMinusS2 * s * c0x + 3.0 * oneMinusS * s2 * c1x + s3 * t1
+        let dbx = 3.0 * oneMinusS2 * (c0x - t0) + 6.0 * oneMinusS * s * (c1x - c0x) + 3.0 * s2 * (t1 - c1x)
+        if dbx.abs() < 1e-10 { break }
+        let error = bx - time
+        if error.abs() < 1e-10 { break }
+        s = s - error / dbx
+        s = std.f64.clamp(s, 0.0, 1.0)
+        iter += 1u64
+    }
+    let s2 = s * s
+    let s3 = s2 * s
+    let oneMinusS = 1.0 - s
+    let oneMinusS2 = oneMinusS * oneMinusS
+    let oneMinusS3 = oneMinusS2 * oneMinusS
+    return oneMinusS3 * v0 + 3.0 * oneMinusS2 * s * c0y + 3.0 * oneMinusS * s2 * c1y + s3 * v1
+}
+
+fn collada_get_value_at_time(comp: Option<ColladaAnimComponent>, time: f64, defaultValue: f64) -> f64 {
+    match comp {
+        .None => return defaultValue,
+        .Some(c) => {
+            let times = c.times
+            let values = c.values
+            if times.len() == 0u64 { return defaultValue }
+            let i: u64 = 0u64
+            while i < times.len() {
+                if times[i] == time { return values[i] }
+                if times[i] > time {
+                    if i == 0u64 { return values[0u64] }
+                    let i0 = i - 1u64
+                    let i1 = i
+                    let t0 = times[i0]
+                    let t1 = times[i1]
+                    let v0 = values[i0]
+                    let v1 = values[i1]
+                    let interp = if i0 < c.interpolation.len() { c.interpolation[i0].clone() } else { "LINEAR".clone() }
+                    if interp == "STEP" {
+                        return v0
+                    } else if interp == "BEZIER" && c.in_tangent.len() > 0u64 && c.out_tangent.len() > 0u64 {
+                        return collada_eval_bezier(c.clone(), i0, i1, t0, t1, time)
+                    } else {
+                        let t = (time - t0) / (t1 - t0)
+                        return v0 + t * (v1 - v0)
+                    }
+                }
+                i += 1u64
+            }
+            return values[values.len() - 1u64]
+        }
+    }
+}
+
+fn collada_interp_type(entries: Vec<ColladaAnimEntry>) -> str {
+    let mut_type = "LINEAR".clone()
+    let mut_found = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let m = e.member.clone()
+        if m == "X" || m == "Y" || m == "Z" || m == "ANGLE" || m == "default" {
+            let k: u64 = 0u64
+            while k < e.comp.interpolation.len() {
+                let v = e.comp.interpolation[k].clone()
+                if !mut_found {
+                    mut_type = v
+                    mut_found = true
+                } else if v != mut_type {
+                    return "MIXED".clone()
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    return mut_type
+}
+
+fn collada_apply_interpolation(mut track: three.animation.KeyframeTrack, entries: Vec<ColladaAnimEntry>) {
+    let t = collada_interp_type(entries.clone())
+    if t == "STEP" {
+        track.interpolation = three.constants.InterpolateDiscrete
+    } else if t == "BEZIER" {
+        match collada_anim_get(entries, "default".clone()) {
+            .Some(d) => {
+                if d.in_tangent.len() > 0u64 && d.out_tangent.len() > 0u64 {
+                    track.interpolation = three.constants.InterpolateBezier
+                    track.inTangents = d.in_tangent.clone()
+                    track.outTangents = d.out_tangent.clone()
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+fn collada_track_name(uuid: str, suffix: str) -> str {
+    let s = uuid.clone()
+    s.push(suffix.clone())
+    return s
+}
+
+fn collada_build_translate_track(uuid: str, suffix: str, entries: Vec<ColladaAnimEntry>, dx: f64, dy: f64, dz: f64, mut tracks: Vec<three.animation.KeyframeTrack>) {
+    match collada_anim_get(entries.clone(), "default".clone()) {
+        .Some(d) => {
+            if d.stride == 3u64 && d.times.len() > 0u64 {
+                let tr = three.animation.VectorKeyframeTrack.default(collada_track_name(uuid, suffix), d.times.clone(), d.values.clone())
+                collada_apply_interpolation(mut tr, entries.clone())
+                tracks.push(tr)
+                return
+            }
+        }
+        .None => {}
+    }
+    let times = collada_anim_times(entries.clone())
+    if times.len() == 0u64 { return }
+    let xcomp = collada_anim_get(entries.clone(), "X".clone())
+    let ycomp = collada_anim_get(entries.clone(), "Y".clone())
+    let zcomp = collada_anim_get(entries.clone(), "Z".clone())
+    let values = Vec.with_capacity<f64>(times.len() * 3u64)
+    let i: u64 = 0u64
+    while i < times.len() {
+        let time = times[i]
+        values.push(collada_get_value_at_time(xcomp.clone(), time, dx))
+        values.push(collada_get_value_at_time(ycomp.clone(), time, dy))
+        values.push(collada_get_value_at_time(zcomp.clone(), time, dz))
+        i += 1u64
+    }
+    let tr = three.animation.VectorKeyframeTrack.default(collada_track_name(uuid, suffix), times, values)
+    collada_apply_interpolation(mut tr, entries.clone())
+    tracks.push(tr)
+}
+
+struct ColladaRotationSpec {
+    sid: str = ""
+    axis: three.math.Vector3 = three.math.Vector3.ZERO
+    default_angle: f64 = 0.0
+}
+
+fn collada_build_rotate_track(uuid: str, sid: str, entries: Vec<ColladaAnimEntry>, node: ColladaNode, mut tracks: Vec<three.animation.KeyframeTrack>) {
+    let angleData = match collada_anim_get(entries.clone(), "ANGLE".clone()) {
+        .Some(a) => .Some(a),
+        .None => collada_anim_get(entries.clone(), "default".clone())
+    }
+    let ad = match angleData {
+        .Some(a) => a,
+        .None => return
+    }
+    let times = ad.times.clone()
+    if times.len() == 0u64 { return }
+    // collect all rotate transforms of the node in order
+    let rotations = Vec.new<ColladaRotationSpec>()
+    let ti: u64 = 0u64
+    while ti < node.transforms.len() {
+        match node.transforms[ti].clone() {
+            .Rotate(arr) => {
+                if arr.len() >= 4u64 {
+                    let rsid = if ti < node.transform_sids.len() { node.transform_sids[ti].clone() } else { "".clone() }
+                    rotations.push(ColladaRotationSpec {
+                        sid: rsid,
+                        axis: three.math.Vector3.new(arr[0], arr[1], arr[2]),
+                        default_angle: arr[3]
+                    })
+                }
+            }
+            _ => {}
+        }
+        ti += 1u64
+    }
+    if rotations.len() == 0u64 {
+        rotations.push(ColladaRotationSpec { sid: sid.clone(), axis: three.math.Vector3.new(0.0, 1.0, 0.0), default_angle: 0.0 })
+    }
+    let quaternion = three.math.Quaternion.IDENTITY
+    let prevQuaternion = three.math.Quaternion.IDENTITY
+    let tempQuat = three.math.Quaternion.IDENTITY
+    let values = Vec.with_capacity<f64>(times.len() * 4u64)
+    let i: u64 = 0u64
+    while i < times.len() {
+        let time = times[i]
+        quaternion.identity()
+        let r: u64 = 0u64
+        while r < rotations.len() {
+            let rot = rotations[r].clone()
+            let angleDegrees = if rot.sid == sid {
+                collada_get_value_at_time(.Some(ad.clone()), time, rot.default_angle)
+            } else {
+                rot.default_angle
+            }
+            tempQuat.setFromAxisAngle(rot.axis, three.math.degToRad(angleDegrees))
+            quaternion.multiply(tempQuat)
+            r += 1u64
+        }
+        if i > 0u64 && prevQuaternion.dot(quaternion) < 0.0 {
+            quaternion.x = -quaternion.x
+            quaternion.y = -quaternion.y
+            quaternion.z = -quaternion.z
+            quaternion.w = -quaternion.w
+        }
+        prevQuaternion.to_copy(quaternion)
+        values.push(quaternion.x)
+        values.push(quaternion.y)
+        values.push(quaternion.z)
+        values.push(quaternion.w)
+        i += 1u64
+    }
+    let tr = three.animation.QuaternionKeyframeTrack.default(collada_track_name(uuid, ".quaternion".clone()), times, values)
+    collada_apply_interpolation(mut tr, entries.clone())
+    tracks.push(tr)
+}
+
+fn collada_build_matrix_tracks(uuid: str, entries: Vec<ColladaAnimEntry>, default_array: Vec<f64>, mut tracks: Vec<three.animation.KeyframeTrack>) {
+    let defaults: [f64; 16] = if default_array.len() >= 16u64 {
+        [
+            default_array[0u64], default_array[1u64], default_array[2u64], default_array[3u64],
+            default_array[4u64], default_array[5u64], default_array[6u64], default_array[7u64],
+            default_array[8u64], default_array[9u64], default_array[10u64], default_array[11u64],
+            default_array[12u64], default_array[13u64], default_array[14u64], default_array[15u64]
+        ]
+    } else {
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    let times = collada_anim_times(entries.clone())
+    let n = times.len()
+    if n == 0u64 { return }
+    let values = Vec.with_capacity<f64>(n * 16u64)
+    let has = Vec.with_capacity<bool>(n * 16u64)
+    let i: u64 = 0u64
+    while i < n * 16u64 {
+        values.push(defaults[i % 16u64])
+        has.push(false)
+        i += 1u64
+    }
+    // fill keyframe values
+    let e: u64 = 0u64
+    while e < entries.len() {
+        let comp = entries[e].comp.clone()
+        let k: u64 = 0u64
+        while k < comp.times.len() {
+            let time = comp.times[k]
+            // locate keyframe index
+            let mut_ki: Option<u64> = .None
+            let q: u64 = 0u64
+            while q < n {
+                if times[q] == time { mut_ki = .Some(q); break }
+                q += 1u64
+            }
+            match mut_ki {
+                .Some(ki) => {
+                    let valueOffset = k * comp.stride
+                    if comp.array_syntax {
+                        if comp.indices.len() >= 2u64 {
+                            let index = comp.indices[0u64] + 4i64 * comp.indices[1u64]
+                            if index >= 0i64 && index.to_u64() < 16u64 && valueOffset < comp.values.len() {
+                                let at = ki * 16u64 + index.to_u64()
+                                values[at] = comp.values[valueOffset]
+                                has[at] = true
+                            }
+                        }
+                    } else {
+                        let j: u64 = 0u64
+                        while j < comp.stride && j < 16u64 {
+                            if valueOffset + j < comp.values.len() {
+                                let at = ki * 16u64 + j
+                                values[at] = comp.values[valueOffset + j]
+                                has[at] = true
+                            }
+                            j += 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+            k += 1u64
+        }
+        e += 1u64
+    }
+    // fill gaps per property (all missing -> default; else interpolate/nearest)
+    let prop: u64 = 0u64
+    while prop < 16u64 {
+        let mut_any = false
+        let a: u64 = 0u64
+        while a < n {
+            if has[a * 16u64 + prop] { mut_any = true; break }
+            a += 1u64
+        }
+        if !mut_any {
+            let b: u64 = 0u64
+            while b < n {
+                values[b * 16u64 + prop] = defaults[prop]
+                b += 1u64
+            }
+        } else {
+            let b: u64 = 0u64
+            while b < n {
+                if !has[b * 16u64 + prop] {
+                    let mut_prev: Option<u64> = .None
+                    let mut_next: Option<u64> = .None
+                    let mut_j: i64 = b.to_i64() - 1i64
+                    while mut_j >= 0i64 {
+                        if has[mut_j.to_u64() * 16u64 + prop] { mut_prev = .Some(mut_j.to_u64()); break }
+                        mut_j -= 1i64
+                    }
+                    let mut_k: u64 = b + 1u64
+                    while mut_k < n {
+                        if has[mut_k * 16u64 + prop] { mut_next = .Some(mut_k); break }
+                        mut_k += 1u64
+                    }
+                    match mut_prev {
+                        .None => {
+                            match mut_next {
+                                .Some(nx) => { values[b * 16u64 + prop] = values[nx * 16u64 + prop] }
+                                .None => {}
+                            }
+                        }
+                        .Some(pv) => {
+                            match mut_next {
+                                .Some(nx) => {
+                                    let vp = values[pv * 16u64 + prop]
+                                    let vn = values[nx * 16u64 + prop]
+                                    let dt = times[nx] - times[pv]
+                                    if dt == 0.0 {
+                                        values[b * 16u64 + prop] = vp
+                                    } else {
+                                        values[b * 16u64 + prop] = ((times[b] - times[pv]) * (vn - vp) / dt) + vp
+                                    }
+                                }
+                                .None => { values[b * 16u64 + prop] = values[pv * 16u64 + prop] }
+                            }
+                        }
+                    }
+                }
+                b += 1u64
+            }
+        }
+        prop += 1u64
+    }
+    // decompose each keyframe matrix into position / quaternion / scale tracks
+    let positionData = Vec.with_capacity<f64>(n * 3u64)
+    let quaternionData = Vec.with_capacity<f64>(n * 4u64)
+    let scaleData = Vec.with_capacity<f64>(n * 3u64)
+    let pos = three.math.Vector3.ZERO
+    let quat = three.math.Quaternion.IDENTITY
+    let scl = three.math.Vector3.ONE
+    let f: u64 = 0u64
+    while f < n {
+        let arr: [f64; 16] = [
+            values[f * 16u64], values[f * 16u64 + 1u64], values[f * 16u64 + 2u64], values[f * 16u64 + 3u64],
+            values[f * 16u64 + 4u64], values[f * 16u64 + 5u64], values[f * 16u64 + 6u64], values[f * 16u64 + 7u64],
+            values[f * 16u64 + 8u64], values[f * 16u64 + 9u64], values[f * 16u64 + 10u64], values[f * 16u64 + 11u64],
+            values[f * 16u64 + 12u64], values[f * 16u64 + 13u64], values[f * 16u64 + 14u64], values[f * 16u64 + 15u64]
+        ]
+        let m = three.math.Matrix4.IDENTITY
+        m.fromArray(arr, 0u64)
+        m.transpose()
+        m.decompose(mut pos, mut quat, mut scl)
+        positionData.push(pos.x)
+        positionData.push(pos.y)
+        positionData.push(pos.z)
+        quaternionData.push(quat.x)
+        quaternionData.push(quat.y)
+        quaternionData.push(quat.z)
+        quaternionData.push(quat.w)
+        scaleData.push(scl.x)
+        scaleData.push(scl.y)
+        scaleData.push(scl.z)
+        f += 1u64
+    }
+    tracks.push(three.animation.VectorKeyframeTrack.default(collada_track_name(uuid, ".position".clone()), times.clone(), positionData))
+    tracks.push(three.animation.QuaternionKeyframeTrack.default(collada_track_name(uuid, ".quaternion".clone()), times.clone(), quaternionData))
+    tracks.push(three.animation.VectorKeyframeTrack.default(collada_track_name(uuid, ".scale".clone()), times.clone(), scaleData))
+}
+
+fn collada_find_transform(node: ColladaNode, sid: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < node.transform_sids.len() && i < node.transforms.len() {
+        if node.transform_sids[i] == sid { return .Some(i) }
+        i += 1u64
+    }
+    // fallback: sid names the transform type ("translate" / "rotate" / "scale" / "matrix")
+    let k: u64 = 0u64
+    while k < node.transforms.len() {
+        let t = match node.transforms[k] {
+            .Matrix(_) => "matrix",
+            .Translate(_) => "translate",
+            .Rotate(_) => "rotate",
+            .Scale(_) => "scale"
+        }
+        if t == sid { return .Some(k) }
+        k += 1u64
+    }
+    return .None
+}
+
+fn collada_build_animation(doc: ColladaDocument, anim: ColladaAnimation, registry: Vec<(str, str)>) -> Vec<three.animation.KeyframeTrack> {
+    let tracks = Vec.new<three.animation.KeyframeTrack>()
+    let entries = collada_aggregate_animation(anim)
+    // unique node ids in order
+    let nodeIds = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let id = entries[i].node_id.clone()
+        let mut_found = false
+        let j: u64 = 0u64
+        while j < nodeIds.len() {
+            if nodeIds[j] == id { mut_found = true; break }
+            j += 1u64
+        }
+        if !mut_found { nodeIds.push(id) }
+        i += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < nodeIds.len() {
+        let nodeId = nodeIds[ni].clone()
+        let mut_uuid = "".clone()
+        let r: u64 = 0u64
+        while r < registry.len() {
+            if registry[r].0 == nodeId { mut_uuid = registry[r].1.clone(); break }
+            r += 1u64
+        }
+        if mut_uuid.len() > 0u64 {
+            match collada_find_node(doc.clone(), nodeId.clone()) {
+                .Some(node) => {
+                    // unique sids for this node
+                    let sids = Vec.new<str>()
+                    let e: u64 = 0u64
+                    while e < entries.len() {
+                        if entries[e].node_id == nodeId {
+                            let sid = entries[e].sid.clone()
+                            let mut_found = false
+                            let s: u64 = 0u64
+                            while s < sids.len() {
+                                if sids[s] == sid { mut_found = true; break }
+                                s += 1u64
+                            }
+                            if !mut_found { sids.push(sid) }
+                        }
+                        e += 1u64
+                    }
+                    let mut_rotationBuilt = false
+                    let si: u64 = 0u64
+                    while si < sids.len() {
+                        let sid = sids[si].clone()
+                        let sidEntries = collada_anim_entries_for(entries.clone(), nodeId.clone(), sid.clone())
+                        match collada_find_transform(node.clone(), sid.clone()) {
+                            .Some(ti) => {
+                                match node.transforms[ti].clone() {
+                                    .Matrix(arr) => {
+                                        collada_build_matrix_tracks(mut_uuid.clone(), sidEntries, arr, mut tracks)
+                                    }
+                                    .Translate(v) => {
+                                        collada_build_translate_track(mut_uuid.clone(), ".position".clone(), sidEntries, v.x, v.y, v.z, mut tracks)
+                                    }
+                                    .Rotate(arr) => {
+                                        if !mut_rotationBuilt {
+                                            collada_build_rotate_track(mut_uuid.clone(), sid.clone(), sidEntries, node.clone(), mut tracks)
+                                            mut_rotationBuilt = true
+                                        }
+                                    }
+                                    .Scale(v) => {
+                                        collada_build_translate_track(mut_uuid.clone(), ".scale".clone(), sidEntries, v.x, v.y, v.z, mut tracks)
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        si += 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        ni += 1u64
+    }
+    return tracks
+}
+
+fn collada_build_animations(doc: ColladaDocument, registry: Vec<(str, str)>) -> Vec<three.animation.AnimationClip> {
+    let out = Vec.new<three.animation.AnimationClip>()
+    if doc.library.clips.len() > 0u64 {
+        let ci: u64 = 0u64
+        while ci < doc.library.clips.len() {
+            let clip = doc.library.clips[ci].clone()
+            let tracks = Vec.new<three.animation.KeyframeTrack>()
+            let ai: u64 = 0u64
+            while ai < clip.animations.len() {
+                let aid = clip.animations[ai].clone()
+                let li: u64 = 0u64
+                while li < doc.library.animations.len() {
+                    if doc.library.animations[li].id == aid {
+                        let at = collada_build_animation(doc.clone(), doc.library.animations[li].clone(), registry.clone())
+                        let k: u64 = 0u64
+                        while k < at.len() {
+                            tracks.push(at[k].clone())
+                            k += 1u64
+                        }
+                    }
+                    li += 1u64
+                }
+                ai += 1u64
+            }
+            let duration = if clip.end - clip.start != 0.0 { clip.end - clip.start } else { -1.0 }
+            out.push(three.animation.AnimationClip.new(clip.name.clone(), duration, move tracks, three.constants.NormalAnimationBlendMode))
+            ci += 1u64
+        }
+    } else if doc.library.animations.len() > 0u64 {
+        let tracks = Vec.new<three.animation.KeyframeTrack>()
+        let li: u64 = 0u64
+        while li < doc.library.animations.len() {
+            let at = collada_build_animation(doc.clone(), doc.library.animations[li].clone(), registry.clone())
+            let k: u64 = 0u64
+            while k < at.len() {
+                tracks.push(at[k].clone())
+                k += 1u64
+            }
+            li += 1u64
+        }
+        out.push(three.animation.AnimationClip.new("default".clone(), -1.0, move tracks, three.constants.NormalAnimationBlendMode))
+    }
+    return out
+}
+
+fn collada_collect_registry(node: ColladaSceneNode, mut out: Vec<(str, str)>) {
+    if node.collada_id.len() > 0u64 && node.object.uuid.len() > 0u64 {
+        out.push((node.collada_id.clone(), node.object.uuid.clone()))
+    }
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        collada_collect_registry(node.children[i].clone(), mut out)
+        i += 1u64
+    }
 }
 
 /// `new ColladaLoader().parse(text, path)` -> `ColladaScene`.
@@ -524,15 +1736,32 @@ pub fn ColladaLoader.parse(loader: ColladaLoader, text: str) -> Result<ColladaSc
         }
     }
     let vsId = mut_vsId
+    let rng = std.rand.seeded(1u64)
     if vsId.len() > 0u64 {
         match collada_find_visual_scene(doc.clone(), vsId) {
             .Some(vs) => {
-                let built = collada_build_visual_scene(doc, vs)
+                let built = collada_build_visual_scene(doc.clone(), vs, mut rng)
                 scene.root = built
             }
             .None => {}
         }
     }
+    // skeleton assembly (needs the whole scene tree for the bone nodes)
+    let bones = Vec.new<(str, three.objects.Bone)>()
+    collada_collect_bones(scene.root.clone(), mut bones)
+    let mut_root = scene.root.clone()
+    collada_assign_skeletons(mut mut_root, bones)
+    scene.root = mut_root
+    // animations
+    let registry = Vec.new<(str, str)>()
+    collada_collect_registry(scene.root.clone(), mut registry)
+    scene.animations = collada_build_animations(doc.clone(), registry)
+    // coordinate system + unit conversion (ColladaLoader.js)
+    if doc.asset.upAxis == "Z_UP" {
+        let e = three.math.Euler { x: -std.f64.PI / 2.0, y: 0.0, z: 0.0, order: "XYZ" }
+        scene.root.object.setRotationFromEuler(e)
+    }
+    scene.root.object.scale.multiplyScalar(doc.asset.unit)
     return .Ok(scene)
 }
 
