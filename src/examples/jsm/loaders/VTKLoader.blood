@@ -6,10 +6,19 @@
 /// - `parse(data: [u8]) -> Result<BufferGeometry, str>` (three.js `parse(ArrayBuffer)`):
 ///   detects XML (`xml` in the first line), ASCII (`meta[2]` contains `ASCII`) and
 ///   binary, mirroring three.js.
-/// - The XML `.vtk` branch (`parseXML`, DOM + base64 + zlib) is NOT ported: it returns
-///   `Err("THREE.VTKLoader: XML .vtk files are not supported in this port.")`.
-///   Only the legacy ASCII / binary paths are implemented.
-/// - `parse_ascii(text)` and `parse_binary(data)` are exposed for tests.
+/// - The XML `.vtk` branch (`parseXML`): `parse_xml_vtk(data)` parses the VTK XML DOM
+///   (`XmlValue.parse_xml`), DataArray values as ASCII, uncompressed base64 binary, and
+///   compressed (zlib per block, `zlib_inflate` in Inflate.blood) base64 binary with a
+///   `header_type` UInt32/UInt64 block table. `PolyData` pieces support Points, Polys,
+///   Strips, PointData normals and AppendedData (base64 text sliced by DataArray
+///   `offset` attributes, like the JS; raw binary appended blocks are used directly as
+///   the compressed/uncompressed byte stream — an improvement over the JS which feeds
+///   appended bytes through its base64 decoder). DataArray types Float32, Float64,
+///   Int32, Int64, UInt32, UInt16, Int16, UInt8, Int8 are decoded (the JS only handles
+///   Float32/Int32/Int64). Extension over three.js (which only reads `PolyData`):
+///   `UnstructuredGrid` pieces are triangulated from `Cells` connectivity/offsets and
+///   optional `types` (VTK_TRIANGLE 5, VTK_QUAD 9, VTK_POLYGON 7, VTK_TRIANGLE_STRIP 6).
+/// - `parse_ascii(text)`, `parse_binary(data)` and `parse_xml_vtk(data)` are exposed for tests.
 /// - No RegExp: line prefixes are matched manually (`patWord`, `patConnectivity`, ...).
 /// - Indices are `AttributeArray.U32` (`new BufferAttribute(Uint32Array)`), floats `.F64`.
 /// - The deprecated-constructor warning is dropped.
@@ -499,7 +508,7 @@ pub fn VTKLoader.parse(l: VTKLoader, data: [u8]) -> Result<three.core.BufferGeom
         }
     }
     if mut_hasXml {
-        return .Err("THREE.VTKLoader: XML .vtk files are not supported in this port.")
+        return VTKLoader.parse_xml_vtk(l, data)
     }
     let third = if meta.len() > 2u64 { meta[2].clone() } else { "" }
     let mut_ascii = false
@@ -524,4 +533,529 @@ fn vtk_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
         mut_i += 1u64
     }
     return out
+}
+
+// ---------------------------------------------------------------------------
+// XML .vtk branch (`parseXML`)
+// ---------------------------------------------------------------------------
+
+struct VTKXmlArray {
+    pub type_: str = ""
+    pub name: str = ""
+    pub format: str = ""
+    pub components: u64 = 1u64
+    pub is_float: bool = true
+    pub f: Vec<f64> = Vec.new()
+    pub i: Vec<i64> = Vec.new()
+}
+
+fn vtk_xml_lossy(data: [u8]) -> str {
+    let b = std.text.Builder.new()
+    for k in 0..data.len() {
+        let c = data[k]
+        if c < 128u8 { b.push_byte(c) } else { b.push_byte(63u8) }
+    }
+    return b.to_str()
+}
+
+fn vtk_xml_find(data: [u8], start: u64, needle: str) -> i64 {
+    let nl = needle.len()
+    if nl == 0u64 || data.len() < nl { return -1i64 }
+    let mut_i = start
+    while mut_i + nl <= data.len() {
+        let mut_ok = true
+        let k: u64 = 0u64
+        while k < nl {
+            if data[mut_i + k] != needle.byte(k) { mut_ok = false; break }
+            k += 1u64
+        }
+        if mut_ok { return mut_i.to_i64() }
+        mut_i += 1u64
+    }
+    return -1i64
+}
+
+/// Raw bytes between the `_` marker inside `<AppendedData ...>` and `</AppendedData>`.
+fn vtk_xml_appended_region(data: [u8]) -> Vec<u8> {
+    let open = vtk_xml_find(data, 0u64, "<AppendedData")
+    if open < 0i64 { return Vec.new<u8>() }
+    let gt = vtk_xml_find(data, open.to_u64(), ">")
+    if gt < 0i64 { return Vec.new<u8>() }
+    let us = vtk_xml_find(data, gt.to_u64() + 1u64, "_")
+    if us < 0i64 { return Vec.new<u8>() }
+    let start = us.to_u64() + 1u64
+    let close = vtk_xml_find(data, start, "</AppendedData>")
+    let end = if close >= 0i64 { close.to_u64() } else { data.len() }
+    return vtk_slice(data, start, end)
+}
+
+/// `Base64toByteArray(b64)` (whitespace tolerated, `-_` url-safe alphabet accepted).
+fn vtk_xml_b64(s: str) -> Result<Vec<u8>, str> {
+    let chars = Vec.new<i64>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let mut_v: i64 = -3i64
+        if c >= 65u8 && c <= 90u8 { mut_v = (c - 65u8).to_i64() }
+        else if c >= 97u8 && c <= 122u8 { mut_v = (c - 97u8 + 26u8).to_i64() }
+        else if c >= 48u8 && c <= 57u8 { mut_v = (c - 48u8 + 52u8).to_i64() }
+        else if c == 43u8 || c == 45u8 { mut_v = 62i64 }
+        else if c == 47u8 || c == 95u8 { mut_v = 63i64 }
+        else if c == 61u8 { mut_v = -2i64 }
+        else if vtk_is_ws(c) { mut_v = -3i64 }
+        else { return .Err("THREE.VTKLoader: Invalid base64 string.") }
+        if mut_v != -3i64 { chars.push(mut_v) }
+        i += 1u64
+    }
+    if chars.len() % 4u64 > 0u64 {
+        return .Err("THREE.VTKLoader: Invalid base64 string. Length must be a multiple of 4.")
+    }
+    let out = Vec.new<u8>()
+    let g: u64 = 0u64
+    while g < chars.len() {
+        let a = chars[g]
+        let b = chars[g + 1u64]
+        let c = chars[g + 2u64]
+        let d = chars[g + 3u64]
+        let mut_pad: u64 = 0u64
+        if d == -2i64 { mut_pad += 1u64 }
+        if c == -2i64 { mut_pad += 1u64 }
+        if b == -2i64 { mut_pad += 1u64 }
+        let bv = if b < 0i64 { 0i64 } else { b }
+        let cv = if c < 0i64 { 0i64 } else { c }
+        let dv = if d < 0i64 { 0i64 } else { d }
+        let tmp = (a << 18i64) | (bv << 12i64) | (cv << 6i64) | dv
+        if mut_pad < 3u64 { out.push(((tmp >> 16i64) & 255i64).to_u8()) }
+        if mut_pad < 2u64 { out.push(((tmp >> 8i64) & 255i64).to_u8()) }
+        if mut_pad < 1u64 { out.push((tmp & 255i64).to_u8()) }
+        g += 4u64
+    }
+    return .Ok { value: out }
+}
+
+fn vtk_xml_uint_le(bytes: [u8], off: u64, nbytes: u64) -> u64 {
+    let mut_v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < nbytes {
+        let idx = off + k
+        let b = if idx < bytes.len() { bytes[idx].to_u64() } else { 0u64 }
+        mut_v = mut_v | (b << (k * 8u64))
+        k += 1u64
+    }
+    return mut_v
+}
+
+fn vtk_xml_append_bytes(mut arr: VTKXmlArray, bytes: [u8]) {
+    let t = arr.type_.clone()
+    if t == "Float32" {
+        arr.is_float = true
+        let n = bytes.len() / 4u64
+        for k in 0..n {
+            let bits = vtk_xml_uint_le(bytes, k * 4u64, 4u64)
+            arr.f.push(std.f32.from_bits(bits.to_u32()).to_f64())
+        }
+    } else if t == "Float64" {
+        arr.is_float = true
+        let n = bytes.len() / 8u64
+        for k in 0..n {
+            let bits = vtk_xml_uint_le(bytes, k * 8u64, 8u64)
+            arr.f.push(std.f64.from_bits(bits))
+        }
+    } else if t == "UInt8" || t == "Int8" {
+        arr.is_float = false
+        for k in 0..bytes.len() {
+            arr.i.push(bytes[k].to_i64())
+        }
+    } else if t == "UInt16" || t == "Int16" {
+        arr.is_float = false
+        let n = bytes.len() / 2u64
+        for k in 0..n {
+            arr.i.push(vtk_xml_uint_le(bytes, k * 2u64, 2u64).to_i64())
+        }
+    } else {
+        arr.is_float = false
+        let n = bytes.len() / 4u64
+        for k in 0..n {
+            // Int64 keeps the even 32-bit words (JS `Int32Array.filter((el, idx) => idx % 2 !== 1)`).
+            if t == "Int64" && k % 2u64 == 1u64 { continue }
+            let u = vtk_xml_uint_le(bytes, k * 4u64, 4u64)
+            if t == "UInt32" {
+                arr.i.push(u.to_i64())
+            } else if u >= 2147483648u64 {
+                arr.i.push(u.to_i64() - 4294967296i64)
+            } else {
+                arr.i.push(u.to_i64())
+            }
+        }
+    }
+}
+
+fn vtk_xml_append_text(mut arr: VTKXmlArray, text: str) {
+    let t = arr.type_.clone()
+    let toks = vtk_split_ws(text)
+    if t == "Float32" || t == "Float64" {
+        arr.is_float = true
+        for k in 0..toks.len() {
+            let v = std.num.parse_f64(toks[k]) ?? 0.0
+            if t == "Float32" { arr.f.push(v.to_f32().to_f64()) } else { arr.f.push(v) }
+        }
+    } else {
+        arr.is_float = false
+        for k in 0..toks.len() {
+            if t == "Int64" && k % 2u64 == 1u64 { continue }
+            arr.i.push((std.num.parse_f64(toks[k]) ?? 0.0).to_i64())
+        }
+    }
+}
+
+fn vtk_xml_append_compressed(mut arr: VTKXmlArray, byteData: [u8], numBytes: u64) -> Result<(), str> {
+    // [#blocks][#u-size][#p-size][#c-size-1]...[#c-size-#blocks][DATA]
+    let blocks = vtk_xml_uint_le(byteData, 0u64, numBytes)
+    let mut_header = (blocks + 3u64) * numBytes
+    let pad = if mut_header % 3u64 > 0u64 { 3u64 - (mut_header % 3u64) } else { 0u64 }
+    mut_header += pad
+    let dataOffsets = Vec.new<u64>()
+    let mut_cur = mut_header
+    dataOffsets.push(mut_cur)
+    let cSizeStart = 3u64 * numBytes
+    for k in 0..blocks {
+        let csize = vtk_xml_uint_le(byteData, cSizeStart + k * numBytes, numBytes)
+        mut_cur += csize
+        dataOffsets.push(mut_cur)
+    }
+    for k in 0..blocks {
+        let s = dataOffsets[k]
+        let e = dataOffsets[k + 1u64]
+        let chunk = vtk_slice(byteData, s, e)
+        match zlib_inflate(chunk) {
+            .Ok(v) => vtk_xml_append_bytes(mut arr, v)
+            .Err(er) => return .Err(er)
+        }
+    }
+    return .Ok { value: () }
+}
+
+fn vtk_xml_parse_data_array(
+    ele: XmlElement,
+    header_type: str,
+    compressed: bool,
+    raw: [u8],
+    appended_offsets: Vec<u64>
+) -> Result<VTKXmlArray, str> {
+    let arr = VTKXmlArray {}
+    arr.type_ = ele.attr("type") ?? "Float32"
+    arr.name = ele.attr("Name") ?? ""
+    arr.format = ele.attr("format") ?? "ascii"
+    let compS = ele.attr("NumberOfComponents") ?? "1"
+    arr.components = (std.num.parse_f64(compS) ?? 1.0).to_u64()
+    if arr.components == 0u64 { arr.components = 1u64 }
+    let numBytes: u64 = if header_type == "UInt64" { 8u64 } else { 4u64 }
+    let offAttr = ele.attr("offset")
+    if arr.format == "binary" && offAttr is .Some(offS) {
+        let off = (std.num.parse_f64(offS) ?? 0.0).to_u64()
+        let mut_end = raw.len()
+        let mut_found = false
+        for k in 0..appended_offsets.len() {
+            if appended_offsets[k] > off && (!mut_found || appended_offsets[k] < mut_end) {
+                mut_end = appended_offsets[k]
+                mut_found = true
+            }
+        }
+        let start = if off < raw.len() { off } else { raw.len() }
+        let end = if mut_end < raw.len() { mut_end } else { raw.len() }
+        let byteData = vtk_slice(raw, start, end)
+        if compressed {
+            vtk_xml_append_compressed(mut arr, byteData, numBytes)?
+        } else {
+            let body = vtk_slice(byteData, numBytes, byteData.len())
+            vtk_xml_append_bytes(mut arr, body)
+        }
+        return .Ok { value: arr }
+    }
+    let text = ele.text_content().trim()
+    if arr.format == "binary" {
+        let byteData = vtk_xml_b64(text)?
+        if compressed {
+            vtk_xml_append_compressed(mut arr, byteData, numBytes)?
+        } else {
+            let body = vtk_slice(byteData, numBytes, byteData.len())
+            vtk_xml_append_bytes(mut arr, body)
+        }
+    } else {
+        vtk_xml_append_text(mut arr, text)
+    }
+    return .Ok { value: arr }
+}
+
+fn vtk_xml_values(da: VTKXmlArray, want: u64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if da.is_float {
+        let n = if want < da.f.len() { want } else { da.f.len() }
+        for k in 0..n { out.push(da.f[k]) }
+    } else {
+        let n = if want < da.i.len() { want } else { da.i.len() }
+        for k in 0..n { out.push(da.i[k].to_f64()) }
+    }
+    return out
+}
+
+/// `parseXML( data )`: VTK XML PolyData (Points, Polys, Strips, PointData normals,
+/// AppendedData) and UnstructuredGrid (Points, Cells, PointData normals) pieces.
+pub fn VTKLoader.parse_xml_vtk(l: VTKLoader, data: [u8]) -> Result<three.core.BufferGeometry, str> {
+    let _ = l
+    let text = std.text.from_utf8(vtk_slice(data, 0u64, data.len())) ?? vtk_xml_lossy(data)
+    let root = match parse_xml(text) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let header_type = root.attr("header_type") ?? "UInt32"
+    let compressed = root.has_attr("compressor")
+    let raw = vtk_xml_appended_region(data)
+    let mut datasetOpt = root.first_named("PolyData")
+    if datasetOpt is .None {
+        datasetOpt = root.first_named("UnstructuredGrid")
+    }
+    let dataset = match datasetOpt {
+        .Some(d) => d
+        .None => return .Err("Unsupported DATASET type")
+    }
+    let piece = match dataset.first_named("Piece") {
+        .Some(p) => p
+        .None => return .Err("Unsupported DATASET type")
+    }
+    let isUG = dataset.name == "UnstructuredGrid"
+    let appended_offsets = Vec.new<u64>()
+    let secNames: [str; 7] = ["PointData", "CellData", "Points", "Verts", "Lines", "Strips", "Polys"]
+    for si in 0..7u64 {
+        let secOpt = piece.first_named(secNames[si])
+        if secOpt is .Some(sec) {
+            let das = sec.children_named("DataArray")
+            for k in 0..das.len() {
+                if das[k].attr("offset") is .Some(o) {
+                    appended_offsets.push((std.num.parse_f64(o) ?? 0.0).to_u64())
+                }
+            }
+        }
+    }
+    let numberOfPoints = (std.num.parse_f64(piece.attr("NumberOfPoints") ?? "0") ?? 0.0).to_u64()
+    let mut_points = Vec.new<f64>()
+    let mut_normals = Vec.new<f64>()
+    let mut_indices = Vec.new<u32>()
+    // Points
+    let ptsOpt = piece.first_named("Points")
+    if ptsOpt is .Some(ptsSec) {
+        let das = ptsSec.children_named("DataArray")
+        if das.len() > 0u64 && numberOfPoints > 0u64 {
+            let da = match vtk_xml_parse_data_array(das[0], header_type, compressed, raw, appended_offsets.clone()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let comp = if da.components > 0u64 { da.components } else { 3u64 }
+            mut_points = vtk_xml_values(da, numberOfPoints * comp)
+        }
+    }
+    // PointData normals
+    let pdOpt = piece.first_named("PointData")
+    if pdOpt is .Some(pd) {
+        let normalsName = pd.attr("Normals") ?? ""
+        let das = pd.children_named("DataArray")
+        if normalsName != "" && numberOfPoints > 0u64 {
+            for k in 0..das.len() {
+                let da = match vtk_xml_parse_data_array(das[k], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if da.name == normalsName {
+                    mut_normals = vtk_xml_clear_copy(mut_normals, vtk_xml_values(da, numberOfPoints * da.components))
+                }
+            }
+        }
+    }
+    if !isUG {
+        // Polys
+        let polysOpt = piece.first_named("Polys")
+        if polysOpt is .Some(polys) {
+            let numberOfPolys = (std.num.parse_f64(piece.attr("NumberOfPolys") ?? "0") ?? 0.0).to_u64()
+            let das = polys.children_named("DataArray")
+            if numberOfPolys > 0u64 && das.len() >= 2u64 {
+                let connA = match vtk_xml_parse_data_array(das[0], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let offA = match vtk_xml_parse_data_array(das[1], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let connectivity = connA.i.clone()
+                let offsets = offA.i.clone()
+                let mut_ci: u64 = 0u64
+                let mut_len0: i64 = 0i64
+                for i in 0..numberOfPolys {
+                    let len1 = if i < offsets.len() { offsets[i] } else { 0i64 }
+                    let poly = Vec.new<i64>()
+                    let mut_s: i64 = 0i64
+                    while mut_s < len1 - mut_len0 {
+                        let v = if mut_ci < connectivity.len() { connectivity[mut_ci] } else { 0i64 }
+                        poly.push(v)
+                        mut_ci += 1u64
+                        mut_s += 1i64
+                    }
+                    let mut_j: i64 = 1i64
+                    while mut_j < len1 - mut_len0 - 1i64 {
+                        let ju = mut_j.to_u64()
+                        if poly.len() > ju + 1u64 {
+                            mut_indices.push(poly[0].to_u32())
+                            mut_indices.push(poly[ju].to_u32())
+                            mut_indices.push(poly[ju + 1u64].to_u32())
+                        }
+                        mut_j += 1i64
+                    }
+                    mut_len0 = len1
+                }
+            }
+        }
+        // Strips
+        let stripsOpt = piece.first_named("Strips")
+        if stripsOpt is .Some(strips) {
+            let numberOfStrips = (std.num.parse_f64(piece.attr("NumberOfStrips") ?? "0") ?? 0.0).to_u64()
+            let das = strips.children_named("DataArray")
+            if numberOfStrips > 0u64 && das.len() >= 2u64 {
+                let connA = match vtk_xml_parse_data_array(das[0], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let offA = match vtk_xml_parse_data_array(das[1], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let connectivity = connA.i.clone()
+                let offsets = offA.i.clone()
+                for i in 0..numberOfStrips {
+                    let len1 = if i < offsets.len() { offsets[i] } else { 0i64 }
+                    let mut_len0: i64 = if i > 0u64 && i - 1u64 < offsets.len() { offsets[i - 1u64] } else { 0i64 }
+                    let strip = Vec.new<i64>()
+                    let mut_s: i64 = 0i64
+                    while mut_s < len1 - mut_len0 {
+                        let su = mut_s.to_u64()
+                        let v = if su < connectivity.len() { connectivity[su] } else { 0i64 }
+                        strip.push(v)
+                        mut_s += 1i64
+                    }
+                    let mut_j: i64 = 0i64
+                    while mut_j < len1 - mut_len0 - 2i64 {
+                        let ju = mut_j.to_u64()
+                        if strip.len() > ju + 2u64 {
+                            if mut_j % 2i64 == 1i64 {
+                                mut_indices.push(strip[ju].to_u32())
+                                mut_indices.push(strip[ju + 2u64].to_u32())
+                                mut_indices.push(strip[ju + 1u64].to_u32())
+                            } else {
+                                mut_indices.push(strip[ju].to_u32())
+                                mut_indices.push(strip[ju + 1u64].to_u32())
+                                mut_indices.push(strip[ju + 2u64].to_u32())
+                            }
+                        }
+                        mut_j += 1i64
+                    }
+                }
+            }
+        }
+    } else {
+        // UnstructuredGrid extension: Cells (connectivity + offsets + optional types)
+        let cellsOpt = piece.first_named("Cells")
+        if cellsOpt is .Some(cells) {
+            let das = cells.children_named("DataArray")
+            if das.len() >= 2u64 {
+                let connA = match vtk_xml_parse_data_array(das[0], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let offA = match vtk_xml_parse_data_array(das[1], header_type, compressed, raw, appended_offsets.clone()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let connectivity = connA.i.clone()
+                let offsets = offA.i.clone()
+                let mut_types = Vec.new<i64>()
+                // types may be the 3rd Cells DataArray (Name="types") or in CellData
+                for k in 2u64..das.len() {
+                    let da = match vtk_xml_parse_data_array(das[k], header_type, compressed, raw, appended_offsets.clone()) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    if da.name == "types" || da.name == "Types" { mut_types = da.i.clone() }
+                }
+                if mut_types.len() == 0u64 {
+                    let cdOpt = piece.first_named("CellData")
+                    if cdOpt is .Some(cd) {
+                        let cdas = cd.children_named("DataArray")
+                        for k in 0..cdas.len() {
+                            let da = match vtk_xml_parse_data_array(cdas[k], header_type, compressed, raw, appended_offsets.clone()) {
+                                .Ok(v) => v
+                                .Err(e) => return .Err(e)
+                            }
+                            if da.name == "types" || da.name == "Types" { mut_types = da.i.clone() }
+                        }
+                    }
+                }
+                let mut_ci: u64 = 0u64
+                let mut_len0: i64 = 0i64
+                for i in 0..offsets.len() {
+                    let len1 = offsets[i]
+                    let nverts = len1 - mut_len0
+                    let ty: i64 = if i < mut_types.len() { mut_types[i] } else if mut_types.len() == 0u64 { 5i64 } else { -1i64 }
+                    let mut_verts = Vec.new<i64>()
+                    if mut_ci + nverts.to_u64() <= connectivity.len() {
+                        for s in 0..nverts.to_u64() { mut_verts.push(connectivity[mut_ci + s]) }
+                    }
+                    let nv = mut_verts.len()
+                    if ty == 5i64 && nv >= 3u64 {
+                        mut_indices.push(mut_verts[0u64].to_u32())
+                        mut_indices.push(mut_verts[1u64].to_u32())
+                        mut_indices.push(mut_verts[2u64].to_u32())
+                    } else if ty == 9i64 && nv >= 4u64 {
+                        mut_indices.push(mut_verts[0u64].to_u32())
+                        mut_indices.push(mut_verts[1u64].to_u32())
+                        mut_indices.push(mut_verts[2u64].to_u32())
+                        mut_indices.push(mut_verts[0u64].to_u32())
+                        mut_indices.push(mut_verts[2u64].to_u32())
+                        mut_indices.push(mut_verts[3u64].to_u32())
+                    } else if ty == 7i64 && nv >= 3u64 {
+                        for j in 1u64..nv - 1u64 {
+                            mut_indices.push(mut_verts[0u64].to_u32())
+                            mut_indices.push(mut_verts[j].to_u32())
+                            mut_indices.push(mut_verts[j + 1u64].to_u32())
+                        }
+                    } else if ty == 6i64 && nv >= 3u64 {
+                        for j in 0u64..nv - 2u64 {
+                            if j % 2u64 == 1u64 {
+                                mut_indices.push(mut_verts[j].to_u32())
+                                mut_indices.push(mut_verts[j + 2u64].to_u32())
+                                mut_indices.push(mut_verts[j + 1u64].to_u32())
+                            } else {
+                                mut_indices.push(mut_verts[j].to_u32())
+                                mut_indices.push(mut_verts[j + 1u64].to_u32())
+                                mut_indices.push(mut_verts[j + 2u64].to_u32())
+                            }
+                        }
+                    }
+                    mut_ci += if nverts > 0i64 { nverts.to_u64() } else { 0u64 }
+                    mut_len0 = len1
+                }
+            }
+        }
+    }
+    let geometry = three.core.BufferGeometry.new()
+    geometry.setIndex(three.core.BufferAttribute.new(.U32(mut_indices.clone()), 1u64, false))
+    geometry.setAttribute("position", three.core.BufferAttribute.new(.F64(mut_points.clone()), 3u64, false))
+    if mut_points.len() > 0u64 && mut_normals.len() == mut_points.len() {
+        geometry.setAttribute("normal", three.core.BufferAttribute.new(.F64(mut_normals.clone()), 3u64, false))
+    }
+    return .Ok { value: geometry }
+}
+
+fn vtk_xml_clear_copy(mut dst: Vec<f64>, src: Vec<f64>) -> Vec<f64> {
+    dst.clear()
+    for k in 0..src.len() { dst.push(src[k]) }
+    return dst
 }
