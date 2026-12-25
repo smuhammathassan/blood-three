@@ -1,0 +1,302 @@
+/// Port of three/examples/jsm/tsl/display/TAAUNode.js (three.js r189dev).
+/// `TAAUNode` — temporal anti-aliasing upscaling: renders the beauty input at a lower
+/// resolution into `_historyRenderTarget` / `_resolveRenderTarget` (ping-pong, half-float,
+/// no depth buffer), jitters the camera projection each frame by a Halton (2, 3) sub-pixel
+/// offset, reprojects the history through the velocity buffer, filters the current frame
+/// with a 9-tap tent kernel around the jittered pixel centre (colour clamped to the
+/// neighbourhood min / max), builds a variance box from the first two moments
+/// (`mix( 0.5, 1, (1 - motionFactor)^2 )`), clips the history with `clipAABB`, locks thin
+/// features by luma difference and blends with `flickerReduction`.
+///
+/// Fields (defaults): `isTAAUNode = true`, `updateBeforeType = FRAME`, `beautyNode`,
+/// `depthNode`, `velocityNode`, `camera` id, `depthThreshold = 0.0005`,
+/// `edgeDepthDiff = 0.001`, `maxVelocityLength = 128`, `currentFrameWeight = 0.025`,
+/// `useMotionDepthTest = false`, `_jitterIndex = 0`,
+/// `_jitterOffset = uniform( Vector2 )`, `_historyRenderTarget` / `_resolveRenderTarget` =
+/// `RenderTarget( 1, 1, { depthBuffer: false, type: HalfFloatType } )`, `_resolveMaterial`
+/// (`NodeMaterial` named `TAAU.resolve`), `_seedMaterial` (`NodeMaterial` named
+/// `TAAU.seed`), `_textureNode = passTexture( this, _resolveRenderTarget.texture )`,
+/// `_originalProjectionMatrix = Matrix4`, `_viewOffsetEnabled = false`,
+/// `_cameraNearFar = uniform( Vector2 )`, `_historyTextureNode = texture(
+/// _historyRenderTarget.texture )`, `_reprojection` (Reprojection helper).
+/// `_haltonOffsets = haltonSequence( 2, 3, 32 )`.
+/// `setSize( outputWidth, outputHeight )`: both targets at `( outputWidth, outputHeight )`.
+/// `setViewOffset( inputWidth, inputHeight )`: stores `_originalProjectionMatrix`, sets
+/// `_viewOffsetEnabled = true`, `_jitterOffset = halton[ _jitterIndex ] - 0.5`, and
+/// premultiplies the camera projection by the jitter translation
+/// `makeTranslation( -2 * jitterX / inputWidth, 2 * jitterY / inputHeight, 0 )`, then
+/// re-inverts `projectionMatrixInverse`.
+/// `clearViewOffset()`: no-op unless `_viewOffsetEnabled`; restores the projection, clears
+/// `_viewOffsetEnabled`, advances `_jitterIndex = ( _jitterIndex + 1 ) % 32`.
+/// `updateBefore( frame )`: `_cameraNearFar = ( camera.near, camera.far )`, restart check
+/// (`needsHistoryReset() || history size != output size`), `setSize`, swap history /
+/// resolve targets, seed pass on restart, resolve pass, reprojection update.
+/// `setup( builder )`: builds the resolve fragment graph (9-tap filter + variance clip +
+/// thin-feature lock + flicker reduction) into `_resolveMaterial.fragmentNode` and the
+/// seed fragment (`beautyNode.sample( uv() )`) into `_seedMaterial.fragmentNode`; returns
+/// `_textureNode`.
+///
+/// Port notes:
+/// - `beautyNode` / `depthNode` are `TextureNode`s (`convertToTexture( beautyNode )` is an
+///   RTT pass owned by `three.nodes.convertToTexture` / the renderer); `velocityNode` is
+///   a plain `Node`.
+/// - The `Reprojection` helper (three/examples/jsm/utils/Reprojection.js) is TSL-only and
+///   not ported: `getHistoryUV` falls back to `uv()` (no reprojection offset), the
+///   previous depth is taken as the current closest depth (so `depthDelta` is 0 and the
+///   disocclusion test is inert) and `getMotionDepthTest` is not available (the
+///   `useMotionDepthTest` branch is documented, the previous-depth branch is built).
+///   `needsHistoryReset()` is the `_reprojectionNeedsHistoryReset` flag.
+/// - `_resolveMaterial.contextNode = sharedContext` and `builder.renderPipeline` /
+///   `OnBeforeRenderPipeline` / `OnAfterRenderPipeline` view-offset hooks are
+///   renderer-owned: the renderer calls `setViewOffset( inputWidth, inputHeight )` before
+///   the pass and `clearViewOffset()` after it.
+/// - `updateBefore( frame )` renderer work (QuadMesh seed / resolve passes, renderer
+///   state reset / restore, reprojection.update) is not executable; `needs_restart` ->
+///   `needs_restart( outputWidth, outputHeight )` and `swap_targets()` carry the state.
+/// - `taau_jitter_offset( index )` and `taau_variance_gamma( motionFactor )` are scalar
+///   CPU references of the jitter and variance gamma formulas (tested).
+namespace three.examples.tsl.display
+
+pub const TAAU_HALTON_COUNT: u64 = 32u64
+pub const TAAU_KERNEL_SIZE: u64 = 9u64
+
+/// The 9 kernel offsets `[ [ 0, 0 ], [ -1, -1 ], [ 0, -1 ], [ 1, -1 ], [ -1, 0 ], [ 1, 0 ],
+/// [ -1, 1 ], [ 0, 1 ], [ 1, 1 ] ]` flattened as ( x, y ) pairs.
+pub const TAAU_KERNEL_OFFSETS: [f64; 18] = [
+    0.0, 0.0,
+    -1.0, -1.0, 0.0, -1.0, 1.0, -1.0,
+    -1.0, 0.0, 1.0, 0.0,
+    -1.0, 1.0, 0.0, 1.0, 1.0, 1.0
+]
+
+pub fn taau_rt_default() -> three.core.RenderTarget {
+    let opts = three.core.RenderTargetOptions.new()
+    opts.depthBuffer = false
+    opts.type = .Some(three.constants.HalfFloatType)
+    return three.core.RenderTarget.new(1.0, 1.0, opts)
+}
+
+/// `_haltonOffsets[ index ]` = `haltonSequence( 2, 3, 32 )[ index ]` (raw, uncentred).
+pub fn taau_halton_offset(index: u64) -> three.math.Vector2 {
+    let seq = three.examples.math.haltonSequence(2i64, 3i64, TAAU_HALTON_COUNT)
+    let o = seq[index % TAAU_HALTON_COUNT]
+    return three.math.Vector2.new(o[0], o[1])
+}
+
+/// Centred jitter `( haltonOffset[0] - 0.5, haltonOffset[1] - 0.5 )` in [-0.5, 0.5).
+pub fn taau_jitter_offset(index: u64) -> three.math.Vector2 {
+    let o = taau_halton_offset(index)
+    return three.math.Vector2.new(o.x - 0.5, o.y - 0.5)
+}
+
+/// `varianceGamma = mix( 0.5, 1, ( 1 - motionFactor )^2 )` (scalar).
+pub fn taau_variance_gamma(motionFactor: f64) -> f64 {
+    let t = (1.0 - motionFactor) * (1.0 - motionFactor)
+    return 0.5 * (1.0 - t) + 1.0 * t
+}
+
+pub struct TAAUNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub isTAAUNode: bool = true
+    pub updateBeforeType: str = "frame"
+    pub beautyNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub depthNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub velocityNode: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub camera: u64 = 0u64
+    pub depthThreshold: f64 = 0.0005
+    pub edgeDepthDiff: f64 = 0.001
+    pub maxVelocityLength: f64 = 128.0
+    pub currentFrameWeight: f64 = 0.025
+    pub useMotionDepthTest: bool = false
+    pub _jitterIndex: u64 = 0u64
+    pub _jitterOffset: three.nodes.Node = three.nodes.uniform(.Vec2(three.math.Vector2.new(0.0, 0.0)), "vec2")
+    pub _historyRenderTarget: three.core.RenderTarget = taau_rt_default()
+    pub _resolveRenderTarget: three.core.RenderTarget = taau_rt_default()
+    pub _resolveMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _seedMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
+    pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+    pub _originalProjectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub _viewOffsetEnabled: bool = false
+    pub _cameraNearFar: three.nodes.Node = three.nodes.uniform(.Vec2(three.math.Vector2.new(0.0, 0.0)), "vec2")
+    pub _historyTextureNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    /// `Reprojection.needsHistoryReset()` flag (set by the renderer / reprojection update).
+    pub _reprojectionNeedsHistoryReset: bool = false
+}
+
+/// `new TAAUNode( beautyNode, depthNode, velocityNode, camera )`.
+pub fn TAAUNode.new(beautyNode: three.nodes.TextureNode, depthNode: three.nodes.TextureNode, velocityNode: three.nodes.Node, cameraId: u64) -> TAAUNode {
+    let n = TAAUNode {
+        beautyNode: three.nodes.tsl_copy_texture_node(beautyNode),
+        depthNode: three.nodes.tsl_copy_texture_node(depthNode),
+        velocityNode: velocityNode.clone(),
+        camera: cameraId
+    }
+    n._resolveMaterial.material.name = "TAAU.resolve"
+    n._seedMaterial.material.name = "TAAU.seed"
+    return n
+}
+
+/// `TAAUNode.type` — "TAAUNode".
+pub fn TAAUNode.type() -> str { return "TAAUNode" }
+
+/// `getTextureNode()`.
+pub fn TAAUNode.getTextureNode(n: TAAUNode) -> three.nodes.PassTextureNode {
+    return n._textureNode.clone()
+}
+
+/// `setSize( outputWidth, outputHeight )` — both targets.
+pub fn TAAUNode.setSize(mut n: TAAUNode, outputWidth: f64, outputHeight: f64) {
+    n._historyRenderTarget.setSize2(outputWidth, outputHeight)
+    n._resolveRenderTarget.setSize2(outputWidth, outputHeight)
+}
+
+/// `setViewOffset( inputWidth, inputHeight )` — stores the original projection, enables
+/// the jitter, writes `_jitterOffset = halton[ _jitterIndex ] - 0.5` and premultiplies the
+/// camera projection by the jitter translation.
+pub fn TAAUNode.setViewOffset(mut n: TAAUNode, mut camera: three.cameras.PerspectiveCamera, inputWidth: f64, inputHeight: f64) {
+    n._originalProjectionMatrix.to_copy(camera.projectionMatrix)
+    n._viewOffsetEnabled = true
+    let haltonOffset = taau_jitter_offset(n._jitterIndex)
+    let jitterX = haltonOffset.x
+    let jitterY = haltonOffset.y
+    n._jitterOffset.value = .Vec2(three.math.Vector2.new(jitterX, jitterY))
+    let jitterMatrix = three.math.Matrix4.IDENTITY
+    jitterMatrix.makeTranslation(- 2.0 * jitterX / inputWidth, 2.0 * jitterY / inputHeight, 0.0)
+    camera.projectionMatrix.premultiply(jitterMatrix)
+    camera.projectionMatrixInverse.to_copy(camera.projectionMatrix)
+    camera.projectionMatrixInverse.invert()
+}
+
+/// `clearViewOffset()` — restores the original projection when the jitter was enabled and
+/// advances `_jitterIndex = ( _jitterIndex + 1 ) % 32`.
+pub fn TAAUNode.clearViewOffset(mut n: TAAUNode, mut camera: three.cameras.PerspectiveCamera) {
+    if n._viewOffsetEnabled == false { return }
+    n._viewOffsetEnabled = false
+    camera.projectionMatrix.to_copy(n._originalProjectionMatrix)
+    camera.projectionMatrixInverse.to_copy(n._originalProjectionMatrix)
+    camera.projectionMatrixInverse.invert()
+    n._jitterIndex += 1u64
+    n._jitterIndex = n._jitterIndex % TAAU_HALTON_COUNT
+}
+
+/// `needsRestart` of `updateBefore`: history reset requested or history target size
+/// differs from the drawing buffer size.
+pub fn TAAUNode.needs_restart(n: TAAUNode, outputWidth: f64, outputHeight: f64) -> bool {
+    if n._reprojectionNeedsHistoryReset { return true }
+    if n._historyRenderTarget.width != outputWidth { return true }
+    if n._historyRenderTarget.height != outputHeight { return true }
+    return false
+}
+
+/// Target ping-pong of `updateBefore`: history takes the resolve target, resolve takes the
+/// old history target, and `_textureNode` points at the new resolve target texture.
+pub fn TAAUNode.swap_targets(mut n: TAAUNode) {
+    let tmp = n._historyRenderTarget.clone()
+    n._historyRenderTarget = n._resolveRenderTarget.clone()
+    n._resolveRenderTarget = tmp
+    n._textureNode.textureValue = n._resolveRenderTarget.texture
+}
+
+/// `setup( builder )` — builds the resolve fragment graph (see the header) and the seed
+/// fragment (`beautyNode.sample( uv() )`), stores them in the materials and returns
+/// `_textureNode`.
+pub fn TAAUNode.setup(mut n: TAAUNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    let historyNode = n._historyTextureNode
+    let uvNode = three.nodes.uv(0u64)
+    let inputSize = n.beautyNode.size(.None).node
+    let inputSizeF = three.nodes.vec2(inputSize.x().toFloat(), inputSize.y().toFloat())
+    let pIn = uvNode.mul(inputSizeF)
+    let closestTapF = pIn.sub(three.nodes.vec2_c(0.5, 0.5).add(n._jitterOffset)).round()
+    let closestTap = three.nodes.ivec2(closestTapF.x(), closestTapF.y())
+    let currentDepth = three.examples.tsl.utils.sampleCurrentDepth(n.depthNode, closestTapF, n._cameraNearFar, false, builder)
+    let closestDepth = currentDepth.closestDepth
+    let farthestDepth = currentDepth.farthestDepth
+    // Reprojection helper not ported: historyUV falls back to uv().
+    let historyUV = uvNode
+    let isValidUV = historyUV.x().greaterThanEqual(three.nodes.float(0.0)).and(historyUV.y().greaterThanEqual(three.nodes.float(0.0))).and(historyUV.x().lessThanEqual(three.nodes.float(1.0))).and(historyUV.y().lessThanEqual(three.nodes.float(1.0)))
+    // Previous depth / motion depth test are part of the unported Reprojection helper:
+    // previousDepth falls back to closestDepth (depthDelta = 0, no disocclusion).
+    let depthDelta = closestDepth.sub(closestDepth)
+    let isDisocclusion = depthDelta.greaterThan(three.nodes.float(n.depthThreshold))
+    let isEdge = farthestDepth.sub(closestDepth).greaterThan(three.nodes.float(n.edgeDepthDiff))
+    let hasValidHistory = isValidUV.and(isEdge.or(isDisocclusion.equal(three.nodes.bool(false))))
+    let centerColor = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let sampleMin = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let sampleMax = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let sumColor = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let sumWeight = three.nodes.float(0.0).toVar()
+    let moment1 = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let moment2 = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVar()
+    let historySize = historyNode.size(.None).node
+    let historySizeF = three.nodes.vec2(historySize.x().toFloat(), historySize.y().toFloat())
+    let kernelScale = hasValidHistory.select(historySizeF.div(inputSizeF).min(three.nodes.vec2_c(1.99, 1.99)), three.nodes.vec2_c(1.0, 1.0)).toConst()
+    let maxTap = three.nodes.ivec2(inputSize.x().sub(three.nodes.float(1.0)), inputSize.y().sub(three.nodes.float(1.0)))
+    let i: u64 = 0u64
+    while i < TAAU_KERNEL_SIZE {
+        let ox = TAAU_KERNEL_OFFSETS[i * 2u64]
+        let oy = TAAU_KERNEL_OFFSETS[i * 2u64 + 1u64]
+        let tap = closestTap.add(three.nodes.ivec2(three.nodes.float(ox), three.nodes.float(oy)))
+        let tapCenter = three.nodes.vec2(tap.x().toFloat(), tap.y().toFloat()).add(three.nodes.vec2_c(0.5, 0.5).add(n._jitterOffset))
+        let delta = pIn.sub(tapCenter).mul(kernelScale)
+        let d2 = delta.dot(delta)
+        let taper = d2.mul(three.nodes.float(0.25)).oneMinus().max(three.nodes.float(0.0))
+        let w = d2.oneMinus().mul(taper.pow2()).mul(taper)
+        let c = three.nodes.safeHalfFloat(n.beautyNode.load(tap.clamp(three.nodes.ivec2(three.nodes.float(0.0), three.nodes.float(0.0)), maxTap.clone())).node)
+        if i == 0u64 {
+            centerColor.assign(c.clone())
+            sampleMin.assign(c.clone())
+            sampleMax.assign(c.clone())
+        } else {
+            sampleMin.assign(sampleMin.min(c.clone()))
+            sampleMax.assign(sampleMax.max(c.clone()))
+        }
+        sumColor.addAssign(c.mul(w.clone()))
+        sumWeight.addAssign(w)
+        moment1.addAssign(c.clone())
+        moment2.addAssign(c.pow2())
+        i += 1u64
+    }
+    let hasCoverage = sumWeight.greaterThan(three.nodes.float(1e-5))
+    let filtered = sumColor.div(sumWeight.max(three.nodes.float(1e-5))).clamp(sampleMin, sampleMax)
+    let currentColor = hasCoverage.select(filtered, centerColor)
+    let N = three.nodes.float(TAAU_KERNEL_SIZE.to_f64())
+    let mean = moment1.div(N)
+    let motionFactor = uvNode.sub(historyUV).mul(inputSizeF).length().div(three.nodes.float(n.maxVelocityLength)).saturate()
+    let varianceGamma = three.nodes.float(0.5).mix(three.nodes.float(1.0), motionFactor.oneMinus().pow2())
+    let variance = moment2.div(N).sub(mean.pow2()).max(three.nodes.float(0.0)).sqrt().mul(varianceGamma)
+    let minColor = mean.sub(variance.clone())
+    let maxColor = mean.add(variance)
+    let historyColor = three.nodes.safeHalfFloat(historyNode.sample(historyUV).node)
+    let clippedHistoryColor = three.examples.tsl.utils.clipAABB(mean.clamp(minColor.clone(), maxColor.clone()), historyColor, minColor, maxColor)
+    let lumaCoeffs = three.nodes.vec3_c(0.2126, 0.7152, 0.0722)
+    let currentLuma = three.nodes.luminance(currentColor.rgb(), lumaCoeffs)
+    let meanLuma = three.nodes.luminance(mean.rgb(), lumaCoeffs).toConst()
+    let thinFeature = currentLuma.sub(meanLuma).abs().div(meanLuma).smoothstep(three.nodes.float(0.0), three.nodes.float(0.2))
+    let isDepthChanged = depthDelta.abs().greaterThan(three.nodes.float(n.depthThreshold))
+    let canLock = isValidUV.and(isDepthChanged.equal(three.nodes.bool(false)))
+    let lock = canLock.select(thinFeature, three.nodes.float(0.0))
+    let lockedHistoryColor = clippedHistoryColor.mix(historyColor, lock)
+    let sampleWeight = hasCoverage.select(sumWeight.mul(kernelScale.x().mul(kernelScale.y())), three.nodes.float(0.0))
+    let currentWeight = sampleWeight.mul(three.nodes.float(n.currentFrameWeight)).toVar()
+    currentWeight.assign(hasValidHistory.select(currentWeight.add(motionFactor).saturate(), three.nodes.float(1.0)))
+    let resolved = three.examples.tsl.utils.flickerReduction(currentColor, lockedHistoryColor, currentWeight)
+    n._resolveMaterial.fragmentNode = .Some(resolved)
+    three.materials.Material.needsUpdate(mut n._resolveMaterial.material)
+    n._seedMaterial.fragmentNode = .Some(n.beautyNode.sample(three.nodes.uv(0u64)).node)
+    three.materials.Material.needsUpdate(mut n._seedMaterial.material)
+    return n._textureNode.clone()
+}
+
+/// `dispose()` — disposes both targets and the two materials' fragment graphs.
+pub fn TAAUNode.dispose(mut n: TAAUNode) {
+    n._historyRenderTarget.dispose()
+    n._resolveRenderTarget.dispose()
+    n._resolveMaterial.fragmentNode = .None
+    n._seedMaterial.fragmentNode = .None
+}
+
+/// `taau( beautyNode, depthNode, velocityNode, camera )` — `beautyNode` is the
+/// `convertToTexture( beautyNode )` result (a `TextureNode`).
+pub fn taau(beautyNode: three.nodes.TextureNode, depthNode: three.nodes.TextureNode, velocityNode: three.nodes.Node, cameraId: u64) -> TAAUNode {
+    return TAAUNode.new(beautyNode, depthNode, velocityNode, cameraId)
+}
