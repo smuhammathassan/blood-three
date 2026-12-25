@@ -43,7 +43,11 @@ static void gl_rec_push(int32_t kind, int32_t a, int32_t b, int32_t c, int64_t d
         e->kind = kind; e->a = a; e->b = b; e->c = c; e->d = d; e->obj = obj;
     }
 }
-void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_next_buf = 1; gl_rec_next_vao = 1; gl_rec_bound_array_buffer = 0; gl_rec_bound_element_buffer = 0; gl_rec_source_used = 0; gl_rec_source_event_count = 0; gl_num_shaders = 0; gl_num_programs = 0; gl_rec_reset_values(); }
+// gl_rec_reset clears the event log, the shader source buffer and recorded uniform
+// values, but keeps the program/shader reflection tables: cached programs (not
+// re-created after the reset) keep valid handles and uniform locations, so their
+// uniform uploads are still recorded. Handles stay monotonic across resets.
+void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_next_buf = 1; gl_rec_next_vao = 1; gl_rec_bound_array_buffer = 0; gl_rec_bound_element_buffer = 0; gl_rec_source_used = 0; gl_rec_source_event_count = 0; gl_rec_reset_values(); }
 int32_t gl_rec_count(void) { return gl_rec_len; }
 int32_t gl_rec_kind(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].kind : 0; }
 int32_t gl_rec_a(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].a : 0; }
@@ -85,15 +89,15 @@ int32_t gl_rec_any_source_contains(const uint8_t* needle, size_t needle_len) {
 }
 
 // ---- synthetic shader reflection / uniform value tracking (armed only) ----
-#define GL_MAX_PROGRAMS 64
-#define GL_MAX_SHADERS 128
+#define GL_MAX_PROGRAMS 256
+#define GL_MAX_SHADERS 512
 #define GL_MAX_ATTRIBS 32
 #define GL_MAX_UNIFORMS 512
 #define GL_MAX_STRUCTS 32
 #define GL_MAX_FIELDS 16
 #define GL_MAX_MACROS 256
 #define GL_NAME_MAX 128
-#define GL_MAX_UNI_VALUES 256
+#define GL_MAX_UNI_VALUES 1024
 
 typedef struct { char name[GL_NAME_MAX]; int32_t type; int32_t size; } GlAttribRec;
 typedef struct { char name[GL_NAME_MAX]; int32_t type; int32_t size; uint64_t loc; } GlUniformRec;
@@ -710,19 +714,61 @@ void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {
     double vals[1] = { (double)x };
     gl_uniform_record(location, vals, 1);
 }
-void gl_uniform1iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
-void gl_uniform1ui(GlContext ctx, uint64_t location, uint32_t v) {}
-void gl_uniform1uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
+void gl_uniform1iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniform1ui(GlContext ctx, uint64_t location, uint32_t v) {
+    (void)ctx;
+    double vals[1] = { (double)v };
+    gl_uniform_record(location, vals, 1);
+}
+void gl_uniform1uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
 void gl_uniform2f(GlContext ctx, uint64_t location, double x, double y) {
     (void)ctx;
     double vals[2] = { x, y };
     gl_uniform_record(location, vals, 2);
 }
-void gl_uniform2fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
-void gl_uniform2i(GlContext ctx, uint64_t location, int32_t x, int32_t y) {}
-void gl_uniform2iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
-void gl_uniform2ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y) {}
-void gl_uniform2uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
+void gl_uniform2fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniform2i(GlContext ctx, uint64_t location, int32_t x, int32_t y) {
+    (void)ctx;
+    double vals[2] = { (double)x, (double)y };
+    gl_uniform_record(location, vals, 2);
+}
+void gl_uniform2iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniform2ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y) {
+    (void)ctx;
+    double vals[2] = { (double)x, (double)y };
+    gl_uniform_record(location, vals, 2);
+}
+void gl_uniform2uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
 void gl_uniform3f(GlContext ctx, uint64_t location, double x, double y, double z) {
     (void)ctx;
     double vals[3] = { x, y, z };
@@ -735,21 +781,73 @@ void gl_uniform3fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
     for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
     gl_uniform_record(location, vals, n);
 }
-void gl_uniform3i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z) {}
-void gl_uniform3iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
-void gl_uniform3ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z) {}
-void gl_uniform3uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
+void gl_uniform3i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z) {
+    (void)ctx;
+    double vals[3] = { (double)x, (double)y, (double)z };
+    gl_uniform_record(location, vals, 3);
+}
+void gl_uniform3iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniform3ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z) {
+    (void)ctx;
+    double vals[3] = { (double)x, (double)y, (double)z };
+    gl_uniform_record(location, vals, 3);
+}
+void gl_uniform3uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
 void gl_uniform4f(GlContext ctx, uint64_t location, double x, double y, double z, double w) {
     (void)ctx;
     double vals[4] = { x, y, z, w };
     gl_uniform_record(location, vals, 4);
 }
-void gl_uniform4fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
-void gl_uniform4i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z, int32_t w) {}
-void gl_uniform4iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
-void gl_uniform4ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {}
-void gl_uniform4uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
-void gl_uniformMatrix2fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {}
+void gl_uniform4fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniform4i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z, int32_t w) {
+    (void)ctx;
+    double vals[4] = { (double)x, (double)y, (double)z, (double)w };
+    gl_uniform_record(location, vals, 4);
+}
+void gl_uniform4iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniform4ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+    (void)ctx;
+    double vals[4] = { (double)x, (double)y, (double)z, (double)w };
+    gl_uniform_record(location, vals, 4);
+}
+void gl_uniform4uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniformMatrix2fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
+    (void)ctx; (void)transpose;
+    double vals[4];
+    int32_t n = (int32_t)(value_len > 4 ? 4 : value_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = value ? (double)value[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
 void gl_uniformMatrix3fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
     (void)ctx; (void)transpose;
     double vals[9];

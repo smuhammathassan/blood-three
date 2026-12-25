@@ -44,9 +44,21 @@
 /// - `_reprojection` (a JS helper class built from depth / velocity / camera) is
 ///   reduced to the depth / velocity node fields + camera id; the reprojection math is
 ///   part of `setup`.
-/// - `updateBefore( frame )` renderer work is not executable; `setSize`, target swap,
-///   field state, `temporal_reproject_temporal_weight` and
-///   `temporal_reproject_variance_clip` are ported.
+/// - `updateBefore( frame )` renderer work is not executable in Blood: the port
+///   implements the full JS state machine (`TemporalReprojectNode.updateBefore( width,
+///   height, camera )`) and returns a `TemporalReprojectPassPlan` describing the GPU work
+///   the host must execute (seed pass into `_historyRenderTarget`, resolve pass into
+///   `_resolveRenderTarget`, optional resolve->history copies when `accumulate`, and the
+///   depth/normal texture copies). History / previous-frame texture nodes ARE bound:
+///   `_syncHistoryTextureBinding()` sets `_historyTextureNode` / `_historyFrameWeightNode`
+///   to the current history target's textures (called in the constructor, by
+///   `setHistoryTexture( externalTarget )`, and after a restart swap), and the constructor
+///   binds `_previousNormalNode` / `_previousDepthNode`. Hosts must: (1) execute the passes
+///   from the returned plan, (2) copy the current depth texture into
+///   `_previousDepthTexture` after the resolve pass, (3) keep `_previousNormalTexture`
+///   filled with the current normal texture (done by `updateBefore` state; the GPU copy is
+///   part of the plan). `setSize`, target swap, field state,
+///   `temporal_reproject_temporal_weight` and `temporal_reproject_variance_clip` are ported.
 /// - `setup` builds the full resolve graph: geometrically-weighted 4-tap bilinear
 ///   history sampling with plane-distance + normal confidence (surface and hit history),
 ///   3x3 neighbourhood ray-length statistics (`ENV_RAY_LENGTH` / `ENV_RAY_LENGTH_THRESHOLD`,
@@ -62,6 +74,25 @@ namespace three.examples.tsl.display
 pub struct TemporalReprojectStep {
     pub node: three.nodes.Node = three.nodes.Node.new("vec2")
     pub stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+/// GPU work produced by one `updateBefore` call (JS `updateBefore( frame )` body).
+/// The Blood port cannot render quad passes / copy textures itself, so the host runs:
+/// - `seedPass`: draw `_seedMaterial` into `_historyRenderTarget` (first frame / restart)
+/// - `resolvePass`: draw `_resolveMaterial` into `_resolveRenderTarget`
+/// - `copyResolveToHistory`: `copyTextureToTexture( _resolveRenderTarget.textures[0/1],
+///   _historyRenderTarget.textures[0/1] )` (`accumulate` mode, no restart)
+/// - `copyDepthToPrevious`: copy the current depth texture into `_previousDepthTexture`
+/// - `copyNormalToPrevious`: copy the current normal texture into `_previousNormalTexture`
+pub struct TemporalReprojectPassPlan {
+    pub needsRestart: bool = false
+    pub seedPass: bool = false
+    pub resolvePass: bool = false
+    pub copyResolveToHistory: bool = false
+    pub copyDepthToPrevious: bool = false
+    pub copyNormalToPrevious: bool = false
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
 }
 
 pub const VARIANCE_CLIP_LUMA_SCALE: f64 = 10.0
@@ -110,8 +141,18 @@ pub struct TemporalReprojectNode {
     pub _previousNormalNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
     /// Previous-frame depth texture node (three.js `reprojection.previousDepthNode`).
     pub _previousDepthNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    /// Previous-frame depth texture descriptor (three.js
+    /// `Reprojection._previousDepthRenderTarget.depthTexture`); bound to `_previousDepthNode`.
+    pub _previousDepthTexture: three.textures.Texture = three.textures.Texture.default()
     pub _needsPostProcessingSync: bool = false
     pub _externalHistoryRenderTarget: Option<three.core.RenderTarget> = .None
+    /// Host-visible counters for the `updateBefore` state machine.
+    pub seedPasses: u64 = 0
+    pub resolvePasses: u64 = 0
+    pub historySwaps: u64 = 0
+    pub historyCopies: u64 = 0
+    pub previousDepthCopies: u64 = 0
+    pub previousNormalCopies: u64 = 0
     pub cameraWorldMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
     pub cameraViewMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
     pub cameraProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
@@ -166,7 +207,122 @@ pub fn TemporalReprojectNode.new(beautyNode: three.nodes.Node, depthNode: three.
         previousCameraProjectionMatrixInverse: mat.clone(),
         cameraWorldPosition: three.nodes.uniform(.Vec3(three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }), "vec3")
     }
+    // JS constructor: _historyTextureNode = texture( historyTarget.textures[0] ),
+    // _historyFrameWeightNode = texture( historyTarget.textures[1] ),
+    // _previousNormalTexture = normalNode.value.clone(), _previousNormalNode =
+    // texture( _previousNormalTexture ), then _syncHistoryTextureBinding().
+    let prevDepth = three.textures.Texture.default()
+    prevDepth.id = 0u64
+    prevDepth.name = "Reprojection / Previous Depth"
+    prevDepth.isRenderTargetTexture = true
+    prevDepth.format = three.constants.DepthFormat
+    prevDepth.type = three.constants.UnsignedIntType
+    prevDepth.generateMipmaps = false
+    prevDepth.source.width = 1.0
+    prevDepth.source.height = 1.0
+    n._previousDepthTexture = prevDepth.clone()
+    let mutDepthNode = n._previousDepthNode.clone()
+    mutDepthNode.value = .Some(prevDepth)
+    mutDepthNode.sync()
+    n._previousDepthNode = mutDepthNode
+
+    let prevNormal = match tr_node_texture(normalNode.clone()) {
+        .Some(nt) => nt.clone(),
+        .None => {
+            let d = three.textures.Texture.default()
+            d.id = 0u64
+            d.name = "Reprojection / Previous Normal"
+            d.isRenderTargetTexture = true
+            d.generateMipmaps = false
+            d
+        }
+    }
+    n._previousNormalTexture = .Some(prevNormal.clone())
+    let mutNormalNode = n._previousNormalNode.clone()
+    mutNormalNode.value = .Some(prevNormal)
+    mutNormalNode.sync()
+    n._previousNormalNode = mutNormalNode
+
+    n._syncHistoryTextureBinding()
     return n
+}
+
+/// Render-target texture descriptor bound to a history texture node (the Blood
+/// RenderTarget stores texture ids, not Texture objects; names / formats follow JS:
+/// textures[0] = colour + coverage (RGBA), textures[1] = frame weight (RedFormat)).
+pub fn tr_rt_texture(id: u64, name: str, width: f64, height: f64, format: i64) -> three.textures.Texture {
+    let t = three.textures.Texture.default()
+    t.id = id
+    t.name = name.clone()
+    t.isRenderTargetTexture = true
+    t.format = format
+    t.type = three.constants.HalfFloatType
+    t.generateMipmaps = false
+    t.minFilter = three.constants.LinearFilter
+    t.magFilter = three.constants.LinearFilter
+    t.source.width = width
+    t.source.height = height
+    return t
+}
+
+/// `_syncHistoryTextureBinding()`: bind `_historyTextureNode` /
+/// `_historyFrameWeightNode` to the active history target's textures[0] / textures[1]
+/// (the external target when `accumulate == false` and one was supplied, otherwise the
+/// internal `_historyRenderTarget`).
+pub fn TemporalReprojectNode._syncHistoryTextureBinding(mut n: TemporalReprojectNode) {
+    let target = if n.accumulate || n._externalHistoryRenderTarget.is_none() {
+        n._historyRenderTarget.clone()
+    } else {
+        match n._externalHistoryRenderTarget.clone() {
+            .Some(t) => t,
+            .None => n._historyRenderTarget.clone()
+        }
+    }
+    let id0 = if target.textures.len() > 0u64 { target.textures[0u64] } else { 0u64 }
+    let id1 = if target.textures.len() > 1u64 { target.textures[1u64] } else { 0u64 }
+    let t0 = tr_rt_texture(id0, "Temporal Reproject / History", target.width, target.height, three.constants.RGBAFormat)
+    let t1 = tr_rt_texture(id1, "Temporal Reproject / History Frame Weight", target.width, target.height, three.constants.RedFormat)
+    let mutHT = n._historyTextureNode.clone()
+    mutHT.value = .Some(t0)
+    mutHT.sync()
+    n._historyTextureNode = mutHT
+    let mutFW = n._historyFrameWeightNode.clone()
+    mutFW.value = .Some(t1)
+    mutFW.sync()
+    n._historyFrameWeightNode = mutFW
+}
+
+/// `setHistoryTexture( source )`: supply an external history render target (e.g. a
+/// recurrent denoiser's output holding colour + coverage in textures[0] and frame weight
+/// in textures[1]). Only used when `accumulate == false`; pass `.None` to clear. Rebinds
+/// `_historyTextureNode` / `_historyFrameWeightNode` immediately.
+pub fn tr_copy_rt(t: three.core.RenderTarget) -> three.core.RenderTarget {
+    let c = three.core.RenderTarget.new_default()
+    c.to_copy(t)
+    return c
+}
+
+pub fn TemporalReprojectNode.setHistoryTexture(mut n: TemporalReprojectNode, external: Option<three.core.RenderTarget>) {
+    match external {
+        .Some(t) => { n._externalHistoryRenderTarget = .Some(tr_copy_rt(t)) }
+        .None => { n._externalHistoryRenderTarget = .None }
+    }
+    n._syncHistoryTextureBinding()
+}
+
+/// Texture carried by a texture node (either `TextureNode.value` or the compact
+/// `.Texture` kind snapshot produced by `TextureNode.sync`).
+pub fn tr_node_texture(n: three.nodes.Node) -> Option<three.textures.Texture> {
+    let tn = three.nodes.texture_node_from_node(n.clone())
+    match tn.value.clone() {
+        .Some(t) => return .Some(t),
+        .None => {}
+    }
+    match n.kind.clone() {
+        .Texture { texture, .. } => return texture.clone(),
+        _ => {}
+    }
+    return .None
 }
 
 /// `TemporalReprojectNode.type` — "TemporalReprojectNode".
@@ -218,6 +374,119 @@ pub fn TemporalReprojectNode.update_camera(mut n: TemporalReprojectNode, cam: th
     n.previousCameraProjectionMatrix.value = .Mat4(n._reprojection.previousCameraProjectionMatrix.clone())
     n.previousCameraProjectionMatrixInverse.value = .Mat4(n._reprojection.previousCameraProjectionMatrixInverse.clone())
     n.cameraWorldPosition.value = .Vec3(three.math.Vector3 { x: cam.matrixWorld.elements[12], y: cam.matrixWorld.elements[13], z: cam.matrixWorld.elements[14] })
+}
+
+/// `updateBefore( frame )` state machine (JS TemporalReprojectNode.updateBefore):
+/// - `width` / `height` are `renderer.getDrawingBufferSize( _size )`.
+/// - restart when `reprojection.needsHistoryReset()` or the history target size differs:
+///   `setSize`, previous normal := clone of the current normal texture, seed pass into
+///   `_historyRenderTarget`; with an external history target and `accumulate == false`
+///   the history nodes are rebound to the internal history target (and re-synced after
+///   the resolve).
+/// - resolve pass into `_resolveRenderTarget`; in `accumulate` mode the resolve textures
+///   are copied into the history target.
+/// - `reprojection.update(...)` (depth description + previous camera matrices) and the
+///   normal -> previous-normal copy.
+/// Returns the `TemporalReprojectPassPlan` the host executes (the Blood port has no
+/// quad-mesh render pass / copyTextureToTexture; `camera` is the current
+/// `ReprojectionCamera` snapshot, `.None` skips the matrix update).
+pub fn TemporalReprojectNode.updateBefore(mut n: TemporalReprojectNode, width: f64, height: f64, camera: Option<three.examples.utils.ReprojectionCamera>) -> TemporalReprojectPassPlan {
+    let plan = TemporalReprojectPassPlan { width: width, height: height }
+
+    // current depth description (depthNode.value)
+    let dw = 1.0
+    let dh = 1.0
+    let dfmt = three.constants.DepthFormat
+    let dtype = three.constants.UnsignedIntType
+    match tr_node_texture(n.depthNode.clone()) {
+        .Some(dt) => {
+            dw = dt.source.width
+            dh = dt.source.height
+            dfmt = dt.format
+            dtype = dt.type
+        }
+        .None => {}
+    }
+
+    let needsRestart = three.examples.utils.Reprojection.needsHistoryReset(n._reprojection, dw, dh, dfmt, dtype) ||
+        n._historyRenderTarget.width != width || n._historyRenderTarget.height != height
+    n.setSize(width, height)
+
+    let swapped = false
+    if needsRestart {
+        plan.needsRestart = true
+        // previous normal texture := clone of the current normal texture
+        let prev = match tr_node_texture(n.normalNode.clone()) {
+            .Some(nt) => nt.clone(),
+            .None => tr_rt_texture(0u64, "Reprojection / Previous Normal", width, height, three.constants.RGBAFormat)
+        }
+        n._previousNormalTexture = .Some(prev.clone())
+        let mutPN = n._previousNormalNode.clone()
+        mutPN.value = .Some(prev)
+        mutPN.sync()
+        n._previousNormalNode = mutPN
+
+        // External history is incompatible after a restart: use freshly seeded internal
+        // history for this frame.
+        if !n.accumulate && n._externalHistoryRenderTarget.is_some() {
+            let h0 = tr_rt_texture(n._historyRenderTarget.textures[0u64], "Temporal Reproject / History", width, height, three.constants.RGBAFormat)
+            let h1 = tr_rt_texture(n._historyRenderTarget.textures[1u64], "Temporal Reproject / History Frame Weight", width, height, three.constants.RedFormat)
+            let mutHT = n._historyTextureNode.clone()
+            mutHT.value = .Some(h0)
+            mutHT.sync()
+            n._historyTextureNode = mutHT
+            let mutFW = n._historyFrameWeightNode.clone()
+            mutFW.value = .Some(h1)
+            mutFW.sync()
+            n._historyFrameWeightNode = mutFW
+            swapped = true
+        }
+        plan.seedPass = true
+        n.seedPasses += 1u64
+    }
+
+    plan.resolvePass = true
+    n.resolvePasses += 1u64
+
+    if swapped {
+        n._syncHistoryTextureBinding()
+        n.historySwaps += 1u64
+    } else if n.accumulate {
+        plan.copyResolveToHistory = true
+        n.historyCopies += 1u64
+    }
+
+    // reprojection.update( renderer ): depth description + camera matrices
+    let rp = n._reprojection.clone()
+    match camera {
+        .Some(cam) => {
+            three.examples.utils.Reprojection.update(mut rp, cam, dw, dh, dfmt, dtype)
+        }
+        .None => {
+            if three.examples.utils.Reprojection.needsHistoryReset(rp, dw, dh, dfmt, dtype) {
+                three.examples.utils.Reprojection.resetHistory(mut rp, dw, dh, dfmt, dtype)
+            }
+        }
+    }
+    n._reprojection = rp
+
+    // copyTextureToTexture( normalNode.value, _previousNormalTexture )
+    plan.copyNormalToPrevious = true
+    n.previousNormalCopies += 1u64
+    match tr_node_texture(n.normalNode.clone()) {
+        .Some(nt) => {
+            n._previousNormalTexture = .Some(nt.clone())
+            let mutPN2 = n._previousNormalNode.clone()
+            mutPN2.value = .Some(nt)
+            mutPN2.sync()
+            n._previousNormalNode = mutPN2
+        }
+        .None => {}
+    }
+    // copyTextureToTexture( depthNode.value, _previousDepthTexture ) (Reprojection.update)
+    plan.copyDepthToPrevious = true
+    n.previousDepthCopies += 1u64
+    return plan
 }
 
 /// `reprojectHitPoint( rayOrig, rayLength, cameraWorldPosition, previousViewMatrix, previousProjectionMatrix )`
@@ -386,7 +655,9 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
         .None => {}
     }
     // neighbourhood: center + 8 offsets (YCoCg, dampened) + Welford ray-length stats
-    let center_c = tr_ycocg(tr_dampen(input_ref.clone().rgb(), n.flickerSuppression.clone()))
+    let center_rgb = tr_dampen(input_ref.clone().rgb(), n.flickerSuppression.clone())
+    // vec4( rgbToYCoCg( dampenForVarianceClip( inputColor.rgb ) ), inputColor.a )
+    let center_c = tr_ycocg(three.nodes.vec4_4(center_rgb.x(), center_rgb.y(), center_rgb.z(), input_ref.clone().a()))
     stack = three.nodes.stack_add_to_stack(stack, center_c.toVarName("trMoment1"), - 1i64)
     let moment1_ref = tr_ref("trMoment1", "vec4")
     stack = three.nodes.stack_add_to_stack(stack, center_c.clone().pow2().toVarName("trMoment2"), - 1i64)
@@ -414,7 +685,9 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
         let oy = offsets[oi * 2u64 + 1u64].to_f64()
         let nt = three.nodes.ivec2(texel_ref.clone().x().add(three.nodes.int(ox.to_i64())), texel_ref.clone().y().add(three.nodes.int(oy.to_i64())))
         let neighbor = three.nodes.safeHalfFloat(beauty_tex.load(nt).node)
-        let c = tr_ycocg(tr_dampen(neighbor.rgb(), n.flickerSuppression.clone()))
+        // vec4( rgbToYCoCg( dampenForVarianceClip( neighbor.rgb ) ), neighbor.a )
+        let neighbor_rgb = tr_dampen(neighbor.rgb(), n.flickerSuppression.clone())
+        let c = tr_ycocg(three.nodes.vec4_4(neighbor_rgb.x(), neighbor_rgb.y(), neighbor_rgb.z(), neighbor.a()))
         stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment1_ref.clone(), moment1_ref.clone().add(c.clone())), - 1i64)
         stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment2_ref.clone(), moment2_ref.clone().add(c.pow2())), - 1i64)
         match hit_tex_opt.clone() {
@@ -801,7 +1074,9 @@ priv fn tr_dampen(rgb: three.nodes.Node, flicker_suppression: three.nodes.Node) 
     return rgb.div(scale)
 }
 
-/// `rgbToYCoCg( c )` -> `vec4( y, co, cg, alpha )`.
+/// `vec4( rgbToYCoCg( c.rgb ), c.a )` -> `vec4( y, co, cg, alpha )`. `c` must be a vec4
+/// carrying the coverage/alpha in `.a` (JS `inputColor.a` / `neighbor.a` / `historyColor.a`);
+/// a vec3 argument would emit `1.0` for the alpha lane and drop coverage.
 priv fn tr_ycocg(c: three.nodes.Node) -> three.nodes.Node {
     let y = c.rgb().dot(three.nodes.vec3_c(0.25, 0.5, 0.25))
     let co = c.rgb().dot(three.nodes.vec3_c(0.5, 0.0, - 0.5))
@@ -865,6 +1140,8 @@ pub fn TemporalReprojectNode.dispose(mut n: TemporalReprojectNode) {
     n._resolveRenderTarget.dispose()
     n._resolveMaterial = .None
     n._seedMaterial = .None
+    n._previousNormalTexture = .None
+    n._externalHistoryRenderTarget = .None
 }
 
 /// `temporalReproject( beautyNode, depthNode, normalNode, velocityNode, camera, options = {} )`.
