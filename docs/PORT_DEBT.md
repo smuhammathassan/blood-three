@@ -105,10 +105,30 @@ measurable yet (GL is a recording stub).
   packing, skinning/morph prep, animation, loaders; GL submit serial.
 - Pipeline overlap with llvmpipe; frame-range sharding across VPS instances for
   offline video.
+- **Status (Round 22, w191-profile)**: full-frame CPU profile done
+  (`bench/fullframe_bench.blood`, 1200 meshes / 5 lights; see RESULTS.md Round 22).
+  updateMatrixWorld is 25 µs (not worth a thread). The frame is copy/alloc-bound:
+  no-shadow frame 42 k allocs / 30 MB, shadow frame 96 k / 108 MB. Deferred to
+  single-thread wins first: (1) per-draw light-uniform payload rebuild
+  (`uploadLightUniforms`, incl. 25%), (2) `findObjectById`/Object3D value copies in
+  renderObjects (incl. 17%), (3) geometry boundingSphere not cached at registration
+  (`copyGeometry`+`computeBoundingSphere` per object/frame, incl. 14%), (4)
+  `attributeFingerprint` byte hashing per geometry switch (self 11%), (5) shadow
+  pass (14 ms of a 20 ms shadow frame). Threading candidates after those: shadow
+  pass and uniform packing only.
 
 ## Phase F — compiler runtime flags (free experiment)
-- `blood build --release --lto=thin|full --pgo=generate|use` exist; benches
-  currently use plain `--release`. Measure on render/nodes/webgpu benches.
+- `blood build --release --lto=thin|full --pgo=generate=DIR|use=FILE` exist; benches
+  currently use plain `--release`.
+- **Status (Round 22, w191-profile)**: measured on `bench_render.main` (best of 5
+  interleaved runs) and `bench_fullframe.main` (3 runs). `--lto=thin` is a free
+  ~10% on renderObjects / full frame (build not slower). `--lto=full` gives 0.80–0.86x
+  on projectObject/renderObjects but ~1.0x on renderBufferDirectFull and a slow
+  single-threaded link. `--pgo`: `generate=DIR` writes `DIR/default_<hash>_0.profraw`;
+  `use=` needs a merged profdata file (`xcrun llvm-profdata merge -o DIR/merged.profdata
+  DIR/*.profraw`), not the directory. Bench-only profile warns 99/108 units unprofiled
+  and gives only ~0.89x on projectObject 100, neutral elsewhere. Recommendation:
+  enable `--lto=thin` for release benches; revisit PGO with a whole-workspace profile.
 
 ## Rules
 - Public API and observable behaviour stay 1:1; internal representation may

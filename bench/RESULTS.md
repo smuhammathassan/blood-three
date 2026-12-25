@@ -2595,3 +2595,150 @@ blood test src/nodes/PMREMNode_tests.blood BitcastNode_tests.blood \
   (`WebGLRendererPipeline_tests`). Suites: `src/renderers/webgl` 244/244, `src/renderers/common`
   169/169, `WebGLRendererPipeline_tests` 35/35, `WebGLRenderer_tests` 16/16, `AUDIT33_tests`
   15/15, FramePath 5/5, Gaps 9/9, QuadPass 24/24, ShadowGpu 3/3, TargetShadow 2/2.
+
+## Round 22 — full-frame CPU profile + LTO/PGO (w191-profile)
+
+Baseline = fresh scratch copy of the shared repo (Round 20/21 code); no `src/` change in
+this round (bench + docs only). New bench: `bench/fullframe_bench.blood` (entry
+`bench_fullframe.main`, wired into `bench/run.sh fullframe`). Stubbed GL, setup excluded.
+
+### fullframe_bench — the whole frame
+
+Scene: 40 groups x 30 meshes = **1200 Mesh** objects (Box 1x1x1 + Sphere 0.6 8x6, shared
+geometry templates), mixed **MeshStandardMaterial** (5/10) / **MeshPhysicalMaterial**
+(2/10) / **MeshLambertMaterial** (2/10) / **MeshBasicMaterial** (1/10) from pools of
+24/12/12/12 materials, two 32x32 RGBA **DataTextures** used as `map`; **5 lights**
+(ambient, 2 directional, 2 point), key directional casts a 512x512 shadow when shadows
+are on; 400 meshes castShadow, 600 receiveShadow; PerspectiveCamera(50, 4:3, 0.1..200) at
+(0, 8, 38) looking at the origin, frustum culling on. Setup ~9 ms, warm frame compiles
+programs; 3 warm + 30 timed frames per phase (per-frame median). Shadows-off scene draws
+1185 calls / 54 544 tris; shadows-on 1313 calls / 60 432 tris (126 shadow draws + 1187
+main). Checksums (identical on every run): `0.435 / -0.682 / 36.435 / 701.610 / 1671.870 /
+1852.350`.
+
+| phase | median ns/frame | allocs/frame | bytes/frame |
+|---|---:|---:|---:|
+| 1. updateMatrixWorld (clean walk, 1241 nodes) | 24 583 | 0 | 0 |
+| 2. updateMatrixWorld (40 groups moved → all 1200 children recomposed) | 25 250 | 0 | 0 |
+| 3. projectObject + sortRenderList | 2 225 708 | 27 048 | 16 983 272 |
+| 4. project+sort + renderObjects (opaque+transparent lists, scene+cam by value) | 5 784 459 | 30 195 | 20 021 904 |
+| 5. **full frame render() — shadows off** | **6 894 500** (best 5 659 333) | **42 029** | **30 268 720** |
+| 6. **full frame render() — shadows on** | **20 309 209** (best 17 016 250) | **96 366** | **107 882 576** |
+
+(Medians on a busy 8 GB Mac drift ±20–30%; bests: 5.66 ms / 17.0 ms. `renderObjects`-only
+≈ phase 4 − phase 3 ≈ 3.5 ms; the no-shadow full frame adds ~1.1 ms over phase 4 for the
+facade copies, setupLights, background and camera updates. Shadow pass ≈ 14.4 ms of the
+20.3 ms shadow frame — ~2.1x the whole no-shadow frame.)
+
+Takeaways:
+- **The frame allocates 42 k heap blocks / 30 MB with shadows off and 96 k / 108 MB with
+  one shadow light** — allocation + copy traffic is the dominant CPU cost, not math.
+- updateMatrixWorld is noise (25 µs, 0 allocs); the time is in list build (2.2 ms),
+  draw submission (≈3.5 ms) and the shadow pass (≈14 ms).
+- Phase 3's 27 048 allocs/frame come from `projectObject` deep-cloning the scene root
+  (`scene.object.clone()` → retain/drop of every Object3D), copying geometry/attribute
+  data on the frustum-miss path, and per-item registry clones.
+
+### blood profile (release, `--sample`, 10 190 samples; shares normalised to non-idle work = 7 929 samples)
+
+| # | function | self % | incl % | main callers |
+|---:|---|---:|---:|---|
+| 1 | `_platform_memmove` | 15.4 | 15.4 | `buf_copy_val_aligned` 57%, `findObjectById` 18%, `xzm_realloc` 7.5%, `objectIntersectsFrustumRegistered` 5.6% |
+| 2 | `_tlv_get_addr` | 12.6 | 12.6 | `buf_copy_val_aligned`, `buf_grow_val`, `buf_free_bytes`, `cache_take`, `__blood_schedule_drop/clone` |
+| 3 | `attributeFingerprint` (`WebGLAttributes`) | 11.3 | 11.3 | `geometryIndexKey` 99.6% |
+| 4 | `uploadLightUniforms` | 1.6 | **25.1** | self-recursive; builds `UniformInput` arrays + array strings per draw |
+| 5 | `WebGLRenderer.setProgram` | 1.1 | **30.1** | `renderBufferDirectFull` (incl. `uploadLightUniforms`, `spUploadShadowMaps`) |
+| 6 | `findObjectById` | 0.9 | **17.1** | `renderObjects` / `renderObject` / `shadowDrawItemGpu` (recursive value copies of Object3D) |
+| 7 | `copyGeometry` | 1.0 | **11.6** | `objectIntersectsFrustumRegistered` 49%, `shadowRenderObject` 29%, `objectIntersectsFrustum` 17% |
+| 8 | `drop<Object3D>` / `retain<Object3D>` / `retain<Buf_Object3D>` | 1.1 / 0.4 / 0.5 | 4.4 / 9.1 / 8.0 | `findObjectById`, `projectObject`, `indexObjectPaths` |
+| 9 | `BufferGeometry.computeBoundingSphere` + `geom_box_from_attribute` | 0.6+0.8 | 2.7 | `objectIntersectsFrustumRegistered` (registered geometry has no cached boundingSphere → recomputed per object per frame) |
+| 10 | `WebGLRenderer.projectObject` | 0.3 | 19.1 | self-recursive; `p.objectIndex` / `materialIndex` / `geometryIndex` map lookups (`std.seek` 0.7%, `hash_bytes` 0.3%) |
+| 11 | `copyObjectForRender` / `copyMaterial` / `copyAttribute` / `propsView` | 0.7 / 0.3 / 0.4 / 0.2 | 0.7 / 0.8 / 3.6 / 0.3 | `renderObjects`, `renderObjectsDraw`, `copyGeometry` |
+| 12 | `drop<UniformInput>` / `drop<Buf_UniformInput>` / `dispose<Buf_UniformInput>` / `drop<Buf_Str>` | 0.8 / 0.6 / 0.5 / 0.1 | 7.2 / 12.7 / 9.6 / 1.5 | `uploadLightUniforms` / `dispose` |
+| 13 | `spUploadShadowMaps` / `shadowStructInput` | 0.8 / 0.4 | 1.3 / 1.7 | `setProgram` / `uploadLightUniforms` (shadow on) |
+| 14 | `qsort_items` (`WebGLRenderLists`) | 0.7 | 0.8 | `sortRenderList` |
+| 15 | `WebGLBindingStates.setupBorrowed` | 0.3 | 1.4 | `renderBufferDirectFull` |
+| 16 | `_xzm_free` / `buf_free_bytes` / `buf_grow_val*` / `_platform_memset` | 0.7 / 1.9 / 1.5 / 2.0 | — | allocator churn from the copies above |
+| 17 | `WebGLRenderer.renderBufferDirectFull` (self) | <0.3 | — | per-draw |
+| 18 | `three.renderers.copyGeometry` etc. in shadow pass (`shadowRenderObject`) | — | ~2.5 of copyGeometry 11.6 | shadow on only |
+
+### Top 5 whole-frame CPU opportunities (ranked)
+
+1. **`uploadLightUniforms` per draw (incl. 25%, self 1.6%, all under `setProgram`)** —
+   every draw rebuilds the light uniform payload (`UniformInput` structs, `directionalLights[i]`
+   etc. array strings via `structArrayInput` → `std.text` formatting, `Map.put`, growable
+   Vecs, `drop<UniformInput>`). Cache the built payload per (lights-state version, program
+   uniform layout) or write into the existing `Uniform` nodes directly. Expected **1.2–1.3x**
+   on the no-shadow frame (bigger with shadows, where `spUploadShadowMaps` adds more).
+2. **`findObjectById` / `copyObjectForRender` value-copy traversal in renderObjects (incl. 17%,
+   memmove 18%, retain/drop<Object3D> ~20% incl.)** — `renderObjects` already builds
+   `objPaths/objOffsets` scratch but `renderObject`/`renderObjectsDraw` still call
+   `findObjectById`/`findObjectShallowById` and copy the Object3D subtree by value
+   (retain/drop of children Vec + Str fields). Resolve the object through the prebuilt path
+   with borrowed views only. Expected **1.15–1.2x**.
+3. **Geometry boundingSphere not cached on registration → `copyGeometry` +
+   `computeBoundingSphere` per object per frame (incl. 11.6% + 2.7%)** —
+   `objectIntersectsFrustumRegistered` clones the whole registered geometry and recomputes
+   its bounding sphere when `g.boundingSphere` is `.None` (true for every `registerMesh*`
+   geometry). Compute the bounding sphere once in `upsertGeometry` (or memoize on the
+   registry entry) and test the borrowed sphere. Expected **1.10–1.13x** (plus removes a
+   large chunk of the 27 k allocs/frame in projectObject).
+4. **`attributeFingerprint` via `geometryIndexKey` (self 11.3%)** — hashes every attribute's
+   bytes on every geometry switch (`needsUpdateInfo`). Memoize the fingerprint per
+   (attribute id, version) — the version check is already the replacement contract — so
+   only changed attributes are re-hashed. Expected **1.10–1.12x** (biggest single pure-CPU
+   hotspot; for large meshes scales with vertex bytes).
+5. **Shadow pass (14.4 ms of the 20.3 ms shadow frame; 96 k allocs / 108 MB/frame)** —
+   `shadowRenderObject` copies geometry/attributes per caster, `shadowDrawItemGpu` resolves
+   objects via `findObjectById` and re-runs `setProgram` (shadow-map uploads +
+   `uploadLightUniforms`) for every shadow draw, then the main pass re-uploads the shadow
+   arrays per draw. Cache per-caster shadow state, borrow geometry, and hoist the
+   shadow-array uniform upload out of the per-draw path. Expected **1.5–2x** on
+   shadow-casting frames.
+
+Also ranked lower: `projectObject` map lookups (`objectIndex/materialIndex/geometryIndex`, `std.seek`
++ `hash_bytes` ~1.5% incl. in projectObject) → numeric id→index arrays; `propsView` /
+`copyMaterial` / `copyObjectForRender` per draw (≈1.5%); `renderBufferDirectFull` still
+builds a `BindingObject` scratch and `setupBorrowed` clones `BindingState` on geometry
+switches (1.4% incl., 24 allocs/call in render_bench).
+
+### Phase F — compiler runtime flags (`bench_render.main` binary, 5 interleaved runs, best of 5; scratch bins)
+
+| flag | build wall (user) | proj+sort 100 | proj+sort 1000 | renderObjects 100 | renderBufferDirectFull |
+|---|---:|---:|---:|---:|---:|
+| `--release` (baseline) | 33 s (62 s) | 8 581 ns | 115 825 ns | 74 473 ns | 1 243 ns |
+| `--lto=thin` | 23 s (59 s) | 8 229 (0.96x) | 114 046 (0.98x) | 66 694 (0.90x) | 1 170 (0.94x) |
+| `--lto=full` | 98 s (23 s user, serialized) | 6 845 (**0.80x**) | 99 792 (**0.86x**) | 63 055 (**0.85x**) | 1 273 (1.02x) |
+| `--pgo generate=DIR` + `use=merged.profdata` | 32 s gen + 20 s use | 7 601 (**0.89x**) | 114 183 (0.99x) | 74 105 (1.00x) | 1 351 (1.09x) |
+
+Alloc counts and checksums identical for every flag (0.395 / 4.100 / 74.280 / 1.104;
+100 / 1000 / 600 / 100). Notes:
+- `--lto=thin`: small consistent gain on `renderObjects` (~10%) and `renderBufferDirectFull`
+  (~6%), nothing on projectObject; cheapest LTO (build did not get slower).
+- `--lto=full`: real gain on projectObject 100 (-20%), 1000 (-14%) and renderObjects (-15%),
+  neutral/slightly slower on `renderBufferDirectFull`; build user time similar but full
+  link is single-threaded (observed wall up to ~1.5 min on the busy machine).
+- `--pgo`: `--pgo generate=DIR` writes `DIR/default_<hash>_0.profraw` at run time; the
+  compiler's `--pgo use=` wants a **merged profdata file**, not the directory
+  (`use=DIR` fails with store I/O errno 21). Merge with
+  `xcrun llvm-profdata merge -o DIR/merged.profdata DIR/*.profraw`. The build warns
+  `2927 live fn(s) unprofiled across 99/108 unit(s)` because only the bench run was
+  profiled; the resulting gain is only on projectObject 100 (~11%), neutral elsewhere and
+  slightly negative on `renderBufferDirectFull`. Not worth adopting as-is; a profile from
+  the full-frame bench merged over the whole workspace would be needed for a fair test.
+- Full-frame check with `--lto=thin` (`bench_fullframe.main` binaries, 3 runs, best):
+  project+sort 2 085 → 1 786 µs (0.86x), phase 4 4 931 → 4 513 µs (0.92x), full frame
+  no-shadow 5 274 → 4 705 µs (0.89x), full frame shadows on 16 626 → 14 838 µs (0.89x);
+  allocs/bytes identical. Thin LTO is a free ~10% on the whole frame; full LTO likely a
+  bit more.
+
+### Phase E note (threading)
+The profile confirms the frame is single-threaded CPU copy/alloc-bound: the only parallel
+candidate with real weight is the shadow pass + per-draw uniform packing, while
+updateMatrixWorld is 25 µs and not worth a thread. Phase E should start with removing the
+per-frame copies (items 1–5) before sharding across threads.
+
+### Files changed
+- `bench/fullframe_bench.blood` (new), `bench/run.sh` (adds `fullframe`),
+  `bench/RESULTS.md` (this section), `docs/PORT_DEBT.md` (Phase E/F status).
+- No `src/` files touched.
