@@ -104,13 +104,136 @@ pub fn TRAANode.swap_targets(mut n: TRAANode) {
     n._jitterIndex = (n._jitterIndex + 1u64) % TRAANode_HALTON_COUNT
 }
 
-/// `setup( builder )` — builds the resolve graph into `_resolveMaterial` and returns
-/// `_textureNode` (see the header for the reprojection / clip logic).
+/// `setup( builder )` — builds the real TRAA resolve graph into `_resolveMaterial` and
+/// returns `_textureNode`:
+///   textureSize = beautyNode.size(); positionTexel = uv() * textureSize;
+///   currentDepth = sampleCurrentDepth( depthNode, positionTexel, cameraNearFar );
+///   historyUV = uv() - velocity.sample( uv() ).xy * vec2( 0.5, -0.5 );
+///   isValidUV = all( historyUV >= 0 ) && all( historyUV <= 1 );
+///   isEdge = farthestDepth - closestDepth > edgeDepthDiff;
+///   hasValidHistory = isValidUV && ( isEdge || !isDisocclusion );
+///   currentColor = safeHalfFloat( beautyNode.sample( uv() ) );
+///   historyColor = safeHalfFloat( historyTexture.sample( historyUV ) );
+///   motionFactor = saturate( length( ( uv() - historyUV ) * textureSize ) / maxVelocityLength );
+///   currentWeight = 0.05 + ( useSubpixelCorrection ? subpixelCorrection( uv() - historyUV, textureSize ) * 0.25 : 0 );
+///   currentWeight = hasValidHistory ? saturate( currentWeight + motionFactor ) : 1;
+///   varianceGamma = mix( 0.5, 1, ( 1 - motionFactor )^2 );
+///   clippedHistoryColor = varianceClipping( positionTexel, currentColor, historyColor, varianceGamma );
+///   return flickerReduction( currentColor, clippedHistoryColor, currentWeight );
+///   varianceClipping: moment1 = currentColor + 8 neighbours ( beautyNode.load( ivec2( positionTexel + offset ) ) ),
+///   moment2 = squared moments, N = 9, mean = moment1 / N,
+///   variance = sqrt( max( moment2 / N - mean^2, 0 ) ) * gamma, min/max = mean -/+ variance,
+///   clipAABB( mean.clamp( min, max ), historyColor, min, max ).
+///   subpixelCorrection: velocityTexel = velocityUV * textureSize; phase = abs( fract( velocityTexel ) );
+///   weight = max( phase, 1 - phase ); return ( 1 - weight.x * weight.y ) / 0.75.
+///
+/// Port notes: the `Reprojection` helper is not ported as nodes; `historyUV` is derived
+/// from the velocity node (`velocity.sample( uv() ).xy * ( 0.5, -0.5 )`, the JS
+/// `getHistoryUV` formula), `isDisocclusion` is `false` (no previous-depth buffer) and
+/// `useMotionDepthTest` is inert; `_velocityNode` is set to the velocity node.
 pub fn TRAANode.setup(mut n: TRAANode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
-    let _ = builder
-    let resolved = n.beautyNode.mix(n._historyTextureNode.node, three.nodes.float(0.1))
-    n._resolveMaterial = .Some(resolved)
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let uv_node = three.nodes.uv(0u64)
+    let beauty_tex = three.nodes.texture_node_from_node(n.beautyNode)
+    let depth_tex = three.nodes.texture_node_from_node(n.depthNode)
+    let velocity_tex = three.nodes.texture_node_from_node(n.velocityNode)
+    n._velocityNode = .Some(n.velocityNode.clone())
+    let texture_size = beauty_tex.size(.None).node.toVec2()
+    let position_texel = uv_node.clone().mul(texture_size.clone())
+    let current_depth = three.examples.tsl.utils.sampleCurrentDepth(depth_tex, position_texel.clone(), n._cameraNearFar.clone(), false, b)
+    let closest_depth = current_depth.closestDepth
+    let farthest_depth = current_depth.farthestDepth
+    let stack = three.nodes.stack_node(.None)
+    // historyUV = uv - velocity.xy * vec2( 0.5, -0.5 )
+    let velocity = velocity_tex.sample(uv_node.clone()).node
+    let history_uv = uv_node.clone().sub(velocity.xy().mul(three.nodes.vec2_c(0.5, - 0.5))).toVarName("traaHistoryUv")
+    stack = three.nodes.stack_add_to_stack(stack, history_uv, - 1i64)
+    let history_uv_ref = traa_ref("traaHistoryUv", "vec2")
+    let valid_uv = history_uv_ref.clone().x().greaterThanEqual(three.nodes.float(0.0))
+        .and(history_uv_ref.clone().y().greaterThanEqual(three.nodes.float(0.0)))
+        .and(history_uv_ref.clone().x().lessThanEqual(three.nodes.float(1.0)))
+        .and(history_uv_ref.clone().y().lessThanEqual(three.nodes.float(1.0)))
+    let is_disocclusion = three.nodes.bool(false)
+    let is_edge = farthest_depth.clone().sub(closest_depth.clone()).greaterThan(three.nodes.float(n.edgeDepthDiff))
+    let has_valid_history = valid_uv.and(is_edge.or(is_disocclusion.not()))
+    // current / history colour
+    let current_color = three.nodes.safeHalfFloat(beauty_tex.sample(uv_node.clone()).node).toVarName("traaCurrentColor")
+    stack = three.nodes.stack_add_to_stack(stack, current_color, - 1i64)
+    let current_ref = traa_ref("traaCurrentColor", "vec4")
+    let history_color = three.nodes.safeHalfFloat(n._historyTextureNode.sample(history_uv_ref.clone()).node).toVarName("traaHistoryColor")
+    stack = three.nodes.stack_add_to_stack(stack, history_color, - 1i64)
+    let history_ref = traa_ref("traaHistoryColor", "vec4")
+    // motionFactor
+    let motion_factor = uv_node.clone().sub(history_uv_ref.clone()).mul(texture_size.clone()).length().div(three.nodes.float(n.maxVelocityLength)).saturate().toVarName("traaMotionFactor")
+    stack = three.nodes.stack_add_to_stack(stack, motion_factor, - 1i64)
+    let motion_ref = traa_ref("traaMotionFactor", "float")
+    // currentWeight
+    let subpixel = traa_subpixel_correction(uv_node.clone().sub(history_uv_ref.clone()), texture_size.clone())
+    let weight_base = if n.useSubpixelCorrection {
+        three.nodes.float(0.05).add(subpixel.mul(three.nodes.float(0.25)))
+    } else {
+        three.nodes.float(0.05)
+    }
+    let current_weight = has_valid_history.select(weight_base.add(motion_ref.clone()).saturate(), three.nodes.float(1.0)).toVarName("traaCurrentWeight")
+    stack = three.nodes.stack_add_to_stack(stack, current_weight, - 1i64)
+    let weight_ref = traa_ref("traaCurrentWeight", "float")
+    // varianceGamma = mix( 0.5, 1, ( 1 - motionFactor )^2 )
+    let variance_gamma = three.nodes.float(0.5).mix(three.nodes.float(1.0), motion_ref.clone().oneMinus().pow2()).toVarName("traaVarianceGamma")
+    stack = three.nodes.stack_add_to_stack(stack, variance_gamma, - 1i64)
+    let gamma_ref = traa_ref("traaVarianceGamma", "float")
+    // varianceClipping: 8 neighbours via beautyNode.load( ivec2( positionTexel + offset ) )
+    stack = three.nodes.stack_add_to_stack(stack, current_ref.clone().toVarName("traaMoment1"), - 1i64)
+    let moment1_ref = traa_ref("traaMoment1", "vec4")
+    stack = three.nodes.stack_add_to_stack(stack, current_ref.clone().pow2().toVarName("traaMoment2"), - 1i64)
+    let moment2_ref = traa_ref("traaMoment2", "vec4")
+    let max_texel = beauty_tex.size(.None).node.toVec2().sub(three.nodes.vec2_c(1.0, 1.0)).toConstName("traaMaxTexel")
+    stack = three.nodes.stack_add_to_stack(stack, max_texel, - 1i64)
+    let max_texel_ref = traa_ref("traaMaxTexel", "vec2")
+    let offsets: [i64; 16] = [- 1i64, - 1i64, - 1i64, 1i64, 1i64, - 1i64, 1i64, 1i64, 1i64, 0i64, 0i64, - 1i64, 0i64, 1i64, - 1i64, 0i64]
+    let oi: u64 = 0u64
+    while oi < 8u64 {
+        let ox = offsets[oi * 2u64].to_f64()
+        let oy = offsets[oi * 2u64 + 1u64].to_f64()
+        let neighbor_texel = position_texel.clone().floor().add(three.nodes.vec2_c(ox, oy)).clamp(three.nodes.vec2_c(0.0, 0.0), max_texel_ref.clone())
+        let neighbor = three.nodes.safeHalfFloat(beauty_tex.load(three.nodes.ivec2(neighbor_texel.x(), neighbor_texel.y())).node)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment1_ref.clone(), moment1_ref.clone().add(neighbor.clone())), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment2_ref.clone(), moment2_ref.clone().add(neighbor.pow2())), - 1i64)
+        oi += 1u64
+    }
+    let n_count = three.nodes.float(9.0)
+    let mean = moment1_ref.clone().div(n_count).toVarName("traaMean")
+    stack = three.nodes.stack_add_to_stack(stack, mean, - 1i64)
+    let mean_ref = traa_ref("traaMean", "vec4")
+    let variance = moment2_ref.clone().div(n_count).sub(mean_ref.clone().pow2()).max(three.nodes.float(0.0)).sqrt().mul(gamma_ref.clone()).toVarName("traaVariance")
+    stack = three.nodes.stack_add_to_stack(stack, variance, - 1i64)
+    let variance_ref = traa_ref("traaVariance", "vec4")
+    let min_color = mean_ref.clone().sub(variance_ref.clone()).toVarName("traaMinColor")
+    let max_color = mean_ref.clone().add(variance_ref.clone()).toVarName("traaMaxColor")
+    stack = three.nodes.stack_add_to_stack(stack, min_color, - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, max_color, - 1i64)
+    let min_ref = traa_ref("traaMinColor", "vec4")
+    let max_ref = traa_ref("traaMaxColor", "vec4")
+    let clipped = three.examples.tsl.utils.clipAABB(mean_ref.clone().clamp(min_ref.clone(), max_ref.clone()), history_ref.clone(), min_ref.clone(), max_ref.clone()).toVarName("traaClippedHistory")
+    stack = three.nodes.stack_add_to_stack(stack, clipped, - 1i64)
+    let clipped_ref = traa_ref("traaClippedHistory", "vec4")
+    let resolved = three.examples.tsl.utils.flickerReduction(current_ref.clone(), clipped_ref.clone(), weight_ref.clone())
+    let out = three.nodes.stack_set_output(stack, resolved)
+    out.node_type = .Some("vec4")
+    n._resolveMaterial = .Some(out.clone())
     return n._textureNode.clone()
+}
+
+/// `subpixelCorrection( velocityUV, textureSize )` — see `TRAANode.setup`.
+priv fn traa_subpixel_correction(velocity_uv: three.nodes.Node, texture_size: three.nodes.Node) -> three.nodes.Node {
+    let velocity_texel = velocity_uv.mul(texture_size)
+    let phase = velocity_texel.fract().abs()
+    let weight = phase.max(phase.oneMinus())
+    return weight.x().mul(weight.y()).oneMinus().div(three.nodes.float(0.75))
+}
+
+priv fn traa_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
 }
 
 /// `dispose()`.

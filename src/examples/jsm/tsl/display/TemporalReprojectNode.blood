@@ -154,13 +154,221 @@ pub fn TemporalReprojectNode.swap_targets(mut n: TemporalReprojectNode) {
     n._resolveRenderTarget = tmp
 }
 
-/// `setup( builder )` — builds the resolve and seed fragment graphs into
-/// `_resolveMaterial` / `_seedMaterial` and returns `_textureNode`.
-pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
-    let _ = builder
-    n._seedMaterial = .Some(n.beautyNode.clone())
-    n._resolveMaterial = .Some(n.beautyNode.mix(n._historyTextureNode.node, three.nodes.float(0.1)))
+/// `setup( builder )` — builds the real resolve and seed fragment graphs into
+/// `_resolveMaterial` / `_seedMaterial` and returns `_textureNode`:
+///   Seed: `safeHalfFloat( beautyNode.load( ivec2( floor( screenCoordinate - 0.5 ) ) ) )`
+///     (output colour + frame weight 1; emitted as vec4( color.rgb, 1 )).
+///   Resolve:
+///     screenTexel = ivec2( floor( screenCoordinate - 0.5 ) );
+///     depth = depthNode.load( screenTexel ).r; isBackgroundDepth( depth ).discard();
+///     inputColor = safeHalfFloat( beautyNode.load( screenTexel ) );
+///     viewNormal = normalDecode( normalNode.load( screenTexel ) );
+///     historyUV = uv() - velocity.sample( uv() ).xy * vec2( 0.5, -0.5 );
+///     motionFactor = saturate( length( ( uv() - historyUV ) * resolution ) / maxVelocityLength );
+///     historyColor = safeHalfFloat( historyTexture.sample( historyUV ) );
+///     historyFrameWeight = historyFrameWeightTexture.sample( historyUV ).r;
+///     neighborhood: YCoCg of dampenForVarianceClip( rgb ) = rgb / ( luminance( rgb ) * flickerSuppression * 10 + 1 )
+///       over the 3x3 texels (beautyNode.load( texel + offset )) -> mean, stdColor;
+///     varianceGamma = mix( 0.5, 1, ( 1 - motionFactor )^2 );
+///     clipped = applyVarianceClipping( historyColor, mean, stdColor, varianceGamma, flickerSuppression );
+///     stretchConfidence = reprojectionStretchConfidence( historyUV, resolution );
+///     clampIntensity = clampIntensity * max( min( motionFactor * 10, 1 ), 0.25 ) * ( 1 + clamp( ( 1 - stretchConfidence ) + ( 1 - historyTrust ) ) );
+///     totalConfidence = stretchConfidence^2 * exp( -length( originalHistory - clipped ) * clampIntensity * 30 )
+///       * mix( 1, 0.95, clamp( motionFactor * 100 ) );
+///     historyColor = mix( historyColor, clipped, clampIntensity ); If( totalConfidence < EPSILON ) historyColor = inputColor;
+///     currentFrameCount = min( ( 1 / max( historyFrameWeight, EPSILON ) ) * totalConfidence + 1, maxFrames );
+///     return vec4( historyColor.rgb, 1 / currentFrameCount ).
+///
+/// Port notes: the JS `Reprojection` helper is not ported as nodes; `historyUV` comes from
+/// the velocity node (`getHistoryUV` formula), `historyTrust` is 0 and the specular
+/// hit-point reprojection branch is not built (`hitPointReprojection` is stored but the
+/// surface history path is used); the seed/resolve `outputStruct` results are emitted as
+/// `vec4` (`color.rgb`, `frameWeight`); `normalDecode` defaults to
+/// `temporal_reproject_normal_decode` (`unpackRGBToNormal( value.rgb )`).
+pub fn TemporalReproject_setup_impl(n: TemporalReprojectNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let uv_node = three.nodes.uv(0u64)
+    let beauty_tex = three.nodes.texture_node_from_node(n.beautyNode)
+    let depth_tex = three.nodes.texture_node_from_node(n.depthNode)
+    let normal_tex = three.nodes.texture_node_from_node(n.normalNode)
+    let velocity_tex = three.nodes.texture_node_from_node(n.velocityNode)
+    let screen_texel = three.nodes.ivec2(three.nodes.screenCoordinate(b).x().sub(three.nodes.float(0.5)).floor(), three.nodes.screenCoordinate(b).y().sub(three.nodes.float(0.5)).floor()).toVarName("trScreenTexel")
+    let stack = three.nodes.stack_node(.None)
+    stack = three.nodes.stack_add_to_stack(stack, screen_texel, - 1i64)
+    let texel_ref = tr_ref("trScreenTexel", "ivec2")
+    // depth
+    let depth = depth_tex.load(texel_ref.clone()).node.r().toVarName("trDepth")
+    stack = three.nodes.stack_add_to_stack(stack, depth, - 1i64)
+    let depth_ref = tr_ref("trDepth", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.Discard(.Some(three.nodes.isBackgroundDepth(depth_ref.clone(), b))), - 1i64)
+    // inputColor
+    let input_color = three.nodes.safeHalfFloat(beauty_tex.load(texel_ref.clone()).node).toVarName("trInputColor")
+    stack = three.nodes.stack_add_to_stack(stack, input_color, - 1i64)
+    let input_ref = tr_ref("trInputColor", "vec4")
+    // viewNormal
+    let normal_load = normal_tex.load(texel_ref.clone()).node
+    let decoded = match n.normalDecode {
+        .Some(decode) => decode(normal_load),
+        .None => temporal_reproject_normal_decode(normal_load)
+    }
+    stack = three.nodes.stack_add_to_stack(stack, decoded.toVarName("trViewNormal"), - 1i64)
+    let view_normal_ref = tr_ref("trViewNormal", "vec3")
+    // historyUV from velocity
+    let velocity = velocity_tex.sample(uv_node.clone()).node
+    let history_uv = uv_node.clone().sub(velocity.xy().mul(three.nodes.vec2_c(0.5, - 0.5))).toVarName("trHistoryUv")
+    stack = three.nodes.stack_add_to_stack(stack, history_uv, - 1i64)
+    let history_uv_ref = tr_ref("trHistoryUv", "vec2")
+    let resolution = n._resolution.clone()
+    let motion_factor = uv_node.clone().sub(history_uv_ref.clone()).mul(resolution.clone()).length().div(three.nodes.float(n.maxVelocityLength)).saturate().toVarName("trMotionFactor")
+    stack = three.nodes.stack_add_to_stack(stack, motion_factor, - 1i64)
+    let motion_ref = tr_ref("trMotionFactor", "float")
+    // history colour / frame weight
+    let history_color = three.nodes.safeHalfFloat(n._historyTextureNode.sample(history_uv_ref.clone()).node).toVarName("trHistoryColor")
+    stack = three.nodes.stack_add_to_stack(stack, history_color, - 1i64)
+    let history_ref = tr_ref("trHistoryColor", "vec4")
+    let history_weight = n._historyFrameWeightNode.sample(history_uv_ref.clone()).node.r().toVarName("trHistoryFrameWeight")
+    stack = three.nodes.stack_add_to_stack(stack, history_weight, - 1i64)
+    let weight_ref = tr_ref("trHistoryFrameWeight", "float")
+    // neighborhood: center + 8 offsets (YCoCg, dampened)
+    let center_c = tr_ycocg(tr_dampen(input_ref.clone().rgb(), n.flickerSuppression.clone()))
+    stack = three.nodes.stack_add_to_stack(stack, center_c.toVarName("trMoment1"), - 1i64)
+    let moment1_ref = tr_ref("trMoment1", "vec4")
+    stack = three.nodes.stack_add_to_stack(stack, center_c.clone().pow2().toVarName("trMoment2"), - 1i64)
+    let moment2_ref = tr_ref("trMoment2", "vec4")
+    let offsets: [i64; 16] = [- 1i64, - 1i64, - 1i64, 1i64, 1i64, - 1i64, 1i64, 1i64, 1i64, 0i64, 0i64, - 1i64, 0i64, 1i64, - 1i64, 0i64]
+    let oi: u64 = 0u64
+    while oi < 8u64 {
+        let ox = offsets[oi * 2u64].to_f64()
+        let oy = offsets[oi * 2u64 + 1i64.to_u64()].to_f64()
+        let nt = three.nodes.ivec2(texel_ref.clone().x().add(three.nodes.int(ox.to_i64())), texel_ref.clone().y().add(three.nodes.int(oy.to_i64())))
+        let neighbor = three.nodes.safeHalfFloat(beauty_tex.load(nt).node)
+        let c = tr_ycocg(tr_dampen(neighbor.rgb(), n.flickerSuppression.clone()))
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment1_ref.clone(), moment1_ref.clone().add(c.clone())), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment2_ref.clone(), moment2_ref.clone().add(c.pow2())), - 1i64)
+        oi += 1u64
+    }
+    let mean = moment1_ref.clone().div(three.nodes.float(9.0)).toVarName("trMean")
+    stack = three.nodes.stack_add_to_stack(stack, mean, - 1i64)
+    let mean_ref = tr_ref("trMean", "vec4")
+    let std_color = moment2_ref.clone().div(three.nodes.float(9.0)).sub(mean_ref.clone().pow2()).max(three.nodes.float(0.0)).sqrt().toVarName("trStdColor")
+    stack = three.nodes.stack_add_to_stack(stack, std_color, - 1i64)
+    let std_ref = tr_ref("trStdColor", "vec4")
+    // variance gamma / applyVarianceClipping
+    let variance_gamma = three.nodes.float(VARIANCE_GAMMA_MIN).mix(three.nodes.float(VARIANCE_GAMMA_MAX), motion_ref.clone().oneMinus().pow2()).toVarName("trVarianceGamma")
+    stack = three.nodes.stack_add_to_stack(stack, variance_gamma, - 1i64)
+    let gamma_ref = tr_ref("trVarianceGamma", "float")
+    let clipped = tr_apply_variance_clipping(history_ref.clone(), mean_ref.clone(), std_ref.clone(), gamma_ref.clone(), n.flickerSuppression.clone()).toVarName("trClippedHistory")
+    stack = three.nodes.stack_add_to_stack(stack, clipped, - 1i64)
+    let clipped_ref = tr_ref("trClippedHistory", "vec4")
+    // stretchConfidence
+    let stretch = tr_stretch_confidence(history_uv_ref.clone(), resolution.clone()).toVarName("trStretchConfidence")
+    stack = three.nodes.stack_add_to_stack(stack, stretch, - 1i64)
+    let stretch_ref = tr_ref("trStretchConfidence", "float")
+    // clampIntensity
+    let history_trust = three.nodes.float(0.0)
+    let clamp_intensity = n.clampIntensity.clone().mul(motion_ref.clone().mul(three.nodes.float(10.0)).min(three.nodes.float(1.0)).max(three.nodes.float(0.25))).mul(three.nodes.float(1.0).add(stretch_ref.clone().oneMinus().add(history_trust.oneMinus()).clamp(three.nodes.float(0.0), three.nodes.float(1.0)))).toVarName("trClampIntensity")
+    stack = three.nodes.stack_add_to_stack(stack, clamp_intensity, - 1i64)
+    let clamp_ref = tr_ref("trClampIntensity", "float")
+    // totalConfidence
+    let original_history = history_ref.clone().rgb().toVarName("trOriginalHistoryColor")
+    stack = three.nodes.stack_add_to_stack(stack, original_history, - 1i64)
+    let original_ref = tr_ref("trOriginalHistoryColor", "vec3")
+    let history_mixed = three.nodes.mix_t(history_ref.clone(), clipped_ref.clone(), clamp_ref.clone())
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(history_ref.clone(), history_mixed), - 1i64)
+    let total_conf = stretch_ref.clone().pow2()
+        .mul(original_ref.clone().sub(clipped_ref.clone().rgb()).length().mul(clamp_ref.clone()).mul(three.nodes.float(30.0)).negate().exp())
+        .mul(three.nodes.float(1.0).mix(three.nodes.float(0.95), motion_ref.clone().mul(three.nodes.float(100.0)).clamp(three.nodes.float(0.0), three.nodes.float(1.0)))).toVarName("trTotalConfidence")
+    stack = three.nodes.stack_add_to_stack(stack, total_conf, - 1i64)
+    let conf_ref = tr_ref("trTotalConfidence", "float")
+    let low_conf_body = three.nodes.stack_node(.None)
+    low_conf_body = three.nodes.stack_add_to_stack(low_conf_body, three.nodes.assign_node(history_ref.clone(), input_ref.clone()), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, tr_if(conf_ref.clone().lessThan(three.nodes.float(std.f64.EPSILON)), low_conf_body), - 1i64)
+    // currentFrameCount / frameWeight
+    let frame_count = three.nodes.float(1.0).div(weight_ref.clone().max(three.nodes.float(std.f64.EPSILON))).mul(conf_ref.clone()).add(three.nodes.float(1.0)).min(n.maxFrames.clone()).toVarName("trCurrentFrameCount")
+    stack = three.nodes.stack_add_to_stack(stack, frame_count, - 1i64)
+    let frame_count_ref = tr_ref("trCurrentFrameCount", "float")
+    let frame_weight = three.nodes.float(1.0).div(frame_count_ref.clone())
+    let out = three.nodes.stack_set_output(stack, three.nodes.vec4_4(history_ref.clone().x(), history_ref.clone().y(), history_ref.clone().z(), frame_weight))
+    out.node_type = .Some("vec4")
+    n._resolveMaterial = .Some(out.clone())
+
+    // seed material
+    let seed_color = three.nodes.safeHalfFloat(beauty_tex.load(texel_ref.clone()).node)
+    let seed = three.nodes.vec4_4(seed_color.x(), seed_color.y(), seed_color.z(), three.nodes.float(1.0))
+    seed.node_type = .Some("vec4")
+    n._seedMaterial = .Some(seed)
     return n._textureNode.clone()
+}
+
+/// Default `normalDecode = ( value ) => unpackRGBToNormal( value.rgb )`.
+pub fn temporal_reproject_normal_decode(value: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.unpackRGBToNormal(value.rgb())
+}
+
+/// `dampenForVarianceClip( rgb, flickerSuppression )`:
+/// `rgb / ( luminance( rgb ) * flickerSuppression * VARIANCE_CLIP_LUMA_SCALE + 1 )`.
+priv fn tr_dampen(rgb: three.nodes.Node, flicker_suppression: three.nodes.Node) -> three.nodes.Node {
+    let scale = rgb.rgb().dot(three.nodes.vec3_c(0.2126, 0.7152, 0.0722)).mul(flicker_suppression).mul(three.nodes.float(VARIANCE_CLIP_LUMA_SCALE)).add(three.nodes.float(1.0))
+    return rgb.div(scale)
+}
+
+/// `rgbToYCoCg( c )` -> `vec4( y, co, cg, alpha )`.
+priv fn tr_ycocg(c: three.nodes.Node) -> three.nodes.Node {
+    let y = c.rgb().dot(three.nodes.vec3_c(0.25, 0.5, 0.25))
+    let co = c.rgb().dot(three.nodes.vec3_c(0.5, 0.0, - 0.5))
+    let cg = c.rgb().dot(three.nodes.vec3_c(- 0.25, 0.5, - 0.25))
+    return three.nodes.vec4_4(y, co, cg, c.a())
+}
+
+/// `ycocgToRGB( c )` -> `vec3( c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z )`.
+priv fn tr_ycocg_to_rgb(c: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.vec3(c.x().add(c.y()).sub(c.z()), c.x().add(c.z()), c.x().sub(c.y()).sub(c.z()))
+}
+
+/// `applyVarianceClipping( historyColor, mean, stdColor, gamma, flickerSuppression )`.
+priv fn tr_apply_variance_clipping(history_color: three.nodes.Node, mean: three.nodes.Node, std_color: three.nodes.Node, gamma: three.nodes.Node, flicker_suppression: three.nodes.Node) -> three.nodes.Node {
+    let stddev = std_color.mul(gamma)
+    let box_min = mean.sub(stddev)
+    let box_max = mean.add(stddev)
+    let history_rgb = history_color.rgb()
+    let history_scale = history_rgb.dot(three.nodes.vec3_c(0.2126, 0.7152, 0.0722)).mul(flicker_suppression).mul(three.nodes.float(VARIANCE_CLIP_LUMA_SCALE)).add(three.nodes.float(1.0))
+    let history_ycocg = tr_ycocg(history_rgb.div(history_scale).mul(three.nodes.float(1.0)).clone().toVec4_with_alpha(history_color.a()))
+    let clipped = tr_clip_to_aabb(history_ycocg, box_min, box_max)
+    let rgb_out = tr_ycocg_to_rgb(clipped.xyz()).mul(history_scale)
+    return three.nodes.vec4_4(rgb_out.x(), rgb_out.y(), rgb_out.z(), clipped.w())
+}
+
+/// `clipToAABB( history, boxMin, boxMax )` (vec4).
+priv fn tr_clip_to_aabb(history: three.nodes.Node, box_min: three.nodes.Node, box_max: three.nodes.Node) -> three.nodes.Node {
+    let p_clip = box_max.add(box_min).mul(three.nodes.float(0.5))
+    let e_clip = box_max.sub(box_min).mul(three.nodes.float(0.5)).add(three.nodes.float(1e-7))
+    let v_clip = history.sub(p_clip)
+    let v_unit = v_clip.div(e_clip)
+    let abs_unit = v_unit.abs()
+    let max_unit = abs_unit.x().max(abs_unit.y().max(abs_unit.z().max(abs_unit.w())))
+    return max_unit.greaterThan(three.nodes.float(1.0)).select(p_clip.add(v_clip.div(max_unit)), history)
+}
+
+/// `reprojectionStretchConfidence( historyUV, resolution )`:
+/// Jacobian of `historyUV` in pixels, `sigMin = sqrt( max( fro2 * 0.5 - sqrt( max( fro2^2 * 0.25 - det^2, 0 ) ), 0 ) )`, saturate.
+priv fn tr_stretch_confidence(history_uv: three.nodes.Node, resolution: three.nodes.Node) -> three.nodes.Node {
+    let jx = history_uv.dFdx().mul(resolution)
+    let jy = history_uv.dFdy().mul(resolution)
+    let det = jx.x().mul(jy.y()).sub(jx.y().mul(jy.x()))
+    let fro2 = jx.dot(jx).add(jy.dot(jy))
+    let disc = fro2.mul(fro2).mul(three.nodes.float(0.25)).sub(det.mul(det)).max(three.nodes.float(0.0)).sqrt()
+    let sig_min = fro2.mul(three.nodes.float(0.5)).sub(disc).max(three.nodes.float(0.0)).sqrt()
+    return sig_min.saturate()
+}
+
+priv fn tr_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
+}
+
+priv fn tr_if(cond: three.nodes.Node, body: three.nodes.Node) -> three.nodes.Node {
+    let c = three.nodes.ConditionalNode.new(cond, body, .None)
+    return c.node
 }
 
 /// `dispose()`.
