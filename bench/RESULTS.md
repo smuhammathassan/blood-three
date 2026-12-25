@@ -2426,3 +2426,121 @@ blood test src/renderers/common                        169/169 passed (all files
 - **BindingStates**: `states` key strings are built by interpolation on switch (inline
   small strings today, but large ids could spill to the heap).
 - **Nodes/TSL**: untouched this round (left to w172/w174 to avoid overlap).
+
+## Round 21 — WebGPU graph key builder + cached render frame allocations (w180-perf21)
+
+### What was changed
+- **`src/renderers/webgpu/nodes/WGSLNodeGraph.blood`**
+  - `graphNodeKeyDepthSlow` no longer builds keys with nested `"${k}${...}"`
+    interpolation. `graphKeyAppend` / `graphKeyAppendOpt` / `graphKeyAppendBool`
+    append into one `std.text.with_capacity` `str` buffer (numeric fields via
+    `push_u64`/`push_i64`), preserving the exact key text (same prefixes, separators,
+    depth-2 `id:<id>` cutoff, and interpolation for `f64` / `Option` fields).
+  - `graphNodeKeyCached` now uses the previously-unused `key_cache` (node id ->
+    structural key), so the count and build passes compute each node's key once.
+  - Map lookups in the cache/count paths use `lookup_str` and the cache key is built
+    in one buffer; `cache_key` is cloned at most twice instead of four times.
+  - Removed the remaining `graphBaseNode(n)` wrapper structs:
+    - `PMREMNode.setup_fields` (new borrowed-field helper; `setup` delegates),
+    - `RangeNode.setup_fields` (existing helper, called directly),
+    - `MemberNode.has_member_fields` / `generate_node_type_fields` (new helpers),
+    - `ArrayElementNode.generate_node_type_fields` (existing helper),
+    - `bitcast_generate_node_type_fields` (new helper in `BitcastNode.blood`).
+  - Removed unnecessary `.clone()` of `Node` / `Vec<Node>` elements passed to
+    borrowed parameters (`OutputStruct` members, `Stack` items, `Array`/`Struct`
+    values, `FunctionCall` parameters/named values, texture `gradNode`).
+  - `graphBuildNodeImpl` reads/writes `NodeData` with `take_data_from_node` instead of
+    `get_data_from_node` (no `NodeData` clone, which includes `output_node`).
+- **`src/nodes/PMREMNode.blood`, `src/nodes/MemberNode.blood`, `src/nodes/BitcastNode.blood`**
+  - Added the borrowed-field helpers listed above (existing APIs delegate / unchanged).
+- **`src/renderers/common/ChainMap.blood`**
+  - `chainMapKey` builds `"<len>:<id>,..."` in a pre-sized `str` instead of repeated
+    interpolation.
+- **`src/renderers/common/RenderLists.blood`**
+  - `get`: computes the chain key once, updates the stored list's `frameId` in place
+    (`with_value_mut`), and clones the list once (was two full `RenderList` clones +
+    two extra key builds per call). Added `put_move` (stores an owned list without
+    cloning) for the render path; `put` keeps its borrowed API.
+- **`src/renderers/common/RenderList.blood`**
+  - `begin()` and `clear()` call `.clear()` on `opaque` / `transparentDoublePass` /
+    `transparent` / `bundles` / `lightsArray` instead of allocating new Vecs.
+- **`src/renderers/common/RendererPipeline.blood`**
+  - `_renderObjects` / `_renderTransparents` take `[RenderItem]` slices (no Vec
+    clones at the call sites, and no `.clone()` of the pass lists inside).
+  - `_renderScene` / compile path / `_renderBundle` pass `renderList.opaque` /
+    `transparent` / `transparentDoublePass` / `bundles` directly (removed 4 Vec clones
+    per frame).
+  - `projectDefault` takes `move list` and fills it in place on the `projectItems`
+    fallback (removed the `projectItems` clone and `projectFromList`'s list clone).
+  - `defaultGetRenderObject` reads via `get_view` and mutates the matched entry in
+    place (`with_value_mut`) instead of allocating an ids Vec and cloning the
+    `RenderObject` (with its attribute map) per draw.
+  - `buildDrawRequest` reads the `RenderObject` and `PipelineRecord` via `get_view`
+    (no `RenderObject` clone per draw).
+  - `backend_draw` WebGPU path reads the drawable via `get_view`.
+  - `_renderScene` updates the `ClippingContext` in place instead of clone/mutate/assign.
+- **`src/renderers/webgpu/WebGPUBackend.blood`**
+  - `drawInto` takes `data.currentSets` / `data.bundleSets[idx]` with `std.mem.take`
+    and restores with `std.mem.replace` instead of cloning the sets twice per draw;
+    `@derive(std.Default)` added to `WebGPURenderContextSets`.
+
+### webgpu_bench — Round 19 → Round 21 (ns/op is machine-load noisy; allocs/bytes are exact)
+| benchmark | Round 19 median (allocs/op, bytes/op) | Round 21 median (allocs/op, bytes/op) | checksum |
+|---|---:|---:|---:|
+| WGSLNodeGraph+buildCode basic textured | 196 800 (657, 353 072) | 129 030 (603, 355 936) | 2302142040 (same) |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 44 519 403 (218 138, 202 135 513) | 39 128 660 (203 009, 202 359 205) | 2193220830 (same) |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 50 949 073 (242 482, 220 629 837) | 44 029 667 (223 875, 220 548 145) | 1462186720 (same) |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | 347 720 417 (1 422 334, 1 196 191 174) | 378 441 604 (1 284 542, 1 187 189 454) | 732094510 (same) |
+| WebGPUFrame buildTSLMaterialGraph | 282 730 (778, 372 296) | 154 136 (724, 375 160) | 2302144080 (same) |
+| WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 358 605 (1 096, 507 528) | 232 924 (950, 502 448) | 17823901515 (same) |
+| WebGPUFrame render (draw token sequence, cached) | 9 390 (54.9, 6 203) | 2 755 (27.66, 4 188) | 1020 (same) |
+| WebGPUFrame addWebGPUSceneObject (TSL textured) | 451 448 (1 146, 470 504) | 218 742 (1 092, 473 368) | 227250288 (same) |
+| WebGPUFrame program creation (v+f) | 12 161 (22.33, 14 377) | 8 896 (22.30, 14 378) | 24928800 (same) |
+
+Alloc deltas: basic −54/op, standard −15 129/op, physical −18 607/op, physical all
+−137 792/op, buildTSLMaterialGraph −54/op, buildTSLStandardMaterialGraph −146/op,
+cached frame render **54.9 → 27.66 allocs/frame (−49.6%), 6 203 → 4 188 bytes/frame
+(−32.5%), 9.4 µs → ~2.5–2.8 µs/frame** (was 4.3–9.4 µs pre-round). Key strings are
+now one pre-sized buffer (64 B) instead of nested interpolations, so bytes/op on the
+graph benchmarks is roughly flat (+0.1% on standard) while alloc count drops sharply.
+All existing checksums are **byte-identical**.
+
+### Tests (fresh scratch copy with Round 21 files)
+```
+blood test src/renderers/webgpu/nodes src/renderers/webgpu/utils                 105/105 passed
+blood test src/renderers/webgpu/descriptors                                      65/65 passed
+blood test src/renderers/webgpu/WebGPUFrame_tests.blood \
+  WebGPUFrame_tsl_tests.blood WebGPUMockDevice_tests.blood                       18/18 passed
+blood test src/renderers/webgpu/WebGPUBackend_tests.blood \
+  WebGPUBackend_upload_tests.blood                                               51/51 passed
+blood test RendererPipeline_tests.blood RendererPipeline_wire_tests.blood \
+  RendererPipeline_webgpu_tests.blood Renderer_tests.blood \
+  RenderLists_tests.blood RenderList_tests.blood ChainMap_tests.blood \
+  StandardDrawingPipeline_tests.blood                                            49/49 passed
+blood test src/nodes/PMREMNode_tests.blood BitcastNode_tests.blood \
+  RangeNode_tests.blood ArrayElementNode_tests.blood                             14/14 passed
+```
+
+### Remaining ideas
+- **Node structural copies (task 3, measured only)**: WGSLNodeGraph standard is still
+  ~203 k allocs / ~202 MB, dominated by `Node` / `NodeKind` value copies inside
+  `node_setup` lowering (each lowered node rebuilds an `OperatorNode` / `MathNode`
+  with cloned children, ~768 B per `Operator` cell) rather than the traversal itself.
+  Boxing the large `NodeValue` variants / shrinking `Node`, or lowering in place, is
+  the next big win but needs a `src/nodes` representation change (out of scope here).
+- **Cached render frame (~27.7 allocs)**: remaining allocs are `RenderLists.get`'s one
+  `RenderList` clone (empty/near-empty Vec clones), `projectDefault` pushes into
+  `renderItems` / `opaque`, `resolveRenderObject`'s per-draw `WebGPURenderObject`
+  `bindings` / `vertex_buffers` Vec allocations, `buildDrawRequest`'s `attrs` Vec +
+  `DrawInput` clone, and `RenderLists.update`'s `allKeys` Vec. Reusing a
+  preallocated draw record / scratch Vecs in `resolveRenderObject` and a key Vec in
+  `update` would remove most of the rest; `RenderLists.get` could take the stored
+  list out and restore it on `put_move` (like `takeRenderContextData`) if all callers
+  put it back (compile path currently does not).
+- **WGSLNodeGraph**: `graphValueKey` still interpolates `NodeValue` components
+  (Const/Uniform nodes); texture/uniform registration still clones `TextureInfo` /
+  `Texture` several times per node; `graphBuildTexture` clones `gradNode` entries into
+  a Vec for `generateTextureGrad`.
+- **WebGPUBackend**: `drawInto` still builds a fresh `WebGPURenderObject` (Vecs) per
+  draw via `resolveRenderObject`; `buildDrawRequest`'s `attrs` Vec is built even on the
+  WebGPU path that only reads `valid` / `record`.
