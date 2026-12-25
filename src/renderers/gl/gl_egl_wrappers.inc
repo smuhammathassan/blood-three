@@ -141,28 +141,10 @@ void gl_copyTexSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t 
     if (gl_api.glCopyTexSubImage3D) gl_api.glCopyTexSubImage3D((GLint)target, (GLint)level, (GLint)xoffset, (GLint)yoffset, (GLint)zoffset, (GLint)x, (GLint)y, (GLint)width, (GLint)height);
 }
 
-uint64_t gl_createBuffer(GlContext ctx) {
-    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createBuffer(ctx);
-    if (!gl_api.glCreateBuffer) return (uint64_t)0;
-    return (uint64_t)gl_api.glCreateBuffer();
-}
-
-uint64_t gl_createFramebuffer(GlContext ctx) {
-    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createFramebuffer(ctx);
-    if (!gl_api.glCreateFramebuffer) return (uint64_t)0;
-    return (uint64_t)gl_api.glCreateFramebuffer();
-}
-
 uint64_t gl_createProgram(GlContext ctx) {
     if (!gl_backend_active_real()) return (uint64_t)gl_stub_createProgram(ctx);
     if (!gl_api.glCreateProgram) return (uint64_t)0;
     return (uint64_t)gl_api.glCreateProgram();
-}
-
-uint64_t gl_createRenderbuffer(GlContext ctx) {
-    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createRenderbuffer(ctx);
-    if (!gl_api.glCreateRenderbuffer) return (uint64_t)0;
-    return (uint64_t)gl_api.glCreateRenderbuffer();
 }
 
 uint64_t gl_createShader(GlContext ctx, int32_t kind) {
@@ -171,31 +153,9 @@ uint64_t gl_createShader(GlContext ctx, int32_t kind) {
     return (uint64_t)gl_api.glCreateShader((GLint)kind);
 }
 
-uint64_t gl_createTexture(GlContext ctx) {
-    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createTexture(ctx);
-    if (!gl_api.glCreateTexture) return (uint64_t)0;
-    return (uint64_t)gl_api.glCreateTexture();
-}
-
-uint64_t gl_createVertexArray(GlContext ctx) {
-    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createVertexArray(ctx);
-    if (!gl_api.glCreateVertexArray) return (uint64_t)0;
-    return (uint64_t)gl_api.glCreateVertexArray();
-}
-
 void gl_cullFace(GlContext ctx, int32_t mode) {
     if (!gl_backend_active_real()) { gl_stub_cullFace(ctx, mode); return; }
     if (gl_api.glCullFace) gl_api.glCullFace((GLint)mode);
-}
-
-void gl_deleteBuffer(GlContext ctx, uint64_t buffer) {
-    if (!gl_backend_active_real()) { gl_stub_deleteBuffer(ctx, buffer); return; }
-    if (gl_api.glDeleteBuffer) gl_api.glDeleteBuffer((GLuint)buffer);
-}
-
-void gl_deleteFramebuffer(GlContext ctx, uint64_t framebuffer) {
-    if (!gl_backend_active_real()) { gl_stub_deleteFramebuffer(ctx, framebuffer); return; }
-    if (gl_api.glDeleteFramebuffer) gl_api.glDeleteFramebuffer((GLuint)framebuffer);
 }
 
 void gl_deleteProgram(GlContext ctx, uint64_t program) {
@@ -208,24 +168,9 @@ void gl_deleteQuery(GlContext ctx, uint64_t query) {
     if (gl_api.glDeleteQuery) gl_api.glDeleteQuery((GLuint)query);
 }
 
-void gl_deleteRenderbuffer(GlContext ctx, uint64_t renderbuffer) {
-    if (!gl_backend_active_real()) { gl_stub_deleteRenderbuffer(ctx, renderbuffer); return; }
-    if (gl_api.glDeleteRenderbuffer) gl_api.glDeleteRenderbuffer((GLuint)renderbuffer);
-}
-
 void gl_deleteShader(GlContext ctx, uint64_t shader) {
     if (!gl_backend_active_real()) { gl_stub_deleteShader(ctx, shader); return; }
     if (gl_api.glDeleteShader) gl_api.glDeleteShader((GLuint)shader);
-}
-
-void gl_deleteTexture(GlContext ctx, uint64_t texture) {
-    if (!gl_backend_active_real()) { gl_stub_deleteTexture(ctx, texture); return; }
-    if (gl_api.glDeleteTexture) gl_api.glDeleteTexture((GLuint)texture);
-}
-
-void gl_deleteVertexArray(GlContext ctx, uint64_t array) {
-    if (!gl_backend_active_real()) { gl_stub_deleteVertexArray(ctx, array); return; }
-    if (gl_api.glDeleteVertexArray) gl_api.glDeleteVertexArray((GLuint)array);
 }
 
 void gl_depthFunc(GlContext ctx, int32_t func) {

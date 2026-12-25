@@ -49,6 +49,12 @@ SPECIAL = {
     # stub-only helpers / WebGL overloads with no same-named GL entry point
     "gl_getProgramParameter", "gl_getShaderParameter", "gl_canvas",
     "gl_canvasWidth", "gl_canvasHeight", "gl_isContextLost", "gl_bufferDataSize",
+    # DSA create/delete (glCreateBuffer/glDeleteTexture/...) are desktop GL 4.5
+    # only: GLES3 and desktop GL 3.3 need glGen*/glDelete* fallbacks.
+    "gl_createBuffer", "gl_createFramebuffer", "gl_createRenderbuffer",
+    "gl_createTexture", "gl_createVertexArray",
+    "gl_deleteBuffer", "gl_deleteFramebuffer", "gl_deleteRenderbuffer",
+    "gl_deleteTexture", "gl_deleteVertexArray",
 }
 
 # Real GL takes GLdouble for glClearDepth (the stub passes a double too).
@@ -73,6 +79,16 @@ SPECIAL_GL = [
     "const GLubyte* glGetStringi(GLenum a0, GLuint a1)",
     "GLenum glGetError(void)",
     "void glGenQueries(GLsizei a0, GLuint* a1)",
+    "void glGenBuffers(GLsizei a0, GLuint* a1)",
+    "void glGenFramebuffers(GLsizei a0, GLuint* a1)",
+    "void glGenRenderbuffers(GLsizei a0, GLuint* a1)",
+    "void glGenTextures(GLsizei a0, GLuint* a1)",
+    "void glGenVertexArrays(GLsizei a0, GLuint* a1)",
+    "void glDeleteBuffers(GLsizei a0, const GLuint* a1)",
+    "void glDeleteFramebuffers(GLsizei a0, const GLuint* a1)",
+    "void glDeleteRenderbuffers(GLsizei a0, const GLuint* a1)",
+    "void glDeleteTextures(GLsizei a0, const GLuint* a1)",
+    "void glDeleteVertexArrays(GLsizei a0, const GLuint* a1)",
     "void glGetQueryObjectuiv(GLuint a0, GLenum a1, GLuint* a2)",
     "void glGetQueryObjectiv(GLuint a0, GLenum a1, GLint* a2)",
     "void* glFenceSync(GLenum a0, GLbitfield a1)",

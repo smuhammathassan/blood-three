@@ -38,23 +38,18 @@
     X(void, glCompressedTexSubImage3D, (GLenum a0, GLint a1, GLint a2, GLint a3, GLint a4, GLsizei a5, GLsizei a6, GLsizei a7, GLenum a8, GLsizei a9, const void* a10)) \
     X(void, glCopyTexSubImage2D, (GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7)) \
     X(void, glCopyTexSubImage3D, (GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLint a8)) \
-    X(GLuint, glCreateBuffer, (void)) \
-    X(GLuint, glCreateFramebuffer, (void)) \
     X(GLuint, glCreateProgram, (void)) \
-    X(GLuint, glCreateRenderbuffer, (void)) \
     X(GLuint, glCreateShader, (GLint a0)) \
-    X(GLuint, glCreateTexture, (void)) \
-    X(GLuint, glCreateVertexArray, (void)) \
     X(void, glCullFace, (GLint a0)) \
-    X(void, glDeleteBuffer, (GLuint a0)) \
-    X(void, glDeleteFramebuffer, (GLuint a0)) \
+    X(void, glDeleteBuffers, (GLsizei a0, const GLuint* a1)) \
+    X(void, glDeleteFramebuffers, (GLsizei a0, const GLuint* a1)) \
     X(void, glDeleteProgram, (GLuint a0)) \
     X(void, glDeleteQuery, (GLuint a0)) \
-    X(void, glDeleteRenderbuffer, (GLuint a0)) \
+    X(void, glDeleteRenderbuffers, (GLsizei a0, const GLuint* a1)) \
     X(void, glDeleteShader, (GLuint a0)) \
     X(void, glDeleteSync, (void* a0)) \
-    X(void, glDeleteTexture, (GLuint a0)) \
-    X(void, glDeleteVertexArray, (GLuint a0)) \
+    X(void, glDeleteTextures, (GLsizei a0, const GLuint* a1)) \
+    X(void, glDeleteVertexArrays, (GLsizei a0, const GLuint* a1)) \
     X(void, glDepthFunc, (GLint a0)) \
     X(void, glDepthMask, (GLboolean a0)) \
     X(void, glDetachShader, (GLuint a0, GLuint a1)) \
@@ -77,7 +72,12 @@
     X(void, glFramebufferTexture2DMultisample, (GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5)) \
     X(void, glFramebufferTextureLayer, (GLint a0, GLint a1, GLuint a2, GLint a3, GLint a4)) \
     X(void, glFrontFace, (GLint a0)) \
+    X(void, glGenBuffers, (GLsizei a0, GLuint* a1)) \
+    X(void, glGenFramebuffers, (GLsizei a0, GLuint* a1)) \
     X(void, glGenQueries, (GLsizei a0, GLuint* a1)) \
+    X(void, glGenRenderbuffers, (GLsizei a0, GLuint* a1)) \
+    X(void, glGenTextures, (GLsizei a0, GLuint* a1)) \
+    X(void, glGenVertexArrays, (GLsizei a0, GLuint* a1)) \
     X(void, glGenerateMipmap, (GLint a0)) \
     X(void, glGetActiveAttrib, (GLuint a0, GLuint a1, GLsizei a2, GLsizei* a3, GLint* a4, GLenum* a5, GLchar* a6)) \
     X(void, glGetActiveUniform, (GLuint a0, GLuint a1, GLsizei a2, GLsizei* a3, GLint* a4, GLenum* a5, GLchar* a6)) \
@@ -200,23 +200,18 @@ typedef struct GlApi {
     void (*glCompressedTexSubImage3D)(GLenum a0, GLint a1, GLint a2, GLint a3, GLint a4, GLsizei a5, GLsizei a6, GLsizei a7, GLenum a8, GLsizei a9, const void* a10);
     void (*glCopyTexSubImage2D)(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7);
     void (*glCopyTexSubImage3D)(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLint a8);
-    GLuint (*glCreateBuffer)(void);
-    GLuint (*glCreateFramebuffer)(void);
     GLuint (*glCreateProgram)(void);
-    GLuint (*glCreateRenderbuffer)(void);
     GLuint (*glCreateShader)(GLint a0);
-    GLuint (*glCreateTexture)(void);
-    GLuint (*glCreateVertexArray)(void);
     void (*glCullFace)(GLint a0);
-    void (*glDeleteBuffer)(GLuint a0);
-    void (*glDeleteFramebuffer)(GLuint a0);
+    void (*glDeleteBuffers)(GLsizei a0, const GLuint* a1);
+    void (*glDeleteFramebuffers)(GLsizei a0, const GLuint* a1);
     void (*glDeleteProgram)(GLuint a0);
     void (*glDeleteQuery)(GLuint a0);
-    void (*glDeleteRenderbuffer)(GLuint a0);
+    void (*glDeleteRenderbuffers)(GLsizei a0, const GLuint* a1);
     void (*glDeleteShader)(GLuint a0);
     void (*glDeleteSync)(void* a0);
-    void (*glDeleteTexture)(GLuint a0);
-    void (*glDeleteVertexArray)(GLuint a0);
+    void (*glDeleteTextures)(GLsizei a0, const GLuint* a1);
+    void (*glDeleteVertexArrays)(GLsizei a0, const GLuint* a1);
     void (*glDepthFunc)(GLint a0);
     void (*glDepthMask)(GLboolean a0);
     void (*glDetachShader)(GLuint a0, GLuint a1);
@@ -239,7 +234,12 @@ typedef struct GlApi {
     void (*glFramebufferTexture2DMultisample)(GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5);
     void (*glFramebufferTextureLayer)(GLint a0, GLint a1, GLuint a2, GLint a3, GLint a4);
     void (*glFrontFace)(GLint a0);
+    void (*glGenBuffers)(GLsizei a0, GLuint* a1);
+    void (*glGenFramebuffers)(GLsizei a0, GLuint* a1);
     void (*glGenQueries)(GLsizei a0, GLuint* a1);
+    void (*glGenRenderbuffers)(GLsizei a0, GLuint* a1);
+    void (*glGenTextures)(GLsizei a0, GLuint* a1);
+    void (*glGenVertexArrays)(GLsizei a0, GLuint* a1);
     void (*glGenerateMipmap)(GLint a0);
     void (*glGetActiveAttrib)(GLuint a0, GLuint a1, GLsizei a2, GLsizei* a3, GLint* a4, GLenum* a5, GLchar* a6);
     void (*glGetActiveUniform)(GLuint a0, GLuint a1, GLsizei a2, GLsizei* a3, GLint* a4, GLenum* a5, GLchar* a6);
@@ -405,40 +405,30 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glCopyTexSubImage2D) gl_api_missing++;
     gl_api.glCopyTexSubImage3D = (void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint))load(NULL, "glCopyTexSubImage3D");
     if (!gl_api.glCopyTexSubImage3D) gl_api_missing++;
-    gl_api.glCreateBuffer = (GLuint (*)(void))load(NULL, "glCreateBuffer");
-    if (!gl_api.glCreateBuffer) gl_api_missing++;
-    gl_api.glCreateFramebuffer = (GLuint (*)(void))load(NULL, "glCreateFramebuffer");
-    if (!gl_api.glCreateFramebuffer) gl_api_missing++;
     gl_api.glCreateProgram = (GLuint (*)(void))load(NULL, "glCreateProgram");
     if (!gl_api.glCreateProgram) gl_api_missing++;
-    gl_api.glCreateRenderbuffer = (GLuint (*)(void))load(NULL, "glCreateRenderbuffer");
-    if (!gl_api.glCreateRenderbuffer) gl_api_missing++;
     gl_api.glCreateShader = (GLuint (*)(GLint))load(NULL, "glCreateShader");
     if (!gl_api.glCreateShader) gl_api_missing++;
-    gl_api.glCreateTexture = (GLuint (*)(void))load(NULL, "glCreateTexture");
-    if (!gl_api.glCreateTexture) gl_api_missing++;
-    gl_api.glCreateVertexArray = (GLuint (*)(void))load(NULL, "glCreateVertexArray");
-    if (!gl_api.glCreateVertexArray) gl_api_missing++;
     gl_api.glCullFace = (void (*)(GLint))load(NULL, "glCullFace");
     if (!gl_api.glCullFace) gl_api_missing++;
-    gl_api.glDeleteBuffer = (void (*)(GLuint))load(NULL, "glDeleteBuffer");
-    if (!gl_api.glDeleteBuffer) gl_api_missing++;
-    gl_api.glDeleteFramebuffer = (void (*)(GLuint))load(NULL, "glDeleteFramebuffer");
-    if (!gl_api.glDeleteFramebuffer) gl_api_missing++;
+    gl_api.glDeleteBuffers = (void (*)(GLsizei, const GLuint*))load(NULL, "glDeleteBuffers");
+    if (!gl_api.glDeleteBuffers) gl_api_missing++;
+    gl_api.glDeleteFramebuffers = (void (*)(GLsizei, const GLuint*))load(NULL, "glDeleteFramebuffers");
+    if (!gl_api.glDeleteFramebuffers) gl_api_missing++;
     gl_api.glDeleteProgram = (void (*)(GLuint))load(NULL, "glDeleteProgram");
     if (!gl_api.glDeleteProgram) gl_api_missing++;
     gl_api.glDeleteQuery = (void (*)(GLuint))load(NULL, "glDeleteQuery");
     if (!gl_api.glDeleteQuery) gl_api_missing++;
-    gl_api.glDeleteRenderbuffer = (void (*)(GLuint))load(NULL, "glDeleteRenderbuffer");
-    if (!gl_api.glDeleteRenderbuffer) gl_api_missing++;
+    gl_api.glDeleteRenderbuffers = (void (*)(GLsizei, const GLuint*))load(NULL, "glDeleteRenderbuffers");
+    if (!gl_api.glDeleteRenderbuffers) gl_api_missing++;
     gl_api.glDeleteShader = (void (*)(GLuint))load(NULL, "glDeleteShader");
     if (!gl_api.glDeleteShader) gl_api_missing++;
     gl_api.glDeleteSync = (void (*)(void*))load(NULL, "glDeleteSync");
     if (!gl_api.glDeleteSync) gl_api_missing++;
-    gl_api.glDeleteTexture = (void (*)(GLuint))load(NULL, "glDeleteTexture");
-    if (!gl_api.glDeleteTexture) gl_api_missing++;
-    gl_api.glDeleteVertexArray = (void (*)(GLuint))load(NULL, "glDeleteVertexArray");
-    if (!gl_api.glDeleteVertexArray) gl_api_missing++;
+    gl_api.glDeleteTextures = (void (*)(GLsizei, const GLuint*))load(NULL, "glDeleteTextures");
+    if (!gl_api.glDeleteTextures) gl_api_missing++;
+    gl_api.glDeleteVertexArrays = (void (*)(GLsizei, const GLuint*))load(NULL, "glDeleteVertexArrays");
+    if (!gl_api.glDeleteVertexArrays) gl_api_missing++;
     gl_api.glDepthFunc = (void (*)(GLint))load(NULL, "glDepthFunc");
     if (!gl_api.glDepthFunc) gl_api_missing++;
     gl_api.glDepthMask = (void (*)(GLboolean))load(NULL, "glDepthMask");
@@ -483,8 +473,18 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glFramebufferTextureLayer) gl_api_missing++;
     gl_api.glFrontFace = (void (*)(GLint))load(NULL, "glFrontFace");
     if (!gl_api.glFrontFace) gl_api_missing++;
+    gl_api.glGenBuffers = (void (*)(GLsizei, GLuint*))load(NULL, "glGenBuffers");
+    if (!gl_api.glGenBuffers) gl_api_missing++;
+    gl_api.glGenFramebuffers = (void (*)(GLsizei, GLuint*))load(NULL, "glGenFramebuffers");
+    if (!gl_api.glGenFramebuffers) gl_api_missing++;
     gl_api.glGenQueries = (void (*)(GLsizei, GLuint*))load(NULL, "glGenQueries");
     if (!gl_api.glGenQueries) gl_api_missing++;
+    gl_api.glGenRenderbuffers = (void (*)(GLsizei, GLuint*))load(NULL, "glGenRenderbuffers");
+    if (!gl_api.glGenRenderbuffers) gl_api_missing++;
+    gl_api.glGenTextures = (void (*)(GLsizei, GLuint*))load(NULL, "glGenTextures");
+    if (!gl_api.glGenTextures) gl_api_missing++;
+    gl_api.glGenVertexArrays = (void (*)(GLsizei, GLuint*))load(NULL, "glGenVertexArrays");
+    if (!gl_api.glGenVertexArrays) gl_api_missing++;
     gl_api.glGenerateMipmap = (void (*)(GLint))load(NULL, "glGenerateMipmap");
     if (!gl_api.glGenerateMipmap) gl_api_missing++;
     gl_api.glGetActiveAttrib = (void (*)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, GLchar*))load(NULL, "glGetActiveAttrib");

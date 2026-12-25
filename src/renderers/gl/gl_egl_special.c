@@ -307,6 +307,80 @@ int32_t gl_makeXRCompatible(GlContext ctx) {
     return 0;
 }
 
+// ---- object creation / deletion ----
+// glCreateBuffer/glCreateFramebuffer/... (direct state access) exist only in
+// desktop GL 4.5; GLES 3.x and desktop GL 3.3 have glGen*/glDelete* only.
+// WebGL2 has no DSA either, so always use glGen*/glDelete*.
+uint64_t gl_createBuffer(GlContext ctx) {
+    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createBuffer(ctx);
+    GLuint id = 0;
+    if (gl_api.glGenBuffers) gl_api.glGenBuffers(1, &id);
+    return (uint64_t)id;
+}
+
+uint64_t gl_createFramebuffer(GlContext ctx) {
+    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createFramebuffer(ctx);
+    GLuint id = 0;
+    if (gl_api.glGenFramebuffers) gl_api.glGenFramebuffers(1, &id);
+    return (uint64_t)id;
+}
+
+uint64_t gl_createRenderbuffer(GlContext ctx) {
+    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createRenderbuffer(ctx);
+    GLuint id = 0;
+    if (gl_api.glGenRenderbuffers) gl_api.glGenRenderbuffers(1, &id);
+    return (uint64_t)id;
+}
+
+uint64_t gl_createTexture(GlContext ctx) {
+    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createTexture(ctx);
+    GLuint id = 0;
+    if (gl_api.glGenTextures) gl_api.glGenTextures(1, &id);
+    return (uint64_t)id;
+}
+
+uint64_t gl_createVertexArray(GlContext ctx) {
+    if (!gl_backend_active_real()) return (uint64_t)gl_stub_createVertexArray(ctx);
+    GLuint id = 0;
+    if (gl_api.glGenVertexArrays) gl_api.glGenVertexArrays(1, &id);
+    return (uint64_t)id;
+}
+
+void gl_deleteBuffer(GlContext ctx, uint64_t buffer) {
+    if (!gl_backend_active_real()) { gl_stub_deleteBuffer(ctx, buffer); return; }
+    if (!buffer) return;
+    GLuint id = (GLuint)buffer;
+    if (gl_api.glDeleteBuffers) gl_api.glDeleteBuffers(1, &id);
+}
+
+void gl_deleteFramebuffer(GlContext ctx, uint64_t framebuffer) {
+    if (!gl_backend_active_real()) { gl_stub_deleteFramebuffer(ctx, framebuffer); return; }
+    if (!framebuffer) return;
+    GLuint id = (GLuint)framebuffer;
+    if (gl_api.glDeleteFramebuffers) gl_api.glDeleteFramebuffers(1, &id);
+}
+
+void gl_deleteRenderbuffer(GlContext ctx, uint64_t renderbuffer) {
+    if (!gl_backend_active_real()) { gl_stub_deleteRenderbuffer(ctx, renderbuffer); return; }
+    if (!renderbuffer) return;
+    GLuint id = (GLuint)renderbuffer;
+    if (gl_api.glDeleteRenderbuffers) gl_api.glDeleteRenderbuffers(1, &id);
+}
+
+void gl_deleteTexture(GlContext ctx, uint64_t texture) {
+    if (!gl_backend_active_real()) { gl_stub_deleteTexture(ctx, texture); return; }
+    if (!texture) return;
+    GLuint id = (GLuint)texture;
+    if (gl_api.glDeleteTextures) gl_api.glDeleteTextures(1, &id);
+}
+
+void gl_deleteVertexArray(GlContext ctx, uint64_t array) {
+    if (!gl_backend_active_real()) { gl_stub_deleteVertexArray(ctx, array); return; }
+    if (!array) return;
+    GLuint id = (GLuint)array;
+    if (gl_api.glDeleteVertexArrays) gl_api.glDeleteVertexArrays(1, &id);
+}
+
 // ---- queries / sync ----
 
 uint64_t gl_createQuery(GlContext ctx) {
