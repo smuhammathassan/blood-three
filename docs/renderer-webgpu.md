@@ -410,7 +410,10 @@ What actually remains:
 - **Audit-38 WGSL fixes** — `WGSLNodeBuilder.buildCode` now emits the module-scope
   polyfill includes and generated `tsl_coord_*` wrap functions (unfilterable textures
   no longer reference undefined `tsl_coord_...` declarations); `SetNode` places target
-  components at their named positions (`'y'`, `'z'`, `'yz'`, ...); texture formats use
+  components at their named positions (`'y'`, `'z'`, `'yz'`, ...); `graphBuildAssign`
+  wires `assign_target_needs_split_assign` (temp var + per-component assignment for
+  reordered WGSL swizzle targets like `v.zy = rhs`); variadic `OperatorNode.rest`
+  operands fold as grouped factors (`pow4`); texture formats use
   `color_space_transfer(texture.colorSpace)` so sRGB textures bind as
   `*-srgb`; `WebGPUFrame` derives `mip_levels` from `texture.mipmaps` and uploads each
   cube face / array layer with `originZ`; the mock bind-group-entries record keeps a
