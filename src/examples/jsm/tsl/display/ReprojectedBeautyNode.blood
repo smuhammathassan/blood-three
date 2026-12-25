@@ -38,12 +38,26 @@ pub struct ReprojectedBeautyNode {
     pub isReprojectedBeautyNode: bool = true
     pub beautyPassId: u64 = 0u64
     pub prePassId: u64 = 0u64
+    /// Optional pass handles (set by `from_passes`); the graph only needs the pass ids
+    /// for the sampler names, so the id-only constructor still builds the full graph.
+    pub beautyPass: Option<three.nodes.PassNode> = .None
+    pub prePass: Option<three.nodes.PassNode> = .None
+    /// Previous-frame texture handles cached from the pass registry (0 = unresolved).
+    pub _previousColorTexture: u64 = 0u64
+    pub _previousDepthTexture: u64 = 0u64
     pub _previousSize: three.math.Vector2 = three.math.Vector2.ZERO
     pub _previousProjectionOffset: three.math.Vector2 = three.math.Vector2.ZERO
     pub _cameraNearFar: three.math.Vector2 = three.math.Vector2.ZERO
     pub _previousCameraNearFar: three.math.Vector2 = three.math.Vector2.ZERO
     pub _jitterDelta: three.math.Vector2 = three.math.Vector2.ZERO
     pub _historyValid: bool = false
+    /// Uniform-node mirrors of the history state read by `_reproject`.
+    pub _cameraNearFarUniform: three.nodes.Node = three.nodes.uniform(.Vec2(three.math.Vector2.ZERO), "vec2")
+    pub _previousCameraNearFarUniform: three.nodes.Node = three.nodes.uniform(.Vec2(three.math.Vector2.ZERO), "vec2")
+    pub _jitterDeltaUniform: three.nodes.Node = three.nodes.uniform(.Vec2(three.math.Vector2.ZERO), "vec2")
+    pub _historyValidUniform: three.nodes.Node = three.nodes.uniform(.Bool(false), "bool")
+    pub _cameraProjectionMatrixInverse: three.nodes.Node = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4")
+    pub _reversedDepthBuffer: bool = false
 }
 
 /// `new ReprojectedBeautyNode( beautyPass, prePass )` — passes are referenced by their
@@ -65,22 +79,187 @@ pub fn ReprojectedBeautyNode.update_history(mut n: ReprojectedBeautyNode, width:
     n._previousSize.set(width, height)
     n._previousProjectionOffset.set(projElement8, projElement9)
     n._historyValid = valid
+    n._jitterDeltaUniform.value = .Vec2(n._jitterDelta.clone())
+    n._previousCameraNearFarUniform.value = .Vec2(n._previousCameraNearFar.clone())
+    n._cameraNearFarUniform.value = .Vec2(n._cameraNearFar.clone())
+    n._historyValidUniform.value = .Bool(valid)
     return valid
 }
 
-/// `_reproject( uvNode )` — reprojection graph entry.
-///
-/// Known gap: this port only stores the beauty / pre-pass ids (`beautyPassId`,
-/// `prePassId`); it has no pass-node handles, previous-frame texture handles, camera
-/// projection matrix inverse or renderer-owned pass registry, so the depth-aware 2x2
-/// bilinear history graph of three.js `_reproject` cannot be built here yet. The
-/// history state (`update_history`, `_jitterDelta`, near/far, validity) and the CPU
-/// reference helpers are implemented; the graph returns `vec4( 0 )` until the pass
-/// registry / pass handles are wired in.
+/// Stores the camera's inverse projection matrix for the tolerance term
+/// (`_cameraProjectionMatrixInverse.element( 1 ).y`).
+pub fn ReprojectedBeautyNode.set_projection_matrix_inverse(mut n: ReprojectedBeautyNode, matrix: three.math.Matrix4) {
+    n._cameraProjectionMatrixInverse.value = .Mat4(matrix.clone())
+}
+
+/// Builds a node from actual `PassNode` handles (three.js `reprojectedBeauty( beautyPass, prePass )`).
+pub fn ReprojectedBeautyNode.from_passes(move beautyPass: three.nodes.PassNode, move prePass: three.nodes.PassNode) -> ReprojectedBeautyNode {
+    let beautyId = beautyPass.node.id
+    let preId = prePass.node.id
+    let prevColor = three.nodes.PassNode.getTexture(mut beautyPass, "output")
+    let prevDepth = three.nodes.PassNode.getPreviousTexture(mut prePass, "depth")
+    let n = ReprojectedBeautyNode.new(beautyId, preId)
+    n.beautyPass = .Some(beautyPass)
+    n.prePass = .Some(prePass)
+    n._previousColorTexture = prevColor
+    n._previousDepthTexture = prevDepth
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// reprojection graph helpers
+// ---------------------------------------------------------------------------
+
+/// Texture node sampling a named pass texture through its pass sampler identifier
+/// (`pass<id>_<name>` / `pass<id>_<name>_previous`). `is_load` selects texelFetch.
+priv fn rb_pass_texture(passId: u64, name: str, previous: bool, uvNode: three.nodes.Node, is_load: bool) -> three.nodes.Node {
+    let sampler = three.nodes.pass_texture_sampler_name(passId, name, previous, 0u64)
+    let t = three.nodes.TextureNode.new(.None, .Some(uvNode.clone()), .None, .None)
+    t.setSampler(!is_load)
+    match t.node.kind.clone() {
+        .Texture { value_id, value_type, value_format, value_channel, value_compare_function, value_is_array, value_generate_mipmaps, uvNode: uv, levelNode, biasNode, compareNode, depthNode, gradNode, gatherNode, offsetNode, sampler: smp, referenceNode, samplerComparison, cube, texture } => {
+            t.node.kind = .Texture {
+                value_id,
+                value_name: sampler.clone(),
+                value_type,
+                value_format,
+                value_channel,
+                value_compare_function,
+                value_is_array,
+                value_generate_mipmaps,
+                uvNode: uv,
+                levelNode,
+                biasNode,
+                compareNode,
+                depthNode,
+                gradNode,
+                gatherNode,
+                offsetNode,
+                sampler: smp,
+                referenceNode,
+                samplerComparison,
+                cube: cube,
+                texture
+            }
+        },
+        _ => {}
+    }
+    return t.node
+}
+
+priv fn rb_is_background(depth: three.nodes.Node, reversed: bool) -> three.nodes.Node {
+    if reversed { return depth.lessThanEqual(three.nodes.float(0.0)) }
+    return depth.greaterThanEqual(three.nodes.float(1.0))
+}
+
+priv fn rb_flatter(a: three.nodes.Node, b: three.nodes.Node) -> three.nodes.Node {
+    return a.abs().lessThan(b.abs()).select(a, b)
+}
+
+/// `previousViewZ( position ) = depthToViewZ( depthNode.load( position ).r, near, far ) - velocityNode.load( position ).z`.
+priv fn rb_previous_view_z(prePassId: u64, position: three.nodes.Node, cameraNearFar: three.nodes.Node, reversed: bool) -> three.nodes.Node {
+    let velocity = rb_pass_texture(prePassId, "velocity", false, position.clone(), true)
+    let depth = rb_pass_texture(prePassId, "depth", false, position.clone(), true).r()
+    return three.nodes.depthToViewZ(depth, cameraNearFar.x(), cameraNearFar.y(), false, reversed, false).sub(velocity.z())
+}
+
+/// `_reproject( uvNode )` — the full depth-aware 2x2 bilinear history reprojection graph
+/// of three.js `_reproject`. Pass textures are addressed through the pass registry
+/// sampler names (`pass<prePassId>_velocity`, `pass<prePassId>_depth`,
+/// `pass<prePassId>_depth_previous`, `pass<beautyPassId>_output`), so both the id-only
+/// constructor and `from_passes` build the same graph. Accumulators live in a StackNode
+/// (Blood's addAssign returns a new Assign node instead of mutating the target).
 pub fn ReprojectedBeautyNode.reproject(n: ReprojectedBeautyNode, uvNode: three.nodes.Node) -> three.nodes.Node {
-    let _ = n
-    let _ = uvNode
-    return three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0)
+    let preId = n.prePassId
+    let beautyId = n.beautyPassId
+    let reversed = n._reversedDepthBuffer
+    let cameraNearFar = n._cameraNearFarUniform
+    let previousCameraNearFar = n._previousCameraNearFarUniform
+    let stack = three.nodes.stack_node(.None)
+    // size = vec2( textureSize( velocityNode ) ).toConst()
+    let sizeRaw = three.nodes.textureSize(rb_pass_texture(preId, "velocity", false, three.nodes.vec2_c(0.0, 0.0), true), .None).node
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec2(sizeRaw.x().toFloat(), sizeRaw.y().toFloat()).toVarName("rbSize"), -1i64)
+    let size = three.nodes.expression_typed("rbSize", "vec2").node
+    // texel = ivec2( uvNode.mul( size ) ).toConst()
+    let texelF = uvNode.mul(size.clone())
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.ivec2(texelF.x(), texelF.y()).toVarName("rbTexel"), -1i64)
+    let texel = three.nodes.expression_typed("rbTexel", "ivec2").node
+    // velocity = velocityNode.load( texel ).toConst(); depth = depthNode.load( texel ).r.toConst()
+    stack = three.nodes.stack_add_to_stack(stack, rb_pass_texture(preId, "velocity", false, texel.clone(), true).toVarName("rbVelocity"), -1i64)
+    let velocity = three.nodes.expression_typed("rbVelocity", "vec3").node
+    stack = three.nodes.stack_add_to_stack(stack, rb_pass_texture(preId, "depth", false, texel.clone(), true).r().toVarName("rbDepth"), -1i64)
+    let depth = three.nodes.expression_typed("rbDepth", "float").node
+    let expectedZ = three.nodes.depthToViewZ(depth.clone(), cameraNearFar.x(), cameraNearFar.y(), false, reversed, false).sub(velocity.z()).toVarName("rbExpectedZ")
+    stack = three.nodes.stack_add_to_stack(stack, expectedZ, -1i64)
+    let expectedZRef = three.nodes.expression_typed("rbExpectedZ", "float").node
+    let historyUV = uvNode.sub(velocity.xy().mul(three.nodes.vec2_c(0.5, - 0.5))).add(n._jitterDeltaUniform).toVarName("rbHistoryUv")
+    stack = three.nodes.stack_add_to_stack(stack, historyUV, -1i64)
+    let historyUVRef = three.nodes.expression_typed("rbHistoryUv", "vec2").node
+    // depth slope per pixel from the flatter side
+    let zPlusX = rb_previous_view_z(preId, texel.clone().add(three.nodes.ivec2_c(1i64, 0i64)), cameraNearFar.clone(), reversed)
+    let zMinusX = rb_previous_view_z(preId, texel.clone().add(three.nodes.ivec2_c(- 1i64, 0i64)), cameraNearFar.clone(), reversed)
+    let zPlusY = rb_previous_view_z(preId, texel.clone().add(three.nodes.ivec2_c(0i64, 1i64)), cameraNearFar.clone(), reversed)
+    let zMinusY = rb_previous_view_z(preId, texel.clone().add(three.nodes.ivec2_c(0i64, - 1i64)), cameraNearFar.clone(), reversed)
+    let slopeX = rb_flatter(zPlusX.sub(expectedZRef.clone()), expectedZRef.clone().sub(zMinusX))
+    let slopeY = rb_flatter(zPlusY.sub(expectedZRef.clone()), expectedZRef.clone().sub(zMinusY))
+    let slope = three.nodes.vec2(slopeX, slopeY).toVarName("rbSlope")
+    stack = three.nodes.stack_add_to_stack(stack, slope, -1i64)
+    let slopeRef = three.nodes.expression_typed("rbSlope", "vec2").node
+    // pixel = historyUV.mul( size ).sub( 0.5 ); base = pixel.floor(); fraction = pixel.fract()
+    let pixel = historyUVRef.mul(size.clone()).sub(three.nodes.float(0.5)).toVarName("rbPixel")
+    stack = three.nodes.stack_add_to_stack(stack, pixel, -1i64)
+    let pixelRef = three.nodes.expression_typed("rbPixel", "vec2").node
+    let base = pixelRef.floor().toVarName("rbBase")
+    stack = three.nodes.stack_add_to_stack(stack, base, -1i64)
+    let baseRef = three.nodes.expression_typed("rbBase", "vec2").node
+    let fraction = pixelRef.fract().toVarName("rbFraction")
+    stack = three.nodes.stack_add_to_stack(stack, fraction, -1i64)
+    let fractionRef = three.nodes.expression_typed("rbFraction", "vec2").node
+    let valid = n._historyValidUniform.and(rb_is_background(depth.clone(), reversed).not())
+        .and(historyUVRef.x().greaterThanEqual(three.nodes.float(0.0))).and(historyUVRef.y().greaterThanEqual(three.nodes.float(0.0)))
+        .and(historyUVRef.x().lessThanEqual(three.nodes.float(1.0))).and(historyUVRef.y().lessThanEqual(three.nodes.float(1.0))).toVarName("rbValid")
+    stack = three.nodes.stack_add_to_stack(stack, valid, -1i64)
+    let validRef = three.nodes.expression_typed("rbValid", "bool").node
+    let pixelDepth = n._cameraProjectionMatrixInverse.element(three.nodes.int(1i64)).y().abs().mul(expectedZRef.abs()).mul(three.nodes.float(3.0)).div(size.y())
+    let tolerance = pixelDepth.max(three.nodes.float(0.001)).toVarName("rbTolerance")
+    stack = three.nodes.stack_add_to_stack(stack, tolerance, -1i64)
+    let toleranceRef = three.nodes.expression_typed("rbTolerance", "float").node
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("rbColor"), -1i64)
+    let color = three.nodes.expression_typed("rbColor", "vec3").node
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("rbSupport"), -1i64)
+    let support = three.nodes.expression_typed("rbSupport", "float").node
+    let y: u64 = 0u64
+    while y <= 1u64 {
+        let x: u64 = 0u64
+        while x <= 1u64 {
+            let tag = "${x}${y}"
+            let tapUV = baseRef.add(three.nodes.vec2_c(x.to_f64(), y.to_f64())).add(three.nodes.float(0.5)).div(size.clone()).toVarName("rbTapUv${tag}")
+            stack = three.nodes.stack_add_to_stack(stack, tapUV, -1i64)
+            let tapUVRef = three.nodes.expression_typed("rbTapUv${tag}", "vec2").node
+            let tapDepth = rb_pass_texture(preId, "depth", true, tapUVRef.clone(), false).r().toVarName("rbTapDepth${tag}")
+            stack = three.nodes.stack_add_to_stack(stack, tapDepth, -1i64)
+            let tapDepthRef = three.nodes.expression_typed("rbTapDepth${tag}", "float").node
+            let tapViewZ = three.nodes.depthToViewZ(tapDepthRef.clone(), previousCameraNearFar.x(), previousCameraNearFar.y(), false, reversed, false)
+            let tapExpectedZ = expectedZRef.clone().add(slopeRef.dot(three.nodes.vec2_c(x.to_f64(), y.to_f64()).sub(fractionRef.clone())))
+            let accepted = rb_is_background(tapDepthRef.clone(), reversed).not().and(tapViewZ.sub(tapExpectedZ).abs().lessThanEqual(toleranceRef.clone()))
+            let weightX = if x == 0u64 { fractionRef.x().oneMinus() } else { fractionRef.x() }
+            let weightY = if y == 0u64 { fractionRef.y().oneMinus() } else { fractionRef.y() }
+            let weight = weightX.mul(weightY).mul(accepted).toVarName("rbWeight${tag}")
+            stack = three.nodes.stack_add_to_stack(stack, weight, -1i64)
+            let weightRef = three.nodes.expression_typed("rbWeight${tag}", "float").node
+            let previousColor = rb_pass_texture(beautyId, "output", false, tapUVRef, false).rgb()
+            stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(color.clone(), color.clone().add(previousColor.mul(weightRef.clone()))), -1i64)
+            stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(support.clone(), support.clone().add(weightRef)), -1i64)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let result = validRef.select(
+        three.nodes.vec4(color.clone().div(support.clone().max(three.nodes.float(1e-6))), support.clone()),
+        three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0)
+    )
+    stack.node_type = .Some("vec4")
+    return three.nodes.stack_set_output(stack, result)
 }
 
 /// `SampleNode` entry: `sample( uvNode )`.

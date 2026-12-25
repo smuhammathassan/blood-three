@@ -20,6 +20,11 @@ pub struct ParallaxOcclusionOptions {
 
 pub fn ParallaxOcclusionOptions.default() -> ParallaxOcclusionOptions { return ParallaxOcclusionOptions {} }
 
+/// `sampleDepth( t ) = heightMap.sample( uv - offset * t ).level( lod ).r.oneMinus()`.
+priv fn pom_sample_depth(heightMap: three.nodes.TextureNode, uvNode: three.nodes.Node, offset: three.nodes.Node, lod: three.nodes.Node, t: three.nodes.Node) -> three.nodes.Node {
+    return heightMap.sample(uvNode.sub(offset.mul(t))).level(lod).node.r().oneMinus()
+}
+
 /// `parallaxOcclusionMapping( heightMap, uv, scale, options )`.
 pub fn parallaxOcclusionMapping(heightMap: three.nodes.TextureNode, uvNode: three.nodes.Node, scale: three.nodes.Node, options: ParallaxOcclusionOptions) -> three.nodes.Node {
     let size = heightMap.size(.Some(three.nodes.int(0i64))).node.toVec2()
@@ -30,30 +35,50 @@ pub fn parallaxOcclusionMapping(heightMap: three.nodes.TextureNode, uvNode: thre
     let maxLayers = three.nodes.float(options.layers.to_f64())
     let count = maxLayers.mix(maxLayers.min(three.nodes.float(8.0)), cosine).toInt()
     let step = three.nodes.float(1.0).div(count.toFloat())
-    let depth = three.nodes.float(0.0).toVar()
-    let surface = heightMap.sample(uvNode.sub(offset.mul(depth))).level(lod).node.r().oneMinus().toVar()
-    let above = three.nodes.float(1.0).toVar()
-    let loopNode = three.nodes.Loop([three.nodes.LoopParam { type: "int", start: "0", end: "${options.layers}", condition: "<" }])
-    let breakCond = depth.greaterThanEqual(surface)
-    let body = breakCond.select(
-        three.nodes.expression("break").node,
-        above.assign(surface.sub(depth)).add(depth.addAssign(step)).add(surface.assign(heightMap.sample(uvNode.sub(offset.mul(depth))).level(lod).node.r().oneMinus()))
-    )
-    loopNode.body = .Some(body)
+    // Blood's addAssign/subAssign/assign return new Assign nodes (bare calls are
+    // discarded) and `loopNode.body = ...` does not reach codegen; declare the loop
+    // state in a StackNode, push the assignments into the loop body and attach it with
+    // LoopNode.set_body.
+    let stack = three.nodes.stack_node(.None)
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("pomDepth"), -1i64)
+    let depth = three.nodes.expression_typed("pomDepth", "float").node
+    stack = three.nodes.stack_add_to_stack(stack, pom_sample_depth(heightMap, uvNode, offset, lod, depth.clone()).toVarName("pomSurface"), -1i64)
+    let surface = three.nodes.expression_typed("pomSurface", "float").node
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(1.0).toVarName("pomAbove"), -1i64)
+    let above = three.nodes.expression_typed("pomAbove", "float").node
+    let loopNode = three.nodes.Loop([three.nodes.LoopParam { type: "int", start: "0", end: "", condition: "<", endNode: .Some(count) }])
+    let loopBody = three.nodes.stack_node(.None)
+    let breakCond = depth.clone().greaterThanEqual(surface.clone())
+    loopBody = three.nodes.stack_add_to_stack(loopBody, three.nodes.ConditionalNode.new(breakCond, three.nodes.expression("break").node, .None).node, -1i64)
+    loopBody = three.nodes.stack_add_to_stack(loopBody, three.nodes.assign_node(above.clone(), surface.clone().sub(depth.clone())), -1i64)
+    loopBody = three.nodes.stack_add_to_stack(loopBody, three.nodes.assign_node(depth.clone(), depth.clone().add(step.clone())), -1i64)
+    loopBody = three.nodes.stack_add_to_stack(loopBody, three.nodes.assign_node(surface.clone(), pom_sample_depth(heightMap, uvNode, offset, lod, depth.clone())), -1i64)
+    loopNode.set_body(loopBody)
+    stack = three.nodes.stack_add_to_stack(stack, loopNode.node, -1i64)
     if options.binaryRefine {
-        let previous = depth.sub(step).max(three.nodes.float(0.0)).toVar()
+        stack = three.nodes.stack_add_to_stack(stack, depth.clone().sub(step.clone()).max(three.nodes.float(0.0)).toVarName("pomPrevious"), -1i64)
+        let previous = three.nodes.expression_typed("pomPrevious", "float").node
         let refineLoop = three.nodes.Loop([three.nodes.LoopParam { type: "int", start: "0", end: "5", condition: "<" }])
-        let mid = previous.add(depth).mul(three.nodes.float(0.5))
-        let refineBody = mid.lessThan(heightMap.sample(uvNode.sub(offset.mul(mid))).level(lod).node.r().oneMinus()).select(
-            previous.assign(mid),
-            depth.assign(mid)
-        )
-        refineLoop.body = .Some(refineBody)
-        return three.nodes.vec3(uvNode.sub(offset.mul(depth)), depth)
+        let refineBody = three.nodes.stack_node(.None)
+        refineBody = three.nodes.stack_add_to_stack(refineBody, previous.clone().add(depth.clone()).mul(three.nodes.float(0.5)).toVarName("pomMid"), -1i64)
+        let mid = three.nodes.expression_typed("pomMid", "float").node
+        let refineCond = mid.clone().lessThan(pom_sample_depth(heightMap, uvNode, offset, lod, mid.clone()))
+        let refineThen = three.nodes.stack_node(.None)
+        refineThen = three.nodes.stack_add_to_stack(refineThen, three.nodes.assign_node(previous.clone(), mid.clone()), -1i64)
+        let refineElse = three.nodes.stack_node(.None)
+        refineElse = three.nodes.stack_add_to_stack(refineElse, three.nodes.assign_node(depth.clone(), mid.clone()), -1i64)
+        refineBody = three.nodes.stack_add_to_stack(refineBody, three.nodes.ConditionalNode.new(refineCond, refineThen, .Some(refineElse)).node, -1i64)
+        refineLoop.set_body(refineBody)
+        stack = three.nodes.stack_add_to_stack(stack, refineLoop.node, -1i64)
+    } else {
+        // Intersect the ray with the line between the last two samples:
+        // `depth.subAssign( step.mul( below.div( below.add( above ) ) ) )`
+        let below = depth.clone().sub(surface.clone()).max(three.nodes.float(0.0))
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(depth.clone(), depth.clone().sub(step.clone().mul(below.div(below.add(above.clone()))))), -1i64)
     }
-    let below = depth.sub(surface).max(three.nodes.float(0.0))
-    depth.subAssign(step.mul(below.div(below.add(above))))
-    return three.nodes.vec3(uvNode.sub(offset.mul(depth)), depth)
+    let result = three.nodes.vec3_xy_z(uvNode.sub(offset.mul(depth.clone())), depth.clone())
+    stack.node_type = .Some("vec3")
+    return three.nodes.stack_set_output(stack, result)
 }
 
 /// `lod = max( log2( max( length( dFdx( uv ) * size ), length( dFdy( uv ) * size ) ) ), 0 )`.
