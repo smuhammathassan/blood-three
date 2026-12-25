@@ -1,0 +1,123 @@
+# Verification snapshot — `blood test` by area
+
+Snapshot taken 2026-12-25 on shared HEAD `bc736b4bd459c188189910a9620f909a25e97365` (results are identical on later HEADs — the two fixes below are now committed in `57aa3cc`), run in a fresh scratch copy, one `blood test` at a time, every run wrapped in `alarm`.
+
+Two fixes applied during this pass (both landed in shared HEAD during the sweep):
+
+- `src/renderers/WebGLRendererPipeline.blood:2769` — `let tr = bound` → `let tr = bound.clone()` (the earlier `mut tr` / `let tr = bound` forms were rejected: `cannot_mutate_immutable_borrow` / `BorrowedWrite`). This one line was refusing **every** test that imports the WebGL pipeline.
+
+- `src/core/BufferGeometry.blood:113` (`BufferGeometry.dispose`) — `let d = g.dispatcher` → `let d = g.dispatcher.clone()`. The old form was a single library-level `live_view` refusal (`cannot mutate or move g while view d borrows it`) that refused **53 tests** across `helpers`, `objects`, `renderers/common`, `core`, and `examples/jsm/{helpers,effects,environments,generators,csm,utils,postprocessing}`. After the fix those areas are 0 refused / 0 failed.
+
+## Summary table
+
+| area | files | picked | passed | failed | refused | notes |
+|---|---:|---:|---:|---:|---:|---|
+| src/materials | 39 | 115 | 115 | 0 | 0 | incl. nodes (77 cached) |
+| src/materials/nodes | 20 | 77 | 77 | 0 | 0 | re-verified at bc736b4 |
+| src/textures | 17 | 60 | 58 | 1 | 1 | HTMLTexture_tests:42; TextureSource_tests:23 |
+| src/animation | 8 | 86 | 86 | 0 | 0 |  |
+| src/loaders | 18 | 52 | 52 | 0 | 0 |  |
+| src/extras | 26 | 110 | 110 | 0 | 0 |  |
+| src/helpers | 13 | 59 | 59 | 0 | 0 | after BufferGeometry.dispose fix (was 13 refused) |
+| src/audio | 5 | 24 | 24 | 0 | 0 |  |
+| src/objects | 14 | 103 | 103 | 0 | 0 | after fix (was 2 refused) |
+| src/cameras | 6 | 36 | 36 | 0 | 0 |  |
+| src/scenes | 3 | 14 | 14 | 0 | 0 |  |
+| src/lights | 11 | 35 | 35 | 0 | 0 |  |
+| src/geometries | 22 | 89 | 89 | 0 | 0 |  |
+| src/core | 14 | 108 | 108 | 0 | 0 | after fix (was 1 refused) |
+| src/math | 24 | 249 | 249 | 0 | 0 |  |
+| src/renderers | 126 | 692 | 690 | 2 | 0 | 139 cached; w92 WIP edits present |
+| src/renderers/webgl | 28 | 232 | 232 | 0 | 0 |  |
+| src/renderers/common | 48 | 153 | 153 | 0 | 0 | after fix (was 3 refused) |
+| src/renderers/webgpu | 31 | 157 | 157 | 0 | 0 |  |
+| src/nodes | 158 | 511 | 505 | 3 | 3 | 1 assert + 2 timeouts; 3 ClippingNode refusals |
+| src/examples/jsm/animation | 2 | 5 | 5 | 0 | 0 |  |
+| src/examples/jsm/capabilities | 1 | 3 | 3 | 0 | 0 |  |
+| src/examples/jsm/controls | 9 | 95 | 95 | 0 | 0 |  |
+| src/examples/jsm/csm | 4 | 20 | 20 | 0 | 0 | after fix |
+| src/examples/jsm/curves | 5 | 26 | 26 | 0 | 0 |  |
+| src/examples/jsm/effects | 4 | 14 | 14 | 0 | 0 | after fix |
+| src/examples/jsm/environments | 3 | 8 | 8 | 0 | 0 | after fix |
+| src/examples/jsm/exporters | 7 | 51 | 51 | 0 | 0 |  |
+| src/examples/jsm/generators | 7 | 36 | 36 | 0 | 0 | after fix |
+| src/examples/jsm/geometries | 8 | 27 | 27 | 0 | 0 |  |
+| src/examples/jsm/gpgpu | 3 | 12 | 12 | 0 | 0 |  |
+| src/examples/jsm/helpers | 14 | 74 | 74 | 0 | 0 | after fix (was 17 refused) |
+| src/examples/jsm/inspector | 15 | 135 | 135 | 0 | 0 |  |
+| src/examples/jsm/interaction | 1 | 3 | 3 | 0 | 0 |  |
+| src/examples/jsm/interactive | 2 | 8 | 8 | 0 | 0 |  |
+| src/examples/jsm/lighting | 2 | 15 | 15 | 0 | 0 |  |
+| src/examples/jsm/lights | 2 | 9 | 9 | 0 | 0 |  |
+| src/examples/jsm/lines | 7 | 36 | 36 | 0 | 0 |  |
+| src/examples/jsm/loaders | 57 | 293 | 293 | 0 | 0 | per-file batches of 5 (dir run OOM-killed) |
+| src/examples/jsm/materials | 3 | 14 | 14 | 0 | 0 |  |
+| src/examples/jsm/math | 11 | 39 | 39 | 0 | 0 |  |
+| src/examples/jsm/misc | 17 | 63 | 63 | 0 | 0 |  |
+| src/examples/jsm/modifiers | 4 | 22 | 22 | 0 | 0 |  |
+| src/examples/jsm/objects | 13 | 59 | 59 | 0 | 0 |  |
+| src/examples/jsm/offscreen | 1 | 3 | 3 | 0 | 0 |  |
+| src/examples/jsm/physics | 3 | 10 | 10 | 0 | 0 |  |
+| src/examples/jsm/pipelines | 1 | 3 | 3 | 0 | 0 |  |
+| src/examples/jsm/postprocessing | 25 | 77 | 67 | 8 | 2 |  |
+| src/examples/jsm/renderers | 2 | 9 | 9 | 0 | 0 |  |
+| src/examples/jsm/shaders | 35 | 41 | 41 | 0 | 0 |  |
+| src/examples/jsm/textures | 1 | 2 | 2 | 0 | 0 |  |
+| src/examples/jsm/transpiler | 2 | 24 | 24 | 0 | 0 |  |
+| src/examples/jsm/tsl | 73 | 388 | 373 | 2 | 13 | per-file batches of 5; 2 batches OOM-killed -> rerun single-file |
+| src/examples/jsm/utils | 15 | 88 | 88 | 0 | 0 | after fix |
+| src/examples/jsm/webxr | 14 | 30 | 23 | 4 | 3 |  |
+| **TOTAL** | **1004** | **4704** | **4662** | **20** | **22** | |
+
+Note: `src/materials` includes `src/materials/nodes` (77 tests); `src/renderers` includes its `webgl`/`common`/`webgpu` subdirs (cached from their own runs).
+
+Skipped / not covered: `src/examples/jsm/libs` (per instructions); a whole-directory `blood test src/examples/jsm` run (timed out at 270 s — covered by the 35 per-family runs above); top-level `src/*_tests.blood` files (`Three_tests`, `utils_tests`).
+
+## Remaining failures
+
+| area | test | location | detail |
+|---|---|---|---|
+| textures | HTMLTexture to_copy, needsUpdate and dispose | src/textures/HTMLTexture_tests.blood:42 | assert `2 != 1` |
+| renderers | WebGL frame path G5: viewport 800x600 is restored after the shadow pass | src/renderers/WebGLRendererFramePath_tests.blood:212 | assert `false != true` |
+| renderers | WGSLNodeBuilder texture dimension and gather VarNode/ExpressionNode records | src/renderers/webgpu/nodes/WGSLNodeBuilder_tests.blood:1244 | assert failed |
+| nodes | PMREMNode: readiness, texture update and updateBefore | src/nodes/MaterialX_tests.blood:71 | assert failed |
+| nodes | PhysicalLightingModel: option paths — directRectArea with clearcoat | (timeout) | case timed out after 30000 ms |
+| nodes | PhysicalLightingModel: transmission start fills the backdrop | (timeout) | case timed out after 30000 ms |
+| examples/jsm/postprocessing | HalftonePass defaults | src/examples/jsm/postprocessing/HalftonePass_tests.blood:9 | assert failed |
+| examples/jsm/postprocessing | OutlinePass defaults | src/examples/jsm/postprocessing/OutlinePass_tests.blood:6 | assert failed |
+| examples/jsm/postprocessing | OutlinePass selection cache, visibility and camera near/far | src/examples/jsm/postprocessing/OutlinePass_tests.blood:32 | assert failed |
+| examples/jsm/postprocessing | RenderTransitionPass defaults and setters | src/examples/jsm/postprocessing/RenderTransitionPass_tests.blood:12 | assert failed |
+| examples/jsm/postprocessing | SSAARenderPass jitter offsets table | src/examples/jsm/postprocessing/SSAARenderPass_tests.blood:23 | assert `8 != 5` |
+| examples/jsm/postprocessing | TexturePass new with opacity | src/examples/jsm/postprocessing/TexturePass_tests.blood:20 | assert failed |
+| examples/jsm/postprocessing | UnrealBloomPass defaults | src/examples/jsm/postprocessing/UnrealBloomPass_tests.blood:19 | assert failed |
+| examples/jsm/postprocessing | UnrealBloomPass new with explicit params and helpers | src/examples/jsm/postprocessing/UnrealBloomPass_tests.blood:40 | assert failed |
+| examples/jsm/tsl | OutlineNode: setup builds the real edge / blur / composite graphs | src/examples/jsm/tsl/display/OutlineNode_tests.blood:59 | assert failed |
+| examples/jsm/tsl | fsr1: setup builds EASU and RCAS graphs | src/examples/jsm/tsl/display/FSR1Node_tests.blood | case timed out after 30000 ms |
+| examples/jsm/webxr | ARButton unsupported and session init | src/examples/jsm/webxr/ARButton_tests.blood:38 | assert failed |
+| examples/jsm/webxr | OculusHandPointerModel constants and pointer state | src/examples/jsm/webxr/OculusHandPointerModel_tests.blood:15 | assert failed |
+| examples/jsm/webxr | VRButton unsupported, granted and session options | src/examples/jsm/webxr/VRButton_tests.blood:29 | assert failed |
+| examples/jsm/webxr | XREstimatedLight constants and SH packing | src/examples/jsm/webxr/XREstimatedLight_tests.blood:20 | assert `17664 != 15360` |
+
+## Remaining refusals
+
+| area | tests | file:line | reason |
+|---|---:|---|---|
+| textures | 1 | src/textures/TextureSource_tests.blood:23 | `[check] convention_mismatch`: `s.getSize(target)` needs `mut target` at the call site |
+| nodes | 3 | src/nodes/ClippingNode_tests.blood:10,36,62 | `[check] unknown_field`: no `clipping_union_planes` field on `NodeBuilder` |
+| examples/jsm/postprocessing | 2 | ClearPass_tests.blood:13, SSAARenderPass_tests.blood:32 | `[check] type_mismatch`: expected `f64`, found `u64` (`.to_f64()`) |
+| examples/jsm/tsl | 2 | display/MotionBlur_tests.blood:37,52 | `[check] type_mismatch`: expected `three.nodes.Node`, found `three.nodes.TextureNode` |
+| examples/jsm/tsl | 1 | display/TRAANode_tests.blood:64 | `[check] type_mismatch`: expected `Node`, found `TextureNode` |
+| examples/jsm/tsl | 1 | display/SSRNode_tests.blood | `[check] type_mismatch`: expected `Node`, found `TextureNode` |
+| examples/jsm/tsl | 4 | display/SSSNode_tests.blood:60 + 3 more | `[check] type_mismatch` (TextureNode vs Node) and `argument_arity_mismatch` (expected 16 arguments, got 0) |
+| examples/jsm/tsl | 1 | shadows/TileShadowNode.blood:346 | `[check] argument_arity_mismatch`: expected 4 arguments, got 2 |
+| examples/jsm/tsl | 4 | WebGLNodesHandler.blood:467,499,593 + 1 | `[access] live_view` (2) and `moved_read_param` (2) |
+| examples/jsm/webxr | 1 | OculusHandPointerModel_tests.blood:41 | `[check] argument_arity_mismatch`: expected 4 arguments, got 2 |
+| examples/jsm/webxr | 1 | XRHandMeshModel_tests.blood:6 | `[check] invalid_operator`: `str` has no `+` |
+| examples/jsm/webxr | 1 | XRHandModelFactory_tests.blood:5 | `[check] trait_impl`: no impl of required trait for `HandProfileKind` |
+
+## Materials/nodes verification (task 1 & 2)
+
+- `src/materials/nodes/Line2NodeMaterial_tests.blood`, `MeshBasicNodeMaterial_tests.blood`, `MeshPhysicalNodeMaterial_tests.blood`: 10/10 picked tests pass; the three previously refused tests now compile and pass (the earlier use_after_move / `light_map` / `let c = MeshPhysicalNodeMaterial = ...` defects are no longer present in HEAD; the only blocker was the `WebGLRendererPipeline.blood` `replayTextureUnits` lowering refusal).
+
+- `blood test src/materials/nodes`: **77 picked, 77 passed, 0 failed, 0 refused** (~13 s), re-verified on fresh scratch copy of `bc736b4`.
+
