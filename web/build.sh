@@ -39,6 +39,16 @@ fi
 
 if [ -z "${BLOOD_WASM_LD:-}" ] && ! command -v wasm-ld >/dev/null 2>&1; then
   echo "build.sh: wasm-ld not found. Install LLVM lld (e.g. 'brew install llvm' and add its bin to PATH) or set BLOOD_WASM_LD=/path/to/wasm-ld." >&2
+  echo "  A wasm32-capable clang is also required: Apple clang cannot target wasm32-unknown-unknown;" >&2
+  echo "  set BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang (Intel: /usr/local/opt/llvm/bin/clang)." >&2
+  exit 1
+fi
+
+# Apple's clang has no WebAssembly backend; blood reports this as
+# "'clang' cannot target wasm32-unknown-unknown" and suggests BLOOD_CC.
+if [ -z "${BLOOD_CC:-}" ] && ! clang --print-targets 2>/dev/null | grep -q wasm32; then
+  echo "build.sh: the default clang has no wasm32 backend. Install Homebrew LLVM (brew install llvm lld) and set" >&2
+  echo "  BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld" >&2
   exit 1
 fi
 
@@ -75,8 +85,8 @@ set -e
 
 if [ "$status" -ne 0 ] || [ ! -f "$tmp/out.wasm" ]; then
   echo "build.sh: build failed (exit $status)." >&2
-  echo "  - 'no @export functions found' means no wasm entry has been added to src/ yet." >&2
   echo "  - 'wasm-ld not found' means LLVM lld is not installed; see BLOOD_WASM_LD above." >&2
+  echo "  - 'cannot target wasm32-unknown-unknown' means clang lacks the wasm backend; set BLOOD_CC above." >&2
   exit 1
 fi
 

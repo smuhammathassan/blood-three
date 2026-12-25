@@ -714,7 +714,13 @@ export async function loadBloodThree(wasmUrl, canvas, options = {}) {
 
   let entryResult;
   if (entry) {
-    const args = options.entryArgs ? options.entryArgs(ctxHandle, glue, canvas) : [ctxHandle];
+    // three_webgl_demo(ctx_handle: u64, canvas_w: u64, canvas_h: u64) takes the
+    // canvas size (BigInt) in addition to the context handle; other entries are
+    // called with just the context handle unless options.entryArgs overrides it.
+    const defaultArgs = entry === 'three_webgl_demo' && canvas
+      ? [ctxHandle, BigInt(canvas.width), BigInt(canvas.height)]
+      : [ctxHandle];
+    const args = options.entryArgs ? options.entryArgs(ctxHandle, glue, canvas) : defaultArgs;
     entryResult = exports[entry](...args);
   }
 

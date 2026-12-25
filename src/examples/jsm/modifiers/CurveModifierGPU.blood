@@ -13,13 +13,17 @@
 /// - `getUniforms(splineTexture)` returns `SpineUniformsGPU` (`spineTexture` plus the
 ///   plain values `pathOffset` 0, `pathSegment` 1, `spineOffset` 161, `spineLength` 400,
 ///   `flow` 1; three.js passes them as TSL `reference(...)` nodes).
-/// - `modifyShader(material, uniforms, numberOfCurves)` builds a TSL graph in three.js
-///   (`modelWorldMatrix * vec4(positionLocal,1)`, `select(bend, ...)`, `texture(...)`,
-///   `mat3(a,b,c)`, `varyingProperty('vec3','curveNormal')`). The Blood node layer has no
-///   TSL graph builder, so the port documents the graph in `curveModifierGPUPosition`
-///   (a description string) and returns `.None`; the CPU mirror is
-///   `bendPoint`/`bendNormal` with `sampleSpine` and `computeMt(worldPosX, spineOffset,
+/// - `modifyShader(material, uniforms, numberOfCurves)` builds the real TSL graph in
+///   `modifyShaderGPU( material: NodeMaterial, uniforms, numberOfCurves )` (with
+///   `modifyShaderGPUPosition` / `modifyShaderGPUWithBuilder` building the position node
+///   graph: `modelWorldMatrix * vec4(positionLocal,1)`, `select(bend, ...)`,
+///   `texture(spineTexture, ...)` x4, `mat3(a,b,c)`, `varyingProperty('vec3','curveNormal')`
+///   assign, returning `basis * vec3(worldPos.x * xWeight, worldPos.y, worldPos.z) +
+///   spinePos`) and stores `material.positionNode` / `material.normalNode`. The CPU mirror
+///   is `bendPoint`/`bendNormal` with `sampleSpine` and `computeMt(worldPosX, spineOffset,
 ///   spineLength, pathSegment, pathOffset)`.
+/// - Port note: `modelWorldMatrix` is a named mat4 uniform node (`modelWorldMatrix`)
+///   because `Object3DNode.new` leaves its `node` a bare placeholder in this nodes layer.
 /// - `FlowGPU.new(mesh, numberOfCurves)` clones the Object3D and allocates the arrays;
 ///   the host patches node materials itself (three.js traverses Mesh/InstancedMesh and
 ///   clones their materials + calls `modifyShader`).
@@ -69,14 +73,51 @@ pub fn curveModifierGPUPosition(numberOfCurves: u64) -> str {
     return b.to_str()
 }
 
-/// `modifyShader(material, uniforms, numberOfCurves)`: TSL graph construction is not
-/// available in this layer — returns `.None` (use `computeMt` / `computeXWeight` /
-/// `sampleSpine` / `bendPoint` / `bendNormal` for the CPU evaluation, or
-/// `curveModifierGPUPosition` as the graph blueprint).
-pub fn modifyShaderGPU(material: three.materials.ShaderMaterial, numberOfCurves: u64) -> Option<three.nodes.Node> {
-    let _ = material
-    let _ = numberOfCurves
-    return .None
+/// `modifyShader( material, uniforms, numberOfCurves )` — builds the real TSL
+/// `positionNode` graph with an explicit `NodeBuilder` (for `normalLocal`).
+pub fn modifyShaderGPUWithBuilder(uniforms: SpineUniformsGPU, numberOfCurves: u64, builder: three.nodes.NodeBuilder) -> three.nodes.Node {
+    let model_world = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("modelWorldMatrix")
+    let path_offset = three.nodes.uniform(.F64(uniforms.pathOffset), "float")
+    let path_segment = three.nodes.uniform(.F64(uniforms.pathSegment), "float")
+    let spine_offset = three.nodes.uniform(.F64(uniforms.spineOffset), "float")
+    let spine_length = three.nodes.uniform(.F64(uniforms.spineLength), "float")
+    let flow = three.nodes.uniform(.F64(uniforms.flow), "float")
+    let texture_stacks = three.nodes.float(1.0)
+    let texture_scale = three.nodes.float(4.0 * numberOfCurves.to_f64())
+    let world_pos = model_world.mul(three.nodes.vec4_w(three.nodes.positionLocal(), three.nodes.float(1.0))).toVar()
+    let bend = flow.greaterThan(three.nodes.float(0.0)).toVar()
+    let x_weight = bend.select(three.nodes.float(0.0), three.nodes.float(1.0)).toVar()
+    let spine_portion = bend.select(world_pos.x().add(spine_offset).div(spine_length), three.nodes.float(0.0))
+    let mt = spine_portion.mul(path_segment).add(path_offset).mul(texture_stacks).toVar()
+    let mt_mod = mt.mod(texture_stacks)
+    let row_offset = mt_mod.floor().toVar()
+    let tex = uniforms.spineTexture.texture.clone()
+    let uv0 = three.nodes.vec2(mt_mod, row_offset.add(three.nodes.float(0.5)).div(texture_scale))
+    let uv1 = three.nodes.vec2(mt_mod, row_offset.add(three.nodes.float(1.5)).div(texture_scale))
+    let uv2 = three.nodes.vec2(mt_mod, row_offset.add(three.nodes.float(2.5)).div(texture_scale))
+    let uv3 = three.nodes.vec2(mt_mod, row_offset.add(three.nodes.float(3.5)).div(texture_scale))
+    let spine_pos = three.nodes.texture(.Some(tex.clone()), .Some(uv0), .None, .None).node.xyz()
+    let a = three.nodes.texture(.Some(tex.clone()), .Some(uv1), .None, .None).node.xyz()
+    let b = three.nodes.texture(.Some(tex.clone()), .Some(uv2), .None, .None).node.xyz()
+    let c = three.nodes.texture(.Some(tex.clone()), .Some(uv3), .None, .None).node.xyz()
+    let basis = three.nodes.mat3(a, b, c).toVar()
+    let curve_normal_assign = three.nodes.varyingProperty("vec3", "curveNormal").assign(basis.mul(three.nodes.normalLocal(builder)))
+    let bent = basis.mul(three.nodes.vec3(world_pos.x().mul(x_weight), world_pos.y(), world_pos.z())).add(spine_pos)
+    let stack = three.nodes.stack_node(.None)
+    let s1 = three.nodes.stack_add_to_stack(stack, curve_normal_assign, - 1i64)
+    return three.nodes.stack_set_output(s1, bent)
+}
+
+/// `modifyShader( material, uniforms, numberOfCurves )` — builds the TSL position graph
+/// and assigns `material.positionNode` / `material.normalNode` (the `curveNormal`
+/// varying), returning the position node.
+pub fn modifyShaderGPU(material: three.materials.nodes.NodeMaterial, uniforms: SpineUniformsGPU, numberOfCurves: u64) -> Option<three.nodes.Node> {
+    let builder = three.nodes.NodeBuilder.new()
+    let position_node = modifyShaderGPUWithBuilder(uniforms, numberOfCurves, builder)
+    let normal_node = three.nodes.varyingProperty("vec3", "curveNormal")
+    material.positionNode = .Some(position_node.clone())
+    material.normalNode = .Some(normal_node)
+    return .Some(position_node)
 }
 
 pub struct FlowGPU {
