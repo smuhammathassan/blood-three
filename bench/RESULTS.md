@@ -1685,3 +1685,132 @@ blood test src/examples/jsm/loaders    346/346 passed
 - **USDZExporter** (from Round 13): per-property `"${...}"` interpolation in
   `USDNode.addProperty` / `addPropertyMeta` and time-sample builders still allocate per
   line (not touched this round).
+
+## Round 17 — GLTF accessor views, EXR emit/chunks, mergeVertices stack quantize, unwrapUVs numeric keys, loader/USDZ/PLY cleanup (w168-perf17)
+
+Baseline = fresh scratch copy of the shared repo at start (Round 15 code, `blood run
+--release bench_exporters.main`); after = same scratch with the changes below. All 14
+existing case checksums are identical, plus two new cases (`USDZExporter sphere 8x6`,
+`unwrapUVs box`, 500/200 iters) whose checksums are identical before/after.
+
+### Changes
+1. **`GLTFExporter.blood`** — `gltf_process_accessor` is now a thin wrapper over
+   `gltf_process_accessor_range(w, attr: view BufferAttribute, start, count, isIndex)`
+   (typed F64/U16/U32/I8/I16/I32 fast paths write `[start, start+count)` straight into
+   `w.bin`; normalized attributes keep the old fallback path so their output is
+   unchanged). New `gltf_process_accessor_f64` writes a raw `[f64]` slice accessor
+   directly (animations `times`/`values`, skin `inverseBindMatrices` no longer clone
+   their `Vec`s into a `BufferAttribute`); `gltf_process_accessor_u16` writes the
+   JOINTS_0 U16 accessor from any integer attribute without the intermediate attribute;
+   `gltf_process_accessor_sequential` writes group indices directly (no `Vec<u32>`);
+   multi-material group index ranges use `gltf_process_accessor_range` (no
+   `gltf_attr_slice` copy); relative morph targets pass views (no attribute clone).
+   `gltf_attr_component_type` / `gltf_attr_value` / `gltf_attr_subtract` take views.
+2. **`ExportCommon.blood`** — `jw_num` appends through `push_js_json_num` (no
+   `js_json_num` string per number); `jw_u64` / `jw_i64` use `Builder.push_u64/push_i64`.
+   Output bytes identical.
+3. **`EXRExporter.blood`** — fixed-Huffman literals use a branchless 8-bit bit-reverse
+   (`exr_rev8`) instead of the per-bit loop; length/distance code search is a binary
+   search in `exr_emit_match` (same index as the old 29/30-entry scan, no array-param
+   copy); LZ77 match extension compares 4 bytes at a time; `parse` writes the header
+   first, reserves the offset table, compresses each block straight into the output
+   `Bytes` and patches the offset table with `slice_mut` — no `Vec<Vec<u8>>` chunk list
+   and no second copy of the chunk payload.
+4. **`BufferGeometryUtils.blood`** — `mergeVertices` has an all-F64 fast path: hoisted
+   `view Vec<f64>` slices per attribute (`Vec<[f64]>`, item sizes in a stack array) and
+   a stack quantization buffer (`[f64; 4096]`) — the heap quantized intermediate is gone
+   for geometries up to 4096 components; larger / non-F64 / normalized geometries use
+   the previous heap `Vec` path unchanged.
+5. **`unwrapUVs.blood`** — weld / edge / vertex / rebuild-lookup maps are keyed by
+   `@derive(Copy, Eq, Hash)` numeric structs (`UwPointKey` f64 bits, `u64` edge key
+   `(min<<32)|max`, `UwVertexKey`, `UwLookupKey`) instead of `"${...}"` strings;
+   `uw_rebuildGeometry` builds the result geometry field-by-field instead of
+   `result.to_copy(geometry)` (no deep clone of every attribute right before replacing
+   it; morph attributes still cloned as before); `uw_remapAttribute` has an F64 copy
+   fast path.
+6. **`GLTFLoader.blood`** — remaining `gl_at` / `gl_at_v` call sites (~16: bounds,
+   camera, skin, joint bone, node transform, instanced mesh, skinned mesh, node object,
+   pointer names, animation load/decode) use `gl_view_at` / `get_view` / `at_view` and
+   `gl_opt_u64_v`; `gl_apply_node_transform` takes a view and reads via `gl_f64_view`;
+   `gl_accessor_values_v` hoists the buffer slice and fills typed runs per
+   componentType (one dispatch per accessor instead of per component
+   `gl_read_component`); `gl_f32` is `std.f32.from_bits(...).to_f64()` (no `pow` per
+   component); `gl_u32/i32/u16/i16/f32` take `[u8]` slices.
+7. **`PLYLoader.blood`** — `ply_apply_element` computes vertex/face colors with
+   `three.math.SRGBToLinear` directly (no `Color.new` + `setRGB` per colored vertex);
+   `ply_make_layout` preallocates the per-element `typeCodes`/`countCodes`/`itemCodes`
+   Vecs with `properties.len()`.
+8. **`USDZExporter.blood`** — new `USDNode.addPropertyBuilder` /
+   `addPropertyMetaBuilder`; `usdz_vector3_array_view_into`, `usdz_vector3_array_into`,
+   `usdz_vector2_array_into`, `usdz_mesh_vertex_count_into`,
+   `usdz_mesh_vertex_indices_into`, `usdz_build_matrix_into` write into a `Builder`;
+   mesh geometry properties (counts, indices, points, normals, uv/uv1/color) and
+   transform (matrix / translate / orient / scale) build one `Builder` each instead of
+   nested `"${...}"` interpolation (the old string helpers remain as wrappers).
+9. **`bench/exporters_bench.blood`** — new cases `USDZExporter sphere 8x6` (500 iters)
+   and `unwrapUVs box` (200 iters).
+
+### exporters_bench — before → after (deterministic columns; ns/op is load-noisy)
+
+| benchmark | before allocs / bytes per op | after allocs / bytes per op |
+|---|---:|---:|
+| GLTFExporter JSON (sphere 8x6) | 48.000 / 84 904 | 48.000 / 84 904 (checksum identical) |
+| GLTFExporter GLB (sphere 8x6) | 48.000 / 71 592 | 48.000 / 71 592 (checksum identical) |
+| EXRExporter 16x16 half ZIP | 10.000 / 282 728 | 10.000 / **282 712** |
+| EXRExporter 16x16 half RLE | 37.000 / 16 040 | 37.000 / **15 784** |
+| mergeVertices sphere 8x6 non-indexed | 16.105 / 29 604.4 | 16.105 / **14 308.4** (-52%) |
+| USDZExporter sphere 8x6 (new) | 252.022 / 195 477.7 | **243.022 / 178 013.7** (-9 allocs, -9% bytes) |
+| unwrapUVs box (new) | 1 027.060 / 130 319.2 | **1 019.060 / 125 839.2** (-8 allocs, -3.4% bytes) |
+
+Timing (median / best ns/op) was measured in paired back-to-back runs on the shared
+machine (load average 5–8, medians swing ±30% between runs): GLTF JSON 16 814→16 959
+(best 16 632→16 903), GLB 12 998→13 072, mergeVertices 7 346→9 147 in the noisiest pair
+and 8 481 vs 8 455 in an earlier pair (equal within noise), EXR ZIP 21 479→24 931
+(best 21 027→22 170; ZIP time is dominated by the 256 KB head/prev table init, not the
+emitter), EXR RLE 11 922→15 434 (code path untouched apart from header/chunk order;
+noise), USDZ 32 174→46 334 and unwrapUVs 45 974→51 356 (both moved with load; only the
+allocs/bytes columns are conclusive). GLTFExporter animation/skin/group/morph accessors
+and loader changes are not covered by this bench (the sphere case has no animation, skin,
+morph targets or groups).
+
+### Tests (fresh scratch copy with all Round 17 files)
+
+```
+blood test src/examples/jsm/exporters   55/55 passed
+blood test src/examples/jsm/utils       93/93 passed
+blood test src/examples/jsm/loaders    346/346 passed
+```
+
+### Remaining ideas
+- **GLTFExporter**: normalized attributes still take the old per-value
+  `gltf_attr_value` / `gltf_write_component` fallback (and its existing
+  double-normalize behavior was kept so output bytes do not change; a deliberate fix
+  would need a test); `gltf_process_accessor` still allocates a `Vec<f64>` for
+  `min`/`max` per accessor (stack arrays for itemSize ≤ 4 would drop 2 allocs per
+  accessor); JSON writer keys/strings still go through `jw_escaped_into` per key.
+- **EXR**: LZ77 time is dominated by allocating + zero-initializing the 2×32 768-entry
+  `head`/`prev` tables per block (256 KB zero fill per `exr_compress_zip` call); a
+  reusable per-parse table (or a smaller hash table for small blocks, which changes the
+  compressed bytes) would be the next win; `exr_reorder_and_predict`/`exr_reorganize`
+  still allocate their temporary `Vec<u8>` per block.
+- **BufferGeometryUtils**: `mergeGeometries` still calls `keys_view()` per geometry and
+  resolves attributes by name (`get_view(name)`) in every pass — a per-attribute index
+  plan (and iterating `attributes.for_each`) would avoid the per-geometry key slices;
+  `bgu_remap_attribute`'s non-F64 fallback is still per-component `get_f64`/`set_f64`.
+- **unwrapUVs**: `edges.get(key)` / `edges.keys_view()` still iterate string-free but
+  `Map<u64, Vec<UwEdgeRef>>::get` clones the edge list per edge; `uw_parameterize`
+  clones `uv` for `candidate`; `uw_growCharts` clones each face's `neighbors` Vec per
+  BFS step; `uw_readMeshBody` still pushes `Vector3`s into `record.points` and clones
+  face normals per face.
+- **GLTFLoader**: `gl_ext` (owned) is still used in a few places (e.g. `gl_load_lights`
+  clones the whole `KHR_lights_punctual` extension and its lights array); `gl_arr_at`
+  still clones whole arrays in `gl_load_lights`, `gl_node_is_joint`,
+  `gl_build_primitive_geometry` attribute helpers; `gl_component_array` still converts
+  F64 values into typed arrays element by element.
+- **PLYLoader**: the per-element scalar/list temp `Vec`s and per-vertex `PlyCustomResolved`
+  lookups in `ply_apply_element` remain; `ply_attr_from_f64` (non-owned path) still
+  copies values element by element.
+- **USDZExporter**: time-sample builders (`usdz_build_vector3_time_samples`,
+  `usdz_build_quaternion_time_samples`) and the material/texture property strings still
+  use `"${...}"` interpolation; `usdz_node_to_string` clones each child node
+  (`n.children[c].clone()`) and builds `usd_pad_str` per node.

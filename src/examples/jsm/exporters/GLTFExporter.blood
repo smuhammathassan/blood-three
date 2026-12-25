@@ -674,7 +674,7 @@ fn gltf_write_component(mut out: Vec<u8>, componentType: u64, v: f64) {
     }
 }
 
-fn gltf_attr_component_type(attr: three.core.BufferAttribute) -> u64 {
+fn gltf_attr_component_type(attr: view three.core.BufferAttribute) -> u64 {
     match attr.array {
         .F64(_) => return GLTF_FLOAT
         .I32(_) => return GLTF_INT
@@ -696,7 +696,7 @@ fn gltf_accessor_type(itemSize: u64) -> str {
     return "SCALAR"
 }
 
-fn gltf_attr_value(attr: three.core.BufferAttribute, i: u64, a: u64) -> f64 {
+fn gltf_attr_value(attr: view three.core.BufferAttribute, i: u64, a: u64) -> f64 {
     let value: f64 = if attr.itemSize > 4u64 {
         attr.array.get_f64(i * attr.itemSize + a)
     } else {
@@ -708,38 +708,9 @@ fn gltf_attr_value(attr: three.core.BufferAttribute, i: u64, a: u64) -> f64 {
     return value
 }
 
-/// Slices `[start, start + count)` items out of an attribute, keeping its typed array.
-fn gltf_attr_slice(attr: three.core.BufferAttribute, start: u64, count: u64) -> three.core.BufferAttribute {
-    let s = start * attr.itemSize
-    let n = count * attr.itemSize
-    let arr: three.core.AttributeArray = .F64(Vec.new<f64>())
-    match attr.array {
-        .F64(v) => { arr = .F64(v.slice(s, s + n)) }
-        .U32(v) => { arr = .U32(v.slice(s, s + n)) }
-        .U16(v) => { arr = .U16(v.slice(s, s + n)) }
-        .U8(v) => { arr = .U8(v.slice(s, s + n)) }
-        .I8(v) => { arr = .I8(v.slice(s, s + n)) }
-        .I16(v) => { arr = .I16(v.slice(s, s + n)) }
-        .I32(v) => { arr = .I32(v.slice(s, s + n)) }
-    }
-    return three.core.BufferAttribute.new(arr, attr.itemSize, attr.normalized)
-}
-
-/// `toTypedBufferAttribute( attribute, Uint16Array )` for JOINTS_0.
-fn gltf_attr_to_u16(attr: three.core.BufferAttribute) -> three.core.BufferAttribute {
-    let out = Vec.new<u16>()
-    let n = attr.count * attr.itemSize
-    let i: u64 = 0u64
-    while i < n {
-        out.push((attr.array.get_f64(i).to_i64() & 65535).to_u16())
-        i += 1u64
-    }
-    return three.core.BufferAttribute.new(.U16(out), attr.itemSize, false)
-}
-
 /// `attribute - baseAttribute` componentwise (used for non-relative morph targets).
-fn gltf_attr_subtract(attr: three.core.BufferAttribute, base: three.core.BufferAttribute) -> three.core.BufferAttribute {
-    let out = Vec.new<f64>()
+fn gltf_attr_subtract(attr: view three.core.BufferAttribute, base: view three.core.BufferAttribute) -> three.core.BufferAttribute {
+    let out = Vec.with_capacity<f64>(attr.count * attr.itemSize)
     let i: u64 = 0u64
     while i < attr.count {
         let a: u64 = 0u64
@@ -752,20 +723,173 @@ fn gltf_attr_subtract(attr: three.core.BufferAttribute, base: three.core.BufferA
     return three.core.BufferAttribute.new(.F64(out), attr.itemSize, false)
 }
 
-/// Sequential indices `start .. start + count` (Uint32).
-fn gltf_sequential_indices(start: u64, count: u64) -> three.core.BufferAttribute {
-    let out = Vec.new<u32>()
+/// Sequential indices `start .. start + count` (Uint32) written straight into the bin
+/// buffer as an accessor (no intermediate `Vec<u32>` / BufferAttribute).
+fn gltf_process_accessor_sequential(mut w: GltfWriter, start: u64, count: u64) -> Option<u64> {
+    if count == 0u64 {
+        return .None
+    }
+    let byteLength = padded_buffer_size(count * 4u64)
+    let bufferViewIndex = w.bufferViews.len()
+    let byteOffset = w.bin.len()
+    w.bin.reserve(byteLength)
     let i: u64 = 0u64
     while i < count {
-        out.push((start + i).to_u32())
+        w.bin.push_u32_le((start + i).to_u32())
         i += 1u64
     }
-    return three.core.BufferAttribute.new(.U32(out), 1u64, false)
+    while w.bin.len() < byteOffset + byteLength {
+        w.bin.push(0u8)
+    }
+    w.bufferViews.push(GltfBufView {
+        byteOffset: byteOffset,
+        byteLength: byteLength,
+        byteStride: .None,
+        target: .Some(GLTF_ELEMENT_ARRAY_BUFFER),
+    })
+    let minVals = Vec.new<f64>()
+    minVals.push(start.to_f64())
+    let maxVals = Vec.new<f64>()
+    maxVals.push((start + count - 1u64).to_f64())
+    let accessorIndex = w.accessors.len()
+    w.accessors.push(GltfAccessor {
+        bufferView: bufferViewIndex,
+        componentType: GLTF_UNSIGNED_INT,
+        count: count,
+        type_: "SCALAR",
+        normalized: false,
+        min: minVals,
+        max: maxVals,
+    })
+    return .Some(accessorIndex)
+}
+
+/// Accessor entry point for a raw F64 (float) slice: writes the accessor without
+/// building a `BufferAttribute` / cloning the `Vec` (animations, skins).
+fn gltf_process_accessor_f64(mut w: GltfWriter, vals: [f64], itemSize: u64, isIndex: bool) -> Option<u64> {
+    if itemSize == 0u64 {
+        return .None
+    }
+    let count = vals.len() / itemSize
+    if count == 0u64 {
+        return .None
+    }
+    let componentType = GLTF_FLOAT
+    let minVals = Vec.filled<f64>(itemSize, std.f64.INFINITY)
+    let maxVals = Vec.filled<f64>(itemSize, std.f64.NEG_INFINITY)
+    let mutStride = itemSize * 4u64
+    let target = if isIndex { GLTF_ELEMENT_ARRAY_BUFFER } else { GLTF_ARRAY_BUFFER }
+    let byteStride = if target == GLTF_ARRAY_BUFFER { ((mutStride + 3u64) / 4u64) * 4u64 } else { mutStride }
+    let byteLength = padded_buffer_size(count * byteStride)
+    let bufferViewIndex = w.bufferViews.len()
+    let byteOffset = w.bin.len()
+    w.bin.reserve(byteLength)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * itemSize
+        let a: u64 = 0u64
+        while a < itemSize {
+            let v = vals[base + a]
+            if v < minVals[a] { minVals[a] = v }
+            if v > maxVals[a] { maxVals[a] = v }
+            w.bin.push_u32_le(std.f32.to_bits(std.f64.to_f32(v)))
+            a += 1u64
+        }
+        i += 1u64
+    }
+    while w.bin.len() < byteOffset + byteLength {
+        w.bin.push(0u8)
+    }
+    w.bufferViews.push(GltfBufView {
+        byteOffset: byteOffset,
+        byteLength: byteLength,
+        byteStride: if target == GLTF_ARRAY_BUFFER { .Some(byteStride) } else { .None },
+        target: .Some(target),
+    })
+    let accessorIndex = w.accessors.len()
+    w.accessors.push(GltfAccessor {
+        bufferView: bufferViewIndex,
+        componentType: componentType,
+        count: count,
+        type_: gltf_accessor_type(itemSize),
+        normalized: false,
+        min: minVals,
+        max: maxVals,
+    })
+    return .Some(accessorIndex)
+}
+
+/// JOINTS_0 conversion: writes an UNSIGNED_SHORT accessor from any integer attribute
+/// (`toTypedBufferAttribute( attribute, Uint16Array )`) with no intermediate attribute.
+fn gltf_process_accessor_u16(mut w: GltfWriter, attr: view three.core.BufferAttribute, isIndex: bool) -> Option<u64> {
+    let count = attr.count
+    if count == 0u64 {
+        return .None
+    }
+    let itemSize = attr.itemSize
+    let componentType = GLTF_UNSIGNED_SHORT
+    let minVals = Vec.filled<f64>(itemSize, std.f64.INFINITY)
+    let maxVals = Vec.filled<f64>(itemSize, std.f64.NEG_INFINITY)
+    let mutStride = itemSize * 2u64
+    let target = if isIndex { GLTF_ELEMENT_ARRAY_BUFFER } else { GLTF_ARRAY_BUFFER }
+    let byteStride = if target == GLTF_ARRAY_BUFFER { ((mutStride + 3u64) / 4u64) * 4u64 } else { mutStride }
+    let byteLength = padded_buffer_size(count * byteStride)
+    let bufferViewIndex = w.bufferViews.len()
+    let byteOffset = w.bin.len()
+    w.bin.reserve(byteLength)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * itemSize
+        let a: u64 = 0u64
+        while a < itemSize {
+            let u = (attr.array.get_f64(base + a).to_i64() & 65535).to_u16()
+            let v = u.to_f64()
+            if v < minVals[a] { minVals[a] = v }
+            if v > maxVals[a] { maxVals[a] = v }
+            w.bin.push_u16_le(u)
+            a += 1u64
+        }
+        if mutStride < byteStride {
+            let pad = byteStride - mutStride
+            let p: u64 = 0u64
+            while p < pad {
+                w.bin.push(0u8)
+                p += 1u64
+            }
+        }
+        i += 1u64
+    }
+    while w.bin.len() < byteOffset + byteLength {
+        w.bin.push(0u8)
+    }
+    w.bufferViews.push(GltfBufView {
+        byteOffset: byteOffset,
+        byteLength: byteLength,
+        byteStride: if target == GLTF_ARRAY_BUFFER { .Some(byteStride) } else { .None },
+        target: .Some(target),
+    })
+    let accessorIndex = w.accessors.len()
+    w.accessors.push(GltfAccessor {
+        bufferView: bufferViewIndex,
+        componentType: componentType,
+        count: count,
+        type_: gltf_accessor_type(itemSize),
+        normalized: false,
+        min: minVals,
+        max: maxVals,
+    })
+    return .Some(accessorIndex)
 }
 
 /// `processAccessor( attribute, geometry?, start = 0, count = attribute.count )`.
 fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, isIndex: bool) -> Option<u64> {
-    let count = attr.count
+    return gltf_process_accessor_range(mut w, attr, 0u64, attr.count, isIndex)
+}
+
+/// Accessor for `[start, start + count)` items of `attr` (no attribute slice copy).
+fn gltf_process_accessor_range(mut w: GltfWriter, attr: view three.core.BufferAttribute, start: u64, countIn: u64, isIndex: bool) -> Option<u64> {
+    let avail = if start < attr.count { attr.count - start } else { 0u64 }
+    let count = if countIn < avail { countIn } else { avail }
     if count == 0u64 {
         return .None
     }
@@ -789,7 +913,7 @@ fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, is
     if fast && attr.array is .F64(av) {
         let i: u64 = 0u64
         while i < count {
-            let base = i * itemSize
+            let base = (start + i) * itemSize
             let a: u64 = 0u64
             while a < itemSize {
                 let v = av[base + a]
@@ -805,7 +929,7 @@ fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, is
     if !done && fast && componentType == GLTF_UNSIGNED_SHORT && attr.array is .U16(iv) {
         let i: u64 = 0u64
         while i < count {
-            let base = i * itemSize
+            let base = (start + i) * itemSize
             let a: u64 = 0u64
             while a < itemSize {
                 let v = iv[base + a].to_f64()
@@ -821,7 +945,7 @@ fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, is
     if !done && fast && componentType == GLTF_UNSIGNED_INT && attr.array is .U32(jv) {
         let i: u64 = 0u64
         while i < count {
-            let base = i * itemSize
+            let base = (start + i) * itemSize
             let a: u64 = 0u64
             while a < itemSize {
                 let v = jv[base + a].to_f64()
@@ -834,13 +958,62 @@ fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, is
         }
         done = true
     }
+    // Non-normalized integer attributes (I8 / I16 / I32): direct typed writes.
+    if !done && fast && componentType == GLTF_BYTE && attr.array is .I8(kv) {
+        let i: u64 = 0u64
+        while i < count {
+            let base = (start + i) * itemSize
+            let a: u64 = 0u64
+            while a < itemSize {
+                let v = kv[base + a].to_f64()
+                if v < minVals[a] { minVals[a] = v }
+                if v > maxVals[a] { maxVals[a] = v }
+                w.bin.push((kv[base + a].to_i64() & 255i64).to_u8())
+                a += 1u64
+            }
+            i += 1u64
+        }
+        done = true
+    }
+    if !done && fast && componentType == GLTF_SHORT && attr.array is .I16(lv) {
+        let i: u64 = 0u64
+        while i < count {
+            let base = (start + i) * itemSize
+            let a: u64 = 0u64
+            while a < itemSize {
+                let v = lv[base + a].to_f64()
+                if v < minVals[a] { minVals[a] = v }
+                if v > maxVals[a] { maxVals[a] = v }
+                w.bin.push_u16_le((lv[base + a].to_i64() & 65535i64).to_u32().to_u16())
+                a += 1u64
+            }
+            i += 1u64
+        }
+        done = true
+    }
+    if !done && fast && componentType == GLTF_INT && attr.array is .I32(mv) {
+        let i: u64 = 0u64
+        while i < count {
+            let base = (start + i) * itemSize
+            let a: u64 = 0u64
+            while a < itemSize {
+                let v = mv[base + a].to_f64()
+                if v < minVals[a] { minVals[a] = v }
+                if v > maxVals[a] { maxVals[a] = v }
+                w.bin.push_u32_le((mv[base + a].to_i64() & 4294967295i64).to_u32())
+                a += 1u64
+            }
+            i += 1u64
+        }
+        done = true
+    }
     if !done {
         // getMinMax
         let i: u64 = 0u64
         while i < count {
             let a: u64 = 0u64
             while a < itemSize {
-                let v = gltf_attr_value(attr, i, a)
+                let v = gltf_attr_value(attr, start + i, a)
                 if v < minVals[a] { minVals[a] = v }
                 if v > maxVals[a] { maxVals[a] = v }
                 a += 1u64
@@ -852,7 +1025,7 @@ fn gltf_process_accessor(mut w: GltfWriter, attr: three.core.BufferAttribute, is
             let before = w.bin.len()
             let a: u64 = 0u64
             while a < itemSize {
-                let v = gltf_attr_value(attr, i2, a)
+                let v = gltf_attr_value(attr, start + i2, a)
                 gltf_write_component(mut w.bin, componentType, v)
                 a += 1u64
             }
@@ -1223,7 +1396,7 @@ fn gltf_process_material(mut w: GltfWriter, material: GLTFMaterial) -> u64 {
 fn gltf_push_attr(mut w: GltfWriter, mut attrs: Vec<GltfAttrPair>, name: str, attrOpt: Option<three.core.BufferAttribute>, defaultItemSize: u64) {
     let _ = defaultItemSize
     if attrOpt is .Some(attr) {
-        let acc = gltf_process_accessor(mut w, attr, false)
+        let acc = gltf_process_accessor_range(mut w, attr, 0u64, attr.count, false)
         if acc is .Some(_) {
             attrs.push(GltfAttrPair { name: name.clone(), accessor: acc ?? 0u64 })
         }
@@ -1250,12 +1423,11 @@ fn gltf_process_mesh(mut w: GltfWriter, mesh: GLTFMesh) -> Option<u64> {
         gltf_push_attr(mut w, mut baseAttrs, "TEXCOORD_0", prim.uvs, 2u64)
         gltf_push_attr(mut w, mut baseAttrs, "COLOR_0", prim.colors, 3u64)
         if prim.joints is .Some(attr) {
-            let converted = match attr.array {
-                .U16(_) => attr.clone()
-                .U8(_) => attr.clone()
-                _ => gltf_attr_to_u16(attr)
+            let acc = match attr.array {
+                .U16(_) => gltf_process_accessor_range(mut w, attr, 0u64, attr.count, false)
+                .U8(_) => gltf_process_accessor_range(mut w, attr, 0u64, attr.count, false)
+                _ => gltf_process_accessor_u16(mut w, attr, false)
             }
-            let acc = gltf_process_accessor(mut w, converted, false)
             if acc is .Some(_) {
                 baseAttrs.push(GltfAttrPair { name: "JOINTS_0", accessor: acc ?? 0u64 })
             }
@@ -1273,24 +1445,20 @@ fn gltf_process_mesh(mut w: GltfWriter, mesh: GLTFMesh) -> Option<u64> {
             let target = prim.targets[ti]
             let tdef = GltfPrimTarget {}
             if target.positions is .Some(mutAttr) {
-                let rel = if mesh.morphTargetsRelative {
-                    mutAttr.clone()
-                } else if prim.positions is .Some(base) {
-                    gltf_attr_subtract(mutAttr, base)
+                if !mesh.morphTargetsRelative && prim.positions is .Some(base) {
+                    let rel = gltf_attr_subtract(mutAttr, base)
+                    tdef.position = gltf_process_accessor(mut w, rel, false)
                 } else {
-                    mutAttr.clone()
+                    tdef.position = gltf_process_accessor_range(mut w, mutAttr, 0u64, mutAttr.count, false)
                 }
-                tdef.position = gltf_process_accessor(mut w, rel, false)
             }
             if target.normals is .Some(mutAttr) {
-                let rel = if mesh.morphTargetsRelative {
-                    mutAttr.clone()
-                } else if prim.normals is .Some(base) {
-                    gltf_attr_subtract(mutAttr, base)
+                if !mesh.morphTargetsRelative && prim.normals is .Some(base) {
+                    let rel = gltf_attr_subtract(mutAttr, base)
+                    tdef.normal = gltf_process_accessor(mut w, rel, false)
                 } else {
-                    mutAttr.clone()
+                    tdef.normal = gltf_process_accessor_range(mut w, mutAttr, 0u64, mutAttr.count, false)
                 }
-                tdef.normal = gltf_process_accessor(mut w, rel, false)
             }
             if tdef.position is .Some(_) || tdef.normal is .Some(_) {
                 baseTargets.push(tdef)
@@ -1321,13 +1489,13 @@ fn gltf_process_mesh(mut w: GltfWriter, mesh: GLTFMesh) -> Option<u64> {
                 primDef.mode = prim.mode ?? GLTF_TRIANGLES
                 primDef.attributes = baseAttrs.clone()
                 primDef.targets = baseTargets.clone()
-                let indicesAttr = if prim.indices is .Some(full) {
+                let acc = if prim.indices is .Some(full) {
                     let start = if group.start > full.count { full.count } else { group.start }
                     let count = group.count
                     if count == 0u64 || start + count > full.count {
                         count = full.count - start
                     }
-                    gltf_attr_slice(full, start, count)
+                    gltf_process_accessor_range(mut w, full, start, count, true)
                 } else {
                     let vertexCount = if prim.positions is .Some(pos) { pos.count } else { 0u64 }
                     let start = if group.start > vertexCount { vertexCount } else { group.start }
@@ -1335,9 +1503,8 @@ fn gltf_process_mesh(mut w: GltfWriter, mesh: GLTFMesh) -> Option<u64> {
                     if count == 0u64 || start + count > vertexCount {
                         count = vertexCount - start
                     }
-                    gltf_sequential_indices(start, count)
+                    gltf_process_accessor_sequential(mut w, start, count)
                 }
-                let acc = gltf_process_accessor(mut w, indicesAttr, true)
                 if acc is .Some(_) {
                     primDef.indices = acc
                 }
@@ -1380,10 +1547,8 @@ fn gltf_process_animation(mut w: GltfWriter, anim: GLTFAnimation) {
         if ch.node < w.nodes.len() && validPath && ch.times.len() > 0u64 {
             let itemSize = ch.values.len() / ch.times.len()
             if itemSize > 0u64 {
-                let timesAttr = three.core.BufferAttribute.new(.F64(ch.times.clone()), 1u64, false)
-                let valuesAttr = three.core.BufferAttribute.new(.F64(ch.values.clone()), itemSize, false)
-                let inputAcc = gltf_process_accessor(mut w, timesAttr, false)
-                let outputAcc = gltf_process_accessor(mut w, valuesAttr, false)
+                let inputAcc = gltf_process_accessor_f64(mut w, ch.times.view_of(), 1u64, false)
+                let outputAcc = gltf_process_accessor_f64(mut w, ch.values.view_of(), itemSize, false)
                 if inputAcc is .Some(_) && outputAcc is .Some(_) {
                     def.samplers.push(GltfAnimSamplerDef {
                         input: inputAcc ?? 0u64,
@@ -1412,8 +1577,7 @@ fn gltf_process_skin(mut w: GltfWriter, skin: GLTFSkin) -> Option<u64> {
     if skin.inverseBindMatrices.len() < skin.joints.len() * 16u64 {
         return .None
     }
-    let attr = three.core.BufferAttribute.new(.F64(skin.inverseBindMatrices.clone()), 16u64, false)
-    let acc = gltf_process_accessor(mut w, attr, false)
+    let acc = gltf_process_accessor_f64(mut w, skin.inverseBindMatrices.view_of(), 16u64, false)
     if acc is .None {
         return .None
     }
