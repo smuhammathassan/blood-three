@@ -292,7 +292,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated after w109; WGSL round 3 w120, w151, w147; docs refresh round 4 at HEAD `ee9e3bc`)
+## Remaining gaps (updated after w109; WGSL round 3 w120, w151, w147; docs refresh round 4 at HEAD `1d84531`)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -319,7 +319,12 @@ WGSL texture identity dedupe (single binding) and suffixed colliding texture nam
 delegate to the embedded common `Renderer`; the animation-loop test expectation was
 corrected to frame 3; `WGSLNodeGraph` O(n²) clone removal cut its test from 75 s to
 1.5 s). Current blocks at HEAD: webgpu 239, webgpu/nodes 76, common 169. No full
-sweep has been re-run since v3; the post-v3 TSL fixes (w159 discarded assigns, w167
+sweep has been re-run since v3. **Perf round 16 (w166)** targeted this layer
+(`bench/webgpu_bench.blood`): `NodeBuilder` clone removal from the traversal hot
+path, `graphCountUsage` rewrite and a top-level structural key cache cut the
+`WGSLNodeGraph` standard graph 413 ms → 74.5 ms, physical 514 ms → 94 ms, bytes
+3.69 GB → 420 MB, basic 253 µs → 168 µs with identical WGSL checksums (only
+`WGSLNodeGraph.blood` changed). The post-v3 TSL fixes (w159 discarded assigns, w167
 `ConditionalNode` statement branches + real Denoise accumulations, w169 `curlNoise`/
 `Discard`/`TAAUtils`/POM/HHW/`VolumetricLightingModel`/`StackNode` statement
 `Operator`/`Math`) also affect the node graphs the traversal walks. **Audit-46 is in

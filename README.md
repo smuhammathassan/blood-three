@@ -16,13 +16,13 @@ under `three/examples/jsm`, revision `0fe7e6b`).
 
 ## Status
 
-Snapshot (**2026-12-26, HEAD `ee9e3bc`** — docs refresh round 4, final accuracy pass
-after verified sweep v3 at `07043cc`; waves w103–w169 have landed, perf rounds 12 / 16
-/ 18 (w160 / w166 / w170) and audit-46 are in flight. Re-run the commands below for
-current numbers):
+Snapshot (**2026-12-26, HEAD `1d84531`** — docs refresh round 4, final accuracy pass
+after verified sweep v3 at `07043cc`; waves w103–w169 have landed, perf rounds 12 /
+18 (w160 / w170) and audit-46 are in flight. Re-run the commands below for current
+numbers):
 
 - **1,122** source `.blood` files and **898** `*_tests.blood` files = **2,020** files
-- **421,327 lines** total (**304,997** source + **116,330** tests), **4,580**
+- **421,455 lines** total (**305,125** source + **116,330** tests), **4,580**
   `test "..." { }` blocks, 0 empty files
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.
@@ -73,9 +73,9 @@ current numbers):
     (via `Addons.blood`).
 - 1 C file: `src/renderers/gl/gl_stub.c` (link stub for the `gl_*` FFI imports)
 - 1 JS glue + demo + build script under `web/` (`gl_glue.js` 730 lines, `demo.html`,
-  `build.sh`), 12 benchmark files under `bench/` (11 run by `bench/run.sh` by default —
+  `build.sh`), 13 benchmark files under `bench/` (12 run by `bench/run.sh` by default —
   `math`, `geometry`, `geomutils`, `raycast`, `alloc`, `scene`, `animation`, `render`,
-  `nodes`, `loaders`, `exporters`; `post_bench` is run directly as
+  `nodes`, `webgpu`, `loaders`, `exporters`; `post_bench` is run directly as
   `blood run --release bench_post.main`) plus `run.sh`, `package.blood`,
   `RESULTS.md` (see [bench/RESULTS.md](bench/RESULTS.md))
 
@@ -212,8 +212,11 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
     Tube 1.4×, Lathe 1.8×, Extrude 1.3×, Earcut/triangulate allocs −80%).
   - **w159 `tslscan`**: TSL discarded-assign fixes in 17 nodes +
     `ReprojectedBeauty.reproject` real graph.
-  - **w160 / w166 / w170 perf rounds 12 / 16 / 18 — in flight** (no RESULTS.md
-    sections yet).
+  - **w160 / w170 perf rounds 12 / 18 — in flight** (no RESULTS.md sections yet);
+    **w166 perf round 16 landed** (WebGPU layer CPU perf, `bench/webgpu_bench.blood`:
+    `WGSLNodeGraph` standard graph 413 ms → 74.5 ms, physical 514 ms → 94 ms, bytes
+    3.69 GB → 420 MB, basic 253 µs → 168 µs; builder moves, `graphCountUsage`
+    rewrite, top-level key cache; checksums identical; webgpu tests 239/239).
   - **w161 perf round 13** (exporters/utils: EXR 167–297×, PLY ascii 1.75× allocs
     −94%, GLTF JSON 2.1×, mergeGeometries 2.3×, OBJ sphere 1.6×, KTX2 1.65×).
   - **w163 perf round 14** (texture upload ~9×, `WebGLUniforms.upload` 2.4× allocs
@@ -407,14 +410,14 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
   (see [docs/renderer-webgpu.md](docs/renderer-webgpu.md)).
 - **`src/examples/demo/SceneDemo.blood`** (+ 8 test blocks) — end-to-end smoke test
   of the ported public API.
-- **`bench/`** — 12 benchmark files: `math_bench`, `geometry_bench`,
+- **`bench/`** — 13 benchmark files: `math_bench`, `geometry_bench`,
   `geometry_utils_bench`, `raycast_bench`, `alloc_bench`, `scene_bench`,
-  `animation_bench`, `render_bench`, `nodes_bench`, `loaders_bench`,
+  `animation_bench`, `render_bench`, `nodes_bench`, `webgpu_bench`, `loaders_bench`,
   `exporters_bench`, `post_bench` (+ `package.blood`, `run.sh`, `RESULTS.md`).
-  `run.sh` defaults to 11 targets (`post_bench` is run directly:
+  `run.sh` defaults to 12 targets incl. `webgpu` (`post_bench` is run directly:
   `blood run --release bench_post.main`). [bench/RESULTS.md](bench/RESULTS.md) has
-  sections for **Rounds 1, 2, 4–11, 13–15 and 17** (no Round-3 section; Rounds
-  12 / 16 / 18 = w160 / w166 / w170 are **in flight**):
+  sections for **Rounds 1, 2, 4–11 and 13–17** (no Round-3 section; Rounds 12 / 18
+  = w160 / w170 are **in flight**):
   - Round 1: raycast attribute borrows, geometry pre-sizing, read-only attribute
     views — raycast hit 34× faster, 615 → 0.03 allocs/op.
   - Round 2: scene graph / animation / renderer hot paths (allocation-free
@@ -441,6 +444,11 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
     fewer, bytes 13× fewer; `EffectComposer.render_dt` ~13% faster).
   - Round 15: EXR i32 chains/bytes −48%, mergeVertices bytes −35% allocs −20%,
     GLTFExporter 1.4×, `getGeometryHash` 1.2×, GLTFLoader/PLY/unwrapUVs views.
+  - Round 16: WebGPU layer CPU perf (`webgpu_bench`: `WGSLNodeGraph` traversal +
+    `WGSLNodeBuilder.buildCode` standard graph 413 ms → 74.5 ms, physical 514 ms →
+    94 ms, bytes 3.69 GB → 420 MB, basic 253 µs → 168 µs; `NodeBuilder` clone removal,
+    `graphCountUsage` rewrite, top-level structural key cache; identical WGSL
+    checksums).
   - Round 17: GLTFExporter accessor views + typed fast paths, EXR branchless Huffman
     + in-place output, USDZ Builder, mergeVertices bytes −52%, unwrapUVs numeric
     keys, GLTFLoader views, PLY colors.
@@ -455,7 +463,7 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
   ~2× three.js's `Float32Array`; a future memory-opt plan (f32 attribute storage,
   boxed `NodeKind`, CSE for node graphs) is recorded in `bench/RESULTS.md` but not
   implemented.
-- **Docs**: refreshed (round 4, final accuracy pass at HEAD `ee9e3bc`) [README.md](README.md),
+- **Docs**: refreshed (round 4, final accuracy pass at HEAD `1d84531`) [README.md](README.md),
   [docs/PORTING.md](docs/PORTING.md), [docs/COVERAGE.md](docs/COVERAGE.md),
   [docs/VERIFICATION.md](docs/VERIFICATION.md),
   [docs/renderer-webgpu.md](docs/renderer-webgpu.md),
@@ -475,7 +483,7 @@ blood test                      # run every test in the package
 blood test src/math/Vector3_tests.blood   # one test file
 blood check                     # type / ownership / effects check
 blood lint                      # lint (rules in blood-lint.json)
-bench/run.sh                    # release benchmarks (11 targets; post_bench separately)
+bench/run.sh                    # release benchmarks (12 targets; post_bench separately)
 web/build.sh                    # wasm build for web/demo.html (needs wasm-ld)
 ```
 
@@ -669,9 +677,9 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
 
 ## Roadmap / what's left
 
-1. **In-flight waves** — perf rounds 12 / 16 / 18 (**w160**, **w166**, **w170**) and
-   **audit-46** are in flight; their results are not in the tree/docs yet. Everything
-   from sweep v3 and audits 44/45 is fixed.
+1. **In-flight waves** — perf rounds 12 / 18 (**w160**, **w170**) and **audit-46**
+   are in flight; their results are not in the tree/docs yet. Everything from sweep v3
+   and audits 44/45 is fixed; w166 (perf round 16) has landed.
 2. **Real-runtime validation** — the recording GL stub and `MockWebGPUDevice` are the
    only backends exercised; run the frame paths against a real WebGL2 driver and a
    host `WebGPUDeviceOps` (`wgpu_*` JS glue) implementation. No real GPU has rendered
@@ -730,7 +738,7 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
     (MaterialX→TSL, LWO3 tree builder, USDComposer features, GLTF decoder extensions,
     FBX NURBS/morph dict, TDS multi-material, TTF CFF, SVG CSS/gradients, PLY custom
     mapping); `KTX2Exporter`/`EXRExporter` render-target readback variants.
-11. **Performance & memory** — Rounds 1, 2, 4–11, 13–15, 17 are recorded in
+11. **Performance & memory** — Rounds 1, 2, 4–11, 13–17 are recorded in
     `bench/RESULTS.md`; remaining ideas are listed per round there (renderer
     `projectObject` id→index hash lookups, EXR Huffman table zero-fill, GLTFExporter
     normalized fallback / min-max Vec allocs, BufferGeometryUtils key slices, unwrapUVs
@@ -750,7 +758,7 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
 
 Concrete next steps, in rough priority order:
 
-1. **In-flight waves** — w160/w166/w170 (perf rounds 12/16/18), audit-46.
+1. **In-flight waves** — w160/w170 (perf rounds 12/18), audit-46.
 2. **Real driver / host glue** — `wgpu_*` JS implementation of `WebGPUDeviceOps`;
    real WebGL2 driver run of the frame path (only the recording stub has been used);
    wasm32 build toolchain.

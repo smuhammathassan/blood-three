@@ -2,7 +2,7 @@
 
 ## Verified sweep v3 (w145, HEAD `07043cc`)
 
-> **Post-snapshot status (docs refresh round 4, HEAD `ee9e3bc`, 2026-12-26):** all 5
+> **Post-snapshot status (docs refresh round 4, HEAD `1d84531`, 2026-12-26):** all 5
 > distinct failures recorded in sweep v3 were fixed after the snapshot, and none is
 > current:
 > 1. `WebGLRenderer: compile compiles scene materials once and honours targetScene` —
@@ -22,7 +22,7 @@
 >
 > The sweep v3 tables below are kept **as recorded at `07043cc` (dirty tree)** — they
 > are historical, not a current run. **No full re-sweep has been run since v3.** Test
-> files and blocks have grown since: 898 test files / 4,580 blocks at HEAD `ee9e3bc`
+> files and blocks have grown since: 898 test files / 4,580 blocks at HEAD `1d84531`
 > (sweep v3 covered 891 of the then-895 files / 4,369 blocks). Post-v3 test waves
 > (independent tests, not weakened):
 > - **w144** — 59 test files / 66 new tests (36 shader GLSL exact-match, 19
@@ -47,7 +47,7 @@
 > `ShaderValidity` 9/9, QuadPass 24/24, glslc 0 errors; w168 exporters 55/55, utils
 > 93/93, loaders 346/346; w169 70/70; w163 postprocessing 105/105, webgl 239/239,
 > 147 more pass; w156 QuadPass + ShaderValidity 32/32, 222 more pass; w155 79/79 +
-> 41/41; w158 478/478. Recomputed block counts at HEAD: nodes 539, tsl 466,
+> 41/41; w158 478/478; w166 webgpu 239/239 (perf round 16, identical WGSL checksums). Recomputed block counts at HEAD: nodes 539, tsl 466,
 > postprocessing 105, webgpu 239, common 169, extras 122, utils 93, renderers
 > (recursive) 873, jsm total 1,992.
 >

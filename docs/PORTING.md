@@ -5,10 +5,10 @@ This file records, per module, how much of three.js **r189dev** is ported, how m
 tests exist, the notable deviations, which files are surface-only stubs, and what the
 independent audits found.
 
-All numbers below are a **snapshot** taken **2026-12-26, HEAD `ee9e3bc`**
+All numbers below are a **snapshot** taken **2026-12-26, HEAD `1d84531`**
 (docs refresh round 4, final accuracy pass after verified sweep v3 at `07043cc`; waves
-w103–w169 have landed, perf rounds 12 / 16 / 18 (w160 / w166 / w170) and audit-46 are
-in flight; re-run the commands at the bottom of this file). Test counts are both
+w103–w169 have landed, perf rounds 12 / 18 (w160 / w170) and audit-46 are in flight;
+re-run the commands at the bottom of this file). Test counts are both
 `*_tests.blood` files and `test "..." { }` blocks; per-area counts are recomputed from
 the tree at HEAD, not from sweep v3.
 
@@ -45,7 +45,7 @@ the tree at HEAD, not from sweep v3.
 | `src/web` (Blood-only) | — | 1 | 0 | 0 | 90 | wasm entry `WebDemo.blood` (`@export("three_webgl_demo")`) |
 
 Repo totals at snapshot: **1,122** source files + **898** test files = **2,020**
-`.blood` files, **421,327 lines** (**304,997** source + **116,330** tests), **4,580**
+`.blood` files, **421,455 lines** (**305,125** source + **116,330** tests), **4,580**
 test blocks, 0 empty files. Reference: three.js `src` = 766 `.js` files / 191,157
 lines; `examples/jsm` = 489 `.js` files / 234,868 lines. (The
 `src/renderers/gl/Gl.blood`, `src/examples/demo/SceneDemo.blood`,
@@ -433,7 +433,11 @@ honest status of "ported but not yet working":
       167–297× etc.), **w162 `testhard8`** (50 test files; no real bugs exposed),
       **w163 `perf14`** (Round 14: texture upload ~9×, uniform upload 2.4×,
       `EffectComposer` ~13%), **w164 `testhard9`** (19 files, 42 new tests; exposed
-      9 real bugs), **w165 `perf15`** (Round 15), **w166 `perf16`** (in flight),
+      9 real bugs), **w165 `perf15`** (Round 15), **w166 `perf16`** (Round 16: WebGPU
+      layer CPU perf, `bench/webgpu_bench.blood`: `WGSLNodeGraph` standard graph
+      413→74.5 ms, physical 514→94 ms, bytes 3.69 GB→420 MB, basic 253→168 µs; builder
+      moves, `graphCountUsage` rewrite, top-level key cache; checksums identical;
+      webgpu 239/239),
       **w167 `condfix`** (audit-45: see above), **w168 `perf17`** (Round 17: GLTF
       accessor views, EXR branchless Huffman, USDZ Builder, mergeVertices bytes −52%,
       unwrapUVs numeric keys, PLY colors), **w169 `tslbugfix`** (9 TSL bugs:
@@ -1126,7 +1130,7 @@ Files that expose the three.js names but do not perform the real work:
     internal support / renamed / Blood-only files with no three.js counterpart at
     that path.
 
-## Remaining gaps (honest list at snapshot HEAD `ee9e3bc`)
+## Remaining gaps (honest list at snapshot HEAD `1d84531`)
 
 Status by area, with the remaining partial ports called out:
 
@@ -1147,8 +1151,9 @@ Status by area, with the remaining partial ports called out:
   Denoise 17/17, Temporal 17/17, ShaderValidity 9/9, QuadPass 24/24; w169: 70/70;
   w168: exporters 55/55, utils 93/93, loaders 346/346; w163: postprocessing 105/105,
   webgl 239/239).
-- **In-flight waves at this snapshot** — perf rounds 12 / 16 / 18 (**w160**, **w166**,
-  **w170**) and **audit-46** (scratch dir `agents/audit46`; no findings landed yet).
+- **In-flight waves at this snapshot** — perf rounds 12 / 18 (**w160**, **w170**) and
+  **audit-46** (scratch dir `agents/audit46`; no findings landed yet). w166 (Round 16,
+  WebGPU layer CPU perf) has landed.
 - **Audit-43/44/45** — fixed (see the audit summary above): quad-pass GLSL validity
   (w148/w153/w156), `ConditionalNode` statement branches + Denoise accumulations +
   resolve size (w167). Details in [renderer-webgl.md](renderer-webgl.md).
@@ -1257,8 +1262,10 @@ Status by area, with the remaining partial ports called out:
   the real GPU paths; `renderers/common/extras/*` keep descriptors/pure math.
 - **Wasm** — `WebDemo.blood` entry + `web/gl_glue.js` (173 ops) exist; build blocked
   on `wasm-ld`/wasm32 clang.
-- **Performance** — Rounds 1, 2, 4–11, 13–15 and 17 are recorded in
-  `bench/RESULTS.md`; Rounds 12 / 16 / 18 (w160 / w166 / w170) are in flight.
+- **Performance** — Rounds 1, 2, 4–11 and 13–17 are recorded in `bench/RESULTS.md`;
+  Rounds 12 / 18 (w160 / w170) are in flight (Round 16 = w166 landed: WebGPU layer
+  `WGSLNodeGraph` standard graph 413→74.5 ms, physical 514→94 ms, bytes 3.69 GB→420
+  MB, basic 253→168 µs).
   Summary vs three.js: CPU geometry/math 1.7–34×, scene graph ~4.5–5×, loaders
   2–10×, exporters up to ~300×, texture upload ~9×, uniform upload 2.4×,
   `renderBufferDirectFull` 1.49 µs vs three.js 1.67 µs; `projectObject` 1000 meshes
@@ -1377,8 +1384,9 @@ bench/run.sh
 web/build.sh            # needs wasm-ld + wasm32 clang; @export entry exists (src/web/WebDemo.blood)
 ```
 
-At this snapshot (HEAD `ee9e3bc`) waves w103–w169 have landed (perf rounds 12 / 16 /
-18 = w160 / w166 / w170 and audit-46 in flight) and the verified sweep v3 covers the
+At this snapshot (HEAD `1d84531`, the w166 commit) waves w103–w169 have landed
+(perf rounds 12 / 18 = w160 / w170 and audit-46 in flight; Round 16 = w166 landed) and
+the verified sweep v3 covers the
 per-area suite (numbers in [VERIFICATION.md](VERIFICATION.md)); the 5 distinct failures
 at that snapshot were all fixed afterwards (w142/`304a3d6`, w151, w147). A
 whole-package `blood test` / `blood check` is still not run as one command — verify

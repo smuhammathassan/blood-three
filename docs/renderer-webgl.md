@@ -219,7 +219,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `ee9e3bc`, docs refresh round 4)
+## Renderer status and remaining gaps (HEAD `1d84531`, docs refresh round 4)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is:
