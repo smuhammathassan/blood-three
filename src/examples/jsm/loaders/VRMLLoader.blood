@@ -32,12 +32,33 @@
 ///   Color/Coordinate/NormalInterpolator) sets the target's `set_*` field to the
 ///   interpolator's value at its first key (`keyValue` at `key[0]`); a route from a
 ///   plain node copies the named eventOut field. No animation is evaluated over time.
-/// - Gaps (unchanged from three.js "not supported yet"): Inline, LOD, Switch, Billboard,
-///   Text/FontStyle, MovieTexture, Background, Fog, NavigationInfo, Viewpoint, sensors,
-///   Script, AudioClip/Sound, TimeSensor-driven animation, PROTO expansion (PROTO/
-///   EXTERNPROTO bodies are skipped), VRML 1.0 syntax. The `#VRML V2.0` header check is
-///   not enforced (a missing header is accepted).
-/// - `load(url, onLoad, host)` mirrors the JS `load` with a host byte hook (no DOM).
+/// - Extensions over three.js (which lists these as "not supported yet"):
+///   * `LOD` -> `three.objects.LOD` at `center`; child i is added as a level at
+///     distance `range[i-1]` (level 0 at 0).
+///   * `Switch` -> `Group` holding every built child; only the child at `whichChoice`
+///     is `visible` (`whichChoice` default -1 -> none visible).
+///   * `Inline` -> loads `url[0]` through the host hook (`parseWithHost` /
+///     `load`), resolving relative urls against the current document url, and builds
+///     the loaded document's top nodes into a `Group` (nesting depth capped at 8).
+///     Without a host hook (plain `parse`) or on failure the Inline is an empty Group.
+///   * `Text` -> `Group` with one invisible `Object3D` per `string` value
+///     (`type == "Text"`, `name` = the string); no font geometry is generated
+///     (FontLoader/TextGeometry need typeface data the host does not provide).
+///   * `PROTO` expansion: the interface (`field`/`exposedField`/`eventIn`/`eventOut`
+///     type name [default]) and body are recorded; a node whose type names a PROTO is
+///     parsed as an instance, the body is parsed in a fresh state, every body node
+///     field whose name matches an interface field is replaced by the instance value
+///     (or the declared default), and the expanded top nodes are wrapped in a
+///     synthetic `Group` (carrying the instance DEF). `EXTERNPROTO` declarations load
+///     their url through the host hook and register the PROTOs found there; without a
+///     host (or when the file has no matching PROTO) instances expand to an empty Group.
+/// - Gaps (unchanged from three.js "not supported yet"): Billboard, MovieTexture,
+///   Background, Fog, NavigationInfo, Viewpoint, sensors, Script, AudioClip/Sound,
+///   TimeSensor-driven animation, VRML 1.0 syntax. FontStyle is parsed as part of
+///   Text but ignored. The `#VRML V2.0` header check is not enforced.
+/// - `load(url, onLoad, host)` mirrors the JS `load` with a host byte hook (no DOM);
+///   `parseWithHost(text, host)` / `parseIn(text, host, baseUrl)` enable Inline /
+///   EXTERNPROTO loading for `parse`.
 /// - No closures are stored: everything is plain functions over value structs.
 namespace three.examples.loaders
 
@@ -82,7 +103,7 @@ pub fn VRMLLoader.load(
     if host is .Some(h) {
         let got = h(resolved)
         if got is .Some(text) {
-            let r = VRMLLoader.parse(text)
+            let r = VRMLLoader.parseIn(text, host, resolved.clone())
             if r is .Ok(res) {
                 if onLoad is .Some(cb) { cb(res.scene.clone()) }
                 l.loader.manager.itemEnd(resolved)
@@ -213,12 +234,265 @@ struct VrmlDefEntry {
     pub node: u64 = 0u64
 }
 
+struct VrmlProtoField {
+    pub name: str = ""
+    pub fieldType: str = ""
+    pub kind: str = ""
+    /// Raw default-value tokens (`field` / `exposedField`), parsed on expansion.
+    pub defaultTokens: Vec<str> = Vec.new()
+}
+
+struct VrmlProto {
+    pub name: str = ""
+    pub fields: Vec<VrmlProtoField> = Vec.new()
+    pub body: Vec<str> = Vec.new()
+}
+
 struct VrmlParserState {
     pub nodes: Vec<VrmlNode> = Vec.new()
     pub defs: Vec<VrmlDefEntry> = Vec.new()
     pub routes: Vec<VrmlRoute> = Vec.new()
     pub namedNodes: Vec<str> = Vec.new()
     pub topNodes: Vec<u64> = Vec.new()
+    pub protos: Vec<VrmlProto> = Vec.new()
+    /// Host byte hook for Inline / EXTERNPROTO (no DOM/FileLoader in Blood).
+    pub host: Option<fn(str) -> Option<str>> = .None
+    pub baseUrl: str = ""
+    pub inlineDepth: u64 = 0u64
+}
+
+fn vrml_find_proto(st: VrmlParserState, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < st.protos.len() {
+        if st.protos[i].name == name { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+fn vrml_find_proto_field(fields: Vec<VrmlProtoField>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].name == name { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+fn vrml_find_field_index(fields: Vec<VrmlField>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].name == name { return i.to_i64() }
+        i += 1u64
+    }
+    return -1i64
+}
+
+fn vrml_is_proto_decl(tokens: [str], i: u64) -> bool {
+    let t = vrml_tok(tokens, i)
+    if t != "field" && t != "exposedField" && t != "eventIn" && t != "eventOut" { return false }
+    if i + 2u64 >= tokens.len() { return false }
+    return true
+}
+
+/// Resolves `url` against the current document url (absolute urls pass through).
+fn vrml_resolve_url(baseUrl: str, url: str) -> str {
+    if url.len() >= 7u64 && url[0u64..7u64] == "http://" { return url.clone() }
+    if url.len() >= 8u64 && url[0u64..8u64] == "https://" { return url.clone() }
+    if url.len() >= 1u64 && url.byte(0u64) == 47u8 { return url.clone() }
+    // directory of baseUrl (up to and including the last '/')
+    let mut_cut: i64 = -1i64
+    let i: u64 = 0u64
+    while i < baseUrl.len() {
+        if baseUrl.byte(i) == 47u8 { mut_cut = i.to_i64() }
+        i += 1u64
+    }
+    if mut_cut < 0i64 { return url.clone() }
+    let out: str = ""
+    out.push(baseUrl[0u64..(mut_cut.to_u64() + 1u64)])
+    out.push(url)
+    return out.clone()
+}
+
+/// Parses one `PROTO` / `EXTERNPROTO` declaration starting at `i` (the keyword).
+fn vrml_parse_proto_decl(tokens: [str], mut i: u64, mut st: VrmlParserState, isExtern: bool) -> u64 {
+    if i + 1u64 >= tokens.len() { return tokens.len() }
+    let name = vrml_tok(tokens, i + 1u64)
+    let proto = VrmlProto { name: name.clone() }
+    i += 2u64
+    if i < tokens.len() && vrml_tok(tokens, i) == "[" {
+        i += 1u64
+        let mut_guard: u64 = 0u64
+        while i < tokens.len() && vrml_tok(tokens, i) != "]" && mut_guard < 100000u64 {
+            mut_guard += 1u64
+            if !vrml_is_proto_decl(tokens, i) {
+                i += 1u64
+                continue
+            }
+            let kind = vrml_tok(tokens, i)
+            let ftype = vrml_tok(tokens, i + 1u64)
+            let fname = vrml_tok(tokens, i + 2u64)
+            i += 3u64
+            let pf = VrmlProtoField { name: fname.clone(), fieldType: ftype.clone(), kind: kind.clone() }
+            if (kind == "field" || kind == "exposedField") && !isExtern {
+                let mut_g2: u64 = 0u64
+                while i < tokens.len() && vrml_tok(tokens, i) != "]" && !vrml_is_proto_decl(tokens, i) && mut_g2 < 100000u64 {
+                    mut_g2 += 1u64
+                    if vrml_tok(tokens, i) == "[" {
+                        let mut_sv = i
+                        let end = vrml_skip_value(tokens, mut mut_sv)
+                        let k = i
+                        while k < end { pf.defaultTokens.push(vrml_tok(tokens, k).clone()); k += 1u64 }
+                        i = end
+                    } else {
+                        pf.defaultTokens.push(vrml_tok(tokens, i).clone())
+                        i += 1u64
+                    }
+                }
+            }
+            proto.fields.push(pf.clone())
+        }
+        if i < tokens.len() && vrml_tok(tokens, i) == "]" { i += 1u64 }
+    }
+    if isExtern {
+        // url: a single string or a bracketed list; first url wins
+        let mut_url = ""
+        if i < tokens.len() && vrml_tok(tokens, i) == "[" {
+            let mut_sv = i
+            let end = vrml_skip_value(tokens, mut mut_sv)
+            if i + 1u64 < end { mut_url = vrml_tok(tokens, i + 1u64) }
+            i = end
+        } else if i < tokens.len() {
+            mut_url = vrml_tok(tokens, i)
+            i += 1u64
+        }
+        let mut_found = false
+        if mut_url != "" && st.host is .Some(h) {
+            let resolved = vrml_resolve_url(st.baseUrl, mut_url)
+            let got = h(resolved)
+            if got is .Some(text) {
+                let subToks = vrml_tokenize(text)
+                let k: u64 = 0u64
+                let mut_guard: u64 = 0u64
+                while k < subToks.len() && mut_guard < 100000u64 {
+                    mut_guard += 1u64
+                    let tk = vrml_tok(subToks, k)
+                    if tk == "PROTO" || tk == "EXTERNPROTO" {
+                        let mut_pos = k
+                        let next = vrml_parse_proto_decl(subToks, mut mut_pos, mut st, tk == "EXTERNPROTO")
+                        if next <= k { k += 1u64 } else { k = next }
+                        continue
+                    }
+                    k += 1u64
+                }
+                if vrml_find_proto(st, name) >= 0i64 { mut_found = true }
+            }
+        }
+        if !mut_found {
+            // unresolved external prototype: register an empty body so instances are Groups
+            st.protos.push(VrmlProto { name: name.clone(), fields: proto.fields.clone(), body: Vec.new<str>() })
+        }
+        return i
+    }
+    if i < tokens.len() && vrml_tok(tokens, i) == "{" {
+        let mut_sv = i
+        let end = vrml_skip_value(tokens, mut mut_sv)
+        let close = end - 1u64
+        let k = i + 1u64
+        while k < close { proto.body.push(vrml_tok(tokens, k).clone()); k += 1u64 }
+        i = end
+    }
+    st.protos.push(proto.clone())
+    return i
+}
+
+/// Expands a PROTO instance: parses the body in a fresh state, applies instance
+/// values / declared defaults to body-node fields named after interface fields,
+/// merges the result into `st`, and returns the synthetic wrapper `Group` index.
+fn vrml_expand_proto(mut st: VrmlParserState, proto: VrmlProto, instFields: Vec<VrmlField>, defName: str) -> u64 {
+    let sub = VrmlParserState {}
+    sub.host = st.host
+    sub.baseUrl = st.baseUrl.clone()
+    sub.inlineDepth = st.inlineDepth
+    vrml_parse_document(proto.body, mut sub)
+    vrml_apply_routes(mut sub)
+
+    // apply instance values / defaults to body nodes
+    let ni: u64 = 0u64
+    while ni < sub.nodes.len() {
+        let fi: u64 = 0u64
+        while fi < sub.nodes[ni].fields.len() {
+            let fname = sub.nodes[ni].fields[fi].name.clone()
+            let pi = vrml_find_proto_field(proto.fields, fname)
+            if pi >= 0i64 {
+                let pf = proto.fields[pi.to_u64()].clone()
+                let instIdx = vrml_find_field_index(instFields, fname.clone())
+                if instIdx >= 0i64 {
+                    sub.nodes[ni].fields[fi].values = instFields[instIdx.to_u64()].values.clone()
+                } else if pf.defaultTokens.len() > 0u64 {
+                    let defVals = Vec.new<VrmlValue>()
+                    let mut_p = 0u64
+                    let _next = vrml_parse_field_value(pf.defaultTokens, mut mut_p, mut sub, mut defVals)
+                    sub.nodes[ni].fields[fi].values = defVals.clone()
+                }
+            }
+            fi += 1u64
+        }
+        ni += 1u64
+    }
+
+    // merge sub arena into st with index remapping
+    let offset = st.nodes.len()
+    let si: u64 = 0u64
+    while si < sub.nodes.len() {
+        let mut_copy = sub.nodes[si].clone()
+        let fi: u64 = 0u64
+        while fi < mut_copy.fields.len() {
+            let vi: u64 = 0u64
+            while vi < mut_copy.fields[fi].values.len() {
+                match mut_copy.fields[fi].values[vi] {
+                    .NodeRef(x) => { mut_copy.fields[fi].values[vi] = .NodeRef(x + offset) }
+                    _ => {}
+                }
+                vi += 1u64
+            }
+            fi += 1u64
+        }
+        st.nodes.push(mut_copy)
+        si += 1u64
+    }
+    let di: u64 = 0u64
+    while di < sub.defs.len() {
+        st.defs.push(VrmlDefEntry { name: sub.defs[di].name.clone(), node: sub.defs[di].node + offset })
+        di += 1u64
+    }
+    let nni: u64 = 0u64
+    while nni < sub.namedNodes.len() {
+        st.namedNodes.push(sub.namedNodes[nni].clone())
+        nni += 1u64
+    }
+    let rti: u64 = 0u64
+    while rti < sub.routes.len() {
+        st.routes.push(sub.routes[rti].clone())
+        rti += 1u64
+    }
+
+    // wrapper Group whose children are the expanded top nodes
+    let wrapper = VrmlNode { name: "Group".clone(), def: defName.clone() }
+    let childVals = Vec.new<VrmlValue>()
+    let ti: u64 = 0u64
+    while ti < sub.topNodes.len() {
+        childVals.push(.NodeRef(sub.topNodes[ti] + offset))
+        ti += 1u64
+    }
+    wrapper.fields.push(VrmlField { name: "children".clone(), values: childVals.clone() })
+    st.nodes.push(wrapper)
+    let widx = st.nodes.len() - 1u64
+    if defName != "" {
+        st.defs.push(VrmlDefEntry { name: defName.clone(), node: widx })
+        st.namedNodes.push(defName.clone())
+    }
+    return widx
 }
 
 fn vrml_find_def(st: VrmlParserState, name: str) -> i64 {
@@ -311,6 +585,29 @@ fn vrml_parse_node(tokens: [str], mut i: u64, mut st: VrmlParserState) -> (u64, 
     if vrml_tok(tokens, i) == "NULL" { return (i + 1u64, .None) }
     let nodeType = vrml_tok(tokens, i)
     if vrml_tok(tokens, i + 1u64) != "{" { return (i + 1u64, .None) }
+    // PROTO instance: collect the instance fields, then expand the prototype body
+    let protoIdx = vrml_find_proto(st, nodeType)
+    if protoIdx >= 0i64 {
+        i += 2u64
+        let instFields = Vec.new<VrmlField>()
+        let mut_pg: u64 = 0u64
+        while i < tokens.len() && vrml_tok(tokens, i) != "}" && mut_pg < 1000000u64 {
+            mut_pg += 1u64
+            let fname = vrml_tok(tokens, i)
+            let nextTok = vrml_tok(tokens, i + 1u64)
+            if nextTok == "{" || nextTok == "]" || nextTok == "}" || fname == "DEF" || fname == "USE" { break }
+            let mut_values = Vec.new<VrmlValue>()
+            let mut_fi = i + 1u64
+            let mut_next = vrml_parse_field_value(tokens, mut mut_fi, mut st, mut mut_values)
+            instFields.push(VrmlField { name: fname.clone(), values: mut_values.clone() })
+            if mut_next <= i { break }
+            i = mut_next
+        }
+        if i < tokens.len() && vrml_tok(tokens, i) == "}" { i += 1u64 }
+        let proto = st.protos[protoIdx.to_u64()].clone()
+        let widx = vrml_expand_proto(mut st, proto, instFields, mut_def.clone())
+        return (i, .Some(widx))
+    }
     i += 2u64
     st.nodes.push(VrmlNode { name: nodeType.clone(), def: mut_def.clone() })
     let ni = st.nodes.len() - 1u64
@@ -367,16 +664,9 @@ fn vrml_parse_document(tokens: [str], mut st: VrmlParserState) {
             continue
         }
         if t == "PROTO" || t == "EXTERNPROTO" {
-            mut_i += 2u64
-            while mut_i < tokens.len() && vrml_tok(tokens, mut_i) != "[" && vrml_tok(tokens, mut_i) != "{" { mut_i += 1u64 }
-            if mut_i < tokens.len() && vrml_tok(tokens, mut_i) == "[" {
-                let mut_sv = mut_i
-                mut_i = vrml_skip_value(tokens, mut mut_sv)
-            }
-            if mut_i < tokens.len() && vrml_tok(tokens, mut_i) == "{" {
-                let mut_sv = mut_i
-                mut_i = vrml_skip_value(tokens, mut mut_sv)
-            }
+            let mut_pos = mut_i
+            let next = vrml_parse_proto_decl(tokens, mut mut_pos, mut st, t == "EXTERNPROTO")
+            if next <= mut_i { mut_i += 1u64 } else { mut_i = next }
             continue
         }
         if t == "DEF" || t == "USE" || t == "NULL" || vrml_tok(tokens, mut_i + 1u64) == "{" {
@@ -1620,7 +1910,115 @@ fn vrml_node_is_buildable(name: str) -> bool {
     if name == "Shape" { return true }
     if name == "PerspectiveCamera" || name == "OrthographicCamera" { return true }
     if name == "DirectionalLight" || name == "PointLight" || name == "SpotLight" { return true }
+    if name == "LOD" || name == "Switch" || name == "Inline" || name == "Text" { return true }
     return false
+}
+
+/// Builds the children of a grouping node (`children` field) into `g`.
+fn vrml_add_children(st: VrmlParserState, node: VrmlNode, mut g: three.core.Object3D) {
+    let children = vrml_field_values(node, "children")
+    let mut_i: u64 = 0u64
+    while mut_i < children.len() {
+        if children[mut_i] is .NodeRef(ci) {
+            let childOpt = vrml_build_object(st, ci)
+            if childOpt is .Some(child) { g.add(child.clone()) }
+        }
+        mut_i += 1u64
+    }
+}
+
+/// `LOD`: `three.objects.LOD` at `center`; child i is a level at distance `range[i-1]`.
+fn vrml_build_lod(st: VrmlParserState, node: VrmlNode) -> three.core.Object3D {
+    let lod = three.objects.LOD.new()
+    let center = vrml_f64_vec_of(node, "center")
+    if center.len() >= 3u64 { lod.object.position.set(center[0u64], center[1u64], center[2u64]) }
+    let range = vrml_f64_vec_of(node, "range")
+    let children = vrml_field_values(node, "children")
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        if children[ci] is .NodeRef(c) {
+            let childOpt = vrml_build_object(st, c)
+            if childOpt is .Some(child) {
+                let dist = if ci == 0u64 { 0.0 } else if ci - 1u64 < range.len() { range[ci - 1u64] } else { 0.0 }
+                three.objects.LOD.addLevel(mut lod, child.clone(), dist, 0.0)
+            }
+        }
+        ci += 1u64
+    }
+    return vrml_own_object(lod.object)
+}
+
+/// `Switch`: Group holding every child; only `whichChoice` is visible (-1 -> none).
+fn vrml_build_switch(st: VrmlParserState, node: VrmlNode) -> three.core.Object3D {
+    let g = three.objects.Group.new()
+    let choice = vrml_f64_of(node, "whichChoice", -1.0).to_i64()
+    let children = vrml_field_values(node, "children")
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        if children[ci] is .NodeRef(c) {
+            let childOpt = vrml_build_object(st, c)
+            if childOpt is .Some(child) {
+                child.visible = choice >= 0i64 && ci.to_i64() == choice
+                g.object.add(child.clone())
+            }
+        }
+        ci += 1u64
+    }
+    return vrml_own_object(g.object)
+}
+
+/// `Text`: Group with one invisible `Object3D` (type "Text", name = string) per
+/// `string` value. No font geometry is produced (FontStyle is ignored).
+fn vrml_build_text(node: VrmlNode) -> three.core.Object3D {
+    let g = three.objects.Group.new()
+    let strings = vrml_field_values(node, "string")
+    let i: u64 = 0u64
+    while i < strings.len() {
+        let s = vrml_str0(strings[i..strings.len()], "")
+        let holder = three.core.Object3D.new_default()
+        holder.type = "Text".clone()
+        holder.name = s.clone()
+        holder.visible = false
+        g.object.add(holder)
+        i += 1u64
+    }
+    return vrml_own_object(g.object)
+}
+
+/// `Inline`: loads `url[0]` through the host hook and builds its top nodes into a Group.
+fn vrml_load_inline(mut st: VrmlParserState, node: VrmlNode) -> Option<three.core.Object3D> {
+    if st.inlineDepth >= 8u64 { return .None }
+    if st.host is .None { return .None }
+    let urls = vrml_field_values(node, "url")
+    let urlRaw = vrml_str0(urls, "")
+    if urlRaw == "" { return .None }
+    let resolved = vrml_resolve_url(st.baseUrl, urlRaw)
+    let h = st.host ?? return .None
+    let got = h(resolved)
+    if got is .Some(text) {
+        let subToks = vrml_tokenize(text)
+        let sub = VrmlParserState {}
+        sub.host = st.host
+        sub.baseUrl = resolved.clone()
+        sub.inlineDepth = st.inlineDepth + 1u64
+        vrml_parse_document(subToks, mut sub)
+        vrml_apply_routes(mut sub)
+        let g = three.objects.Group.new()
+        let ti: u64 = 0u64
+        while ti < sub.topNodes.len() {
+            let ni = sub.topNodes[ti]
+            if ni < sub.nodes.len() {
+                let tnode = sub.nodes.get(ni) ?? VrmlNode {}
+                if tnode.name != "WorldInfo" {
+                    let built = vrml_build_object(sub, ni)
+                    if built is .Some(o) { g.object.add(o.clone()) }
+                }
+            }
+            ti += 1u64
+        }
+        return .Some(vrml_own_object(g.object))
+    }
+    return .None
 }
 
 fn vrml_vrml_color(node: VrmlNode) -> three.math.Color {
@@ -1741,6 +2139,20 @@ fn vrml_build_object(st: VrmlParserState, idx: u64) -> Option<three.core.Object3
         obj = vrml_build_camera(node)
     } else if node.name == "DirectionalLight" || node.name == "PointLight" || node.name == "SpotLight" {
         obj = vrml_build_light(node)
+    } else if node.name == "LOD" {
+        obj = vrml_build_lod(st, node)
+    } else if node.name == "Switch" {
+        obj = vrml_build_switch(st, node)
+    } else if node.name == "Text" {
+        obj = vrml_build_text(node)
+    } else if node.name == "Inline" {
+        let loaded = vrml_load_inline(mut st, node)
+        if loaded is .Some(o) {
+            obj = o.clone()
+        } else {
+            let g = three.objects.Group.new()
+            obj = vrml_own_object(g.object)
+        }
     }
     if node.def != "" { obj.name = node.def.clone() }
     return .Some(obj)
@@ -1748,8 +2160,20 @@ fn vrml_build_object(st: VrmlParserState, idx: u64) -> Option<three.core.Object3
 
 /// Parses a VRML97 document into a scene group.
 pub fn VRMLLoader.parse(text: str) -> Result<VrmlResult, str> {
+    return VRMLLoader.parseIn(text, .None, "")
+}
+
+/// `parse` with a host byte hook for `Inline` / `EXTERNPROTO` urls.
+pub fn VRMLLoader.parseWithHost(text: str, host: Option<fn(str) -> Option<str>>) -> Result<VrmlResult, str> {
+    return VRMLLoader.parseIn(text, host, "")
+}
+
+/// `parse` with a host byte hook and the document url used to resolve relative urls.
+pub fn VRMLLoader.parseIn(text: str, host: Option<fn(str) -> Option<str>>, baseUrl: str) -> Result<VrmlResult, str> {
     let tokens = vrml_tokenize(text)
     let st = VrmlParserState {}
+    st.host = host
+    st.baseUrl = baseUrl.clone()
     vrml_parse_document(tokens, mut st)
     vrml_apply_routes(mut st)
     let root = three.objects.Group.new()
