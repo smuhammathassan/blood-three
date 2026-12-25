@@ -2524,7 +2524,9 @@ cached frame 1020 are unchanged throughout). The w188 `key_cache` collision fix
 (shallow structural-key fingerprint per cache entry, see AUDIT-50) keeps every
 checksum byte-identical and costs one small extra alloc per cached-node key lookup:
 basic 603 → 715, standard 203 009 → 228 567, physical 223 875 → 252 652, physical all
-1 279 238 → 1 485 517 allocs/op (bytes 1 178 312 618 → 1 198 427 026).
+1 279 238 → 1 485 517 allocs/op (bytes 1 178 312 618 → 1 198 427 026); cached frame
+render 27.66 → 28.22 allocs/op / 4 188 → 4 245 bytes/op (its one-time graph build is
+amortized over 200 draws).
 
 ### Tests (fresh scratch copy with Round 21 files)
 ```
