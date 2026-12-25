@@ -6,12 +6,17 @@
 /// - `parse(buffer)` mirrors `parse(buffer, onLoad, onError)` for the gzip path: it
 ///   gunzips (`gunzip` in Inflate.blood, replacing fflate's `gunzipSync`) and calls
 ///   `parse_raw_spz`. For a raw v4 buffer (`magic == SPZ_MAGIC` and version 4) the JS
-///   code awaits `ZSTDDecoder.init()` + `decodeStreaming` (WASM, not ported): Blood
-///   returns `Err` unless the caller uses `parse_v4(buffer, zstd_decode)` with a
-///   `fn(Vec<u8>, u64) -> Result<Vec<u8>, str>` hook that inflates one zstd frame to
-///   exactly the expected size (the streaming 8 MiB chunk loop of `decodeZSTDStream`
-///   is the hook's responsibility). Non-4 versions of raw SPZ are rejected with the
-///   three.js message, exactly like the JS `parse`.
+///   code awaits `ZSTDDecoder.init()` + `decodeStreaming` (WASM, not ported): the
+///   decoder is a host hook, attached with `setZstdDecoder(fn)` / `zstdDecoder` (same
+///   contract as KTX2Loader.setZstdDecoder: `fn(compressed_frame, expected_size) ->
+///   Result<Vec<u8>, str>` inflates one zstd frame to exactly the expected size; the
+///   streaming 8 MiB chunk loop of `decodeZSTDStream` is the hook's responsibility).
+///   `zstdDecode(compressed, size)` runs the hook and enforces the JS length checks
+///   ("decoded to more than N bytes" / "decoded to N bytes, expected M"); `parse_v4`
+///   applies the same checks. Without a hook v4 returns `Err`. Non-4 versions of raw
+///   SPZ are rejected with the three.js message, exactly like the JS `parse`.
+///   `parse_v4` also validates the table of contents bounds (`tocByteOffset` +
+///   `numStreams * 16 <= byteLength`).
 /// - The LUTs (`SCALE_LUT`, `COLOR_LUT`, `QUAT_COMPONENT_LUT`) are computed by pure
 ///   helper functions instead of module-level tables.
 /// - `geometry.userData.antialiased` is not stored (`userData` is skipped); it is
@@ -33,6 +38,9 @@ pub struct SPZGeometry {
 
 pub struct SPZLoader {
     pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    /// Host Zstd stream decoder hook (replaces the `ZSTDDecoder` WASM): receives one
+    /// compressed frame and the expected uncompressed size, returns the frame bytes.
+    pub zstdDecoder: Option<fn(Vec<u8>, u64) -> Result<Vec<u8>, str>> = .None
 }
 
 pub fn SPZLoader.new(manager: three.loaders.LoadingManager) -> SPZLoader {
@@ -48,6 +56,35 @@ pub fn SPZLoader.setWithCredentials(mut l: SPZLoader, value: bool) { l.loader.se
 pub fn SPZLoader.setRequestHeader(mut l: SPZLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
 pub fn SPZLoader.setPriority(mut l: SPZLoader, value: str) { l.loader.setPriority(value) }
 pub fn SPZLoader.setCache(mut l: SPZLoader, value: str) { l.loader.setCache(value) }
+
+/// `setZstdDecoder( fn )` — attaches the host Zstd stream decoder hook used for SPZ v4
+/// (Blood-only; replaces the `ZSTDDecoder` WASM worker, like KTX2Loader.setZstdDecoder).
+pub fn SPZLoader.setZstdDecoder(
+    mut l: SPZLoader,
+    f: fn(Vec<u8>, u64) -> Result<Vec<u8>, str>
+) {
+    l.zstdDecoder = .Some(f)
+}
+
+/// `zstdDecode( compressed, size )` — decodes one v4 stream through the loader's hook
+/// and validates the decoded length exactly like `decodeZSTDStream`.
+pub fn SPZLoader.zstdDecode(l: SPZLoader, compressed: Vec<u8>, size: u64) -> Result<Vec<u8>, str> {
+    if l.zstdDecoder is .None {
+        return .Err("THREE.SPZLoader: no zstd decoder")
+    }
+    let dec = l.zstdDecoder ?? spz_no_decoder
+    let v = match dec(compressed, size) {
+        .Ok(x) => x.clone()
+        .Err(e) => return .Err(e.clone())
+    }
+    if v.len() > size {
+        return .Err("THREE.SPZLoader: ZSTD stream decoded to more than ${size} bytes.")
+    }
+    if v.len() != size {
+        return .Err("THREE.SPZLoader: ZSTD stream decoded to ${v.len()} bytes, expected ${size}.")
+    }
+    return .Ok { value: v }
+}
 
 pub fn SPZLoader.load(
     mut l: SPZLoader,
@@ -363,6 +400,9 @@ pub fn SPZLoader.parse_v4(
     if zstd_decode is .None {
         return .Err("THREE.SPZLoader: SPZ version 4 requires a ZSTD stream decoder (not ported; pass a zstd_decode hook to SPZLoader.parse_v4).")
     }
+    if toc_byte_offset < 20u64 || toc_byte_offset + num_streams * 16u64 > bytes.len() {
+        return .Err("THREE.SPZLoader: Invalid SPZ table of contents.")
+    }
     let dec = zstd_decode ?? spz_no_decoder
     let streams = Vec.new<Vec<u8>>()
     let mut_stream_index: u64 = 0u64
@@ -417,14 +457,14 @@ pub fn SPZLoader.parse(l: SPZLoader, buffer: [u8]) -> Result<SPZGeometry, str> {
             if version != 4u64 {
                 return .Err("THREE.SPZLoader: SPZ version ${version} is not supported.")
             }
-            return SPZLoader.parse_v4(buffer, .None)
+            return SPZLoader.parse_v4(buffer, l.zstdDecoder)
         }
     }
     let decompressed = gunzip(buffer)?
     return SPZLoader.parse_raw_spz(decompressed)
 }
 
-/// `parse( buffer, onLoad, onError )` with the host zstd stream decoder hook wired in:
+/// `parse( buffer, onLoad, onError )` with an explicit host zstd stream decoder hook wired in:
 /// raw SPZ v4 frames are decoded through `zstd_decode` (same contract as
 /// `parse_v4`), everything else takes the gunzip + `parse_raw_spz` path of `parse`.
 pub fn SPZLoader.parse_with_zstd(
@@ -439,7 +479,8 @@ pub fn SPZLoader.parse_with_zstd(
             if version != 4u64 {
                 return .Err("THREE.SPZLoader: SPZ version ${version} is not supported.")
             }
-            return SPZLoader.parse_v4(buffer, zstd_decode)
+            let dec = if zstd_decode is .Some(_) { zstd_decode } else { l.zstdDecoder }
+            return SPZLoader.parse_v4(buffer, dec)
         }
     }
     let decompressed = gunzip(buffer)?
