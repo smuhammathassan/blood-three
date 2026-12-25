@@ -2275,7 +2275,7 @@ blood test src/examples/jsm/loaders    346/346 passed
 | WGSLNodeGraph+buildCode basic textured | 167 574 (1 062, 514 832) | 196 800 (657, 353 072) | 2302142040 (same) |
 | WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 74 533 910 (443 082, 419 735 161) | 44 519 403 (218 138, 202 135 513) | 2193220830 (same) |
 | WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 94 424 583 (507 505, 476 411 797) | 50 949 073 (242 482, 220 629 837) | 1462186720 (same) |
-| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | OOM (>4 GB during construction) | 347 720 417 (1 422 334, 1 196 191 174) | 732094510 (new) |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | OOM (>4 GB during construction) | 347 720 417 (1 422 334, 1 196 191 174) | 732094510 (new; 732687750 after w181, 732060960 after w184 — see note below) |
 | WebGPUFrame buildTSLMaterialGraph | 197 116 (1 197, 534 504) | 282 730 (778, 372 296) | 2302144080 (same) |
 | WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 332 297 (2 069, 1 005 216) | 358 605 (1 096, 507 528) | 17823901515 (same) |
 | WebGPUFrame render (draw token sequence, cached) | 5 031 (72.0, 8 012) | 9 390 (54.9, 6 203) | 1020 (same) |
@@ -2490,7 +2490,7 @@ blood test src/renderers/common                        169/169 passed (all files
 | WGSLNodeGraph+buildCode basic textured | 196 800 (657, 353 072) | 129 030 (603, 355 936) | 2302142040 (same) |
 | WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 44 519 403 (218 138, 202 135 513) | 39 128 660 (203 009, 202 359 205) | 2193220830 (same) |
 | WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 50 949 073 (242 482, 220 629 837) | 44 029 667 (223 875, 220 548 145) | 1462186720 (same) |
-| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | 347 720 417 (1 422 334, 1 196 191 174) | 378 441 604 (1 284 542, 1 187 189 454) | 732094510 (same) |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | 347 720 417 (1 422 334, 1 196 191 174) | 378 441 604 (1 284 542, 1 187 189 454) | 732687750 at Round 21 (w181 delta; 732060960 after w184 — see Round 19 note) |
 | WebGPUFrame buildTSLMaterialGraph | 282 730 (778, 372 296) | 154 136 (724, 375 160) | 2302144080 (same) |
 | WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 358 605 (1 096, 507 528) | 232 924 (950, 502 448) | 17823901515 (same) |
 | WebGPUFrame render (draw token sequence, cached) | 9 390 (54.9, 6 203) | 2 755 (27.66, 4 188) | 1020 (same) |
@@ -2503,7 +2503,24 @@ cached frame render **54.9 → 27.66 allocs/frame (−49.6%), 6 203 → 4 188 by
 (−32.5%), 9.4 µs → ~2.5–2.8 µs/frame** (was 4.3–9.4 µs pre-round). Key strings are
 now one pre-sized buffer (64 B) instead of nested interpolations, so bytes/op on the
 graph benchmarks is roughly flat (+0.1% on standard) while alloc count drops sharply.
-All existing checksums are **byte-identical**.
+All existing checksums are **byte-identical** except the "physical all" case, which
+was listed above as unchanged at 732094510 in error: that value predates the w181
+`smoothstep` arg-order fix in `src/nodes/TSLCompat.blood`, which changed the
+all-features graph's WGSL to checksum **732687750** (see the checksum-history note
+below the table). Round 21 itself did not alter any checksum.
+
+**"physical all" checksum history** (the only benchmark whose checksum moved; the WGSL
+is byte-identical across each non-listed step):
+
+| value | when | why |
+|---:|---|---|
+| 732094510 | Round 19 (ddabab7) | original all-features graph, before the w181 fix |
+| 732687750 | b1cadcf … 4612504 (Round 21, audit-50) | w181 `smoothstep` arg-order fix in `src/nodes/TSLCompat.blood` (only src change between Round 19 and Round 21) |
+| **732060960** | current (after w184) | w184 iridescence statement fix; allocs 1 279 238, bytes 1 178 312 618, WGSL 169 461 B |
+
+The Round 19 table cell above records the value as measured at Round 19; the current
+value is 732060960 (basic 2302142040, standard 2193220830, physical 1462186720 and
+cached frame 1020 are unchanged throughout).
 
 ### Tests (fresh scratch copy with Round 21 files)
 ```

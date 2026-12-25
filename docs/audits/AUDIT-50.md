@@ -5,6 +5,16 @@ parent copy, both under `agents/audit-50*` (deleted after writing this report). 
 one `blood` at a time via `$HOME/.blood/bin/blood`, tests/bench under `alarm 240`. Repo untouched
 (`git status` clean).
 
+> **Follow-up (w188-a50fix):** all three P2 findings in this report are fixed. `key_cache` now
+> validates each entry with a cheap node fingerprint and poisons an id on mismatch; duplicate-id
+> graphs emit both expressions again (new test in `WGSLNodeGraph_tests.blood`).
+> `defaultGetRenderObject` breaks on the first matching object (new test in
+> `RendererPipeline_wire_tests.blood`). `bench/RESULTS.md` Round 19/21 tables and notes now record
+> the checksum history: `732094510` (Round 19) → `732687750` (after w181 `smoothstep` fix) →
+> **`732060960`** (after w184 iridescence statement fix; current measured value, allocs 1 279 238,
+> bytes 1 178 312 618, WGSL 169 461 B). The 732687750 figures in section 1 are the values at
+> `4612504`/`b1cadcf`; they are superseded by the w184 value, not contradicted.
+
 ## Verdict
 
 **No P0.** Round 21 is byte-equivalent on WGSL output and passes every bounded test. Two P2
