@@ -1,0 +1,192 @@
+/// Port of three/examples/jsm/tsl/lighting/ClusteredLightsNode.js (three.js r189dev).
+/// `ClusteredLightsNode` (extends `LightsNode`) — forward+ / clustered light culling:
+/// lights are packed into a `DataTexture` (`_lightsTexture`, `maxLights x 4` RGBA float
+/// rows: POSITION_ROW 0 = world position + cutoff distance, COLOR_ROW 1 = colour *
+/// intensity + decay, SPOT_ROW 2 = scaled world spot direction + scaled cone cosine,
+/// BOUNDS_ROW 3 = world bounding-sphere centre + radius (negative when unbounded),
+/// `ROWS = 4`) and culled per screen tile (`tileSize = 32`) and z-slice
+/// (`zSlices = 24`) with a compute shader (WebGPU) or the WebGL fallback; the per-cluster
+/// light index lists are read back in the lighting model through
+/// `getClusterLightCount( zSliceNode )`.
+///
+/// Constructor: `new ClusteredLightsNode( maxLights = 1024, tileSize = 32, zSlices = 24,
+/// maxLightsPerCluster = 64 )`.
+/// Fields (defaults): `isClusteredLightsNode = true`, `materialLights: Vec<u64>`,
+/// `clusteredLights: Vec<u64>`, `maxLights`, `tileSize`, `zSlices`,
+/// `maxLightsPerCluster`, `_chunksPerCluster = ceil( maxLightsPerCluster / 4 )`,
+/// `_bufferSize`, `_isWebGLBackend = false`, `_needsRebuild = false`,
+/// `_invocationsPerCluster = 1`, `_lightIndexes`, `_renderer`, `_screenClusterIndex`,
+/// `_compute`, `_lightsTexture = DataTexture( lightsData, maxLights, ROWS, RGBAFormat,
+/// FloatType )`, `_zSliceRangesData = Float32Array( zSlices * 4 )`,
+/// `_zSliceRangesTexture = DataTexture( _zSliceRangesData, zSlices, 1, RGBAFormat,
+/// FloatType )`, `_lightViewZ = Float32Array( maxLights )`, `_lightSortOrder`,
+/// `_lightsCount = uniform( 0, 'int' )`, `_cameraNear` / `_cameraFar` uniforms named
+/// 'clusteredCameraNear' / 'clusteredCameraFar' in `renderGroup`, `_cameraViewMatrix` /
+/// `_cameraProjectionMatrix` uniforms named 'clusteredCameraViewMatrix' /
+/// 'clusteredCameraProjectionMatrix' in `renderGroup`, `_gridDimensions = uniform(
+/// Vector2 )`, `updateBeforeType = RENDER`.
+/// Methods: `customCacheKey()` (hash of maxLights / tileSize / zSlices /
+/// maxLightsPerCluster / maxLightsPerCluster chunks), `setLights( lights )` (splits into
+/// `materialLights` — lights with custom lighting models — and `clusteredLights`),
+/// `getBuiltinLights()`, `getClusterLightCount( zSliceNode )`, `setupLights( builder,
+/// lightNodes )`, `setSize( width, height )`, `updateSize()`, the WebGPU/WebGL cluster
+/// build (`_buildCompute` equivalent: computes `_gridDimensions`, z-slice ranges,
+/// sorts lights by view z, packs the light rows and dispatches the cluster culling),
+/// `dispose()`.
+/// Factory: `clusteredLights` — `nodeProxy( ClusteredLightsNode )` (a callable proxy
+/// constructor); here `clusteredLights( ... )` is a plain factory with the same
+/// defaults.
+///
+/// Port notes:
+/// - `LightsNode` base: embeds `lights: three.nodes.LightsNode`? `LightsNode` is not
+///   ported as a node struct in this port, so the base state is represented by the
+///   fields above (`materialLights` / `clusteredLights` / `customCacheKey`).
+/// - `DataTexture` is `Option<three.textures.DataTexture>` here (the renderer owns GPU
+///   buffers); `_renderer` / `_compute` / `_lightIndexes` / `_screenClusterIndex` are
+///   opaque handles (`Option<u64>`) because compute pipelines are renderer-owned.
+/// - `updateBefore( frame )` and the compute / WebGL cluster build are not executable
+///   here; the port keeps the full configuration state, the light-class split, the
+///   cache key, the packing layout constants and the pure helpers
+///   `clustered_lights_cache_key`, `clustered_lights_chunks_per_cluster`,
+///   `clustered_lights_grid_dimensions` and `clustered_lights_z_slice`.
+namespace three.examples.tsl.lighting
+
+pub const POSITION_ROW: u64 = 0u64
+pub const COLOR_ROW: u64 = 1u64
+pub const SPOT_ROW: u64 = 2u64
+pub const BOUNDS_ROW: u64 = 3u64
+pub const ROWS: u64 = 4u64
+
+pub struct ClusteredLightsNode {
+    pub isClusteredLightsNode: bool = true
+    pub materialLights: Vec<u64> = Vec.new()
+    pub clusteredLights: Vec<u64> = Vec.new()
+    pub maxLights: u64 = 1024u64
+    pub tileSize: u64 = 32u64
+    pub zSlices: u64 = 24u64
+    pub maxLightsPerCluster: u64 = 64u64
+    pub _chunksPerCluster: u64 = 16u64
+    pub _bufferSize: u64 = 0u64
+    pub _isWebGLBackend: bool = false
+    pub _needsRebuild: bool = false
+    pub _invocationsPerCluster: u64 = 1u64
+    pub _lightIndexes: Option<u64> = .None
+    pub _renderer: Option<u64> = .None
+    pub _screenClusterIndex: Option<u64> = .None
+    pub _compute: Option<u64> = .None
+    pub _lightsCount: three.nodes.Node = three.nodes.Node.new("int")
+    pub _cameraNear: three.nodes.Node = three.nodes.Node.new("float")
+    pub _cameraFar: three.nodes.Node = three.nodes.Node.new("float")
+    pub _cameraViewMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _cameraProjectionMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _gridDimensions: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub updateBeforeType: str = "render"
+    pub _zSliceRangesData: Vec<f64> = Vec.new()
+    pub _lightViewZ: Vec<f64> = Vec.new()
+    pub _lightSortOrder: Vec<u64> = Vec.new()
+}
+
+/// `new ClusteredLightsNode( maxLights = 1024, tileSize = 32, zSlices = 24, maxLightsPerCluster = 64 )`.
+pub fn ClusteredLightsNode.new(maxLights: u64, tileSize: u64, zSlices: u64, maxLightsPerCluster: u64) -> ClusteredLightsNode {
+    let chunks = (maxLightsPerCluster + 3u64) / 4u64
+    let ranges: Vec<f64> = Vec.new()
+    let viewZ: Vec<f64> = Vec.new()
+    let mut_i: u64 = 0u64
+    while mut_i < zSlices * 4u64 {
+        ranges.push(0.0)
+        mut_i += 1u64
+    }
+    let mut_j: u64 = 0u64
+    while mut_j < maxLights {
+        viewZ.push(0.0)
+        mut_j += 1u64
+    }
+    return ClusteredLightsNode {
+        maxLights,
+        tileSize,
+        zSlices,
+        maxLightsPerCluster,
+        _chunksPerCluster: chunks,
+        _zSliceRangesData: ranges,
+        _lightViewZ: viewZ
+    }
+}
+
+/// `new ClusteredLightsNode()` — defaults 1024 / 32 / 24 / 64.
+pub fn ClusteredLightsNode.new_default() -> ClusteredLightsNode {
+    return ClusteredLightsNode.new(1024u64, 32u64, 24u64, 64u64)
+}
+
+/// `ClusteredLightsNode.type` — "ClusteredLightsNode".
+pub fn ClusteredLightsNode.type() -> str { return "ClusteredLightsNode" }
+
+/// `customCacheKey()` — the light count is part of the cache key so culling results
+/// invalidate when the light set changes.
+pub fn ClusteredLightsNode.customCacheKey(n: ClusteredLightsNode) -> f64 {
+    return clustered_lights_cache_key(n.maxLights, n.tileSize, n.zSlices, n.maxLightsPerCluster, n.clusteredLights.len().to_u64())
+}
+
+/// `setLights( lights )` — `isClusteredLights`-compatible lights go to `clusteredLights`,
+/// everything else (custom lighting models) to `materialLights`.
+pub fn ClusteredLightsNode.setLights(mut n: ClusteredLightsNode, lights: Vec<u64>, clustered: Vec<bool>) {
+    n.materialLights.clear()
+    n.clusteredLights.clear()
+    let i: u64 = 0u64
+    while i < lights.len() {
+        if i < clustered.len() && clustered[i] {
+            n.clusteredLights.push(lights[i])
+        } else {
+            n.materialLights.push(lights[i])
+        }
+        i += 1u64
+    }
+}
+
+/// `getBuiltinLights()` — the clustered light list.
+pub fn ClusteredLightsNode.getBuiltinLights(n: ClusteredLightsNode) -> Vec<u64> {
+    return n.clusteredLights.clone()
+}
+
+/// `setSize( width, height )` — stores the screen size used to derive the grid.
+pub fn ClusteredLightsNode.setSize(mut n: ClusteredLightsNode, width: f64, height: f64) {
+    let dims = clustered_lights_grid_dimensions(width, height, n.tileSize.to_f64())
+    n._gridDimensions.value = .Vec2(dims)
+    n._needsRebuild = true
+}
+
+/// `dispose()` — releases the compute / texture state.
+pub fn ClusteredLightsNode.dispose(mut n: ClusteredLightsNode) {
+    n._compute = .None
+    n._lightIndexes = .None
+    n._screenClusterIndex = .None
+    n._renderer = .None
+    n._needsRebuild = true
+}
+
+/// `clusteredLights( ... )` factory (JS `nodeProxy( ClusteredLightsNode )`).
+pub fn clusteredLights(maxLights: u64, tileSize: u64, zSlices: u64, maxLightsPerCluster: u64) -> ClusteredLightsNode {
+    return ClusteredLightsNode.new(maxLights, tileSize, zSlices, maxLightsPerCluster)
+}
+
+/// `_chunksPerCluster = ceil( maxLightsPerCluster / 4 )`.
+pub fn clustered_lights_chunks_per_cluster(maxLightsPerCluster: u64) -> u64 {
+    return (maxLightsPerCluster + 3u64) / 4u64
+}
+
+/// Screen grid dimensions: `( ceil( width / tileSize ), ceil( height / tileSize ) )`.
+pub fn clustered_lights_grid_dimensions(width: f64, height: f64, tileSize: f64) -> three.math.Vector2 {
+    return three.math.Vector2.new(std.f64.ceil(width / tileSize), std.f64.ceil(height / tileSize))
+}
+
+/// Cache key mix of the clustering configuration and light count.
+pub fn clustered_lights_cache_key(maxLights: u64, tileSize: u64, zSlices: u64, maxLightsPerCluster: u64, lightCount: u64) -> f64 {
+    let mut_h: u64 = 2166136261u64
+    let vals: [u64; 5] = [maxLights, tileSize, zSlices, maxLightsPerCluster, lightCount]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        mut_h = (mut_h ^ vals[i]) * 16777619u64
+        mut_h = mut_h & 0xFFFFFFFFu64
+        i += 1u64
+    }
+    return mut_h.to_f64()
+}

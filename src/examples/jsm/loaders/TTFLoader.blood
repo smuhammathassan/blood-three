@@ -1,0 +1,879 @@
+/// Port of three/examples/jsm/loaders/TTFLoader.js (three.js r189dev).
+/// TrueType/OpenType font binary -> typeface data usable by `Font.generateShapes` /
+/// `TextGeometry` (same glyph token format as the JS loader's opentype.js conversion).
+///
+/// Port notes / deviations:
+/// - three.js TTFLoader delegates the binary parsing to opentype.js (`opentype.parse`).
+///   Blood has no opentype.js, so this file ports the subset of opentype's TTF tables
+///   needed for glyph outlines and metrics: `head`, `maxp`, `hhea`, `hmtx`, `loca`,
+///   `glyf` (simple + composite glyphs, quadratic TrueType outlines -> m/l/q/b/z
+///   commands), `cmap` (formats 0, 4 and 12), `post` (underline metrics) and `name`
+///   (fullName -> familyName, UTF-16BE / MacRoman). `kern` format-0 pairs are parsed
+///   into `kerning` (the JS loader's output drops kerning).
+/// - `TTFLoader.parse(data: [u8], reversed: bool) -> TTFFont` mirrors `parse(arraybuffer)`;
+///   `parse_default(data)` is the `reversed = false` overload. The returned `TTFFont`
+///   carries the same fields as the JS result object (`glyphs` keyed by the character,
+///   each `{ ha, x_min, x_max, o }`, `familyName`, `ascender`, `descender`,
+///   `underlinePosition`, `underlineThickness`, `boundingBox`, `resolution: 1000`), plus
+///   `unitsPerEm`, `numGlyphs`, `cmap` and `kerning`. `to_font_data()` converts it to
+///   `three.examples.loaders.FontData` and `to_font()` to a `Font`.
+/// - Not supported (documented gaps): CFF/OTF (`CFF `) outlines, `post` glyph names,
+///   GSUB/GPOS layout, variation fonts, composite glyph point-matching (`ARGS_ARE_XY_VALUES`
+///   unset), `cmap` formats other than 0/4/12, `ttcf` collections.
+/// - Malformed input never throws: out-of-range reads yield 0 and missing tables are
+///   treated as empty.
+namespace three.examples.loaders
+
+/// One outline command (opentype.js command equivalent: M/L/Q/C/Z).
+@derive(Copy)
+pub enum TTFCommand {
+    Move(f64, f64)
+    Line(f64, f64)
+    /// Quadratic bezier: control (cx, cy), end (x, y).
+    Quad(f64, f64, f64, f64)
+    /// Cubic bezier: control 1, control 2, end.
+    Curve(f64, f64, f64, f64, f64, f64)
+    Close
+}
+
+pub struct TTFTable {
+    pub tag: str = ""
+    pub offset: u64 = 0u64
+    pub length: u64 = 0u64
+}
+
+pub struct TTFRawGlyph {
+    pub xMin: f64 = 0.0
+    pub yMin: f64 = 0.0
+    pub xMax: f64 = 0.0
+    pub yMax: f64 = 0.0
+    pub advanceWidth: f64 = 0.0
+    pub commands: Vec<TTFCommand> = Vec.new()
+}
+
+pub struct TTFFont {
+    pub glyphs: std.Map<str, FontGlyph> = std.Map.new()
+    pub glyphOrder: Vec<str> = Vec.new()
+    pub familyName: str = ""
+    pub ascender: f64 = 0.0
+    pub descender: f64 = 0.0
+    pub underlinePosition: f64 = 0.0
+    pub underlineThickness: f64 = 0.0
+    pub boundingBox: FontBoundingBox = FontBoundingBox {}
+    pub resolution: f64 = 1000.0
+    pub unitsPerEm: f64 = 2048.0
+    pub numGlyphs: u64 = 0u64
+    /// `(codepoint, glyph id)` pairs in cmap order.
+    pub cmap: Vec<(u32, u16)> = Vec.new()
+    /// Format-0 kerning pairs keyed by `(left_glyph << 32) | right_glyph`.
+    pub kerning: std.Map<u64, f64> = std.Map.new()
+}
+
+pub struct TTFLoader {
+    pub reversed: bool = false
+}
+
+pub fn TTFLoader.new() -> TTFLoader {
+    return TTFLoader {}
+}
+
+pub fn TTFLoader.default() -> TTFLoader {
+    return TTFLoader {}
+}
+
+// ------------------------------------------------------------------ byte readers
+
+fn ttf_u8(d: [u8], o: u64) -> u64 {
+    if o < d.len() { return d[o].to_u64() }
+    return 0u64
+}
+
+fn ttf_u16(d: [u8], o: u64) -> u64 {
+    return (ttf_u8(d, o) << 8u64) | ttf_u8(d, o + 1u64)
+}
+
+fn ttf_i16(d: [u8], o: u64) -> i64 {
+    let v = ttf_u16(d, o)
+    if v >= 32768u64 { return v.to_i64() - 65536i64 }
+    return v.to_i64()
+}
+
+fn ttf_i8(d: [u8], o: u64) -> i64 {
+    let v = ttf_u8(d, o)
+    if v >= 128u64 { return v.to_i64() - 256i64 }
+    return v.to_i64()
+}
+
+fn ttf_u32(d: [u8], o: u64) -> u64 {
+    return (ttf_u16(d, o) << 16u64) | ttf_u16(d, o + 2u64)
+}
+
+fn ttf_f2dot14(d: [u8], o: u64) -> f64 {
+    return ttf_i16(d, o).to_f64() / 16384.0
+}
+
+fn ttf_tag(d: [u8], o: u64) -> str {
+    let a = ttf_u8(d, o).to_u8()
+    let b = ttf_u8(d, o + 1u64).to_u8()
+    let c = ttf_u8(d, o + 2u64).to_u8()
+    let e = ttf_u8(d, o + 3u64).to_u8()
+    return std.text.from_utf8_slice([a, b, c, e]) ?? ""
+}
+
+/// UTF-8 encoding of a Unicode scalar value (`String.fromCodePoint`).
+pub fn ttf_codepoint_to_str(cp: u32) -> str {
+    let c = cp.to_u64()
+    if c < 128u64 {
+        return std.text.from_utf8_slice([c.to_u8()]) ?? ""
+    } else if c < 2048u64 {
+        let b0 = (192u64 | (c >> 6u64)).to_u8()
+        let b1 = (128u64 | (c & 63u64)).to_u8()
+        return std.text.from_utf8_slice([b0, b1]) ?? ""
+    } else if c < 65536u64 {
+        let b0 = (224u64 | (c >> 12u64)).to_u8()
+        let b1 = (128u64 | ((c >> 6u64) & 63u64)).to_u8()
+        let b2 = (128u64 | (c & 63u64)).to_u8()
+        return std.text.from_utf8_slice([b0, b1, b2]) ?? ""
+    }
+    let b0 = (240u64 | (c >> 18u64)).to_u8()
+    let b1 = (128u64 | ((c >> 12u64) & 63u64)).to_u8()
+    let b2 = (128u64 | ((c >> 6u64) & 63u64)).to_u8()
+    let b3 = (128u64 | (c & 63u64)).to_u8()
+    return std.text.from_utf8_slice([b0, b1, b2, b3]) ?? ""
+}
+
+fn ttf_utf16be_to_str(d: [u8], off: u64, len: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i + 1u64 < len {
+        let cu = ttf_u16(d, off + i)
+        if cu >= 0xD800u64 && cu < 0xDC00u64 && i + 3u64 < len {
+            let lo = ttf_u16(d, off + i + 2u64)
+            if lo >= 0xDC00u64 && lo < 0xE000u64 {
+                let cp = 0x10000u64 + ((cu - 0xD800u64) << 10u64) + (lo - 0xDC00u64)
+                b.push_str(ttf_codepoint_to_str(cp.to_u32()))
+                i += 4u64
+                continue
+            }
+        }
+        b.push_str(ttf_codepoint_to_str(cu.to_u32()))
+        i += 2u64
+    }
+    return b.to_str() ?? ""
+}
+
+fn ttf_mac_roman_to_str(d: [u8], off: u64, len: u64) -> str {
+    // ASCII subset of MacRoman; high bytes are passed through as Latin-1 code points.
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < len {
+        let v = ttf_u8(d, off + i)
+        if v < 128u64 {
+            b.push_byte(v.to_u8())
+        } else {
+            b.push_str(ttf_codepoint_to_str(v.to_u32()))
+        }
+        i += 1u64
+    }
+    return b.to_str() ?? ""
+}
+
+// ------------------------------------------------------------------ table directory
+
+fn ttf_find_table(tables: Vec<TTFTable>, tag: str) -> Option<TTFTable> {
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].tag == tag { return .Some(tables[i].clone()) }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn ttf_parse_tables(data: [u8]) -> Vec<TTFTable> {
+    let out = Vec.new<TTFTable>()
+    let numTables = ttf_u16(data, 4u64)
+    let i: u64 = 0u64
+    while i < numTables {
+        let rec = 12u64 + i * 16u64
+        if rec + 16u64 > data.len() { break }
+        out.push(TTFTable {
+            tag: ttf_tag(data, rec),
+            offset: ttf_u32(data, rec + 8u64),
+            length: ttf_u32(data, rec + 12u64)
+        })
+        i += 1u64
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ glyf / loca
+
+fn ttf_glyph_empty() -> TTFRawGlyph {
+    return TTFRawGlyph {}
+}
+
+fn ttf_contour_commands(points: Vec<(f64, f64, bool)>, mut out: Vec<TTFCommand>) {
+    let n = points.len()
+    if n == 0u64 { return }
+    let mut_startIdx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if points[i].2 { mut_startIdx = i.to_i64() }
+        if mut_startIdx >= 0i64 { break }
+        i += 1u64
+    }
+    let startIdx = mut_startIdx
+    let mut_sx: f64 = 0.0
+    let mut_sy: f64 = 0.0
+    let mut_first: u64 = 0u64
+    if startIdx >= 0i64 {
+        let si = startIdx.to_u64()
+        mut_sx = points[si].0
+        mut_sy = points[si].1
+        mut_first = si + 1u64
+    } else {
+        // no on-curve point: virtual start at the midpoint of the last and first points
+        let lx = points[n - 1u64].0
+        let ly = points[n - 1u64].1
+        mut_sx = (lx + points[0].0) / 2.0
+        mut_sy = (ly + points[0].1) / 2.0
+        mut_first = 0u64
+    }
+    let sx = mut_sx
+    let sy = mut_sy
+    let first = mut_first
+    out.push(.Move(sx, sy))
+    let mut_haveControl = false
+    let mut_cx: f64 = 0.0
+    let mut_cy: f64 = 0.0
+    let k: u64 = 0u64
+    while k < n {
+        let idx = (first + k) % n
+        let px = points[idx].0
+        let py = points[idx].1
+        let on = points[idx].2
+        if on {
+            if mut_haveControl {
+                out.push(.Quad(mut_cx, mut_cy, px, py))
+                mut_haveControl = false
+            } else {
+                out.push(.Line(px, py))
+            }
+        } else {
+            if mut_haveControl {
+                out.push(.Quad(mut_cx, mut_cy, (mut_cx + px) / 2.0, (mut_cy + py) / 2.0))
+            }
+            mut_cx = px
+            mut_cy = py
+            mut_haveControl = true
+        }
+        k += 1u64
+    }
+    if mut_haveControl {
+        out.push(.Quad(mut_cx, mut_cy, sx, sy))
+    }
+    out.push(.Close)
+}
+
+fn ttf_transform_commands(cmds: Vec<TTFCommand>, a: f64, b: f64, c: f64, d: f64, dx: f64, dy: f64, mut out: Vec<TTFCommand>) {
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        match cmds[i] {
+            .Move(x, y) => out.push(.Move(a * x + c * y + dx, b * x + d * y + dy))
+            .Line(x, y) => out.push(.Line(a * x + c * y + dx, b * x + d * y + dy))
+            .Quad(cx, cy, x, y) => out.push(.Quad(a * cx + c * cy + dx, b * cx + d * cy + dy, a * x + c * y + dx, b * x + d * y + dy))
+            .Curve(x1, y1, x2, y2, x, y) => out.push(.Curve(
+                a * x1 + c * y1 + dx, b * x1 + d * y1 + dy,
+                a * x2 + c * y2 + dx, b * x2 + d * y2 + dy,
+                a * x + c * y + dx, b * x + d * y + dy
+            ))
+            .Close => out.push(.Close)
+        }
+        i += 1u64
+    }
+}
+
+/// Parse glyph `gid` from the `glyf` table (`loca` holds absolute file offsets).
+pub fn ttf_parse_glyph(data: [u8], loca: [u64], gid: u64, depth: u64) -> TTFRawGlyph {
+    let g = ttf_glyph_empty()
+    if gid + 1u64 >= loca.len() || depth > 8u64 { return g }
+    let base = loca[gid]
+    let end = loca[gid + 1u64]
+    if end <= base || end > data.len() { return g }
+    let nContours = ttf_i16(data, base)
+    g.xMin = ttf_i16(data, base + 2u64).to_f64()
+    g.yMin = ttf_i16(data, base + 4u64).to_f64()
+    g.xMax = ttf_i16(data, base + 6u64).to_f64()
+    g.yMax = ttf_i16(data, base + 8u64).to_f64()
+    let mut_pos: u64 = base + 10u64
+    if nContours >= 0i64 {
+        let nc = nContours.to_u64()
+        let endPts = Vec.new<u64>()
+        let mut_i: u64 = 0u64
+        while mut_i < nc {
+            endPts.push(ttf_u16(data, mut_pos))
+            mut_pos += 2u64
+            mut_i += 1u64
+        }
+        let nPoints: u64 = if nc > 0u64 { endPts[nc - 1u64] + 1u64 } else { 0u64 }
+        let instrLen = ttf_u16(data, mut_pos)
+        mut_pos += 2u64 + instrLen
+        let flags = Vec.new<u64>()
+        while flags.len() < nPoints {
+            let fl = ttf_u8(data, mut_pos)
+            mut_pos += 1u64
+            flags.push(fl)
+            if (fl & 8u64) != 0u64 {
+                let rep = ttf_u8(data, mut_pos)
+                mut_pos += 1u64
+                let r: u64 = 0u64
+                while r < rep && flags.len() < nPoints {
+                    flags.push(fl)
+                    r += 1u64
+                }
+            }
+        }
+        let xs = Vec.new<f64>()
+        let mut_x: f64 = 0.0
+        let mut_k: u64 = 0u64
+        while mut_k < nPoints {
+            let fl = flags[mut_k]
+            let mut_dx: f64 = 0.0
+            if (fl & 2u64) != 0u64 {
+                let v = ttf_u8(data, mut_pos)
+                mut_pos += 1u64
+                mut_dx = if (fl & 16u64) != 0u64 { v.to_f64() } else { -v.to_f64() }
+            } else if (fl & 16u64) != 0u64 {
+                mut_dx = ttf_i16(data, mut_pos).to_f64()
+                mut_pos += 2u64
+            }
+            mut_x += mut_dx
+            xs.push(mut_x)
+            mut_k += 1u64
+        }
+        let ys = Vec.new<f64>()
+        let mut_y: f64 = 0.0
+        let mut_j: u64 = 0u64
+        while mut_j < nPoints {
+            let fl = flags[mut_j]
+            let mut_dy: f64 = 0.0
+            if (fl & 4u64) != 0u64 {
+                let v = ttf_u8(data, mut_pos)
+                mut_pos += 1u64
+                mut_dy = if (fl & 32u64) != 0u64 { v.to_f64() } else { -v.to_f64() }
+            } else if (fl & 32u64) != 0u64 {
+                mut_dy = ttf_i16(data, mut_pos).to_f64()
+                mut_pos += 2u64
+            }
+            mut_y += mut_dy
+            ys.push(mut_y)
+            mut_j += 1u64
+        }
+        let mut_ptStart: u64 = 0u64
+        let c: u64 = 0u64
+        while c < nc {
+            let ptEnd = endPts[c] + 1u64
+            let pts = Vec.new<(f64, f64, bool)>()
+            let mut_p: u64 = mut_ptStart
+            while mut_p < ptEnd && mut_p < nPoints {
+                pts.push((xs[mut_p], ys[mut_p], (flags[mut_p] & 1u64) != 0u64))
+                mut_p += 1u64
+            }
+            ttf_contour_commands(pts, mut g.commands)
+            mut_ptStart = ptEnd
+            c += 1u64
+        }
+        return g
+    }
+    // composite glyph
+    let mut_more = true
+    while mut_more {
+        let flags = ttf_u16(data, mut_pos)
+        let compGid = ttf_u16(data, mut_pos + 2u64)
+        mut_pos += 4u64
+        let mut_arg1: i64 = 0i64
+        let mut_arg2: i64 = 0i64
+        if (flags & 1u64) != 0u64 {
+            mut_arg1 = ttf_i16(data, mut_pos)
+            mut_arg2 = ttf_i16(data, mut_pos + 2u64)
+            mut_pos += 4u64
+        } else {
+            mut_arg1 = ttf_i8(data, mut_pos)
+            mut_arg2 = ttf_i8(data, mut_pos + 1u64)
+            mut_pos += 2u64
+        }
+        let mut_a: f64 = 1.0
+        let mut_b: f64 = 0.0
+        let mut_c: f64 = 0.0
+        let mut_d: f64 = 1.0
+        if (flags & 8u64) != 0u64 {
+            mut_a = ttf_f2dot14(data, mut_pos)
+            mut_d = mut_a
+            mut_pos += 2u64
+        } else if (flags & 64u64) != 0u64 {
+            mut_a = ttf_f2dot14(data, mut_pos)
+            mut_d = ttf_f2dot14(data, mut_pos + 2u64)
+            mut_pos += 4u64
+        } else if (flags & 128u64) != 0u64 {
+            mut_a = ttf_f2dot14(data, mut_pos)
+            mut_b = ttf_f2dot14(data, mut_pos + 2u64)
+            mut_c = ttf_f2dot14(data, mut_pos + 4u64)
+            mut_d = ttf_f2dot14(data, mut_pos + 6u64)
+            mut_pos += 8u64
+        }
+        let dx: f64 = if (flags & 2u64) != 0u64 { mut_arg1.to_f64() } else { 0.0 }
+        let dy: f64 = if (flags & 2u64) != 0u64 { mut_arg2.to_f64() } else { 0.0 }
+        let sub = ttf_parse_glyph(data, loca, compGid, depth + 1u64)
+        ttf_transform_commands(sub.commands, mut_a, mut_b, mut_c, mut_d, dx, dy, mut g.commands)
+        mut_more = (flags & 32u64) != 0u64
+        if mut_pos + 4u64 > data.len() { mut_more = false }
+    }
+    return g
+}
+
+fn ttf_parse_loca(data: [u8], locaTable: TTFTable, indexToLocFormat: i64, numGlyphs: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i <= numGlyphs {
+        if indexToLocFormat == 0i64 {
+            out.push(ttf_u16(data, locaTable.offset + i * 2u64) * 2u64)
+        } else {
+            out.push(ttf_u32(data, locaTable.offset + i * 4u64))
+        }
+        i += 1u64
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ cmap
+
+fn ttf_cmap_score(platformID: u64, encodingID: u64) -> i64 {
+    if platformID == 3u64 && encodingID == 10u64 { return 5i64 }
+    if platformID == 0u64 && encodingID == 4u64 { return 4i64 }
+    if platformID == 3u64 && encodingID == 1u64 { return 3i64 }
+    if platformID == 0u64 && encodingID == 3u64 { return 3i64 }
+    if platformID == 0u64 && encodingID == 2u64 { return 2i64 }
+    if platformID == 0u64 && encodingID == 1u64 { return 2i64 }
+    if platformID == 0u64 && encodingID == 0u64 { return 1i64 }
+    return 0i64
+}
+
+fn ttf_parse_cmap_format4(data: [u8], off: u64, mut out: Vec<(u32, u16)>) {
+    let segCount = ttf_u16(data, off + 6u64) / 2u64
+    let endBase = off + 14u64
+    let startBase = endBase + 2u64 * segCount + 2u64
+    let deltaBase = startBase + 2u64 * segCount
+    let rangeBase = deltaBase + 2u64 * segCount
+    let mut_i: u64 = 0u64
+    while mut_i < segCount && out.len() < 200000u64 {
+        let endCode = ttf_u16(data, endBase + mut_i * 2u64)
+        let startCode = ttf_u16(data, startBase + mut_i * 2u64)
+        let idDelta = ttf_i16(data, deltaBase + mut_i * 2u64)
+        let idRangeOffset = ttf_u16(data, rangeBase + mut_i * 2u64)
+        if startCode <= endCode {
+            let mut_c = startCode
+            while mut_c <= endCode {
+                if mut_c != 0xFFFFu64 {
+                    let mut_gid: u64 = 0u64
+                    if idRangeOffset == 0u64 {
+                        mut_gid = ((mut_c.to_i64() + idDelta) & 0xFFFFi64).to_u64()
+                    } else {
+                        let addr = rangeBase + mut_i * 2u64 + idRangeOffset + 2u64 * (mut_c - startCode)
+                        mut_gid = ttf_u16(data, addr)
+                        if mut_gid != 0u64 {
+                            mut_gid = ((mut_gid.to_i64() + idDelta) & 0xFFFFi64).to_u64()
+                        }
+                    }
+                    if mut_gid != 0u64 {
+                        out.push((mut_c.to_u32(), mut_gid.to_u16()))
+                    }
+                }
+                mut_c += 1u64
+            }
+        }
+        mut_i += 1u64
+    }
+}
+
+fn ttf_parse_cmap_format12(data: [u8], off: u64, mut out: Vec<(u32, u16)>) {
+    let nGroups = ttf_u32(data, off + 12u64)
+    let mut_g: u64 = 0u64
+    while mut_g < nGroups && out.len() < 200000u64 {
+        let rec = off + 16u64 + mut_g * 12u64
+        let start = ttf_u32(data, rec)
+        let end = ttf_u32(data, rec + 4u64)
+        let startGid = ttf_u32(data, rec + 8u64)
+        if start <= end && end < 0x110000u64 {
+            let mut_c = start
+            while mut_c <= end && out.len() < 200000u64 {
+                out.push((mut_c.to_u32(), (startGid + mut_c - start).to_u16()))
+                mut_c += 1u64
+            }
+        }
+        mut_g += 1u64
+    }
+}
+
+fn ttf_parse_cmap(data: [u8], table: TTFTable) -> Vec<(u32, u16)> {
+    let out = Vec.new<(u32, u16)>()
+    let numTables = ttf_u16(data, table.offset + 2u64)
+    let mut_bestScore: i64 = -1i64
+    let mut_bestOff: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < numTables {
+        let rec = table.offset + 4u64 + mut_i * 8u64
+        let pid = ttf_u16(data, rec)
+        let eid = ttf_u16(data, rec + 2u64)
+        let score = ttf_cmap_score(pid, eid)
+        if score > mut_bestScore {
+            mut_bestScore = score
+            mut_bestOff = table.offset + ttf_u32(data, rec + 4u64)
+        }
+        mut_i += 1u64
+    }
+    if mut_bestScore < 0i64 { return out }
+    let fmt = ttf_u16(data, mut_bestOff)
+    if fmt == 4u64 {
+        ttf_parse_cmap_format4(data, mut_bestOff, mut out)
+    } else if fmt == 12u64 {
+        ttf_parse_cmap_format12(data, mut_bestOff, mut out)
+    } else if fmt == 0u64 {
+        let mut_c: u64 = 0u64
+        while mut_c < 256u64 {
+            let gid = ttf_u8(data, mut_bestOff + 6u64 + mut_c)
+            if gid != 0u64 { out.push((mut_c.to_u32(), gid.to_u16())) }
+            mut_c += 1u64
+        }
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ name / kern
+
+fn ttf_parse_name(data: [u8], table: TTFTable) -> str {
+    let count = ttf_u16(data, table.offset + 2u64)
+    let stringOff = table.offset + ttf_u16(data, table.offset + 4u64)
+    let mut_full: str = ""
+    let mut_family: str = ""
+    let mut_bestFull: i64 = -1i64
+    let mut_bestFamily: i64 = -1i64
+    let mut_i: u64 = 0u64
+    while mut_i < count {
+        let rec = table.offset + 6u64 + mut_i * 12u64
+        let pid = ttf_u16(data, rec)
+        let eid = ttf_u16(data, rec + 2u64)
+        let nameID = ttf_u16(data, rec + 6u64)
+        let len = ttf_u16(data, rec + 8u64)
+        let off = ttf_u16(data, rec + 10u64)
+        if nameID == 4u64 || nameID == 1u64 {
+            let mut_val: str = ""
+            let mut_score: i64 = 0i64
+            if pid == 3u64 || pid == 0u64 {
+                mut_val = ttf_utf16be_to_str(data, stringOff + off, len)
+                mut_score = 3i64
+            } else if pid == 1u64 && eid == 0u64 {
+                mut_val = ttf_mac_roman_to_str(data, stringOff + off, len)
+                mut_score = 2i64
+            }
+            if nameID == 4u64 && mut_score > mut_bestFull {
+                mut_bestFull = mut_score
+                mut_full = mut_val.clone()
+            }
+            if nameID == 1u64 && mut_score > mut_bestFamily {
+                mut_bestFamily = mut_score
+                mut_family = mut_val.clone()
+            }
+        }
+        mut_i += 1u64
+    }
+    if mut_full.len() > 0u64 { return mut_full }
+    return mut_family
+}
+
+fn ttf_parse_kern(data: [u8], table: TTFTable, mut out: std.Map<u64, f64>) {
+    let nTables = ttf_u16(data, table.offset + 2u64)
+    let mut_pos = table.offset + 4u64
+    let mut_i: u64 = 0u64
+    while mut_i < nTables {
+        if mut_pos + 6u64 > data.len() { break }
+        let subLen = ttf_u16(data, mut_pos + 2u64)
+        let coverage = ttf_u16(data, mut_pos + 4u64)
+        let format = coverage >> 8u64
+        let horizontal = (coverage & 1u64) != 0u64
+        if format == 0u64 && horizontal {
+            let nPairs = ttf_u16(data, mut_pos + 6u64)
+            let mut_k: u64 = 0u64
+            while mut_k < nPairs {
+                let rec = mut_pos + 14u64 + mut_k * 6u64
+                let left = ttf_u16(data, rec)
+                let right = ttf_u16(data, rec + 2u64)
+                let value = ttf_i16(data, rec + 4u64).to_f64()
+                out.insert((left << 32u64) | right, value)
+                mut_k += 1u64
+            }
+        }
+        if subLen < 6u64 { break }
+        mut_pos += subLen
+        mut_i += 1u64
+    }
+}
+
+// ------------------------------------------------------------------ command reversal / tokens
+
+fn ttf_round(x: f64) -> f64 {
+    // JS Math.round: half toward +infinity
+    return std.f64.floor(x + 0.5)
+}
+
+fn ttf_cmd_end(c: TTFCommand) -> Option<(f64, f64)> {
+    match c {
+        .Move(x, y) => .Some((x, y))
+        .Line(x, y) => .Some((x, y))
+        .Quad(_, _, x, y) => .Some((x, y))
+        .Curve(_, _, _, _, x, y) => .Some((x, y))
+        .Close => .None
+    }
+}
+
+/// opentype.js-style command reversal used when `reversed` is true.
+pub fn ttf_reverse_commands(commands: Vec<TTFCommand>) -> Vec<TTFCommand> {
+    // Split into sub-paths starting at each Move (Close dropped, as in the JS code).
+    let paths = Vec.new<Vec<TTFCommand>>()
+    let mut_cur = Vec.new<TTFCommand>()
+    let mut_has = false
+    let i: u64 = 0u64
+    while i < commands.len() {
+        match commands[i] {
+            .Move(_, _) => {
+                if mut_has { paths.push(mut_cur.clone()) }
+                mut_cur = Vec.new<TTFCommand>()
+                mut_cur.push(commands[i])
+                mut_has = true
+            }
+            .Close => {}
+            _ => {
+                if mut_has { mut_cur.push(commands[i].clone()) }
+            }
+        }
+        i += 1u64
+    }
+    if mut_has { paths.push(mut_cur.clone()) }
+    let reversed = Vec.new<TTFCommand>()
+    let p: u64 = 0u64
+    while p < paths.len() {
+        let path = paths[p]
+        let n = path.len()
+        if n == 0u64 { p += 1u64; continue }
+        let lastEnd = ttf_cmd_end(path[n - 1u64]) ?? (0.0, 0.0)
+        reversed.push(.Move(lastEnd.0, lastEnd.1))
+        let mut_k = n.to_i64() - 1i64
+        while mut_k > 0i64 {
+            let cmd = path[mut_k.to_u64()]
+            let prevEnd = ttf_cmd_end(path[(mut_k - 1i64).to_u64()]) ?? (0.0, 0.0)
+            match cmd {
+                .Line(_, _) => reversed.push(.Line(prevEnd.0, prevEnd.1))
+                .Quad(cx, cy, _, _) => reversed.push(.Quad(cx, cy, prevEnd.0, prevEnd.1))
+                .Curve(x1, y1, x2, y2, _, _) => reversed.push(.Curve(x2, y2, x1, y1, prevEnd.0, prevEnd.1))
+                _ => {}
+            }
+            mut_k -= 1i64
+        }
+        p += 1u64
+    }
+    return reversed
+}
+
+fn ttf_push_i(mut s: str, v: f64) {
+    s.push(std.text.show(ttf_round(v).to_i64()))
+    s.push(" ")
+}
+
+/// Build the `glyph.o` token string (`commandType x y [x1 y1] [x2 y2] ...`).
+pub fn ttf_commands_to_token(commands: Vec<TTFCommand>, scale: f64) -> str {
+    let mut_s: str = ""
+    let i: u64 = 0u64
+    while i < commands.len() {
+        match commands[i] {
+            .Move(x, y) => {
+                mut_s.push("m ")
+                ttf_push_i(mut mut_s, x * scale)
+                ttf_push_i(mut mut_s, y * scale)
+            }
+            .Line(x, y) => {
+                mut_s.push("l ")
+                ttf_push_i(mut mut_s, x * scale)
+                ttf_push_i(mut mut_s, y * scale)
+            }
+            .Quad(cx, cy, x, y) => {
+                // FontLoader 'q' token order: endpoint (x y), then control (cx cy)
+                mut_s.push("q ")
+                ttf_push_i(mut mut_s, x * scale)
+                ttf_push_i(mut mut_s, y * scale)
+                ttf_push_i(mut mut_s, cx * scale)
+                ttf_push_i(mut mut_s, cy * scale)
+            }
+            .Curve(x1, y1, x2, y2, x, y) => {
+                // opentype 'C' is emitted as 'b' (cubic bezier): endpoint, control1, control2
+                mut_s.push("b ")
+                ttf_push_i(mut mut_s, x * scale)
+                ttf_push_i(mut mut_s, y * scale)
+                ttf_push_i(mut mut_s, x1 * scale)
+                ttf_push_i(mut mut_s, y1 * scale)
+                ttf_push_i(mut mut_s, x2 * scale)
+                ttf_push_i(mut mut_s, y2 * scale)
+            }
+            .Close => {}
+        }
+        i += 1u64
+    }
+    return mut_s
+}
+
+// ------------------------------------------------------------------ parse
+
+/// `TTFLoader.parse(arraybuffer)` (opentype.js parse + convert).
+pub fn TTFLoader.parse(loader: TTFLoader, data: [u8]) -> TTFFont {
+    let font = TTFFont {}
+    let tables = ttf_parse_tables(data)
+    let head = match ttf_find_table(tables.clone(), "head") { .Some(t) => t, .None => TTFTable {} }
+    let maxp = match ttf_find_table(tables.clone(), "maxp") { .Some(t) => t, .None => TTFTable {} }
+    let hhea = match ttf_find_table(tables.clone(), "hhea") { .Some(t) => t, .None => TTFTable {} }
+    let hmtx = match ttf_find_table(tables.clone(), "hmtx") { .Some(t) => t, .None => TTFTable {} }
+    let locaT = match ttf_find_table(tables.clone(), "loca") { .Some(t) => t, .None => TTFTable {} }
+    let glyfT = match ttf_find_table(tables.clone(), "glyf") { .Some(t) => t, .None => TTFTable {} }
+    let mut_hasGlyf = ttf_find_table(tables.clone(), "glyf").is_some()
+    if !ttf_find_table(tables.clone(), "head").is_some() { return font }
+
+    let unitsPerEm = ttf_u16(data, head.offset + 18u64).to_f64()
+    let mut_upm = unitsPerEm
+    if mut_upm == 0.0 { mut_upm = 2048.0 }
+    font.unitsPerEm = mut_upm
+    font.boundingBox = FontBoundingBox {
+        xMin: ttf_i16(data, head.offset + 36u64).to_f64(),
+        yMin: ttf_i16(data, head.offset + 38u64).to_f64(),
+        xMax: ttf_i16(data, head.offset + 40u64).to_f64(),
+        yMax: ttf_i16(data, head.offset + 42u64).to_f64()
+    }
+    let indexToLocFormat = ttf_i16(data, head.offset + 50u64)
+    let numGlyphs = ttf_u16(data, maxp.offset + 4u64)
+    font.numGlyphs = numGlyphs
+    font.ascender = ttf_i16(data, hhea.offset + 4u64).to_f64()
+    font.descender = ttf_i16(data, hhea.offset + 6u64).to_f64()
+    let numberOfHMetrics = ttf_u16(data, hhea.offset + 34u64)
+
+    // hmtx: advance widths
+    let advances = Vec.new<f64>()
+    let mut_lastAdv: f64 = 0.0
+    let mut_i: u64 = 0u64
+    while mut_i < numGlyphs {
+        if mut_i < numberOfHMetrics {
+            mut_lastAdv = ttf_u16(data, hmtx.offset + mut_i * 4u64).to_f64()
+        }
+        advances.push(mut_lastAdv)
+        mut_i += 1u64
+    }
+
+    // post: underline metrics
+    match ttf_find_table(tables.clone(), "post") {
+        .Some(post) => {
+            font.underlinePosition = ttf_i16(data, post.offset + 8u64).to_f64()
+            font.underlineThickness = ttf_i16(data, post.offset + 10u64).to_f64()
+        }
+        .None => {}
+    }
+
+    // name: familyName (fullName)
+    match ttf_find_table(tables.clone(), "name") {
+        .Some(nameT) => font.familyName = ttf_parse_name(data, nameT),
+        .None => {}
+    }
+
+    // cmap
+    match ttf_find_table(tables.clone(), "cmap") {
+        .Some(cmapT) => font.cmap = ttf_parse_cmap(data, cmapT),
+        .None => {}
+    }
+
+    // kern
+    match ttf_find_table(tables.clone(), "kern") {
+        .Some(kernT) => ttf_parse_kern(data, kernT, mut font.kerning),
+        .None => {}
+    }
+
+    // loca + glyphs
+    let loca = ttf_parse_loca(data, locaT, indexToLocFormat, numGlyphs)
+    let rawGlyphs = Vec.new<TTFRawGlyph>()
+    let mut_g: u64 = 0u64
+    while mut_g < numGlyphs {
+        let raw = if mut_hasGlyf { ttf_parse_glyph(data, loca.view_of(), mut_g, 0u64) } else { ttf_glyph_empty() }
+        raw.advanceWidth = if mut_g < advances.len() { advances[mut_g] } else { 0.0 }
+        rawGlyphs.push(raw)
+        mut_g += 1u64
+    }
+
+    let scale = 100000.0 / (mut_upm * 72.0)
+    font.ascender = ttf_round(font.ascender * scale)
+    font.descender = ttf_round(font.descender * scale)
+    font.resolution = 1000.0
+
+    let c: u64 = 0u64
+    while c < font.cmap.len() {
+        let cp = font.cmap[c].0
+        let gid = font.cmap[c].1.to_u64()
+        if gid < rawGlyphs.len() {
+            let raw = rawGlyphs[gid]
+            let token = FontGlyph {
+                ha: ttf_round(raw.advanceWidth * scale),
+                x_min: ttf_round(raw.xMin * scale),
+                x_max: ttf_round(raw.xMax * scale),
+                o: ""
+            }
+            let mut_cmds = raw.commands.clone()
+            if loader.reversed { mut_cmds = ttf_reverse_commands(raw.commands) }
+            token.o = ttf_commands_to_token(mut_cmds, scale)
+            let key = ttf_codepoint_to_str(cp)
+            if !font.glyphs.contains(key.clone()) {
+                font.glyphOrder.push(key.clone())
+            }
+            font.glyphs.insert(key, token)
+        }
+        c += 1u64
+    }
+    return font
+}
+
+/// `parse(arraybuffer)` with the JS default `reversed = false`.
+pub fn TTFLoader.parse_default(loader: TTFLoader, data: [u8]) -> TTFFont {
+    return TTFLoader.parse(loader, data)
+}
+
+/// Convert the parsed TTF result to the `FontData` consumed by `Font.generateShapes`.
+pub fn TTFFont.to_font_data(f: TTFFont) -> FontData {
+    let d = FontData {}
+    d.familyName = f.familyName.clone()
+    d.resolution = f.resolution
+    d.boundingBox = f.boundingBox
+    d.ascender = f.ascender
+    d.descender = f.descender
+    d.underlineThickness = f.underlineThickness
+    d.underlinePosition = f.underlinePosition
+    d.glyphs = f.glyphs.clone()
+    d.glyphOrder = f.glyphOrder.clone()
+    return d
+}
+
+/// `Font` wrapper around the parsed data (`new Font(convert(...))`).
+pub fn TTFFont.to_font(f: TTFFont) -> Font {
+    let font = Font {}
+    font.data = TTFFont.to_font_data(f)
+    return font
+}
+
+/// Kerning value for a glyph pair (0 when the pair is absent).
+pub fn TTFFont.get_kerning(f: TTFFont, left: u64, right: u64) -> f64 {
+    match f.kerning.lookup((left << 32u64) | right) {
+        .Some(v) => return v
+        .None => {}
+    }
+    return 0.0
+}
