@@ -9,8 +9,8 @@
 >    fixed in `304a3d6` (compile pipeline pushes `targetScene` lights into the target
 >    render state before scene lights); `WebGLRenderer_tests` 16/16.
 > 2. `DFG_LUT single texture binding` (`WebGPUFrame_tsl_tests`) — fixed by
->    `w143-wgslfix` (WGSLNodeGraph 31/31; the DFG_LUT test passes).
-> 3. `WGSLNodeGraph distinct WGSL texture names` — fixed by `w143-wgslfix`.
+>    `w151-wgslreapply` (re-applied the w143 fix that was lost in scratch; WGSLNodeGraph 31/31, WebGPUFrame_tsl 10/10, WebGPUBackend 39/39).
+> 3. `WGSLNodeGraph distinct WGSL texture names` — fixed by `w151-wgslreapply` (same re-applied fix).
 > 4. `WebGPURenderer API surface (setAnimationLoop / host bridge / dispose)` —
 >    `w147-webgpufix` in flight at the time of this refresh; not yet landed on `main`.
 > 5. `EffectComposer.setSize/setPixelRatio buffer aliasing` — fixed by `w142-ppfix`
