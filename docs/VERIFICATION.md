@@ -1,5 +1,111 @@
 # Verification snapshot — `blood test` by area
 
+## Verified sweep v3 (w145, HEAD `07043cc`)
+
+Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
+`07043cc` **with its working-tree changes** (dirty files at copy time:
+`src/examples/jsm/tsl/display/DenoiseNode.blood`,
+`src/examples/jsm/tsl/display/TemporalReprojectNode.blood`, `src/nodes/LightsNode.blood`,
+`src/renderers/WebGLRendererPipeline.blood`, `src/renderers/WebGLRendererQuadPass_tests.blood`,
+`src/renderers/gl/gl_stub.c`, plus docs). One `blood test <area> --format=compact` at a
+time, each wrapped in `perl -e 'alarm 300; exec @ARGV'`; every area ran whole-directory
+(no per-file batching except `jsm/utils`, see note), no timeouts, no refusals.
+**1032 row-files / 891 distinct test files, 5136 picked / 5127 passed / 9 failed / 0 refused / 0 skipped**
+(790 passes were cached from the parent-directory run in the same scratch;
+`picked = passed + failed + refused`). No stray scratch/probe test files
+(`Probe43_tests`, `Zprobe_tests`, `TmpGraph_tests`, `zz_probe_tests`) were present.
+
+| area | files | picked | executed | passed | failed | refused | skipped | cached | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| src/math | 24 | 249 | 249 | 249 | 0 | 0 | 0 | 0 | |
+| src/core | 14 | 108 | 108 | 108 | 0 | 0 | 0 | 0 | |
+| src/objects | 14 | 103 | 103 | 103 | 0 | 0 | 0 | 0 | |
+| src/cameras | 6 | 36 | 0 | 36 | 0 | 0 | 0 | 36 | cached from pre-sweep probe run |
+| src/scenes | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | |
+| src/lights | 11 | 35 | 35 | 35 | 0 | 0 | 0 | 0 | |
+| src/geometries | 22 | 89 | 89 | 89 | 0 | 0 | 0 | 0 | |
+| src/materials | 39 | 115 | 115 | 115 | 0 | 0 | 0 | 0 | incl. nodes |
+| src/materials/nodes | 20 | 77 | 0 | 77 | 0 | 0 | 0 | 77 | cached from materials run |
+| src/textures | 17 | 60 | 60 | 60 | 0 | 0 | 0 | 0 | |
+| src/animation | 8 | 86 | 86 | 86 | 0 | 0 | 0 | 0 | |
+| src/loaders | 18 | 52 | 52 | 52 | 0 | 0 | 0 | 0 | |
+| src/extras | 26 | 119 | 119 | 119 | 0 | 0 | 0 | 0 | +9 vs v2 |
+| src/helpers | 13 | 61 | 61 | 61 | 0 | 0 | 0 | 0 | +2 vs v2 |
+| src/audio | 5 | 24 | 24 | 24 | 0 | 0 | 0 | 0 | |
+| src/renderers | 139 | 843 | 843 | 839 | 4 | 0 | 0 | 0 | incl. subdirs; 4 failures, see below |
+| src/renderers/webgl | 28 | 239 | 10 | 239 | 0 | 0 | 0 | 229 | +7 vs v2 |
+| src/renderers/common | 51 | 167 | 20 | 167 | 0 | 0 | 0 | 147 | +6 vs v2 |
+| src/renderers/webgpu | 37 | 233 | 7 | 230 | 3 | 0 | 0 | 226 | same 3 failures as renderers |
+| src/renderers/webgpu/nodes | 5 | 76 | 1 | 75 | 1 | 0 | 0 | 75 | same WGSLNodeGraph failure |
+| src/nodes | 158 | 521 | 521 | 521 | 0 | 0 | 0 | 0 | +8 vs v2 |
+| src/examples/jsm/animation | 2 | 5 | 5 | 5 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/capabilities | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/controls | 9 | 95 | 95 | 95 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/csm | 4 | 20 | 20 | 20 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/curves | 5 | 26 | 26 | 26 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/effects | 4 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/environments | 3 | 8 | 8 | 8 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/exporters | 8 | 55 | 55 | 55 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/generators | 7 | 36 | 36 | 36 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/geometries | 8 | 27 | 27 | 27 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/gpgpu | 3 | 12 | 12 | 12 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/helpers | 14 | 74 | 74 | 74 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/inspector | 15 | 135 | 135 | 135 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/interaction | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/interactive | 2 | 8 | 8 | 8 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/lighting | 2 | 15 | 15 | 15 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/lights | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/lines | 7 | 36 | 36 | 36 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/loaders | 57 | 346 | 346 | 346 | 0 | 0 | 0 | 0 | +37 vs v2 (VRML/GLTF etc.) |
+| src/examples/jsm/materials | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/math | 11 | 39 | 39 | 39 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/misc | 17 | 63 | 63 | 63 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/modifiers | 4 | 22 | 22 | 22 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/objects | 13 | 59 | 59 | 59 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/offscreen | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/physics | 3 | 10 | 10 | 10 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/pipelines | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/postprocessing | 25 | 84 | 84 | 83 | 1 | 0 | 0 | 0 | 1 failure, see below |
+| src/examples/jsm/renderers | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/shaders | 35 | 43 | 43 | 43 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/textures | 1 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/transpiler | 2 | 24 | 24 | 24 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/tsl | 73 | 408 | 408 | 408 | 0 | 0 | 0 | 0 | whole-dir 44 s; +6 vs v2 |
+| src/examples/jsm/utils | 15 | 89 | 89 | 89 | 0 | 0 | 0 | 0 | whole-dir OOM-killed (rc 137); re-run in 3 batches of 5: 32+27+30 |
+| src/examples/jsm/webxr | 14 | 30 | 30 | 30 | 0 | 0 | 0 | 0 | |
+| **TOTAL** | **1032** | **5136** | **4346** | **5127** | **9** | **0** | **0** | **790** | 891 distinct test files |
+
+Notes:
+- `files` is the per-row sum (parent `src/renderers`, `src/materials` and
+  `src/renderers/webgpu` rows include their subdirectories, whose rows are cached
+  re-runs); distinct test files covered = **891** (895 `*_tests.blood` in tree minus
+  the 3 top-level files not covered, as in v2: `src/Three_tests.blood`,
+  `src/utils_tests.blood`, `src/examples/jsm/Addons_tests.blood`; `src/examples/jsm/libs`
+  has no tests, `src/web` has no tests).
+- `jsm/utils` was the only OOM kill (rc 137 immediately on whole-dir); the 3 batches of 5
+  files all passed, so the row is complete with no retry losses. All other areas ran
+  whole-directory under `alarm 300` with no timeouts.
+- 9 failures = 5 distinct tests (the 4 `src/renderers` failures are the same tests
+  re-listed in `webgpu` / `webgpu/nodes`).
+
+### Remaining failures at `07043cc` (dirty tree) — 5 distinct tests
+
+| area | test | location | detail |
+|---|---|---|---|
+| renderers | WebGLRenderer: compile compiles scene materials once and honours targetScene | src/renderers/WebGLRenderer_tests.blood:695 | `1 != 2` |
+| renderers / webgpu | TSL node-material graph emits a single DFG_LUT texture binding (no duplicate WGSL declarations) | src/renderers/webgpu/WebGPUFrame_tsl_tests.blood:505 | `true != false` |
+| renderers / webgpu / webgpu/nodes | WGSLNodeGraph gives distinct WGSL names to distinct texture nodes sharing a texture name | src/renderers/webgpu/nodes/WGSLNodeGraph_tests.blood:683 | `true != false` |
+| renderers / webgpu | WebGPURenderer API surface: setAnimationLoop / host bridge / dispose delegate to common Renderer | src/renderers/webgpu/WebGPUBackend_tests.blood:1056 | `3 != 1` |
+| examples/jsm/postprocessing | EffectComposer.setSize/setPixelRatio: writeBuffer and readBuffer follow renderTarget1/2 | src/examples/jsm/postprocessing/Postprocessing_tests.blood:1210 | `320 != 640` (setSize does not resize writeBuffer/readBuffer aliases) |
+
+### Remaining refusals at `07043cc`: **0** (all previous view-escape / borrow refusals remain gone)
+
+All 9 failed tests are in areas touched by the in-flight w132–w143 fix wave / new test
+hardening; the tree was dirty at copy time, so these are snapshot results for the working
+tree at `07043cc`, not a clean-commit verdict.
+
+---
+
 ## Verified sweep v2 (w114, HEAD `3610f98`)
 
 > **Read this first:** the 9 failed / 8 refused rows at `3610f98` below were transient
