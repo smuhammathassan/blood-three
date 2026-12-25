@@ -1,8 +1,9 @@
 /// Port of three/src/nodes/accessors/ClippingNode.js (three.js r189dev).
 /// Clipping-planes node (`clipping`, `clippingAlpha`, `hardwareClipping`).
 ///
-/// Port note: the TSL loop/callback bodies are simplified to descriptor setup: the node
-/// records its scope and the number of union/intersection planes it must process.
+/// Port note: `Fn( () => { ... } )` bodies become statement stacks (`stack_node` +
+/// `Discard` / `assign`); the `Loop` bodies are unrolled over the plane list in the
+/// builder's `clipping_union_planes` / `clipping_intersection_planes`.
 namespace three.nodes
 
 pub const ClippingNode.ALPHA_TO_COVERAGE: str = "alphaToCoverage"
@@ -15,6 +16,7 @@ pub struct ClippingNode {
     pub hardwareClipping: bool = false
     pub unionPlaneCount: u64 = 0u64
     pub intersectionPlaneCount: u64 = 0u64
+    pub position: Option<three.nodes.Node> = .None
 }
 
 pub fn ClippingNode.new(scope: str) -> ClippingNode {
@@ -23,12 +25,137 @@ pub fn ClippingNode.new(scope: str) -> ClippingNode {
 
 pub fn ClippingNode.isCacheable(c: ClippingNode) -> bool { false }
 
-/// `setup( builder )`: records the clipping context plane counts and hardware flag.
+/// Uniform vec4 node for one clipping plane in the render group.
+fn clipping_plane_uniform(plane: three.math.Vector4) -> Node {
+    return uniform_set_group(uniform_node(.Vec4(plane), .Some("vec4")), render_group())
+}
+
+/// `setupDefault( intersectionPlanes, unionPlanes )`:
+///   if ( hardwareClipping === false && numUnionPlanes > 0 )
+///       Loop( numUnionPlanes ): position.dot( plane.xyz ).greaterThan( plane.w ).discard();
+///   if ( numIntersectionPlanes > 0 )
+///       clipped = bool( true ).toVar();
+///       Loop( numIntersectionPlanes ): clipped.assign( position.dot( plane.xyz ).greaterThan( plane.w ).and( clipped ) );
+///       clipped.discard();
+/// The loops are unrolled over the plane list (one `Discard` per union plane / one
+/// chained `clipped.assign` + `Discard` for the intersection planes).
+pub fn ClippingNode.setup_default(c: ClippingNode, builder: three.nodes.NodeBuilder, position: Node) -> Node {
+    let _ = builder
+    let s = stack_node(.None)
+    let mut_s = s
+    if c.hardwareClipping == false && c.unionPlaneCount > 0u64 {
+        let i: u64 = 0u64
+        while i < c.unionPlaneCount {
+            let plane = clipping_plane_uniform(builder.clipping_union_planes[i])
+            let cond = position.dot(plane.xyz()).greaterThan(plane.w())
+            mut_s = stack_add_to_stack(mut_s, Discard(.Some(cond)), -1)
+            i += 1u64
+        }
+    }
+    if c.intersectionPlaneCount > 0u64 {
+        let clipped = bool(true).toVarName("clipped")
+        let mut_clipped = clipped
+        let i: u64 = 0u64
+        while i < c.intersectionPlaneCount {
+            let plane = clipping_plane_uniform(builder.clipping_intersection_planes[i])
+            let cond = position.dot(plane.xyz()).greaterThan(plane.w())
+            mut_clipped = mut_clipped.assign(mut_clipped.and(cond))
+            i += 1u64
+        }
+        mut_s = stack_add_to_stack(mut_s, mut_clipped, -1)
+        mut_s = stack_add_to_stack(mut_s, Discard(.Some(mut_clipped)), -1)
+    }
+    return mut_s
+}
+
+/// `setupAlphaToCoverage( intersectionPlanes, unionPlanes )`:
+///   clipOpacity = float( 1 ).toVar();
+///   Loop( unionPlanes ): distanceToPlane = position.dot( plane.xyz ).negate().add( plane.w );
+///       distanceGradient = distanceToPlane.fwidth().div( 2.0 );
+///       clipOpacity.mulAssign( smoothstep( distanceGradient.negate(), distanceGradient, distanceToPlane ) );
+///   Loop( intersectionPlanes ): intersectionClipOpacity.mulAssign(
+///       smoothstep( distanceGradient.negate(), distanceGradient, distanceToPlane ).oneMinus() );
+///   clipOpacity.mulAssign( intersectionClipOpacity.oneMinus() );
+///   diffuseColor.a.mulAssign( clipOpacity );
+///   diffuseColor.a.equal( 0.0 ).discard();
+pub fn ClippingNode.setup_alpha_to_coverage(c: ClippingNode, builder: three.nodes.NodeBuilder, position: Node) -> Node {
+    let _ = builder
+    let mut_s = stack_node(.None)
+    let clip_opacity = float(1.0).toVarName("clipOpacity")
+    let mut_opacity = clip_opacity
+    if c.hardwareClipping == false && c.unionPlaneCount > 0u64 {
+        let i: u64 = 0u64
+        while i < c.unionPlaneCount {
+            let plane = clipping_plane_uniform(builder.clipping_union_planes[i])
+            let distance = position.dot(plane.xyz()).negate().add(plane.w())
+            let gradient = distance.fwidth().div(float(2.0))
+            mut_opacity = mut_opacity.mulAssign(smoothstep(gradient.negate(), gradient, distance).node)
+            i += 1u64
+        }
+    }
+    if c.intersectionPlaneCount > 0u64 {
+        let inter_opacity = float(1.0).toVarName("intersectionClipOpacity")
+        let mut_inter = inter_opacity
+        let i: u64 = 0u64
+        while i < c.intersectionPlaneCount {
+            let plane = clipping_plane_uniform(builder.clipping_intersection_planes[i])
+            let distance = position.dot(plane.xyz()).negate().add(plane.w())
+            let gradient = distance.fwidth().div(float(2.0))
+            mut_inter = mut_inter.mulAssign(smoothstep(gradient.negate(), gradient, distance).node.oneMinus())
+            i += 1u64
+        }
+        mut_s = stack_add_to_stack(mut_s, mut_inter, -1)
+        mut_opacity = mut_opacity.mulAssign(mut_inter.oneMinus())
+    }
+    mut_s = stack_add_to_stack(mut_s, mut_opacity, -1)
+    let alpha = diffuse_color().a().mulAssign(mut_opacity)
+    mut_s = stack_add_to_stack(mut_s, alpha, -1)
+    mut_s = stack_add_to_stack(mut_s, Discard(.Some(alpha.equal(float(0.0)))), -1)
+    return mut_s
+}
+
+/// `setupHardwareClipping( unionPlanes, builder )`:
+///   builder.enableHardwareClipping( numUnionPlanes );
+///   hw_clip_distances = builtin( builder.getClipDistance() );
+///   Loop( numUnionPlanes ): distance = position.dot( plane.xyz ).sub( plane.w ).negate();
+///       hw_clip_distances.element( i ).assign( distance );
+pub fn ClippingNode.setup_hardware_clipping(c: ClippingNode, mut builder: three.nodes.NodeBuilder, position: Node) -> Node {
+    builder.enableHardwareClipping(c.unionPlaneCount)
+    let mut_s = stack_node(.None)
+    let i: u64 = 0u64
+    while i < c.unionPlaneCount {
+        let plane = clipping_plane_uniform(builder.clipping_union_planes[i])
+        let distance = position.dot(plane.xyz()).sub(plane.w()).negate()
+        let target = expression("gl_ClipDistance[${i}]")
+        target.node_type = .Some("float")
+        mut_s = stack_add_to_stack(mut_s, target.assign(distance), -1)
+        i += 1u64
+    }
+    return mut_s
+}
+
+/// `setup( builder )`:
+///   clippingContext = builder.clippingContext; hardwareClipping = builder.hardwareClipping;
+///   position = builder.camera.isArrayCamera ? cameraWorldMatrix.mul( vec4( positionView, 1 ) ).xyz : positionView;
+///   scope === alphaToCoverage -> setupAlphaToCoverage; hardware -> setupHardwareClipping;
+///   default -> setupDefault.
 pub fn ClippingNode.setup(mut c: ClippingNode, builder: three.nodes.NodeBuilder) -> three.nodes.Node {
     c.hardwareClipping = builder.hardwareClipping()
-    c.unionPlaneCount = 0u64
-    c.intersectionPlaneCount = 0u64
-    return c.node.clone()
+    c.unionPlaneCount = builder.clipping_union_planes.len()
+    c.intersectionPlaneCount = builder.clipping_intersection_planes.len()
+    let position = if builder.camera_is_array_camera {
+        cameraWorldMatrix(builder).mul(vec4_w(positionView(builder), float(1.0))).xyz()
+    } else {
+        positionView(builder)
+    }
+    c.position = .Some(position.clone())
+    if c.scope == ClippingNode.ALPHA_TO_COVERAGE {
+        return c.setup_alpha_to_coverage(builder, position)
+    } else if c.scope == ClippingNode.HARDWARE {
+        return c.setup_hardware_clipping(builder, position)
+    } else {
+        return c.setup_default(builder, position)
+    }
 }
 
 /// `clipping()` — default scope.
