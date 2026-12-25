@@ -37,9 +37,11 @@ glue that talks to real WebGPU. Blood cannot call `navigator.gpu` /
    the resulting `WGSLStageInput` records into `WGSLNodeBuilder.buildCode`.
    `WebGPUFrame.buildTSLMaterialGraph` wires a real TSL material graph
    (`texture(map).rgb() * materialColor() * vec3(1, 0.5, 0.25) + vNormal`) into the
-   frame (`WebGPUSceneObject.use_tsl_graph`), and the shader modules are asserted
-   through the mock device. The remaining work is the host-side real JS `wgpu_*` glue
-   (see "Remaining gaps").
+   frame (`WebGPUSceneObject.use_tsl_graph`), now with texture bindings / layouts /
+   bind groups / uploads end to end, flow control (conditional, loop, functions, code),
+   structs / arrays / index / member, accessors / camera / a traversed standard-material
+   lighting graph, multi-use caching, deterministic `const`s and a compute entry point
+   (see "Remaining gaps"). The remaining work is the host-side real JS `wgpu_*` glue.
 
 Unlike the WebGL2 contract in `docs/renderer-webgl.md` (an `extern service Gl`
 lowering to `gl_*` FFI imports), the WebGPU contract uses **function-pointer
@@ -310,58 +312,67 @@ What actually remains:
   `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no `wgpu_*`
   import layer or wasm build exists yet). Default hooks are `.None`. The mock device
   defines the exact descriptor facts each hook must encode.
-- **Live TSL node-graph traversal — implemented for the core node set; what remains**:
-  `nodes/WGSLNodeGraph.blood` now walks real `three.nodes.Node` graphs: it assigns ids,
-  maintains per-node `NodeData` / usage counts (the folded analyze pass), runs
-  `three.nodes.node_setup` (lowering `MathNode.oneMinus`/`reciprocal`/`difference`/
-  `transformDirection`, `MaterialNode` → `MaterialReferenceNode` → `UniformNode`, ...),
-  emits WGSL and fills the `WGSLStageInput` records for `WGSLNodeBuilder.buildCode`.
-  `NodeBuilder` gained a `backend: "glsl" | "wgsl"` switch (`get_type`, `format`,
-  constants) and `WebGPUFrame.buildTSLMaterialGraph` runs a real TSL graph
-  (`texture(map).rgb() * materialColor() * vec3(1, 0.5, 0.25) + vNormal`) through the
-  frame and the mock device. Remaining gaps in the traversal (all recorded in
-  `WGSLNodeGraph.unsupported` when encountered, instead of silently lowering):
-  - **Flow control / functions**: `ConditionalNode` (select/if), `LoopNode`,
-    `FunctionNode` / `Fn`, `CodeNode` snippets, `BypassNode`, `RangeNode` (only its
-    setup path exists), `ContextNode` / `OverrideContextNode`, `MRTNode`,
-    `SampleNode` closures. Only the linear `StackNode` statement list is supported.
-  - **Data nodes**: `StructNode` / `StructTypeNode`, `ArrayNode` / `ArrayElementNode`
-    / `UniformArrayNode`, `IndexNode`, `MemberNode`, `FlipNode` / `SetNode`,
-    `BitcastNode` / `PackFloatNode` / `UnpackFloatNode` / `BitcountNode` /
-    `Packed4x8IntegerNode`, `PropertyNode` (so no `output()` / lighting-model
-    properties), `BufferAttributeNode` (vertex/instance buffer attributes),
-    `UniformGroupNode` as a node, `ParameterNode` (only handled as uniforms).
-  - **Accessors / materials**: `Object3DNode` (`modelWorldMatrix`, `cameraPosition`,
-    ...), `Camera` matrices, `BufferNode`, `TextureSizeNode`, storage textures and
-    texture `load` / `compare` / `gather` / `grad` / `depth` / `offset` chains (only
-    sample / level / bias emit WGSL), cube / 3D texture flags beyond the stored
-    `Texture` fields, `LightsNode` / `ShadowNode` / `EnvironmentNode` / `PMREMNode`,
-    the lighting-model node family (so `MeshStandardMaterial` lighting still uses the
-    hand-built `buildMaterialGraph` path; only the TSL demo material uses the live
-    traversal). `materialColor()` and other `MaterialNode` scopes only lower through
-    `MaterialNode.setup`'s supported scopes; normal-map / bump / anisotropy /
-    iridescence matrix graphs remain unimplemented in `MaterialNode.setup` itself.
-  - **Caching / analysis**: multi-use caching (`usageCount > 1` -> shared property /
-    var) is not emitted; repeated subexpressions are re-emitted (a reused `VarNode`
-    may emit its assignment more than once; valid but not minimal). Deterministic
-    consts are emitted as flow-level `let` rather than module-scope `const`.
-    Node hashes (`getHash` / `hashNodes`) are not used for dedup.
-  - **Compute**: only vertex + fragment stages are traversed; there is no compute
-    root / `computeShader` traversal, and `WGSLNodeBuilder.buildCode`'s polyfill
-    includes are prepended by the traversal (the builder's templates still do not
-    emit `includedCode` themselves).
-  - **Fragment attribute access**: an `AttributeNode` built in the fragment stage is
-    routed through a synthesized `v_<name>` varying assigned in the vertex flow
-    (attributes are vertex inputs in WGSL); this is an approximation of three.js's
-    attribute/varying handling.
+- **Live TSL node-graph traversal — implemented for the core + extended node sets; what remains**:
+  `nodes/WGSLNodeGraph.blood` walks real `three.nodes.Node` graphs: assigns ids,
+  counts structural usages (folded analyze pass), runs `three.nodes.node_setup`,
+  emits WGSL and fills `WGSLStageInput` for `WGSLNodeBuilder.buildCode`. Supported
+  kinds now include:
+  - core expressions: `Const`, `Expression`, `Operator`, `Math` (WGSL method table +
+    polyfills), `Split`, `Join`, `Convert`, `Uniform`, `Material` / `MaterialReference`,
+    `Attribute`, `Varying`, `Var` (`var`/`let`/`const`), `Assign`, `Stack`, transparent
+    wrappers (`SubBuild`/`Isolate`/`Deferred`/`Inspector`/`Sample`);
+  - **textures end to end**: `TextureNode` sample / level / bias / compare / gather /
+    gatherCompare / grad / load / offset / depth chains, texture property output,
+    `TextureSizeNode` (`textureDimensions`), cube / 3D / array flags from the stored
+    `Texture`; `WGSLNodeBuilder.getUniforms` records every binding in
+    `bindingAllocations`, and `WebGPUFrame` builds texture-aware bind group layouts
+    (buffer + sampler + texture entries), bind groups, GPU textures/views/samplers and
+    uploads the `TextureNode`'s `Texture` bytes via `queue.writeTexture` (recorded in
+    `WebGPUBackend.textureWrites`);
+  - **flow control / functions**: `ConditionalNode` (`select`), `LoopNode` (nested
+    WGSL `for` / `while` with body flow), `FunctionNode` / `FunctionCallNode` (parsed
+    with `WGSLNodeFunction`, emitted once as a WGSL function declaration before the
+    entry points, positional + named parameters), `CodeNode` raw WGSL snippets,
+    `BypassNode`, `ContextNode` (merged `NodeContext`), `MRTNode` (via
+    `OutputStructNode`);
+  - **data nodes**: `StructTypeNode` / `StructNode` / `MemberNode` (WGSL `struct`
+    definitions), `ArrayNode` / `ArrayElementNode` (`array< T, N >( ... )[ i ]`),
+    `IndexNode` (vertex/compute builtins, fragment synthesized varying), `FlipNode` /
+    `SetNode`, `BitcastNode` / `PackFloatNode` / `UnpackFloatNode` / `BitcountNode`,
+    `PropertyNode` (module-scope var/varying + placeholder), `Object3DNode`
+    (`modelWorldMatrix`, `objectPosition`, ... in the object group);
+  - **accessors / materials**: camera accessors (`Camera.blood`) lower to render-group
+    uniforms; `buildTSLStandardMaterialGraph` builds a `MeshStandardMaterial` graph
+    through the traversal (object group + frame group + Lambert sum over directional
+    lights + `vNormal` varying) and is wired via `WebGPUSceneObject.use_tsl_graph`
+    with `material == "MeshStandardMaterial"`;
+  - **caching / consts**: repeated cacheable subexpressions (structural node key) are
+    bound once to `let node<id>`; deterministic read-only `VarNode`s emit module-scope
+    `const name = ...;`;
+  - **compute**: `buildWGSLComputeGraph` / `buildWGSLComputeGraphWithContext` traverse
+    a compute root and emit `@compute` via `buildCode( isMaterial: false, ... )`.
+  Remaining gaps in the traversal (still recorded in `WGSLNodeGraph.unsupported`):
+  - **Accessors / materials**: `BufferAttributeNode` (vertex/instance buffer
+    attributes), `BufferNode` / storage buffers / `UniformArrayNode` (buffer-uniform
+    bindings are parsed by the builder but the frame layer only creates uniform-buffer
+    + sampler + texture resources), storage textures (write/store chains), `ShadowNode`,
+    `LightsNode` / `ShadowNode` / `EnvironmentNode` / `PMREMNode`, the broader
+    lighting-model node family (only the standard Lambert graph above is traversed;
+    physical / toon / phong lighting models and normal-map / bump / anisotropy /
+    iridescence matrix graphs are not), and `MaterialNode` scopes beyond those
+    `MaterialNode.setup` already lowers.
+  - **Flow / functions**: `RangeNode` only lowers through its setup path;
+    `OverrideContextNode` / `SampleNode` closures, `FunctionNode` include nodes (only
+    raw include strings are emitted), and `LoopNode` body callbacks (a `body` node is
+    emitted; JS-style closures cannot be stored).
+  - **Caching**: the cache key is a structural key over the supported kinds (unknown
+    kinds fall back to the assigned id), so two independently constructed equivalent
+    subexpressions of unsupported kinds are not deduplicated; node hashes
+    (`getHash` / `hashNodes`) are not used.
   - **Material graph bridging**: `WebGPUFrame.buildMaterialGraph` (the descriptor
-    path for `MeshBasicMaterial` / `MeshStandardMaterial`) is unchanged and still
-    does not walk `Node` instances; the live traversal is wired via
-    `WebGPUSceneObject.use_tsl_graph` / `buildTSLMaterialGraph`. The frame resource
-    layer still creates only uniform-buffer bind group layouts (one buffer at binding
-    0); sampler/texture bindings emitted by the TSL graph (e.g. `map_sampler` at
-    binding 1, `map` at binding 2 in group 0) are present in the WGSL but have no
-    bind group layout entry / bind group / texture upload yet.
+    path used when `use_tsl_graph == false`) is unchanged and still does not walk
+    `Node` instances; `MeshStandardMaterial` uses the live traversal only through
+    `use_tsl_graph == true` (`buildTSLStandardMaterialGraph`).
 - **Async pipeline creation** — the `createRenderPipelineAsync` /
   `createComputePipelineAsync` hooks are called when `asyncMode == true`
   (`createRenderPipelineForObject(..., asyncMode)`), but they return a handle
