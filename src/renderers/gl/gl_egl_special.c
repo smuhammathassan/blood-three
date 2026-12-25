@@ -13,6 +13,23 @@ static const char* gl_cstr_dup(const uint8_t* s, size_t n) {
     return p;
 }
 
+// ---- depth clear (desktop GL glClearDepth is invalid on GLES3) ----
+// glClearDepth takes GLdouble and exists only in desktop GL; GLES3 has
+// glClearDepthf (GLfloat). Mesa's eglGetProcAddress still returns a non-NULL
+// stub for glClearDepth in a GLES context, which raises GL_INVALID_OPERATION
+// (0x502) and does nothing. So on GLES always prefer glClearDepthf; on desktop
+// GL prefer glClearDepth and fall back to glClearDepthf if it is missing.
+void gl_clearDepth(GlContext ctx, double depth) {
+    if (!gl_backend_active_real()) { gl_stub_clearDepth(ctx, depth); return; }
+    if (gl_backend_is_gles) {
+        if (gl_api.glClearDepthf) { gl_api.glClearDepthf((GLfloat)depth); return; }
+        if (gl_api.glClearDepth) gl_api.glClearDepth((GLdouble)depth);
+        return;
+    }
+    if (gl_api.glClearDepth) { gl_api.glClearDepth((GLdouble)depth); return; }
+    if (gl_api.glClearDepthf) gl_api.glClearDepthf((GLfloat)depth);
+}
+
 // ---- strings ----
 
 void gl_shaderSource(GlContext ctx, uint64_t shader, uint8_t* source, size_t source_len) {
@@ -399,7 +416,8 @@ int64_t gl_getQueryParameter(GlContext ctx, uint64_t query, int32_t pname) {
         gl_api.glGetQueryObjectuiv((GLuint)query, (GLenum)pname, &u);
         return (int64_t)u;
     }
-    if (gl_api.glGetQueryObjectiv) {
+    // glGetQueryObjectiv is desktop GL only (Mesa's GLES stub raises 0x502).
+    if (!gl_backend_is_gles && gl_api.glGetQueryObjectiv) {
         GLint i = 0;
         gl_api.glGetQueryObjectiv((GLuint)query, (GLenum)pname, &i);
         return (int64_t)i;
@@ -540,8 +558,23 @@ void gl_invalidateFramebuffer(GlContext ctx, int32_t target, int32_t* attachment
     if (gl_api.glInvalidateFramebuffer) gl_api.glInvalidateFramebuffer((GLenum)target, (GLsizei)attachments_len, (const GLenum*)attachments);
 }
 
+// glGetBufferSubData is desktop GL only: on GLES Mesa's eglGetProcAddress stub
+// raises GL_INVALID_OPERATION. GLES3 has glMapBufferRange, so map/copy/unmap.
+#define GL_MAP_READ_BIT_ 0x0001
 void gl_getBufferSubData(GlContext ctx, int32_t target, int64_t src_byte_offset, uint8_t* dst_data, size_t dst_data_len) {
     if (!gl_backend_active_real()) { gl_stub_getBufferSubData(ctx, target, src_byte_offset, dst_data, dst_data_len); return; }
+    if (!gl_backend_is_gles && gl_api.glGetBufferSubData) {
+        gl_api.glGetBufferSubData((GLenum)target, (GLintptr)src_byte_offset, (GLsizeiptr)dst_data_len, (void*)dst_data);
+        return;
+    }
+    if (gl_api.glMapBufferRange && gl_api.glUnmapBuffer && dst_data) {
+        void* p = gl_api.glMapBufferRange((GLenum)target, (GLintptr)src_byte_offset, (GLsizeiptr)dst_data_len, GL_MAP_READ_BIT_);
+        if (p) {
+            memcpy((void*)dst_data, p, dst_data_len);
+            gl_api.glUnmapBuffer((GLenum)target);
+        }
+        return;
+    }
     if (gl_api.glGetBufferSubData) gl_api.glGetBufferSubData((GLenum)target, (GLintptr)src_byte_offset, (GLsizeiptr)dst_data_len, (void*)dst_data);
 }
 
@@ -564,15 +597,35 @@ void gl_multiDrawElementsWEBGL(GlContext ctx, uint64_t ext, int32_t mode, int32_
     gl_api.glMultiDrawElements((GLenum)mode, (const GLsizei*)counts + counts_offset, (GLenum)kind, ptrs, (GLsizei)n);
 }
 
+// glClipControl is desktop GL 4.5; on GLES it comes from EXT_clip_control
+// (glClipControlEXT). Mesa exports both names as the same function when the
+// extension is present; prefer the EXT entry point on GLES.
 void gl_clipControlEXT(GlContext ctx, uint64_t ext, int32_t origin, int32_t depth) {
     (void)ext;
     if (!gl_backend_active_real()) { gl_stub_clipControlEXT(ctx, ext, origin, depth); return; }
-    if (gl_api.glClipControl) gl_api.glClipControl((GLenum)origin, (GLenum)depth);
+    if (gl_backend_is_gles) {
+        if (gl_api.glClipControlEXT) { gl_api.glClipControlEXT((GLenum)origin, (GLenum)depth); return; }
+        if (gl_api.glClipControl) gl_api.glClipControl((GLenum)origin, (GLenum)depth);
+        return;
+    }
+    if (gl_api.glClipControl) { gl_api.glClipControl((GLenum)origin, (GLenum)depth); return; }
+    if (gl_api.glClipControlEXT) gl_api.glClipControlEXT((GLenum)origin, (GLenum)depth);
 }
 
 void gl_framebufferTexture2DMultisampleEXT(GlContext ctx, uint64_t ext, int32_t target, int32_t attachment, int32_t textarget, uint64_t texture, int32_t level, int32_t samples) {
     (void)ext;
     if (!gl_backend_active_real()) { gl_stub_framebufferTexture2DMultisampleEXT(ctx, ext, target, attachment, textarget, texture, level, samples); return; }
+    if (gl_backend_is_gles) {
+        // GLES3: EXT_multisampled_render_to_texture name; desktop glFramebufferTexture2DMultisample does not exist.
+        if (gl_api.glFramebufferTexture2DMultisampleEXT) {
+            gl_api.glFramebufferTexture2DMultisampleEXT((GLenum)target, (GLenum)attachment, (GLenum)textarget, (GLuint)texture, (GLint)level, (GLsizei)samples);
+            return;
+        }
+        if (gl_api.glFramebufferTexture2D) {
+            gl_api.glFramebufferTexture2D((GLenum)target, (GLenum)attachment, (GLenum)textarget, (GLuint)texture, (GLint)level);
+        }
+        return;
+    }
     if (gl_api.glFramebufferTexture2DMultisample) {
         gl_api.glFramebufferTexture2DMultisample((GLenum)target, (GLenum)attachment, (GLenum)textarget, (GLuint)texture, (GLint)level, (GLsizei)samples);
     } else if (gl_api.glFramebufferTexture2D) {

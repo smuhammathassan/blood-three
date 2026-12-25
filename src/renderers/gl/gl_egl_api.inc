@@ -27,9 +27,11 @@
     X(void, glClearBufferuiv, (GLint a0, GLint a1, const GLuint* a2)) \
     X(void, glClearColor, (GLfloat a0, GLfloat a1, GLfloat a2, GLfloat a3)) \
     X(void, glClearDepth, (GLdouble a0)) \
+    X(void, glClearDepthf, (GLfloat a0)) \
     X(void, glClearStencil, (GLint a0)) \
     X(GLenum, glClientWaitSync, (void* a0, GLbitfield a1, uint64_t a2)) \
     X(void, glClipControl, (GLenum a0, GLenum a1)) \
+    X(void, glClipControlEXT, (GLenum a0, GLenum a1)) \
     X(void, glColorMask, (GLboolean a0, GLboolean a1, GLboolean a2, GLboolean a3)) \
     X(void, glCompileShader, (GLuint a0)) \
     X(void, glCompressedTexImage2D, (GLenum a0, GLint a1, GLenum a2, GLsizei a3, GLsizei a4, GLint a5, GLsizei a6, const void* a7)) \
@@ -70,6 +72,7 @@
     X(void, glFramebufferRenderbuffer, (GLint a0, GLint a1, GLint a2, GLuint a3)) \
     X(void, glFramebufferTexture2D, (GLint a0, GLint a1, GLint a2, GLuint a3, GLint a4)) \
     X(void, glFramebufferTexture2DMultisample, (GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5)) \
+    X(void, glFramebufferTexture2DMultisampleEXT, (GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5)) \
     X(void, glFramebufferTextureLayer, (GLint a0, GLint a1, GLuint a2, GLint a3, GLint a4)) \
     X(void, glFrontFace, (GLint a0)) \
     X(void, glGenBuffers, (GLsizei a0, GLuint* a1)) \
@@ -102,6 +105,7 @@
     X(void, glInvalidateFramebuffer, (GLenum a0, GLsizei a1, const GLenum* a2)) \
     X(void, glLineWidth, (GLfloat a0)) \
     X(void, glLinkProgram, (GLuint a0)) \
+    X(void*, glMapBufferRange, (GLenum a0, GLintptr a1, GLsizeiptr a2, GLbitfield a3)) \
     X(void, glMultiDrawArrays, (GLenum a0, const GLint* a1, const GLsizei* a2, GLsizei a3)) \
     X(void, glMultiDrawElements, (GLenum a0, const GLsizei* a1, GLenum a2, const void* const* a3, GLsizei a4)) \
     X(void, glPixelStorei, (GLint a0, GLint a1)) \
@@ -152,6 +156,7 @@
     X(void, glUniformMatrix2fv, (GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)) \
     X(void, glUniformMatrix3fv, (GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)) \
     X(void, glUniformMatrix4fv, (GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)) \
+    X(GLboolean, glUnmapBuffer, (GLenum a0)) \
     X(void, glUseProgram, (GLuint a0)) \
     X(void, glVertexAttrib1fv, (GLint a0, const GLfloat* a1)) \
     X(void, glVertexAttrib2fv, (GLint a0, const GLfloat* a1)) \
@@ -189,9 +194,11 @@ typedef struct GlApi {
     void (*glClearBufferuiv)(GLint a0, GLint a1, const GLuint* a2);
     void (*glClearColor)(GLfloat a0, GLfloat a1, GLfloat a2, GLfloat a3);
     void (*glClearDepth)(GLdouble a0);
+    void (*glClearDepthf)(GLfloat a0);
     void (*glClearStencil)(GLint a0);
     GLenum (*glClientWaitSync)(void* a0, GLbitfield a1, uint64_t a2);
     void (*glClipControl)(GLenum a0, GLenum a1);
+    void (*glClipControlEXT)(GLenum a0, GLenum a1);
     void (*glColorMask)(GLboolean a0, GLboolean a1, GLboolean a2, GLboolean a3);
     void (*glCompileShader)(GLuint a0);
     void (*glCompressedTexImage2D)(GLenum a0, GLint a1, GLenum a2, GLsizei a3, GLsizei a4, GLint a5, GLsizei a6, const void* a7);
@@ -232,6 +239,7 @@ typedef struct GlApi {
     void (*glFramebufferRenderbuffer)(GLint a0, GLint a1, GLint a2, GLuint a3);
     void (*glFramebufferTexture2D)(GLint a0, GLint a1, GLint a2, GLuint a3, GLint a4);
     void (*glFramebufferTexture2DMultisample)(GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5);
+    void (*glFramebufferTexture2DMultisampleEXT)(GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5);
     void (*glFramebufferTextureLayer)(GLint a0, GLint a1, GLuint a2, GLint a3, GLint a4);
     void (*glFrontFace)(GLint a0);
     void (*glGenBuffers)(GLsizei a0, GLuint* a1);
@@ -264,6 +272,7 @@ typedef struct GlApi {
     void (*glInvalidateFramebuffer)(GLenum a0, GLsizei a1, const GLenum* a2);
     void (*glLineWidth)(GLfloat a0);
     void (*glLinkProgram)(GLuint a0);
+    void* (*glMapBufferRange)(GLenum a0, GLintptr a1, GLsizeiptr a2, GLbitfield a3);
     void (*glMultiDrawArrays)(GLenum a0, const GLint* a1, const GLsizei* a2, GLsizei a3);
     void (*glMultiDrawElements)(GLenum a0, const GLsizei* a1, GLenum a2, const void* const* a3, GLsizei a4);
     void (*glPixelStorei)(GLint a0, GLint a1);
@@ -314,6 +323,7 @@ typedef struct GlApi {
     void (*glUniformMatrix2fv)(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3);
     void (*glUniformMatrix3fv)(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3);
     void (*glUniformMatrix4fv)(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3);
+    GLboolean (*glUnmapBuffer)(GLenum a0);
     void (*glUseProgram)(GLuint a0);
     void (*glVertexAttrib1fv)(GLint a0, const GLfloat* a1);
     void (*glVertexAttrib2fv)(GLint a0, const GLfloat* a1);
@@ -383,12 +393,16 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glClearColor) gl_api_missing++;
     gl_api.glClearDepth = (void (*)(GLdouble))load(NULL, "glClearDepth");
     if (!gl_api.glClearDepth) gl_api_missing++;
+    gl_api.glClearDepthf = (void (*)(GLfloat))load(NULL, "glClearDepthf");
+    if (!gl_api.glClearDepthf) gl_api_missing++;
     gl_api.glClearStencil = (void (*)(GLint))load(NULL, "glClearStencil");
     if (!gl_api.glClearStencil) gl_api_missing++;
     gl_api.glClientWaitSync = (GLenum (*)(void*, GLbitfield, uint64_t))load(NULL, "glClientWaitSync");
     if (!gl_api.glClientWaitSync) gl_api_missing++;
     gl_api.glClipControl = (void (*)(GLenum, GLenum))load(NULL, "glClipControl");
     if (!gl_api.glClipControl) gl_api_missing++;
+    gl_api.glClipControlEXT = (void (*)(GLenum, GLenum))load(NULL, "glClipControlEXT");
+    if (!gl_api.glClipControlEXT) gl_api_missing++;
     gl_api.glColorMask = (void (*)(GLboolean, GLboolean, GLboolean, GLboolean))load(NULL, "glColorMask");
     if (!gl_api.glColorMask) gl_api_missing++;
     gl_api.glCompileShader = (void (*)(GLuint))load(NULL, "glCompileShader");
@@ -469,6 +483,8 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glFramebufferTexture2D) gl_api_missing++;
     gl_api.glFramebufferTexture2DMultisample = (void (*)(GLenum, GLenum, GLenum, GLuint, GLint, GLsizei))load(NULL, "glFramebufferTexture2DMultisample");
     if (!gl_api.glFramebufferTexture2DMultisample) gl_api_missing++;
+    gl_api.glFramebufferTexture2DMultisampleEXT = (void (*)(GLenum, GLenum, GLenum, GLuint, GLint, GLsizei))load(NULL, "glFramebufferTexture2DMultisampleEXT");
+    if (!gl_api.glFramebufferTexture2DMultisampleEXT) gl_api_missing++;
     gl_api.glFramebufferTextureLayer = (void (*)(GLint, GLint, GLuint, GLint, GLint))load(NULL, "glFramebufferTextureLayer");
     if (!gl_api.glFramebufferTextureLayer) gl_api_missing++;
     gl_api.glFrontFace = (void (*)(GLint))load(NULL, "glFrontFace");
@@ -533,6 +549,8 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glLineWidth) gl_api_missing++;
     gl_api.glLinkProgram = (void (*)(GLuint))load(NULL, "glLinkProgram");
     if (!gl_api.glLinkProgram) gl_api_missing++;
+    gl_api.glMapBufferRange = (void* (*)(GLenum, GLintptr, GLsizeiptr, GLbitfield))load(NULL, "glMapBufferRange");
+    if (!gl_api.glMapBufferRange) gl_api_missing++;
     gl_api.glMultiDrawArrays = (void (*)(GLenum, const GLint*, const GLsizei*, GLsizei))load(NULL, "glMultiDrawArrays");
     if (!gl_api.glMultiDrawArrays) gl_api_missing++;
     gl_api.glMultiDrawElements = (void (*)(GLenum, const GLsizei*, GLenum, const void* const*, GLsizei))load(NULL, "glMultiDrawElements");
@@ -633,6 +651,8 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glUniformMatrix3fv) gl_api_missing++;
     gl_api.glUniformMatrix4fv = (void (*)(GLint, GLsizei, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix4fv");
     if (!gl_api.glUniformMatrix4fv) gl_api_missing++;
+    gl_api.glUnmapBuffer = (GLboolean (*)(GLenum))load(NULL, "glUnmapBuffer");
+    if (!gl_api.glUnmapBuffer) gl_api_missing++;
     gl_api.glUseProgram = (void (*)(GLuint))load(NULL, "glUseProgram");
     if (!gl_api.glUseProgram) gl_api_missing++;
     gl_api.glVertexAttrib1fv = (void (*)(GLint, const GLfloat*))load(NULL, "glVertexAttrib1fv");

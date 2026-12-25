@@ -55,10 +55,11 @@ SPECIAL = {
     "gl_createTexture", "gl_createVertexArray",
     "gl_deleteBuffer", "gl_deleteFramebuffer", "gl_deleteRenderbuffer",
     "gl_deleteTexture", "gl_deleteVertexArray",
+    # glClearDepth (GLdouble) is desktop GL only; GLES3 has glClearDepthf (GLfloat)
+    # and Mesa's eglGetProcAddress returns a non-NULL no-op stub for glClearDepth
+    # that raises GL_INVALID_OPERATION. Hand-written so GLES uses ClearDepthf.
+    "gl_clearDepth",
 }
-
-# Real GL takes GLdouble for glClearDepth (the stub passes a double too).
-DOUBLE_PARAMS = {("gl_clearDepth", "depth")}
 
 # Real GL prototypes used by the hand-written special wrappers. Kept in sync
 # with gl_egl_special.c (anything missing shows up as an unresolved symbol).
@@ -134,6 +135,16 @@ SPECIAL_GL = [
     "void glUniformMatrix4fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)",
     "void glFinish(void)",
     "void glFlush(void)",
+    # GLES3 alternatives for desktop-only entry points (see gl_egl_special.c):
+    # glClearDepthf/glClearDepth, glMapBufferRange/glUnmapBuffer (GLES has no
+    # glGetBufferSubData), glClipControlEXT (EXT_clip_control), and
+    # glFramebufferTexture2DMultisampleEXT (EXT_multisampled_render_to_texture).
+    "void glClearDepth(GLdouble a0)",
+    "void glClearDepthf(GLfloat a0)",
+    "void* glMapBufferRange(GLenum a0, GLintptr a1, GLsizeiptr a2, GLbitfield a3)",
+    "GLboolean glUnmapBuffer(GLenum a0)",
+    "void glClipControlEXT(GLenum a0, GLenum a1)",
+    "void glFramebufferTexture2DMultisampleEXT(GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4, GLsizei a5)",
 ]
 
 # Params that are GLboolean in real GL (stub passes i32).
@@ -210,8 +221,6 @@ def gl_arg(ctype, pname, fname):
             return "(GLint)(int32_t)(location - 1u)"
         return "(GLuint)%s" % pname
     if ctype == "double":
-        if (fname, pname) in DOUBLE_PARAMS:
-            return "(double)%s" % pname
         return "(GLfloat)%s" % pname
     if ctype == "float*":
         return "(const GLfloat*)%s" % pname
@@ -276,8 +285,6 @@ def main():
                 t = "void*"
             if ctype == "int64_t" and pname == "offset" and (n.startswith("gl_vertexAttrib") or n.startswith("gl_drawElements")):
                 t = "const void*"
-            if (n, pname) in DOUBLE_PARAMS:
-                t = "GLdouble"
             gplist.append((t, pname))
         protos[greal] = (gret, greal, gplist)
         generated.append((n, ret, plist, greal, field))

@@ -111,11 +111,6 @@ void gl_clearColor(GlContext ctx, double red, double green, double blue, double 
     if (gl_api.glClearColor) gl_api.glClearColor((GLfloat)red, (GLfloat)green, (GLfloat)blue, (GLfloat)alpha);
 }
 
-void gl_clearDepth(GlContext ctx, double depth) {
-    if (!gl_backend_active_real()) { gl_stub_clearDepth(ctx, depth); return; }
-    if (gl_api.glClearDepth) gl_api.glClearDepth((double)depth);
-}
-
 void gl_clearStencil(GlContext ctx, int32_t s) {
     if (!gl_backend_active_real()) { gl_stub_clearStencil(ctx, s); return; }
     if (gl_api.glClearStencil) gl_api.glClearStencil((GLint)s);

@@ -17,6 +17,7 @@
 #include <string.h>
 
 static int32_t gl_backend_mode = 0;    // 0 uninit, 1 stub, 2 real (EGL/GL)
+static int32_t gl_backend_is_gles = 0; // 1 when the active context is OpenGL ES 3.x
 static int32_t gl_backend_forced = 0;  // 0 auto, 1 stub, 2 egl
 static int32_t gl_backend_tried = 0;
 static char gl_backend_info[256] = "stub";
@@ -204,6 +205,7 @@ static int32_t gl_egl_try_init(void) {
             const char* ven = gl_safe_str(gl_api.glGetString(GL_VENDOR_));
             snprintf(gl_backend_info, sizeof(gl_backend_info), "egl:%s:%s | %s | %s",
                      is_gles ? "gles3" : "gl3.3", ren, ver, ven);
+            gl_backend_is_gles = is_gles ? 1 : 0;
             gl_backend_set_reason("");
             gl_backend_atexit_set = 1;
             return 1;
@@ -282,6 +284,7 @@ void three_gl_shutdown(void) {
         gl_api_loaded = 0;
         memset(&gl_api, 0, sizeof(gl_api));
     }
+    gl_backend_is_gles = 0;
     gl_backend_mode = 1;
     gl_backend_tried = 1;
     strncpy(gl_backend_info, "stub", sizeof(gl_backend_info) - 1);

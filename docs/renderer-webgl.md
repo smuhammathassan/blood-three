@@ -707,7 +707,7 @@ translation unit that implements every `gl_*` symbol with a runtime switch:
 | `src/renderers/gl/gl_egl_api.inc` | generated `GlApi` function-pointer table + `gl_api_load()` |
 | `src/renderers/gl/gl_egl_state.c` | EGL display/context creation, env selection, backend name/reason, `three_gl_init/shutdown/backend_*` |
 | `src/renderers/gl/gl_egl_special.c` | hand-written wrappers for string/struct/handle/pointer+offset/WebGL-only ops |
-| `src/renderers/gl/gl_egl_wrappers.inc` | generated simple dispatch wrappers (120 ops) |
+| `src/renderers/gl/gl_egl_wrappers.inc` | generated simple dispatch wrappers (94 ops) |
 | `src/renderers/gl/gl_egl_helpers.c` | `three_gl_read_pixels_rgba`, `three_gl_write_ppm`, `gl_rec_reset` override |
 | `src/renderers/gl/GlEgl.blood` | `extern service three.gl.GlEgl` exposing the `three_gl_*` helpers to Blood |
 | `src/renderers/gl/GlEgl_tests.blood` | dispatch / fallback / readback tests |
@@ -736,6 +736,32 @@ Selection happens once, on the first `gl_*` call (or explicitly through
 recording stub, so existing renderer tests keep asserting recorded events even
 on a Linux box that has Mesa installed. `GlEgl.backend_force(mode)` selects
 `0 = auto`, `1 = stub`, `2 = EGL` at runtime and returns 1 when EGL is active.
+
+### GLES3 vs desktop GL entry points
+
+The primary context is OpenGL ES 3.x, so the backend never routes to desktop-GL
+names that Mesa's `eglGetProcAddress` still resolves to a non-NULL stub raising
+`GL_INVALID_OPERATION` (0x502) and doing nothing. `gl_backend_is_gles` records
+which API is active and the hand-written wrappers in `gl_egl_special.c` adapt:
+
+| WebGL/GL service op | GLES3 path | desktop GL path |
+|---|---|---|
+| `clearDepth` | `glClearDepthf` (GLfloat, double cast) | `glClearDepth` (GLdouble), `glClearDepthf` fallback |
+| `getBufferSubData` | `glMapBufferRange` (READ) + `memcpy` + `glUnmapBuffer` | `glGetBufferSubData`, map fallback |
+| `clipControlEXT` | `glClipControlEXT` (EXT_clip_control) | `glClipControl`, `glClipControlEXT` fallback |
+| `framebufferTexture2DMultisampleEXT` | `glFramebufferTexture2DMultisampleEXT` (EXT_multisampled_render_to_texture), else plain `glFramebufferTexture2D` | `glFramebufferTexture2DMultisample`, else `glFramebufferTexture2D` |
+| `getQueryParameter` | `glGetQueryObjectuiv` only (`glGetQueryObjectiv` is desktop-only) | `glGetQueryObjectuiv`, then `glGetQueryObjectiv` |
+
+`glDepthRange`, `glPolygonMode` and `glPointSize` are desktop-only names that do
+not exist in the GL service/stub surface (so no wrapper loads them);
+`glLineWidth` is valid in GLES3 but widths > 1 raise `GL_INVALID_VALUE` on
+strict implementations (Mesa llvmpipe clamps to 1). `glMultiDrawArrays` /
+`glMultiDrawElements` are desktop GL 2.0 / GLES 3.2 + `EXT_multi_draw_arrays`:
+Mesa GLES 3.2 provides them; on a GLES3 context without them the pointers are
+NULL and `multiDraw*WEBGL` is a silent no-op. Finally, GLES3 `readPixels` only
+guarantees the `GL_RGBA` / `GL_UNSIGNED_BYTE` pair — `three_gl_read_pixels_rgba`
+always reads RGBA8, and callers must not expect other format/type combinations
+to work on the GLES path (desktop GL is more permissive).
 
 `GlEgl.backend_name()` reports `stub` or
 `egl:gles3:<GL_RENDERER> | <GL_VERSION> | <GL_VENDOR>`; `GlEgl.backend_reason()`
