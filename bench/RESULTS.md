@@ -571,3 +571,101 @@ blood test src/math src/core src/objects src/animation src/geometries \
 - `Quaternion.slerp` far branch recomputes `sin(theta)` twice via the two `sin(...)/sin`
   divisions; could share one reciprocal (`s = sin(s0*theta) * invSin`), but that changes
   rounding slightly, so it was left alone.
+
+## Round 6 — nodes / TSL / material-node hot paths
+
+New suite: `bench/nodes_bench.blood` (`bench_nodes.main`, wired into `bench/run.sh` as
+`nodes`). It measures building a 1000-op TSL graph (`x = x.mul(1.0001).add(0.001)`),
+`Node.collect` + `type_name` over that graph, `NodeBuilder.build` for a ConstNode and
+balanced 15-op / 63-op graphs, `MeshStandardNodeMaterial.setup_variants`,
+`NodeMaterial.build` (MeshStandard with metalness/roughness/emissive nodes),
+`BloomNode.setup`, `SSAONode.setup` and `SSAONode.setup` + `build_node` of the AO graph.
+Same harness as `scene_bench` (median/best ns/op, allocs/op, bytes/op, checksum).
+
+Before column = current shared sources unmodified; after = optimized files, paired runs
+on the same machine. Checksums identical before/after for every row.
+
+### What was changed (semantics preserved)
+
+1. **`src/nodes/Node.blood`** — every dispatch (`type_name`, `is_cacheable`,
+   `get_hash`, `custom_cache_key`, `children`, `get_array_count`, `get_member_type`,
+   `get_element_type`, `get_padded_type`, `get_input_type`, `get_node_type_for_output`,
+   `recorded_type`, `generate_node_type`, `generate`, `node_setup`) matched
+   `n.kind.clone()`, deep-copying the whole `NodeKind` payload (including child subtrees)
+   just to read it. They now match `n.kind` by borrow and clone only the fields they
+   hand to owned constructors. `Node.collect` no longer clones each visited node and
+   appends `children()` with `Vec.append_move` instead of cloning every child again.
+   New `Node.with_kind_id(n, id, kind)` rebuilds base fields with a supplied kind.
+2. **`src/nodes/NodeBuilder.blood`** — `assign_ids` rebuilt every node with three
+   full-subtree clones (`node.clone()`, `n.kind.clone()`, `n.clone()` per node → O(N²)
+   for a chain). It now rebuilds only the kind arm's fields and uses `with_kind_id`.
+   `build` / `build_node` route through a new internal `build_node_owned` so a built
+   root is not cloned again; setup overrides with `id == 0` still get `assign_ids` as
+   before. `build_node_owned` reads/writes `NodeData` once for already-initialized
+   nodes (was two get + two set = four `NodeData` clones) and keeps the exact
+   usage/setup/stage ordering for first-time nodes. `is_deterministic` matches by borrow.
+3. **`src/nodes/TSLCompat.blood` / `src/nodes/TSLCore.blood`** — `tsl_binop`,
+   `tsl_cmpop`, `tsl_math1/1_scalar/2/3`, `tsl_swizzle`, `tsl_convert` build the node
+   with `Node.with_kind` instead of `Node.new("")` + kind overwrite; `tsl_infer_type`
+   borrows `n.kind`; `parse_swizzle` fast-paths xyzw-only swizzles (no rgba/stpq
+   letters) instead of running eight `replace` passes.
+4. **Per-node dispatch (`StackNode`, `PropertyNode`, `AssignNode`, `VarNode`,
+   `BypassNode`, `MaterialNode`, `IsolateNode`, `ArrayElementNode`, `MathNode`)** —
+   `match *.kind.clone()` → borrow. `stack_add_to_stack` / `stack_set_output` rebuild
+   the stack with one `nodes` clone instead of cloning the whole node twice;
+   `assign_generate` / `bypass_generate` run over borrowed children;
+   `math_promoted_component_type` matches the node kind/value without a second clone.
+5. **`src/materials/nodes/NodeMaterial.blood` / `MeshStandardNodeMaterial.blood`** —
+   `setup_normal`, `setup_environment`, `setup_light_map`, `setup_diffuse_color_node`,
+   `setup_opacity_node`, `setup_position`, `setup_vertex`, `aoNode` in `build`, and
+   `setup_variants` match their `Option<Node>` slots by borrow instead of cloning them.
+
+### nodes_bench — before → after (paired run, ns/op)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| build 1000-op TSL graph | 95 294 519 / 93 409 519 | 94 899 029 / 94 596 998 | 500 500 → 500 500 | 792 792 000 → 792 792 000 |
+| collect + type_name 1000-op graph | 901 120 738 / 812 093 433 | 832 418 700 / 750 349 983 | **3 502 510 → 1 002 010** | **5 552 598 736 → 1 591 806 736** |
+| NodeBuilder.build ConstNode | 1 814 / 1 805 | 1 332 / 1 325 | 5 → 5 | 9 976 → 9 976 |
+| NodeBuilder.build 15-op graph | 139 433 / 138 949 | 73 607 / 73 174 | **567 → 273** | **976 128 → 510 432** |
+| NodeBuilder.build 63-op balanced graph | 839 603 / 833 843 | 420 983 / 420 467 | **3 601 → 1 675** | **6 087 760 → 3 036 976** |
+| MeshStandardNodeMaterial.setup_variants | 5 516 / 5 499 | 5 567 / 5 541 | 33 → 33 | 20 840 → 20 840 |
+| NodeMaterial.build (MeshStandard, PBR) | 424 460 / 423 115 | 229 518 / 228 560 | **2 160 → 997** | **1 705 639 → 822 911** |
+| BloomNode.setup | 476 814 / 475 136 | 370 443 / 369 611 | **2 631 → 2 041** | **3 081 744 → 2 296 896** |
+| SSAONode.setup | 810 708 / 809 028 | 430 023 / 428 378 | **4 481 → 2 406** | **5 151 576 → 2 749 336** |
+| SSAONode.setup + build AO graph | 3 310 685 / 3 270 870 | 1 367 194 / 1 346 320 | **16 281 → 6 411** | **19 040 408 → 7 481 616** |
+
+Speed-ups (best): `NodeBuilder.build` 15-op **1.9×**, 63-op **2.0×**;
+`NodeMaterial.build` **1.85×**; `BloomNode.setup` **1.29×**; `SSAONode.setup` **1.89×**;
+`SSAO setup + build` **2.43×**; `collect + type_name` allocations **3.5× fewer**
+(1.0M vs 3.5M allocs, 3.5× fewer bytes). `setup_variants` is graph-construction bound
+(no avoidable clones found) and is unchanged. `build 1000-op TSL graph` is dominated by
+the value-semantics deep copy of the left operand in every `tsl_binop` (`a.clone()`
+clones the whole chain, O(N²) nodes/bytes) — identical before/after; removing it needs
+shared-reference nodes, which Blood's value model does not provide.
+
+### Tests (fresh scratch copy of current shared repo + optimized files)
+
+```
+blood test src/nodes
+  listed=0 picked=512 executed=512 passed=511 failed=1 skipped=0 refused=0
+  (only failure: PhysicalLightingModel "transmission start fills the backdrop"
+   timed out at 30 s; the same test times out on the unmodified shared sources —
+   known slow graph test, not a regression)
+blood test src/materials/nodes src/examples/jsm/tsl/display
+  listed=0 picked=375 executed=375 passed=375 failed=0 skipped=0 refused=0
+```
+
+### Remaining ideas
+
+- `tsl_binop`/`tsl_math*` clone each operand (`Node` is a value tree); graph building is
+  O(N²) in chain length and dominates `build 1000-op TSL graph`. A shared/arena node
+  representation would be the only way to fix it.
+- `Node.collect`/`children()` still clone subtrees once per visited node.
+- `NodeBuilder.add_flow_code` / `add_line_flow_code` concatenate immutable strings
+  (`flow_code = "${flow_code}${code}"`) — quadratic for very large flow blocks.
+- `NodeData` get/set still clones the full struct (including `properties` map and
+  optional child nodes) once per `get_data_from_node` / `set_data_from_node`.
+- `Node.generate` constructs standalone `OperatorNode`/`MathNode`/... structs by cloning
+  the node's fields (`aNode`, `bNode`, ...) before calling their `generate`; changing
+  those entry points to borrow would remove one full child-subtree clone per node build.
