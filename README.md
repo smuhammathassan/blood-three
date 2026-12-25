@@ -21,7 +21,7 @@ AUDIT-38; the verified sweep v2 was taken at `3610f98` and its renderers rows we
 re-checked at `cf82aa2`. Re-run the commands below for current numbers):
 
 - **1,122** source `.blood` files and **893** `*_tests.blood` files = **2,015** files
-- **394,450 lines** total (**297,868** source + **96,582** tests), **4,264**
+- **394,497 lines** total (**297,868** source + **96,629** tests), **4,265**
   `test "..." { }` blocks, 0 empty files
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.

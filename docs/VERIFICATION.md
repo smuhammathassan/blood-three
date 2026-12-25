@@ -11,8 +11,8 @@
 > "Post-sweep re-check at `cf82aa2`" at the end of this section.
 >
 > **Current tree counts (HEAD `6aa7657` + working tree changes, AUDIT-38 refresh):**
-> 2,015 `.blood` files (1,122 source + 893 test files), 394,450 lines (297,868 source +
-> 96,582 tests), 4,264 `test "..."` blocks; webgpu **210** / webgpu/nodes **64** /
+> 2,015 `.blood` files (1,122 source + 893 test files), 394,497 lines (297,868 source +
+> 96,629 tests), 4,265 `test "..."` blocks; webgpu **210** / webgpu/nodes **64** /
 > webgl **232** test blocks. The `889 distinct test files` / `201` / `55` figures
 > below are the historical `3610f98` sweep and `cf82aa2` re-check.
 

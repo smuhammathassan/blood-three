@@ -487,14 +487,23 @@ What the Blood renderer does now (w117 — equirectangular background):
   lookup), and renders all 6 cube faces through `drawEquirectCubePassGpu` on the
   pipeline render path (`drawFullscreenQuad` into each face framebuffer; source
   texture bound with `LinearFilter` during conversion to avoid blurred poles). The
-  cube geometry vertices sit at ±1 with an identity projection/view, so
-  `gl_Position = position` fills the full NDC [-1, 1] of every face (same normalized
-  face directions as three.js `BoxGeometry(5)` + 90° `CubeCamera`); covered by the
-  `equirect cube pass covers full NDC of every face` test. The
+  cube geometry is three.js `BoxGeometry(5,5,5)` (positions ±5) and each of the 6
+  face draws uses a real per-face camera: 90° perspective projection
+  (`equirectCubeProjectionMatrix`) plus the CubeCamera lookAt view rotation
+  (`equirectCubeFaceViewMatrix`, faces +x,-x,+y,-y,+z,-z), with `modelViewMatrix`
+  updated per draw. Every face therefore rasterizes its full [-1, 1]² NDC viewport
+  and `vWorldDirection = position` (normalized) covers that face's direction range
+  for `equirectUv`. The background cube box is a separate unit cube
+  (`ensureBackgroundBoxGeometry`, ±0.5) centered on the scene camera and drawn with
+  the scene camera's view/projection (`gl_Position.z = gl_Position.w`), as in
+  `WebGLBackground`. Covered by the `equirect cube pass: per-face CubeCamera
+  projection fills full NDC of all six faces` and `background box draw uses unit
+  cube with the scene camera view/projection` tests (AUDIT-39 P1-1). The
   generated cube is registered in `environments.cubeMaps` and the background box draw
   binds the generated cube handle (never the raw source texture). Counters:
   `backgroundCubeGenerations` / `backgroundCubeReuses` / `backgroundCubeDraws` /
-  `backgroundCubeFramebufferBinds` / `backgroundCubePasses`.
+  `backgroundCubeFramebufferBinds` / `backgroundCubePasses` (plus test-only
+  `backgroundCubeFaceViews` / `backgroundCubeFaceProjections`).
 - Cache entries (`backgroundCubeEntries`, `backgroundCubeTargets`) are keyed by
   source texture id and record texture version, mapping and `backgroundRotation`;
   the target is reused when unchanged (same-size target reused and redrawn when the

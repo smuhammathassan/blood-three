@@ -43,7 +43,7 @@ of this file). Test counts are both `*_tests.blood` files and `test "..." { }` b
 | `src/web` (Blood-only) | — | 1 | 0 | 0 | 90 | wasm entry `WebDemo.blood` (`@export("three_webgl_demo")`) |
 
 Repo totals at snapshot: **1,122** source files + **893** test files = **2,015**
-`.blood` files, **394,450 lines** (**297,868** source + **96,582** tests), **4,264**
+`.blood` files, **394,497 lines** (**297,868** source + **96,629** tests), **4,265**
 test blocks, 0 empty files. Reference: three.js `src` = 766 `.js` files / 191,157
 lines; `examples/jsm` = 489 `.js` files / 234,868 lines. (The
 `src/renderers/gl/Gl.blood`, `src/examples/demo/SceneDemo.blood`,
@@ -889,8 +889,10 @@ Status by area, with the remaining partial ports called out:
   conversion, PMREM for `scene.environment` and `material.envMap` (incl.
   `fromSceneGpu` 6-face capture), `backgroundBlurriness` (`BackgroundBlurGenerator`
   GPU path), `dfgLUT`, unlit colour space, id-0 geometry registry, facade mirrors,
-  equirect→cube full-face coverage (cube geometry at ±1 under identity projection,
-  AUDIT-38 P1-3 fixed),
+  equirect→cube full-face coverage (cube geometry at ±5, three.js `BoxGeometry(5)`
+  + per-face 90° `CubeCamera` projection/view rotation, so all 6 faces fill their
+  [-1,1]² NDC viewport; background box drawn as a unit cube with the scene camera;
+  AUDIT-39 P1-1 fixed),
   `setAnimationLoopHost`, `Object3D` render hooks; audit-33/35/36 fixes landed.
   Remaining (minor, see [renderer-webgl.md](renderer-webgl.md)): plain
   `registerMesh` stores base params only; cube/data environment `TextureRef`
