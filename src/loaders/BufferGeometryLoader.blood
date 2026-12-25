@@ -19,7 +19,15 @@
 /// - `parse(json)` returns a `BufferGeometry` (with `type = "InstancedBufferGeometry"`
 ///   for instanced payloads); `parse_instanced(json)` returns a real
 ///   `three.core.InstancedBufferGeometry` with `instanceCount`.
-/// - `userData` is skipped; `boundingSphere` is rebuilt from `{ center, radius }`.
+/// - `boundingSphere` / `boundingBox` are rebuilt from `{ center, radius }` /
+///   `{ min, max }`; `userData` is stored as raw `JsonValue` on `BufferGeometry.userData`.
+/// - Interleaved buffers are decoded from the real `BufferGeometry.toJSON` format:
+///   `arrayBuffers[key]` is an array of uint32 little-endian bit patterns (from
+///   `Array.from(new Uint32Array(array.slice(0).buffer))`), `interleavedBuffers[uuid].type`
+///   names the typed array (`Float32Array`, `Uint16Array`, ...) and `.stride` the record
+///   size. The bytes are reinterpreted as that typed array and widened to f64. A direct
+///   `array` of numbers on the interleaved buffer entry is also accepted (hand-written JSON).
+/// - Interleaved morph attributes are de-interleaved into plain `BufferAttribute`s.
 namespace three.loaders
 
 fn bgl_typed_array(typeName: str, arr: JsonValue) -> Option<three.core.AttributeArray> {
@@ -134,16 +142,129 @@ struct BglCtx {
     pub interleavedBuffers: Vec<(str, three.core.InterleavedBuffer)> = Vec.new()
 }
 
-fn bgl_array_buffer_f64(data: JsonValue, uuid: str) -> Vec<f64> {
+/// Reads `count` little-endian bytes starting at `pos` into a u64.
+fn bgl_rd_le(bytes: [u8], pos: u64, count: u64) -> u64 {
+    let v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < count {
+        v = v | (bytes[pos + k].to_u64() << (8u64 * k))
+        k += 1u64
+    }
+    return v
+}
+
+/// Decodes raw little-endian bytes as the typed array named by `typeName`
+/// (`getTypedArray(type, buffer)` in three.js) into f64 values (the storage type of
+/// `three.core.InterleavedBuffer.array`).
+fn bgl_decode_bytes(bytes: [u8], typeName: str) -> Vec<f64> {
     let out = Vec.new<f64>()
-    let abv = data.get("arrayBuffers") ?? return out
-    let arr = abv.get(uuid) ?? return out
-    if arr.as_arr() is .Some(items) {
-        for i in 0..items.len() {
-            out.push(items[i].as_f64() ?? 0.0)
+    if typeName == "Float32Array" {
+        let n = bytes.len() / 4u64
+        for i in 0..n {
+            out.push(std.f32.from_bits(bgl_rd_le(bytes, i * 4u64, 4u64).to_u32()).to_f64())
         }
+        return out
+    }
+    if typeName == "Float64Array" {
+        let n = bytes.len() / 8u64
+        for i in 0..n {
+            out.push(std.f64.from_bits(bgl_rd_le(bytes, i * 8u64, 8u64)))
+        }
+        return out
+    }
+    if typeName == "Uint32Array" {
+        let n = bytes.len() / 4u64
+        for i in 0..n {
+            out.push(bgl_rd_le(bytes, i * 4u64, 4u64).to_f64())
+        }
+        return out
+    }
+    if typeName == "Int32Array" {
+        let n = bytes.len() / 4u64
+        for i in 0..n {
+            out.push(bgl_rd_le(bytes, i * 4u64, 4u64).to_i64().to_i32().to_f64())
+        }
+        return out
+    }
+    if typeName == "Uint16Array" {
+        let n = bytes.len() / 2u64
+        for i in 0..n {
+            out.push(bgl_rd_le(bytes, i * 2u64, 2u64).to_f64())
+        }
+        return out
+    }
+    if typeName == "Int16Array" {
+        let n = bytes.len() / 2u64
+        for i in 0..n {
+            out.push(bgl_rd_le(bytes, i * 2u64, 2u64).to_i64().to_i16().to_f64())
+        }
+        return out
+    }
+    if typeName == "Int8Array" {
+        for i in 0..bytes.len() {
+            out.push(bytes[i].to_i64().to_i8().to_f64())
+        }
+        return out
+    }
+    // Uint8Array / Uint8ClampedArray / unknown -> raw bytes
+    for i in 0..bytes.len() {
+        out.push(bytes[i].to_f64())
     }
     return out
+}
+
+/// Decodes one `interleavedBuffers[uuid]` payload (three.js `InterleavedBuffer.toJSON`
+/// format: `buffer` keys `arrayBuffers`, whose value is `Array.from(new Uint32Array(
+/// array.slice(0).buffer))` — uint32 bit patterns, little-endian — and `type` names the
+/// typed array to reinterpret the bytes as). Also accepts a direct `array` of numbers
+/// (legacy / hand-written JSON) on the interleaved buffer entry itself.
+fn bgl_array_buffer_f64(data: JsonValue, ibv: JsonValue) -> Vec<f64> {
+    let typeName = ibv.get_str("type", "Float32Array")
+    if ibv.get("array") is .Some(av) {
+        if av.as_arr() is .Some(items) {
+            let out = Vec.new<f64>()
+            for i in 0..items.len() {
+                out.push(items[i].as_f64() ?? 0.0)
+            }
+            return out
+        }
+    }
+    let out = Vec.new<f64>()
+    let buf_uuid = ibv.get_str("buffer", "")
+    let abv = data.get("arrayBuffers") ?? return out
+    let arr = abv.get(buf_uuid) ?? return out
+    if arr.as_arr() is .Some(words) {
+        let bytes = Vec.new<u8>()
+        for i in 0..words.len() {
+            let w = (words[i].as_f64() ?? 0.0).to_i64().to_u32()
+            bytes.push((w & 0xffu32).to_i64().to_u8())
+            bytes.push(((w >> 8u32) & 0xffu32).to_i64().to_u8())
+            bytes.push(((w >> 16u32) & 0xffu32).to_i64().to_u8())
+            bytes.push(((w >> 24u32) & 0xffu32).to_i64().to_u8())
+        }
+        return bgl_decode_bytes(bytes, typeName)
+    }
+    return out
+}
+
+/// De-interleaves an `InterleavedBufferAttribute` into a plain `BufferAttribute`
+/// (used for morph attributes, which are stored as `BufferAttribute`s).
+fn bgl_deinterleave(iba: three.core.InterleavedBufferAttribute) -> three.core.BufferAttribute {
+    let values = Vec.new<f64>()
+    let count = iba.data.count
+    for i in 0..count {
+        let base = i * iba.data.stride + iba.offset
+        for j in 0..iba.itemSize {
+            if base + j < iba.data.array.len() {
+                values.push(iba.data.array[base + j])
+            } else {
+                values.push(0.0)
+            }
+        }
+    }
+    let a = three.core.BufferAttribute.new(.F64(move values), iba.itemSize, iba.normalized)
+    if iba.name != "" { a.name = iba.name.clone() }
+    return a
 }
 
 fn bgl_get_interleaved_buffer(mut ctx: BglCtx, data: JsonValue, uuid: str) -> Option<three.core.InterleavedBuffer> {
@@ -155,8 +276,7 @@ fn bgl_get_interleaved_buffer(mut ctx: BglCtx, data: JsonValue, uuid: str) -> Op
     }
     let ibs = data.get("interleavedBuffers") ?? return .None
     let ibv = ibs.get(uuid) ?? return .None
-    let buf_uuid = ibv.get_str("buffer", "")
-    let arr = bgl_array_buffer_f64(data, buf_uuid)
+    let arr = bgl_array_buffer_f64(data, ibv)
     let stride = ibv.get_u64("stride", 0u64)
     let ib = three.core.InterleavedBuffer.new(move arr, stride)
     if ibv.has("uuid") {
@@ -262,6 +382,17 @@ fn bgl_parse_value_ctx(root: JsonValue) -> Option<three.core.BufferGeometry> {
                 for j in 0..items.len() {
                     let item = items[j].clone()
                     if item.get_bool("isInterleavedBufferAttribute", false) {
+                        let data_uuid = item.get_str("data", "")
+                        if bgl_get_interleaved_buffer(mut ctx, data, data_uuid) is .Some(ib) {
+                            let iba = three.core.InterleavedBufferAttribute.new(
+                                ib,
+                                item.get_u64("itemSize", 1u64),
+                                item.get_u64("offset", 0u64),
+                                item.get_bool("normalized", false)
+                            )
+                            if item.has("name") { iba.name = item.get_str("name", "") }
+                            list.push(bgl_deinterleave(iba))
+                        }
                         continue
                     }
                     let ba = bgl_attribute(item)
@@ -320,6 +451,32 @@ fn bgl_parse_value_ctx(root: JsonValue) -> Option<three.core.BufferGeometry> {
             let radius = bs.get_f64("radius", 0.0)
             geometry.boundingSphere = .Some(three.math.Sphere.new(mut_center, radius))
         }
+    }
+    // boundingBox: { min: [x,y,z], max: [x,y,z] }
+    if data.get("boundingBox") is .Some(bb) {
+        if bb.as_obj() is .Some(_) {
+            let min_v = three.math.Vector3.new(0.0, 0.0, 0.0)
+            let max_v = three.math.Vector3.new(0.0, 0.0, 0.0)
+            if bb.get("min") is .Some(mv) {
+                if mv.as_arr() is .Some(ma) {
+                    if ma.len() >= 3u64 {
+                        min_v.set(ma[0].as_f64() ?? 0.0, ma[1].as_f64() ?? 0.0, ma[2].as_f64() ?? 0.0)
+                    }
+                }
+            }
+            if bb.get("max") is .Some(xv) {
+                if xv.as_arr() is .Some(xa) {
+                    if xa.len() >= 3u64 {
+                        max_v.set(xa[0].as_f64() ?? 0.0, xa[1].as_f64() ?? 0.0, xa[2].as_f64() ?? 0.0)
+                    }
+                }
+            }
+            geometry.boundingBox = .Some(three.math.Box3.new(min_v, max_v))
+        }
+    }
+    // userData (root.userData; BufferGeometry.userData is a JsonValue in Blood)
+    if root.get("userData") is .Some(ud) {
+        geometry.userData = ud.clone()
     }
     if root.has("name") {
         geometry.name = root.get_str("name", "")
