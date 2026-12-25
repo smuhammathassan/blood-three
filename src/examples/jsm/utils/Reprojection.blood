@@ -1,15 +1,193 @@
 /// Port of three/examples/jsm/utils/Reprojection.js (three.js r189dev).
 ///
-/// TSL / WebGPU-dependent: `Reprojection` is a temporal-reprojection helper built from TSL
-/// nodes (`texture`, `uniform`, `vec2`, `vec4`, `depthToViewZ`, `getViewPosition`,
-/// `projectionDepth`, `viewZToPerspectiveDepth`, ...) plus a WebGPU `DepthTexture` /
-/// `RenderTarget` and `renderer.copyTextureToTexture`. Blood has no TSL node graph, no
-/// DepthTexture / WebGPU renderer, so the class cannot be ported. The numeric constants and
-/// the plain-math pieces (the motion/depth test formula) are documented here.
+/// Temporal-reprojection state: maps the current frame to the previous one (history UV,
+/// previous depth reprojection, motion/depth disocclusion test, history reset check).
+///
+/// Port notes:
+/// - three.js builds TSL node graphs (`texture`, `uniform`, `depthToViewZ`,
+///   `getViewPosition`, `projectionDepth`, ...) over a WebGPU `DepthTexture` /
+///   `RenderTarget` and copies the depth with `renderer.copyTextureToTexture`. Blood has
+///   no TSL node graph / WebGPU renderer, so the same math is exposed as plain CPU methods
+///   on `Reprojection`: `getHistoryUV`, `getPreviousDepth`, `getMotionDepthTest`,
+///   `needsHistoryReset`, `update` (camera snapshot; the GPU depth copy is the host's job)
+///   and `dispose`.
+/// - `camera` inputs are `ReprojectionCamera` snapshots (`fromPerspective` /
+///   `fromOrthographic` copy `matrixWorld`, `matrixWorldInverse`, `projectionMatrix`,
+///   `projectionMatrixInverse`, `near`, `far` from the Blood camera structs).
+/// - The previous-depth render target starts as 1x1 (three.js `new RenderTarget(1, 1, ...)`
+///   with a default `DepthTexture`: `UnsignedIntType`, `DepthFormat`), so
+///   `needsHistoryReset` is true until `resetHistory` / `update` matches the current depth.
 namespace three.examples.utils
 
 /// Relative depth tolerance used by `getMotionDepthTest` (not based on a reference).
 pub const REPROJECTION_RELATIVE_TOLERANCE: f64 = 0.002
+
+/// The camera values `Reprojection` keeps as uniforms.
+pub struct ReprojectionCamera {
+    pub matrixWorld: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub matrixWorldInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub projectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub projectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub near: f64 = 0.1
+    pub far: f64 = 2000.0
+    pub isOrthographicCamera: bool = false
+}
+
+/// Snapshot of a `PerspectiveCamera`.
+pub fn ReprojectionCamera.fromPerspective(camera: three.cameras.PerspectiveCamera) -> ReprojectionCamera {
+    let c = ReprojectionCamera {}
+    c.matrixWorld.to_copy(camera.object.matrixWorld)
+    c.matrixWorldInverse.to_copy(camera.matrixWorldInverse)
+    c.projectionMatrix.to_copy(camera.projectionMatrix)
+    c.projectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    c.near = camera.near
+    c.far = camera.far
+    c.isOrthographicCamera = false
+    return c
+}
+
+/// Snapshot of an `OrthographicCamera`.
+pub fn ReprojectionCamera.fromOrthographic(camera: three.cameras.OrthographicCamera) -> ReprojectionCamera {
+    let c = ReprojectionCamera {}
+    c.matrixWorld.to_copy(camera.object.matrixWorld)
+    c.matrixWorldInverse.to_copy(camera.matrixWorldInverse)
+    c.projectionMatrix.to_copy(camera.projectionMatrix)
+    c.projectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    c.near = camera.near
+    c.far = camera.far
+    c.isOrthographicCamera = true
+    return c
+}
+
+/// `Reprojection` state (see file header).
+pub struct Reprojection {
+    /// Current-frame camera world matrix (`cameraWorldMatrix` uniform).
+    pub cameraWorldMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Current-frame camera view matrix (`cameraViewMatrix` uniform).
+    pub cameraViewMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Current-frame camera projection matrix inverse (`cameraProjectionMatrixInverse`).
+    pub cameraProjectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Previous-frame camera world matrix.
+    pub previousCameraWorldMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Previous-frame camera view matrix.
+    pub previousCameraViewMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Previous-frame camera projection matrix.
+    pub previousCameraProjectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Previous-frame camera projection matrix inverse.
+    pub previousCameraProjectionMatrixInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    /// Previous-frame camera near / far (`previousCameraNearFar` uniform).
+    pub previousCameraNearFar: three.math.Vector2 = three.math.Vector2 { x: 0.1, y: 2000.0 }
+    /// Previous depth texture size (starts 1x1 like the render target).
+    pub previousDepthWidth: f64 = 1.0
+    pub previousDepthHeight: f64 = 1.0
+    /// Previous depth texture format / type (defaults of `DepthTexture`).
+    pub previousDepthFormat: i64 = three.constants.DepthFormat
+    pub previousDepthType: i64 = three.constants.UnsignedIntType
+    /// `camera.isOrthographicCamera` at construction (selects the depth conversion).
+    pub orthographic: bool = false
+}
+
+/// `new Reprojection( depthNode, velocityNode, camera )`: stores the camera matrices as
+/// current and previous values and near/far as the previous near/far.
+pub fn Reprojection.new(camera: ReprojectionCamera) -> Reprojection {
+    let r = Reprojection {}
+    r.cameraWorldMatrix.to_copy(camera.matrixWorld)
+    r.cameraViewMatrix.to_copy(camera.matrixWorldInverse)
+    r.cameraProjectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    r.previousCameraWorldMatrix.to_copy(camera.matrixWorld)
+    r.previousCameraViewMatrix.to_copy(camera.matrixWorldInverse)
+    r.previousCameraProjectionMatrix.to_copy(camera.projectionMatrix)
+    r.previousCameraProjectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    r.previousCameraNearFar.set(camera.near, camera.far)
+    r.orthographic = camera.isOrthographicCamera
+    return r
+}
+
+/// `getHistoryUV( uvNode, texel )`: `uv - velocity.xy * (0.5, -0.5)`.
+pub fn Reprojection.getHistoryUV(r: Reprojection, uv: three.math.Vector2, velocityX: f64, velocityY: f64) -> three.math.Vector2 {
+    let out = three.math.Vector2 { x: uv.x, y: uv.y }
+    out.x = uv.x - velocityX * 0.5
+    out.y = uv.y - velocityY * -0.5
+    return out
+}
+
+/// `getPreviousDepth( uvNode, cameraNearFar )`: reprojects the previous depth sample at
+/// `uv` (in [0,1], `depthSample` = raw depth-buffer value) into the current camera's
+/// normalized depth. `cameraNearFar.x/y` are the current near/far.
+pub fn Reprojection.getPreviousDepth(r: Reprojection, uvX: f64, uvY: f64, depthSample: f64, cameraNear: f64, cameraFar: f64) -> f64 {
+    // projectionDepth(depth) with a non-logarithmic depth buffer is the depth itself.
+    let depth = depthSample
+    // getViewPosition(uv, depth, previousProjectionMatrixInverse) in the WebGL convention:
+    // clip = vec3(uv.x, uv.y, depth) * 2 - 1, then view = projInv * vec4(clip, 1); / w.
+    let clip = three.math.Vector4.new(uvX * 2.0 - 1.0, uvY * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0)
+    clip.applyMatrix4(r.previousCameraProjectionMatrixInverse)
+    clip.divideScalar(clip.w)
+    let world = three.math.Vector4.new(clip.x, clip.y, clip.z, 1.0)
+    world.applyMatrix4(r.previousCameraWorldMatrix)
+    let view = three.math.Vector4.new(world.x, world.y, world.z, 1.0)
+    view.applyMatrix4(r.cameraViewMatrix)
+    let viewZ = view.z
+    if r.orthographic {
+        return orthographicDepth(viewZ, cameraNear, cameraFar)
+    }
+    return perspectiveDepth(viewZ, cameraNear, cameraFar)
+}
+
+/// `getMotionDepthTest( historyUV, texel, farthestTexel, cameraNearFar )`:
+/// `[isDisocclusion, isInRange, depthDelta]` (see `motionDepthTest` for the scalar form).
+pub fn Reprojection.getMotionDepthTest(
+    r: Reprojection,
+    sampledDistance: f64,
+    viewZ: f64,
+    velocityZ: f64,
+    farthestViewZ: f64,
+    cameraNear: f64,
+    cameraFar: f64,
+) -> [f64; 3] {
+    let _ = cameraNear
+    let _ = cameraFar
+    return motionDepthTest(sampledDistance, viewZ, velocityZ, farthestViewZ, r.previousCameraNearFar.x, r.previousCameraNearFar.y, r.orthographic)
+}
+
+/// `needsHistoryReset()`: whether the stored previous depth has a different size, format
+/// or type from the current depth.
+pub fn Reprojection.needsHistoryReset(r: Reprojection, depthWidth: f64, depthHeight: f64, depthFormat: i64, depthType: i64) -> bool {
+    return r.previousDepthWidth != depthWidth || r.previousDepthHeight != depthHeight || r.previousDepthFormat != depthFormat || r.previousDepthType != depthType
+}
+
+/// Applies the history reset (`previousDepth.image.width/height/format/type = depth...`).
+pub fn Reprojection.resetHistory(mut r: Reprojection, depthWidth: f64, depthHeight: f64, depthFormat: i64, depthType: i64) {
+    r.previousDepthWidth = depthWidth
+    r.previousDepthHeight = depthHeight
+    r.previousDepthFormat = depthFormat
+    r.previousDepthType = depthType
+}
+
+/// `update( renderer )`: stores the current depth description (resetting incompatible
+/// history) and snapshots the camera matrices / near-far as the previous frame's values.
+/// The GPU `copyTextureToTexture( depth, previousDepth )` step is the host's job.
+pub fn Reprojection.update(mut r: Reprojection, camera: ReprojectionCamera, depthWidth: f64, depthHeight: f64, depthFormat: i64, depthType: i64) {
+    if Reprojection.needsHistoryReset(r, depthWidth, depthHeight, depthFormat, depthType) {
+        Reprojection.resetHistory(mut r, depthWidth, depthHeight, depthFormat, depthType)
+    }
+    r.cameraWorldMatrix.to_copy(camera.matrixWorld)
+    r.cameraViewMatrix.to_copy(camera.matrixWorldInverse)
+    r.cameraProjectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    r.previousCameraWorldMatrix.to_copy(camera.matrixWorld)
+    r.previousCameraViewMatrix.to_copy(camera.matrixWorldInverse)
+    r.previousCameraProjectionMatrix.to_copy(camera.projectionMatrix)
+    r.previousCameraProjectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    r.previousCameraNearFar.set(camera.near, camera.far)
+}
+
+/// `dispose()`: releases the previous-depth render target (no GPU resources in Blood;
+/// resets the stored depth description to the 1x1 default).
+pub fn Reprojection.dispose(mut r: Reprojection) {
+    r.previousDepthWidth = 1.0
+    r.previousDepthHeight = 1.0
+    r.previousDepthFormat = three.constants.DepthFormat
+    r.previousDepthType = three.constants.UnsignedIntType
+}
 
 /// Plain-math form of `getMotionDepthTest`: returns `[isDisocclusion, isInRange, depthDelta]`
 /// for scalar inputs already converted to view-space distances / depth values.
