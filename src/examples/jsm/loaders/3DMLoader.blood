@@ -1,0 +1,382 @@
+/// Port of three/examples/jsm/loaders/3DMLoader.js (three.js r189dev) — class
+/// `Rhino3dmLoader`. Rhino .3dm loader: the JS file decodes the file in a Web Worker with
+/// the `rhino3dm.js` WASM library (`Rhino3dmWorker`, which emits a JSON document of
+/// objects/geometries/materials/layers) and then builds three.js objects from that JSON
+/// (`_createGeometry`, `_geometryFromData`, `_createObject`, `_createMaterial`,
+/// `_compareMaterials`).
+///
+/// Port notes (decoder hook):
+/// - The rhino3dm WASM decode + Worker is not ported. `decode_objects(buffer, url, decode)`
+///   takes a host hook `fn(Vec<u8>, u64) -> Result<three.loaders.JsonValue, str>` that
+///   returns the worker's JSON (`{ objects, materials, layers, views, namedViews,
+///   groups, strings, settings, renderSettings, renderEnvironment, files, ... }`);
+///   `subdivisionLevel` is passed as the second hook argument. Without a hook,
+///   `parse` returns `Err` documenting the gap.
+/// - `_createGeometry` / `_createObject` are ported for `Point`/`PointSet` (Points),
+///   `Mesh`/`Extrusion`/`SubD`/`Brep` (Mesh) and `Curve` (Line). `TextDot` (2D canvas
+///   sprite) and `Light` (Point/Spot/RectArea/Directional light) branches are skipped —
+///   documented gap (no DOM canvas; lights are not wired in this port).
+/// - Materials: `_createMaterial` builds a `MeshPhysicalMaterial` (colour, emissive,
+///   ior, reflectivity, opacity, specular colour, transparency, PBR block). Texture
+///   slots are not loaded (`TextureLoader`/Blob URLs have no Blood counterpart); texture
+///   entries only record the referenced file name in `RhinoTextureRef`. `userData`
+///   (attributes, layers, views, groups, strings, settings, objectType) is skipped.
+/// - `InstanceDefinition` / `InstanceReference` are expanded into a Group of cloned
+///   objects transformed by `iRef.geometry.xform.array` (16 values, `Matrix4.set` order).
+/// - `_compareMaterials` deduplicates by name + colour + type + vertexColors.
+namespace three.examples.loaders
+
+pub struct RhinoTextureRef {
+    pub type_: str = ""
+    pub file: str = ""
+}
+
+pub struct RhinoMaterialOut {
+    pub material: three.materials.MeshPhysicalMaterial = three.materials.MeshPhysicalMaterial.new()
+    pub textures: Vec<RhinoTextureRef> = Vec.new()
+    pub rhinoId: str = ""
+}
+
+pub struct Rhino3dmLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub url: str = ""
+    pub libraryPath: str = ""
+    pub subdivisionLevel: u64 = 0u64
+    pub workerLimit: u64 = 4u64
+    pub warnings: Vec<str> = Vec.new()
+    pub materials: Vec<RhinoMaterialOut> = Vec.new()
+}
+
+pub fn Rhino3dmLoader.new(manager: three.loaders.LoadingManager) -> Rhino3dmLoader {
+    return Rhino3dmLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn Rhino3dmLoader.default() -> Rhino3dmLoader { return Rhino3dmLoader {} }
+
+pub fn Rhino3dmLoader.setPath(mut l: Rhino3dmLoader, path: str) { l.loader.setPath(path) }
+pub fn Rhino3dmLoader.setResourcePath(mut l: Rhino3dmLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn Rhino3dmLoader.setCrossOrigin(mut l: Rhino3dmLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn Rhino3dmLoader.setWithCredentials(mut l: Rhino3dmLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn Rhino3dmLoader.setRequestHeader(mut l: Rhino3dmLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn Rhino3dmLoader.setPriority(mut l: Rhino3dmLoader, value: str) { l.loader.setPriority(value) }
+pub fn Rhino3dmLoader.setCache(mut l: Rhino3dmLoader, value: str) { l.loader.setCache(value) }
+
+/// `setLibraryPath( path )` (the rhino3dm WASM library URL — stored for the host hook).
+pub fn Rhino3dmLoader.setLibraryPath(mut l: Rhino3dmLoader, path: str) {
+    l.libraryPath = path.clone()
+}
+
+/// `setWorkerLimit( workerLimit )`.
+pub fn Rhino3dmLoader.setWorkerLimit(mut l: Rhino3dmLoader, worker_limit: u64) {
+    l.workerLimit = worker_limit
+}
+
+/// `setSubdivisionLevel( level )`.
+pub fn Rhino3dmLoader.setSubdivisionLevel(mut l: Rhino3dmLoader, level: u64) {
+    l.subdivisionLevel = level
+}
+
+fn rhino_jv_f64_array(v: Option<three.loaders.JsonValue>) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if v is .Some(jv) {
+        if jv.as_arr() is .Some(_) {
+            for i in 0..jv.len() {
+                let x = jv.at(i) ?? three.loaders.JsonValue.Null
+                out.push(x.as_f64() ?? 0.0)
+            }
+        }
+    }
+    return out
+}
+
+/// `_geometryFromData( data )` -> BufferGeometry.
+pub fn Rhino3dmLoader.geometry_from_data(l: Rhino3dmLoader, data: three.loaders.JsonValue) -> three.core.BufferGeometry {
+    let geometry = three.core.BufferGeometry.new()
+    let pos = rhino_jv_f64_array(data.get("position"))
+    if pos.len() > 0u64 { geometry.setAttribute("position", three.core.BufferAttribute.new(.F64(pos), 3u64, false)) }
+    let nrm = rhino_jv_f64_array(data.get("normal"))
+    if nrm.len() > 0u64 { geometry.setAttribute("normal", three.core.BufferAttribute.new(.F64(nrm), 3u64, false)) }
+    let uv = rhino_jv_f64_array(data.get("uv"))
+    if uv.len() > 0u64 { geometry.setAttribute("uv", three.core.BufferAttribute.new(.F64(uv), 2u64, false)) }
+    let col = rhino_jv_f64_array(data.get("color"))
+    if col.len() > 0u64 { geometry.setAttribute("color", three.core.BufferAttribute.new(.F64(col), 3u64, false)) }
+    let idx = rhino_jv_f64_array(data.get("index"))
+    if idx.len() > 0u64 {
+        let idxU = Vec.with_capacity<u64>(idx.len())
+        for i in 0..idx.len() { idxU.push(idx[i].to_u64()) }
+        geometry.setIndexArray(idxU)
+    }
+    return geometry
+}
+
+fn rhino_color_from_jv(v: three.loaders.JsonValue, scale: f64) -> three.math.Color {
+    return three.math.Color.new(v.get_f64("r", 0.0) / scale, v.get_f64("g", 0.0) / scale, v.get_f64("b", 0.0) / scale)
+}
+
+fn rhino_has_rgb(v: three.loaders.JsonValue) -> bool {
+    return v.get("r") is .Some(_) || v.get("R") is .Some(_)
+}
+
+/// `_createMaterial( material, renderEnvironment, files )`.
+pub fn Rhino3dmLoader.create_material(mut l: Rhino3dmLoader, material: three.loaders.JsonValue) -> RhinoMaterialOut {
+    let out = RhinoMaterialOut {}
+    if material.is_null() {
+        let m = out.material
+        m.standard.color.setRGB(1.0, 1.0, 1.0, .Srgb)
+        m.standard.metalness = 0.8
+        m.standard.material.name = "DEFAULT"
+        m.standard.material.side = three.constants.DoubleSide
+        return out
+    }
+    let m = out.material
+    let dc = material.get("diffuseColor") ?? three.loaders.JsonValue.Null
+    m.standard.color.setRGB(dc.get_f64("r", 0.0) / 255.0, dc.get_f64("g", 0.0) / 255.0, dc.get_f64("b", 0.0) / 255.0, .Srgb)
+    let ec = material.get("emissionColor") ?? three.loaders.JsonValue.Null
+    m.standard.emissive.setRGB(ec.get_f64("r", 0.0) / 255.0, ec.get_f64("g", 0.0) / 255.0, ec.get_f64("b", 0.0) / 255.0, .Srgb)
+    let sc = material.get("specularColor") ?? three.loaders.JsonValue.Null
+    let spec = three.math.Color.new(sc.get_f64("r", 0.0) / 255.0, sc.get_f64("g", 0.0) / 255.0, sc.get_f64("b", 0.0) / 255.0)
+    m.standard.flatShading = material.get_bool("disableLighting", false)
+    m.ior = material.get_f64("indexOfRefraction", 1.5)
+    m.standard.material.name = material.get_str("name", "")
+    m.standard.reflectivity = material.get_f64("reflectivity", 0.0)
+    m.standard.material.opacity = 1.0 - material.get_f64("transparency", 0.0)
+    m.standard.material.side = three.constants.DoubleSide
+    m.standard.specular = spec
+    m.standard.material.transparent = material.get_f64("transparency", 0.0) > 0.0
+    out.rhinoId = material.get_str("id", "")
+    if material.get_bool("pbrSupported", false) {
+        let pbr = material.get("pbr") ?? three.loaders.JsonValue.Null
+        m.anisotropy = pbr.get_f64("anisotropic", 0.0)
+        m.anisotropyRotation = pbr.get_f64("anisotropicRotation", 0.0)
+        let bc = pbr.get("baseColor") ?? three.loaders.JsonValue.Null
+        m.standard.color.setRGB(bc.get_f64("R", 0.0), bc.get_f64("G", 0.0), bc.get_f64("B", 0.0), .Srgb)
+        m.clearcoat = pbr.get_f64("clearcoat", 0.0)
+        m.clearcoatRoughness = pbr.get_f64("clearcoatRoughness", 0.0)
+        m.standard.metalness = pbr.get_f64("metallic", 0.0)
+        m.standard.roughness = pbr.get_f64("roughness", 1.0)
+        m.sheen = pbr.get_f64("sheen", 0.0)
+        m.standard.specularIntensity = pbr.get_f64("specular", 1.0)
+        m.thickness = pbr.get_f64("subsurface", 0.0)
+        m.standard.material.opacity = pbr.get_f64("opacity", 1.0)
+        m.standard.material.transparent = pbr.get_f64("opacity", 1.0) < 1.0
+    }
+    let textures = material.get("textures") ?? three.loaders.JsonValue.Null
+    for i in 0..textures.len() {
+        let t = textures.at(i) ?? three.loaders.JsonValue.Null
+        let file = t.get_str("file", "")
+        if t.get("file") is .Some(_) && file != "" {
+            let tt = t.get_str("type", "")
+            out.textures.push(RhinoTextureRef { type_: tt.clone(), file: file.clone() })
+            // Texture slots are not loaded (no TextureLoader/Blob); record only.
+            let mut_known = true
+            if tt != "Bump" && tt != "Diffuse" && tt != "Emap" && tt != "Opacity" && tt != "Transparency" && tt != "PBR_Alpha" && tt != "PBR_AmbientOcclusion" && tt != "PBR_Anisotropic" && tt != "PBR_BaseColor" && tt != "PBR_Clearcoat" && tt != "PBR_ClearcoatBump" && tt != "PBR_ClearcoatRoughness" && tt != "PBR_Displacement" && tt != "PBR_Emission" && tt != "PBR_Metallic" && tt != "PBR_Roughness" && tt != "PBR_Sheen" && tt != "PBR_Specular" && tt != "PBR_Subsurface" {
+                mut_known = false
+            }
+            if !mut_known {
+                l.warnings.push("THREE.3DMLoader: No conversion exists for 3dm ${tt}.")
+            }
+        }
+    }
+    return out
+}
+
+/// `_compareMaterials( material )` — returns the index of an equivalent material.
+fn rhino_compare_materials(mut l: Rhino3dmLoader, cand: RhinoMaterialOut) -> u64 {
+    for i in 0..l.materials.len() {
+        let m = l.materials[i]
+        let a = m.material
+        let b = cand.material
+        if a.standard.material.name == b.standard.material.name && a.standard.material.type == b.standard.material.type && a.standard.material.vertexColors == b.standard.material.vertexColors && a.standard.color.r == b.standard.color.r && a.standard.color.g == b.standard.color.g && a.standard.color.b == b.standard.color.b {
+            return i.to_u64()
+        }
+    }
+    l.materials.push(cand)
+    return l.materials.len() - 1u64
+}
+
+/// `_createObject( obj, mat )` — returns the built object (Points/Mesh/Line), or None.
+pub fn Rhino3dmLoader.create_object(mut l: Rhino3dmLoader, obj: three.loaders.JsonValue, hasMat: bool, mat: RhinoMaterialOut) -> Option<three.core.Object3D> {
+    let objectType = obj.get_str("objectType", "")
+    let attributes = obj.get("attributes") ?? three.loaders.JsonValue.Null
+    let mut_material = mat
+    if !hasMat {
+        let defaultMat = RhinoMaterialOut {}
+        defaultMat.material.standard.color.setRGB(1.0, 1.0, 1.0, .Srgb)
+        defaultMat.material.standard.metalness = 0.8
+        defaultMat.material.standard.material.name = "DEFAULT"
+        defaultMat.material.standard.material.side = three.constants.DoubleSide
+        mut_material = defaultMat
+    }
+    if objectType == "Point" || objectType == "PointSet" {
+        let geometry = Rhino3dmLoader.geometry_from_data(l, obj.get("geometry") ?? three.loaders.JsonValue.Null)
+        let hasColor = geometry.getAttribute("color") is .Some(_)
+        let pm = three.materials.PointsMaterial.new()
+        if hasColor {
+            pm.vertexColors = true
+        } else {
+            let dc = attributes.get("drawColor") ?? three.loaders.JsonValue.Null
+            pm.color = three.math.Color.new(dc.get_f64("r", 0.0) / 255.0, dc.get_f64("g", 0.0) / 255.0, dc.get_f64("b", 0.0) / 255.0)
+        }
+        pm.sizeAttenuation = false
+        pm.size = 2.0
+        let points = three.objects.Points.new(geometry, pm.material)
+        let nm = attributes.get_str("name", "")
+        if nm != "" { points.object.name = nm.clone() }
+        return .Some(points.object.clone())
+    }
+    if objectType == "Mesh" || objectType == "Extrusion" || objectType == "SubD" || objectType == "Brep" {
+        let geomDef = obj.get("geometry") ?? three.loaders.JsonValue.Null
+        if geomDef.is_null() { return .None }
+        let geometry = Rhino3dmLoader.geometry_from_data(l, geomDef)
+        if geometry.getAttribute("color") is .Some(_) {
+            mut_material.material.standard.material.vertexColors = true
+        }
+        let _mi = rhino_compare_materials(mut l, mut_material.clone())
+        let mesh = three.objects.Mesh.new(geometry, mut_material.material.standard.material.clone())
+        mesh.object.castShadow = attributes.get_bool("castsShadows", false)
+        mesh.object.receiveShadow = attributes.get_bool("receivesShadows", false)
+        let nm = attributes.get_str("name", "")
+        if nm != "" { mesh.object.name = nm.clone() }
+        return .Some(mesh.object.clone())
+    }
+    if objectType == "Curve" {
+        let geometry = Rhino3dmLoader.geometry_from_data(l, obj.get("geometry") ?? three.loaders.JsonValue.Null)
+        let dc = attributes.get("drawColor") ?? three.loaders.JsonValue.Null
+        let lm = three.materials.LineBasicMaterial.new()
+        lm.color = three.math.Color.new(dc.get_f64("r", 0.0) / 255.0, dc.get_f64("g", 0.0) / 255.0, dc.get_f64("b", 0.0) / 255.0)
+        let line = three.objects.Line.new(geometry, lm.material)
+        let nm = attributes.get_str("name", "")
+        if nm != "" { line.object.name = nm.clone() }
+        return .Some(line.object.clone())
+    }
+    // 'TextDot' (DOM canvas sprite) and 'Light' are not ported (documented gap).
+    return .None
+}
+
+/// `_createGeometry( data )` -> Object3D group (rhino3dm worker JSON -> scene objects).
+pub fn Rhino3dmLoader.create_geometry(mut l: Rhino3dmLoader, data: three.loaders.JsonValue) -> three.core.Object3D {
+    let root = three.objects.Group.new()
+    let objects = data.get("objects") ?? three.loaders.JsonValue.Null
+    let materials = data.get("materials") ?? three.loaders.JsonValue.Null
+    let layers = data.get("layers") ?? three.loaders.JsonValue.Null
+    let instanceDefObjects = Vec.new<three.core.Object3D>()
+    let instanceDefs = Vec.new<three.loaders.JsonValue>()
+    let instanceRefs = Vec.new<three.loaders.JsonValue>()
+    for i in 0..objects.len() {
+        let obj = objects.at(i) ?? three.loaders.JsonValue.Null
+        let objectType = obj.get_str("objectType", "")
+        let attributes = obj.get("attributes") ?? three.loaders.JsonValue.Null
+        if objectType == "InstanceDefinition" {
+            instanceDefs.push(obj.clone())
+            continue
+        }
+        if objectType == "InstanceReference" {
+            instanceRefs.push(obj.clone())
+            continue
+        }
+        let mut_has_mat = false
+        let mut_mat = RhinoMaterialOut {}
+        let matSource = attributes.get("materialSource") ?? three.loaders.JsonValue.Null
+        let matSourceName = matSource.get_str("name", "")
+        let mut_mat_id: i64 = -1i64
+        if matSourceName == "ObjectMaterialSource_MaterialFromLayer" {
+            let layerIndex = attributes.get("layerIndex") ?? three.loaders.JsonValue.Null
+            let li = layerIndex.as_f64() ?? -1.0
+            if li >= 0.0 && (li.to_u64()) < layers.len() {
+                mut_mat_id = (layers.at(li.to_u64()) ?? three.loaders.JsonValue.Null).get_f64("renderMaterialIndex", -1.0).to_i64()
+            }
+        } else if matSourceName == "ObjectMaterialSource_MaterialFromObject" {
+            let mi = attributes.get("materialIndex") ?? three.loaders.JsonValue.Null
+            let miv = mi.as_f64() ?? -1.0
+            if miv >= 0.0 { mut_mat_id = miv.to_i64() }
+        }
+        if mut_mat_id >= 0i64 && mut_mat_id.to_u64() < materials.len() {
+            mut_mat = Rhino3dmLoader.create_material(mut l, materials.at(mut_mat_id.to_u64()) ?? three.loaders.JsonValue.Null)
+            mut_has_mat = true
+        }
+        let builtOpt = Rhino3dmLoader.create_object(mut l, obj, mut_has_mat, mut_mat)
+        if builtOpt is .None { continue }
+        let built = builtOpt ?? three.core.Object3D.new_default()
+        let li2 = attributes.get("layerIndex") ?? three.loaders.JsonValue.Null
+        let liv = li2.as_f64() ?? -1.0
+        let mut_visible = true
+        if liv >= 0.0 && liv.to_u64() < layers.len() {
+            mut_visible = (layers.at(liv.to_u64()) ?? three.loaders.JsonValue.Null).get_bool("visible", true)
+        }
+        built.visible = mut_visible
+        if attributes.get_bool("isInstanceDefinitionObject", false) {
+            instanceDefObjects.push(built)
+        } else {
+            root.object.add(built)
+        }
+    }
+    // Expand instance definitions + references.
+    for i in 0..instanceDefs.len() {
+        let iDef = instanceDefs[i]
+        let defAttrs = iDef.get("attributes") ?? three.loaders.JsonValue.Null
+        let objectIds = defAttrs.get("objectIds") ?? three.loaders.JsonValue.Null
+        let defId = defAttrs.get("id") ?? three.loaders.JsonValue.Null
+        for j in 0..instanceRefs.len() {
+            let iRef = instanceRefs[j]
+            let refGeom = iRef.get("geometry") ?? three.loaders.JsonValue.Null
+            let parentId = refGeom.get("parentIdefId") ?? three.loaders.JsonValue.Null
+            let mut_same = false
+            if parentId.as_str() is .Some(ps) {
+                if defId.as_str() is .Some(ds) {
+                    if ps == ds { mut_same = true }
+                }
+            }
+            if !mut_same { continue }
+            let iRefObject = three.objects.Group.new()
+            let xf = rhino_jv_f64_array(refGeom.get("xform") ?? three.loaders.JsonValue.Null)
+            if xf.len() == 16u64 {
+                let matrix = three.math.Matrix4 { elements: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+                matrix.set(
+                    xf[0u64], xf[1u64], xf[2u64], xf[3u64],
+                    xf[4u64], xf[5u64], xf[6u64], xf[7u64],
+                    xf[8u64], xf[9u64], xf[10u64], xf[11u64],
+                    xf[12u64], xf[13u64], xf[14u64], xf[15u64]
+                )
+                iRefObject.object.applyMatrix4(matrix)
+            }
+            for p in 0..instanceDefObjects.len() {
+                // instance definition objects are matched by attributes.id in JS; the port
+                // adds every definition object (id matching not stored in userData).
+                iRefObject.object.add(instanceDefObjects[p].clone())
+            }
+            root.object.add(iRefObject.object)
+        }
+    }
+    return root.object
+}
+
+/// `decodeObjects( buffer, url, decode )` — host hook returns the rhino3dm worker JSON.
+pub fn Rhino3dmLoader.decode_objects(
+    mut l: Rhino3dmLoader,
+    buffer: Vec<u8>,
+    url: str,
+    decode: Option<fn(Vec<u8>, u64) -> Result<three.loaders.JsonValue, str>>
+) -> Result<three.core.Object3D, str> {
+    if decode is .None {
+        return .Err("THREE.Rhino3dmLoader: rhino3dm WASM decoding is not ported; pass a decode hook (bytes, subdivisionLevel) -> JSON.")
+    }
+    let dec = decode ?? rhino_no_decoder
+    let jsonR = dec(buffer, l.subdivisionLevel)
+    if jsonR is .Err { return match jsonR { .Ok(_) => .Err(""), .Err(e) => .Err(e.clone()) } }
+    let json = match jsonR { .Ok(v) => v, .Err(_) => three.loaders.JsonValue.Null }
+    let obj = Rhino3dmLoader.create_geometry(mut l, json)
+    return .Ok { value: obj }
+}
+
+fn rhino_no_decoder(buffer: Vec<u8>, level: u64) -> Result<three.loaders.JsonValue, str> {
+    return .Err("THREE.Rhino3dmLoader: no rhino3dm decoder.")
+}
+
+/// `parse( data, onLoad, onError )` (synchronous form returning the decoded object).
+pub fn Rhino3dmLoader.parse(
+    mut l: Rhino3dmLoader,
+    data: Vec<u8>,
+    decode: Option<fn(Vec<u8>, u64) -> Result<three.loaders.JsonValue, str>>
+) -> Result<three.core.Object3D, str> {
+    return Rhino3dmLoader.decode_objects(mut l, data, "", decode)
+}

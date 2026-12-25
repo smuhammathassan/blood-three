@@ -43,8 +43,8 @@ the same table later if Wasm FFI imports are preferred; the op list is the same.
 | `nodes/BasicNodeLibrary.js` | `nodes/BasicNodeLibrary.blood` | data tables ported (8 light-node registrations, 6 tone mappings) |
 | `nodes/StandardNodeLibrary.js` | `nodes/StandardNodeLibrary.blood` | data tables ported (13 material registrations, 6 tone mappings) |
 | `descriptors/*.js` (23 files) | `descriptors/*.blood` | all ported (`new`, `default`, `reset`, three.js defaults) |
-| `WebGPURenderer.js` | `WebGPURenderer.blood` | ported as a thin struct (backend choice, fallback flag, `StandardNodeLibrary`, `init`) |
-| `WebGPUBackend.js` | `WebGPUBackend.blood` | backend surface + `WebGPUDeviceOps` hook table; render/compute/copy/managers stubbed (see below) |
+| `WebGPURenderer.js` | `WebGPURenderer.blood` | ported (full parameters surface, `selectBackend`, webgl-fallback switch on init failure, `StandardNodeLibrary`, `init`) |
+| `WebGPUBackend.js` | `WebGPUBackend.blood` | backend + `WebGPUDeviceOps` hook table + render/compute lifecycle, clear, copies, texture/render-target records (see below) |
 
 ## `WebGPUDeviceOps` — the hook table
 
