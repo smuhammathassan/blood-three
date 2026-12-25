@@ -1,0 +1,179 @@
+/// Port of three/examples/jsm/tsl/WebGLNodesHandler.js (three.js r189dev).
+/// `WebGLNodesHandler` — bridges the WebGPU-style node system onto the classic WebGL
+/// renderer: it keeps a `NodeFrame`, a `WeakMap` of per-scene contexts (`SceneContext`:
+/// lights node, fog node, environment node, previous fog / environment), a program
+/// cache keyed by node cache keys, a render stack, and installs renderer callbacks
+/// (`onDisposeMaterialCallback`, `getOutputCallback`, `onBeforeRenderCallback`,
+/// `customProgramCacheKeyCallback`) on the WebGL renderer.
+/// Helpers: `getObjectHash( object )` → `'' + object.receiveShadow` (shader variant key),
+/// `generateUniformsList( program, uniforms )` → the program's uniforms that are in the
+/// `uniforms` map (by `u.id`).
+/// `SceneContext` cache key = `hashArray( [ lightsNode.getCacheKey(), environmentNode ?
+/// environmentNode.getCacheKey() : 0, fogNode ? fogNode.getCacheKey() : 0 ] )`; `update()`
+/// rebuilds `fogNode` when `scene.fog` identity changed and `environmentNode` when
+/// `scene.environment` identity changed.
+/// `getFogNode()`: `FogExp2` → `fog( reference( 'color', 'color', scene.fog ),
+/// densityFogFactor( reference( 'density', 'float', scene.fog ) ) )`; `Fog` → `fog(
+/// color, rangeFogFactor( near, far ) )`; otherwise `null`.
+/// `getEnvironmentNode()`: `scene.environment` → `cubeTexture( reference( 'environment',
+/// 'texture', scene ) )` wrapped with `PMREMGenerator` (renderer-owned).
+/// `RendererProxy` wraps the real renderer for the node builder: exposes `contextNode =
+/// context()`, `inspector = new InspectorBase()`, `library = new BasicNodeLibrary()`,
+/// `lighting = new Lighting()`, `backend`, `_pmremGenerator`, plus `hasInitialized()`,
+/// `getPMREMGenerator()`, `getMRT()`, `getCanvasTarget()`, `hasCompatibility( name )`.
+/// `WebGLNodeBuilder extends GLSLNodeBuilder`: `addNode( node )` intercepts shadow nodes
+/// (`node.isShadowNode`): sets `node.setupRenderTarget = shadow => ( { shadowMap:
+/// shadow.map, depthTexture: shadow.map.depthTexture } )` and a no-op `updateBefore`,
+/// then delegates to `super.addNode( node )`.
+///
+/// Port notes:
+/// - `WebGLNodesHandler` is a renderer-integration class: `renderer`, `nodeFrame`,
+///   `sceneContexts` (reduced to a lookup list of `SceneContextEntry { sceneId, context }`),
+///   `programCache` (`Vec<ProgramCacheEntry { key, programId }>`), `renderStack` and the
+///   four renderer callbacks (`Option<fn(...)>` pointers; JS closures cannot capture
+///   `this`, so callbacks receive the handler explicitly) are ported as state.
+/// - `WebGLNodeBuilder`, `RendererProxy`, `SceneContext` and `generateUniformsList` need
+///   the WebGL renderer / GL program objects: `WebGLNodeBuilder.addNode` and the
+///   `RendererProxy` are documented only (not executable). The pure helpers
+///   `getObjectHash`, `node_utils_hash_array` (FNV-style array hash used for the scene
+///   context cache key) and `SceneContext.cache_key` are ported and tested.
+namespace three.examples.tsl
+
+/// `getObjectHash( object )` — `'' + object.receiveShadow` ("true" / "false").
+pub fn getObjectHash(receiveShadow: bool) -> str {
+    if receiveShadow { return "true" }
+    return "false"
+}
+
+/// `NodeUtils.hashArray( array )` — order-dependent hash of f64 values (FNV-1a over
+/// the 64-bit bit pattern of each value, folded to f64).
+pub fn node_utils_hash_array(values: [f64]) -> f64 {
+    let mut_h: u64 = 2166136261u64
+    let i: u64 = 0u64
+    while i < values.len() {
+        let bits = values[i].to_bits()
+        mut_h = (mut_h ^ (bits & 0xFFFFFFFFu64)) * 16777619u64 & 0xFFFFFFFFu64
+        mut_h = (mut_h ^ (bits >> 32u64)) * 16777619u64 & 0xFFFFFFFFu64
+        i += 1u64
+    }
+    return mut_h.to_f64()
+}
+
+/// `SceneContext` state: lights node cache key, optional environment / fog node keys and
+/// the identities (scene object ids) of the last fog / environment that were seen.
+pub struct SceneContext {
+    pub sceneId: u64 = 0u64
+    pub lightsKey: f64 = 0.0
+    pub fogKey: Option<f64> = .None
+    pub environmentKey: Option<f64> = .None
+    pub prevFogId: Option<u64> = .None
+    pub prevEnvironmentId: Option<u64> = .None
+}
+
+/// `new SceneContext( renderer, scene )`.
+pub fn SceneContext.new(sceneId: u64, lightsKey: f64) -> SceneContext {
+    return SceneContext { sceneId, lightsKey }
+}
+
+/// `getCacheKey()` — `hashArray( [ lightsHash, envHash, fogHash ] )` with 0 for absent
+/// environment / fog nodes.
+pub fn SceneContext.getCacheKey(c: SceneContext) -> f64 {
+    let envHash = match c.environmentKey {
+        .Some(v) => v,
+        .None => 0.0
+    }
+    let fogHash = match c.fogKey {
+        .Some(v) => v,
+        .None => 0.0
+    }
+    return node_utils_hash_array([c.lightsKey, envHash, fogHash])
+}
+
+/// `update()` — rebuilds the fog / environment nodes only when the scene's fog /
+/// environment identity changed; returns true when anything was rebuilt.
+pub fn SceneContext.update(mut c: SceneContext, fogId: Option<u64>, fogNodeKey: Option<f64>, environmentId: Option<u64>, environmentNodeKey: Option<f64>) -> bool {
+    let mut_changed = false
+    if !option_u64_equal(c.prevFogId, fogId) {
+        c.fogKey = fogNodeKey.clone()
+        c.prevFogId = fogId
+        mut_changed = true
+    }
+    if !option_u64_equal(c.prevEnvironmentId, environmentId) {
+        c.environmentKey = environmentNodeKey.clone()
+        c.prevEnvironmentId = environmentId
+        mut_changed = true
+    }
+    return mut_changed
+}
+
+priv fn option_u64_equal(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => {
+            match b {
+                .Some(y) => return x == y,
+                .None => return false
+            }
+        },
+        .None => {
+            match b {
+                .Some(y) => return false,
+                .None => return true
+            }
+        }
+    }
+}
+
+/// One `programCache` entry: node cache key -> program id.
+pub struct ProgramCacheEntry {
+    pub key: f64 = 0.0
+    pub programId: u64 = 0u64,
+}
+
+pub struct WebGLNodesHandler {
+    pub renderer: Option<u64> = .None
+    pub nodeFrame: three.nodes.NodeFrame = three.nodes.NodeFrame {}
+    pub sceneContexts: Vec<SceneContext> = Vec.new()
+    pub programCache: Vec<ProgramCacheEntry> = Vec.new()
+    pub renderStack: Vec<u64> = Vec.new()
+    pub onDisposeMaterialCallback: Option<fn(u64)> = .None
+    pub getOutputCallback: Option<fn(u64, u64)> = .None
+    pub onBeforeRenderCallback: Option<fn(u64, u64, u64, u64, u64)> = .None
+    pub customProgramCacheKeyCallback: Option<fn(u64)> = .None
+}
+
+/// `new WebGLNodesHandler()`.
+pub fn WebGLNodesHandler.new() -> WebGLNodesHandler {
+    return WebGLNodesHandler {}
+}
+
+/// `WebGLNodesHandler.type` — "WebGLNodesHandler".
+pub fn WebGLNodesHandler.type() -> str { return "WebGLNodesHandler" }
+
+/// Scene context lookup by scene id, creating one with the given lights cache key.
+pub fn WebGLNodesHandler.getSceneContext(mut h: WebGLNodesHandler, sceneId: u64, lightsKey: f64) -> u64 {
+    let i: u64 = 0u64
+    while i < h.sceneContexts.len() {
+        if h.sceneContexts[i].sceneId == sceneId {
+            return i
+        }
+        i += 1u64
+    }
+    h.sceneContexts.push(SceneContext.new(sceneId, lightsKey))
+    return h.sceneContexts.len() - 1u64
+}
+
+/// Program cache lookup / insert.
+pub fn WebGLNodesHandler.getProgram(mut h: WebGLNodesHandler, key: f64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < h.programCache.len() {
+        if h.programCache[i].key == key {
+            return .Some(h.programCache[i].programId)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn WebGLNodesHandler.putProgram(mut h: WebGLNodesHandler, key: f64, programId: u64) {
+    h.programCache.push(ProgramCacheEntry { key, programId })
+}
