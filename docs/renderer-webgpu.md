@@ -17,8 +17,12 @@ glue that talks to real WebGPU. Blood cannot call `navigator.gpu` /
    `WebGPUDeviceOps` hooks (mock-device tested). `three.renderers.common` now
    exists (73 files incl. `RenderContext`, `RenderObject`, `BindGroup`,
    `Pipeline`, `Info`, `Renderer`, `Backend`), and `WebGPUBackend` consumes
-   those record types; the remaining work is the real JS `wgpu_*` glue and the
-   `WebGPURenderer` → `common.Renderer` pipeline wiring (see "Remaining gaps").
+   those record types. w104 (`70c5de0`) added binding-group sort, cube/image
+   uploads, attribute/uniform-buffer/bind-group managers, shader diagnostics,
+   `createProgramFromBuildCode` and the `Renderer` animation loop (webgpu
+   177/178, common 156/156). The remaining work is the host-side real JS `wgpu_*`
+   glue and an end-to-end `WebGPURenderer` → `common.Renderer` frame (see
+   "Remaining gaps").
 
 Unlike the WebGL2 contract in `docs/renderer-webgl.md` (an `extern service Gl`
 lowering to `gl_*` FFI imports), the WebGPU contract uses **function-pointer
