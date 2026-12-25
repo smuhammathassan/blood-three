@@ -19,10 +19,15 @@ glue that talks to real WebGPU. Blood cannot call `navigator.gpu` /
    `Pipeline`, `Info`, `Renderer`, `Backend`), and `WebGPUBackend` consumes
    those record types. w104 (`70c5de0`) added binding-group sort, cube/image
    uploads, attribute/uniform-buffer/bind-group managers, shader diagnostics,
-   `createProgramFromBuildCode` and the `Renderer` animation loop (webgpu
-   177/178, common 156/156). The remaining work is the host-side real JS `wgpu_*`
-   glue and an end-to-end `WebGPURenderer` → `common.Renderer` frame (see
-   "Remaining gaps").
+   `createProgramFromBuildCode` and the `Renderer` animation loop.
+4. **Recording mock device + end-to-end frame (w109)** — `WebGPUMockDevice.blood`
+   records every hook call + descriptor into the `u64` handle/token it returns
+   (decoded by `mockdev_*Record` helpers), and `WebGPUFrame.blood` builds a real
+   material graph → WGSL → shader modules → render pipeline → uniform buffers +
+   writes → bind groups → geometry attributes for a `BoxGeometry` scene, then
+   `Renderer.render()` drives `RendererPipeline` → `WebGPUBackend.beginRender` →
+   `draw` → `finishRender` end to end (see "End-to-end frame" below). The
+   remaining work is the host-side real JS `wgpu_*` glue (see "Remaining gaps").
 
 Unlike the WebGL2 contract in `docs/renderer-webgl.md` (an `extern service Gl`
 lowering to `gl_*` FFI imports), the WebGPU contract uses **function-pointer
@@ -50,7 +55,9 @@ the same table later if Wasm FFI imports are preferred; the op list is the same.
 | `nodes/StandardNodeLibrary.js` | `nodes/StandardNodeLibrary.blood` | data tables ported (13 material registrations, 6 tone mappings) |
 | `descriptors/*.js` (23 files) | `descriptors/*.blood` | all ported (`new`, `default`, `reset`, three.js defaults) |
 | `WebGPURenderer.js` | `WebGPURenderer.blood` | ported (full parameters surface, `selectBackend`, webgl-fallback switch on init failure, `StandardNodeLibrary`, `init`) |
-| `WebGPUBackend.js` | `WebGPUBackend.blood` | backend + `WebGPUDeviceOps` hook table + render/compute lifecycle, clear, copies, texture/render-target records (see below) |
+| `WebGPUBackend.js` | `WebGPUBackend.blood` | backend + `WebGPUDeviceOps` hook table + render/compute lifecycle, clear, copies, texture/render-target records (see below); `setCanvasTargets`, `resolveRenderObject`, `createProgramPairFromBuildCode`, `createUniformBindGroupLayout` / `createUniformBindGroup`, `writes` / `submits` recording logs |
+| (tests only) | `WebGPUMockDevice.blood` | recording mock device: every hook encodes `(op, descriptor facts)` into the handle/token it returns; `mtok`/`htok` token helpers + `mockdev_*Record` decoders; `MockWebGPUDevice.new()` returns `{ adapter, device, ops }` |
+| (three.js node graph bridge) | `WebGPUFrame.blood` | material graph (`MeshBasicMaterial` / `MeshStandardMaterial` + directional lights) → `WGSLNodeBuilder.getUniformFromNode` / `sortBindingGroups` / `buildCode` → programs, layouts, uniform buffers + writes, bind groups, pipeline, geometry attributes, `RendererPipeline` drawable registration |
 
 ## `WebGPUDeviceOps` — the hook table
 
@@ -79,12 +86,15 @@ NUL-terminated — the glue decodes with `TextDecoder`); `Vec<u8>` is raw bytes
 | `createPipelineLayout(device, descriptor) -> u64` | `device.createPipelineLayout(GPUPipelineLayoutDescriptor)` |
 | `createBindGroup(device, descriptor) -> u64` | `device.createBindGroup(GPUBindGroupDescriptor)` |
 | `createRenderPipeline(device, descriptor) -> u64` | `device.createRenderPipeline(GPURenderPipelineDescriptor)` (async variant in three.js) |
+| `buildVertexBufferLayoutDescriptor(locations, itemSizes, instanced) -> u64` | glue handle for the vertex-buffer layout array (`GPURenderPipelineDescriptor.vertex.buffers`) |
+| `buildBindGroupLayoutDescriptor(groupIndex, bindings, visibilities) -> u64` | glue handle for a uniform-buffer `GPUBindGroupLayoutDescriptor` (used by `createUniformBindGroupLayout`) |
+| `buildBindGroupDescriptor(groupIndex, buffers, bindingSizes) -> u64` | glue handle for a uniform-buffer `GPUBindGroupDescriptor` (used by `createUniformBindGroup`) |
 | `createComputePipeline(device, descriptor) -> u64` | `device.createComputePipeline(GPUComputePipelineDescriptor)` |
 | `createQuerySet(device, label, type, count) -> u64` | `device.createQuerySet({ label, type, count })` |
 | `createCommandEncoder(device, label) -> u64` | `device.createCommandEncoder({ label })` |
 | `finishEncoder(encoder) -> u64` | `encoder.finish()` -> `GPUCommandBuffer` |
-| `queueSubmit(device, commandBuffer)` | `device.queue.submit([commandBuffer])` |
-| `writeBuffer(device, buffer, bufferOffset, data: Vec<u8>)` | `device.queue.writeBuffer(buffer, bufferOffset, bytes)` |
+| `queueSubmit(device, commandBuffer) -> u64` | `device.queue.submit([commandBuffer])`; returns a recording token (0 from real glue; the mock encodes the submitted command-buffer opcode + device). Appended to `WebGPUBackend.submits` |
+| `writeBuffer(device, buffer, bufferOffset, data: Vec<u8>) -> u64` | `device.queue.writeBuffer(buffer, bufferOffset, bytes)`; returns a recording token (0 from real glue; the mock encodes `(byteLength, bufferSize)`). Appended to `WebGPUBackend.writes` by `WebGPUBackend.writeBuffer` |
 | `writeTexture(device, texture, mipLevel, originZ, data, dataOffset, bytesPerRow, rowsPerImage, width, height) -> bool` | `device.queue.writeTexture({ texture, mipLevel, origin: { x: 0, y: 0, z: originZ } }, data, { offset: dataOffset, bytesPerRow, rowsPerImage }, { width, height })`; returns false when the data is empty |
 | `copyExternalImageToTexture(device, source, texture, mipLevel, originZ, premultipliedAlpha, width, height) -> bool` | `device.queue.copyExternalImageToTexture({ source, origin: { x: 0, y: 0 }, flipY }, { texture, mipLevel, origin: { x: 0, y: 0, z: originZ }, premultipliedAlpha }, { width, height })` |
 | `copyTextureToTexture(device, srcTexture, srcMipLevel, sx, sy, sz, dstTexture, dstMipLevel, dx, dy, dz, width, height, depthOrArrayLayers) -> bool` | `encoder.copyTextureToTexture(src, dst, extent)` (the glue creates/finishes a command encoder) |
@@ -209,50 +219,117 @@ Utility device-facing methods made real: `WebGPUPipelineUtils.createRenderPipeli
 `createDefaultSampler` / `destroySampler` (sampler cache + refcounts);
 `WebGPUUtils.submitCommand` / `submitEncoder`.
 
-## Remaining gaps (updated after w104, HEAD `70c5de0`)
+## End-to-end frame (w109)
+
+`WebGPUFrame.blood` + the common pipeline hooks drive a complete frame with no real GPU:
+
+```blood
+let dev = three.renderers.webgpu.MockWebGPUDevice.new()
+let r = three.renderers.common.Renderer.new(RendererParameters { antialias: false })
+r.outputColorSpace = "srgb-linear"          // otherwise the output-quad pass renders a 2nd context
+let p = three.renderers.common.RendererPipeline.default()
+r.init(mut p)
+p.attachWebGPUBackend(WebGPUBackend.new(dev.ops, false), r.backend_id)   // init: adapter/device/features
+p.webgpuBackend.setCanvasTargets(640u32, 480u32, "bgra8unorm", "depth24plus") // canvas color + depth views
+let box = three.geometries.BoxGeometry.new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+let basic = three.renderers.webgpu.addWebGPUSceneObject(mut p, basicObj, box.geometry, lights.clone(), 3u64)
+let standard = three.renderers.webgpu.addWebGPUSceneObject(mut p, standardObj, box2.geometry, lights, 3u64)
+let _ = r.render(mut p, 7u64, 3u64)         // -> RendererPipeline._renderScene -> WebGPUBackend
+```
+
+What runs, in order:
+
+1. **Material graph → WGSL** (`buildMaterialGraph`): resolves the material + the
+   scene's `WebGPUDirectionalLight`s into `WGSLNodeInfo` uniform nodes and calls
+   `WGSLNodeBuilder.getUniformFromNode` for the `object` (and `frame`) shared
+   uniform groups, `sortBindingGroups` (object = group 0, frame = group 1), sets
+   attributes (`position`; + `normal` for standard) and interpolated `vNormal`
+   varying, and returns `WGSLStageInput` records. `buildCode` emits
+   `vertexShader` / `fragmentShader` (`@vertex` / `@fragment`, `objectStruct` /
+   `frameStruct` uniform bindings, `OutputStruct` fragment output).
+2. **Shader programs** — `WebGPUBackend.createProgramPairFromBuildCode` runs
+   `buildCode` once and calls `createProgramFromBuilder` for both stages;
+   `createShaderModule` receives the generated WGSL.
+3. **Bind group layouts / uniform buffers / writes / bind groups** —
+   `createUniformBindGroupLayout` (cache key from `layoutEntriesKey`),
+   `createUniformBuffer` + `WebGPUBackend.writeBuffer` (logged in
+   `backend.writes`), `createUniformBindGroup` (cache key + version).
+4. **Render pipeline** — `createRenderPipelineForObject` with the resolved input
+   (bind group layouts, vertex/fragment modules, vertex-buffer layout handle,
+   `bgra8unorm` target, `depth24plus` depth, `triangle-list`, `back` cull, CCW
+   front face, sample count 1).
+5. **Geometry** — `createAttribute` (position/normal float32 bytes from the real
+   `BoxGeometry` attribute arrays) and `createIndexAttribute` (uint16/uint32 index
+   bytes), `registerDrawable` + `registerWebGPUDrawable` + project item.
+6. **Frame** — `Renderer.render` → `RendererPipeline._renderScene`:
+   - `backend_begin_render` (hook absent, `p.hasWebGPU`) → `WebGPUBackend.beginRender(rc)`
+     → `createRenderPassDescriptor` (color/depth views, load/store ops, clear
+     colour from `rc.clearColorValue`), `createCommandEncoder`, `beginRenderPass`,
+     `setViewport` / `setScissorRect` when the viewport/scissor differ from full screen.
+   - per render object: default `backend_draw` → `WebGPUBackend.resolveRenderObject`
+     (live pipeline handle, bind group handles, vertex/index buffer handles from
+     the backend records) → `WebGPUBackend.draw` → `setPipeline`, `setBindGroup`,
+     `setIndexBuffer`, `setVertexBuffer`, `drawIndexed`, `info.update`.
+   - `backend_finish_render` → `WebGPUBackend.finishRender(rc)` → `endRenderPass`,
+     `finishEncoder`, `queueSubmit` (logged in `backend.submits`).
+   - `Renderer.setWebGPUBackend(mut r, mut p, move b)` is the one-call convenience
+     for `p.attachWebGPUBackend` + `backend_id` sync.
+   - note: backend records are keyed by `RenderContext.id`, not the contexts-array
+     index; `backend_draw` receives the resolved `RenderContext.id`.
+
+## Remaining gaps (updated after w109)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
 hook-driven form (see "Lifecycle methods" and "Utility device-facing methods made
-real"). w104 (`70c5de0`) additionally landed: binding-group sort, cube/image texture
-upload paths, the attribute manager, uniform-buffer manager and bind-group cache
-(`createBindings` / `updateBinding` / `layoutEntriesKey`), `_reportShaderDiagnostics`
-with the `copyExternalImageToTextureEx` / `getCompilationInfo` optional hooks,
-`WebGPUBackend.createProgramFromBuildCode` consuming `WGSLNodeBuilder.buildCode`, and
-`common.Renderer`'s `Animation` controller (`setAnimationLoop` / `getAnimationLoop` /
-`runAnimationFrame` / `updateFrame` sync). Verified after w104: **webgpu 177/178**,
-**common 156/156**.
+real"). w104 (`70c5de0`) landed binding-group sort, cube/image upload paths, the
+attribute / uniform-buffer / bind-group managers, shader diagnostics,
+`createProgramFromBuildCode` and the `Renderer` animation loop. w109 added the
+recording mock device, the material graph → `buildCode` bridge, the
+`Renderer`/`RendererPipeline` → `WebGPUBackend` frame wiring, canvas target
+setup, descriptor-builder hooks and the `writes` / `submits` recording logs.
+Verified in scratch after w109: **src/renderers/webgpu 184/184**, **common 159/159**
+(plus `WebGLRendererFramePath_tests` 4/4 and `WebGLRendererPipeline_tests` 27/27).
 
 What actually remains:
 
 - **Real JS `wgpu_*` glue (host-side)** — the browser-side implementation of the
   `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no `wgpu_*`
-  import layer or wasm build exists yet). Default hooks are `.None`.
-- **End-to-end WebGPU frame** — `WebGPURenderer` constructs the backend and calls
-  `init()`; `common.Renderer.init()` / `render()` → `pipelineRender()` and the default
-  `drawingPipelineProject` hook exist, but with no host `WebGPUDeviceOps`
-  implementation no frame is driven end to end through `beginRender` → `draw` →
-  `finishRender`.
-- **Live node-graph traversal** — `WGSLNodeBuilder`'s stateful node-graph walk is
-  **descriptor-driven** (`WGSLNodeInfo` / `WGSLUniform` / `WGSLFunctionNode` records,
-  `getPropertyName`, `getDeclarationName`, `getUniformFromNode`, `sortBindingGroups`,
-  `flowShaderNode` / `buildFunctionCode`, `buildCode`); the live three.js
-  `NodeBuilder.setup`/`analyze` walk over real nodes is still the simplified
-  `three.nodes.NodeBuilder`, and the `createNodeBuilder` shell is not yet fed by a
-  real node graph.
-- **Async pipeline creation** — three.js `createRenderPipelineAsync` / promises are
-  not modelled; pipelines are created synchronously via the `createRenderPipeline`
-  hook (async hook slot available).
+  import layer or wasm build exists yet). Default hooks are `.None`. The mock device
+  defines the exact descriptor facts each hook must encode.
+- **Live `NodeBuilder.setup`/`analyze` node-graph traversal** — still absent:
+  `three.nodes.NodeBuilder` has no `setup`/`analyze`, and `WGSLNodeBuilder`'s stateful
+  walk is descriptor-driven (`WGSLNodeInfo` / `WGSLUniform` / `WGSLFunctionNode`
+  records). `WebGPUFrame.buildMaterialGraph` is the material-node → `buildCode` bridge
+  for the supported materials: it constructs the equivalent uniform/varying/attribute
+  records from material + light descriptors (it does not walk `three.nodes.Node`
+  instances, does not run TSL `setup`/`analyze`, and does not implement texture
+  sampling nodes or arbitrary TSL expressions). Supporting arbitrary materials needs
+  either a real node traversal feeding these records or material-specific graph
+  builders.
+- **Async pipeline creation** — the `createRenderPipelineAsync` /
+  `createComputePipelineAsync` hooks are called when `asyncMode == true`
+  (`createRenderPipelineForObject(..., asyncMode)`), but they return a handle
+  synchronously; there are no promises / `_compilationPromises` resolution. The
+  frame builder uses the synchronous path.
+- **Host-side resource caching per render object** — three.js creates programs,
+  bind groups and pipelines lazily inside `Nodes`/`Bindings`/`Pipelines` update hooks;
+  the Blood frame path builds them explicitly (`addWebGPUSceneObject`) and caches
+  nothing across calls. Re-running the builder re-creates resources (the backend
+  itself caches uniform buffers, bind groups by cache key + version, and the
+  bind-group layout cache).
 - **Details that stay simpler than three.js** — array-camera render bundles and
   occlusion/timestamp resolve are present in hook form but untested against real
   device behaviour; external XR texture views, transient-attachment selection,
   `canvasTarget.domElement.getContext('webgpu')` (glue-side) and full texture-usage /
   MSAA decisions in `WebGPUTextureUtils` stay simplified. Backend records are plain
   maps keyed by id (no `WeakMap` `backend.get`), and the exact three.js descriptor
-  fields are built only where the hook table accepts them.
-- **One known failing test in this area** — `WGSLNodeBuilder_tests.blood:1244`
-  (texture dimension and gather VarNode/ExpressionNode records) fails; 177 of 178
-  webgpu tests pass.
+  fields are built only where the hook table accepts them. `Renderer.setWebGPUBackend`
+  takes the pipeline explicitly because Blood cannot `std.mem.replace` a struct
+  containing function-pointer fields out of `Renderer`.
+- **Known failing test** — the previously failing `WGSLNodeBuilder_tests.blood`
+  texture-dimension/gather record test passes in the w109 scratch run (webgpu
+  184/184); re-check on the merged HEAD.
 
 ## Renderer wiring (`WebGPURenderer`)
 
@@ -265,8 +342,11 @@ caches, animation loop, output color space) lives in
 `src/renderers/common/Renderer.blood`: `Renderer.init()` initializes the backend
 and configures the pipeline, `Renderer.render()`/`renderScene()` delegate to
 `pipelineRender()` (and `WebGLBackend.draw` is called when a WebGL backend is
-attached). Driving `WebGPUBackend`'s `beginRender` → `draw` → `finishRender`
-end to end still needs a real `WebGPUDeviceOps` host implementation.
+attached, or `WebGPUBackend.beginRender` / `draw` / `finishRender` when
+`RendererPipeline.attachWebGPUBackend` / `Renderer.setWebGPUBackend` installed a
+WebGPU backend). With the recording mock device the full frame is exercised end
+to end; a real device still needs the host JS `wgpu_*` glue implementing the
+hook table.
 
 ## Testing without a GPU
 
@@ -274,18 +354,43 @@ Tests never need a device: pure tables are asserted directly, and
 `WebGPUBackend_tests.blood` installs fake hook functions
 (`fakeRequestAdapter`, `fakeRequestDevice`, `fakeDeviceHasFeature`, …) into
 `WebGPUDeviceOps` to exercise `init`, feature caching, the op wrappers and
-`dispose`. `WebGPUBackend_tests.blood` now has **38 test blocks** (**178 blocks**
-across the 33 `src/renderers/webgpu` test files; 177/178 pass after w104)
-including a recording mock-device encoder → render pass → pipeline/bind group →
-buffer → draw → end → finish trace assertion.
+`dispose`.
 
-The old scratch recipe (a minimal package with `NodeFunction.get_code` losing
-its `NodeBuilder` param and a `src/utils.blood` stub) is stale: `common` types
-and the full node builder now exist and `NodeFunction.get_code(f, builder:
-NodeBuilder)` takes the builder (`src/nodes/NodeFunction.blood:20`). Verify
-with the whole package instead:
+`WebGPUMockDevice.blood` is the shared **recording mock device**: Blood has no
+mutable globals, so the mock is stateless and encodes each call + descriptor
+facts into the `u64` handle/token it returns:
+
+- `mtok(op, a, b)` (8-bit op + two 28-bit args) for command/pass/queue tokens;
+  `htok(op, payload)` (8-bit op + 56-bit payload) for resource handles.
+- `MockWebGPUDevice.new()` returns `{ adapter: 55, device: 77, ops }` with every
+  `WebGPUDeviceOps` slot installed.
+- `mockdev_shaderModuleRecord(handle)` → `{ valid, flags, code_len, label_kind,
+  label_len }` where `flags` records WGSL content facts (`MOCK_WGSL_NON_EMPTY`,
+  `MOCK_WGSL_VERTEX`, `MOCK_WGSL_FRAGMENT`, `MOCK_WGSL_MAIN`, `MOCK_WGSL_STRUCT`,
+  `MOCK_WGSL_GROUP`, `MOCK_WGSL_BINDING`, `MOCK_WGSL_VAR_UNIFORM`,
+  `MOCK_WGSL_OUTPUT_STRUCT`, `MOCK_WGSL_LOCATION`, `MOCK_WGSL_RETURN_VARYINGS`,
+  `MOCK_WGSL_SIGNATURE`).
+- `mockdev_pipelineRecord(handle)` → targets, sample count, topology, cull mode,
+  front face, depth/color format ids, depth/stencil/module/label/vertex-buffer
+  flags.
+- `mockdev_passRecord(handle)` → color count, color/depth view presence, depth/
+  stencil enabled, clear/load/store flags, quantized clear RGBA + depth.
+- `mockdev_bufferRecord`, `mockdev_bindGroupRecord`,
+  `mockdev_bindGroupLayoutRecord`, `mockdev_vertexLayoutRecord`,
+  `mockdev_textureRecord`, `mockdev_writeRecord` decode the remaining handles.
+- Backend-owned logs: `WebGPUBackend.writes` (every `writeBuffer` hook token),
+  `WebGPUBackend.submits` (every `queueSubmit` hook token) and
+  `WebGPURenderContextData.trace` (command encoder → render pass → pipeline/bind
+  group/buffer/draw → end → finish sequence).
+
+Test files added in w109: `WebGPUMockDevice_tests.blood` (mock encoding /
+decoding), `WebGPUFrame_tests.blood` (material graph → WGSL and the full
+Box + MeshBasicMaterial + MeshStandardMaterial + 2-light frame through
+`Renderer.render`, plus `Renderer.setWebGPUBackend`) and
+`common/RendererPipeline_webgpu_tests.blood` (attach / drawable / fallback paths).
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood test src/renderers/webgpu/WebGPUBackend_tests.blood
+blood test src/renderers/webgpu
+blood test src/renderers/common
 ```

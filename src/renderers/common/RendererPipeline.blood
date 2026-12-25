@@ -744,6 +744,14 @@ pub struct RendererPipeline {
     // by `Renderer.init`); the default `backend_draw` draws through it when `hasWebGLBackend`.
     pub webglBackend: three.renderers.webglfallback.WebGLBackend = three.renderers.webglfallback.WebGLBackend.default()
     pub hasWebGLBackend: bool = false
+    // WebGPU backend attached with `attachWebGPUBackend`; when present the absent-hook
+    // fallbacks of `backend_begin_render` / `backend_finish_render` / `backend_draw` call
+    // `WebGPUBackend.beginRender` / `finishRender` / `draw` (real WebGPU frame path).
+    pub webgpuBackend: three.renderers.webgpu.WebGPUBackend = three.renderers.webgpu.WebGPUBackend {}
+    pub hasWebGPU: bool = false
+    // Backend-resource references per render object registered with `registerWebGPUDrawable`
+    // (`WebGPUBackend.resolveRenderObject` turns them into the GPU-side draw record).
+    pub webgpuDrawables: std.Map<u64, three.renderers.webgpu.WebGPUDrawable> = std.Map.new()
     // Default drawing pipeline / project sources (used when `hooks.drawingPipelineProject` is None).
     pub drawingPipeline: StandardDrawingPipeline = StandardDrawingPipeline.new()
     pub sceneRoots: std.Map<u64, ProjectObject> = std.Map.new()
@@ -836,6 +844,24 @@ pub fn RendererPipeline.attachWebGLBackend(mut p: RendererPipeline, move b: thre
     p.webglBackend = b
     p.hasWebGLBackend = true
     p.isWebGLBackend = true
+}
+
+/// Attaches a live `WebGPUBackend` (three.js `renderer.backend = new WebGPUBackend(...)`):
+/// runs `WebGPUBackend.init(renderer_id)` (adapter/device request through the hook table,
+/// feature caching, sub-utils device sync) and installs it as the pipeline's backend.
+/// Returns `init`'s result (`false` when no adapter/device is available).
+pub fn RendererPipeline.attachWebGPUBackend(mut p: RendererPipeline, move b: three.renderers.webgpu.WebGPUBackend, renderer_id: u64) -> bool {
+    let ok = b.init(renderer_id)
+    p.webgpuBackend = b
+    p.hasWebGPU = true
+    return ok
+}
+
+/// Registers the GPU-resource references of a render object for the WebGPU draw path.
+/// `backend_draw` resolves them through `WebGPUBackend.resolveRenderObject` and calls
+/// `WebGPUBackend.draw(ro, info)`; `drawCount` / `lastDrawQuery.drew` follow the draw token.
+pub fn RendererPipeline.registerWebGPUDrawable(mut p: RendererPipeline, render_object_id: u64, move d: three.renderers.webgpu.WebGPUDrawable) {
+    p.webgpuDrawables.insert(render_object_id, move d)
 }
 
 /// Registers a `ProjectObject` tree as the scene root walked by the default project path for
@@ -1118,17 +1144,29 @@ fn hook_u64_u64_u64(h: Option<fn(u64, u64) -> u64>, a: u64, b: u64, default_valu
 
 // --- absent-hook fallbacks: dispatch to the pipeline's owned landed subsystems ---
 
-fn backend_begin_render(mut p: RendererPipeline, render_context_id: u64) {
+fn backend_begin_render(mut p: RendererPipeline, render_context_id: u64, rc: three.renderers.common.RenderContext) {
     match p.hooks.backendBeginRender {
         .Some(h) => h(render_context_id),
-        .None => p.backend.beginRender(render_context_id)
+        .None => {
+            if p.hasWebGPU == true {
+                let _ = p.webgpuBackend.beginRender(rc)
+            } else {
+                p.backend.beginRender(render_context_id)
+            }
+        }
     }
 }
 
-fn backend_finish_render(mut p: RendererPipeline, render_context_id: u64) {
+fn backend_finish_render(mut p: RendererPipeline, render_context_id: u64, rc: three.renderers.common.RenderContext) {
     match p.hooks.backendFinishRender {
         .Some(h) => h(render_context_id),
-        .None => p.backend.finishRender(render_context_id)
+        .None => {
+            if p.hasWebGPU == true {
+                let _ = p.webgpuBackend.finishRender(rc)
+            } else {
+                p.backend.finishRender(render_context_id)
+            }
+        }
     }
 }
 
@@ -1165,7 +1203,7 @@ fn backend_compute(mut p: RendererPipeline, compute_node_id: u64, compute_pipeli
 ///   buffer renderer -> `drawArrays`/`drawElements` + `info.update`), bumping `p.drawCount`
 ///   when the backend reports a draw;
 /// - otherwise calls the base `Backend.draw` no-op (other backends stay hook-driven).
-fn backend_draw(mut p: RendererPipeline, render_object_id: u64, mut info: Info) needs { three.gl.Gl } {
+fn backend_draw(mut p: RendererPipeline, render_object_id: u64, mut info: Info, context_id: u64) needs { three.gl.Gl } {
     match p.hooks.backendDraw {
         .Some(h) => h(render_object_id),
         .None => {
@@ -1177,6 +1215,18 @@ fn backend_draw(mut p: RendererPipeline, render_object_id: u64, mut info: Info) 
             let record = built.record.clone()
             if p.hasWebGLBackend == true {
                 let drew = p.webglBackend.draw(mut info, built.request)
+                record.drew = drew
+                p.lastDrawQuery = record
+                if drew == true { p.drawCount += 1u64 }
+            } else if p.hasWebGPU == true && p.webgpuDrawables.contains(render_object_id) == true {
+                // WebGPU frame path: resolve the registered pipeline / bind groups /
+                // vertex + index buffers into a WebGPURenderObject and issue the draw
+                // through WebGPUBackend.draw (setPipeline / setBindGroup / setVertexBuffer /
+                // setIndexBuffer / drawIndexed on the active pass encoder).
+                let d = p.webgpuDrawables.get(render_object_id) ?? three.renderers.webgpu.WebGPUDrawable {}
+                let ro = three.renderers.webgpu.WebGPUBackend.resolveRenderObject(p.webgpuBackend, context_id, d)
+                let token = p.webgpuBackend.draw(ro, mut info)
+                let drew = token != 0u64
                 record.drew = drew
                 p.lastDrawQuery = record
                 if drew == true { p.drawCount += 1u64 }
@@ -1625,7 +1675,11 @@ pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: Rend
         .Some(rt) => .Some(outputTargetRenderTargetState(rt))
         .None => .None
     }
-    let renderContextIndex = r._renderContexts.get(rtState, r._mrt_id, r._callDepth.to_u64(), req.camera.isOrthographicCamera, r.getClearDepth(), r.getClearStencil())
+    let rcMrtId = r._mrt_id
+    let rcCallDepth = r._callDepth.to_u64()
+    let rcClearDepth = r.getClearDepth()
+    let rcClearStencil = r.getClearStencil()
+    let renderContextIndex = r._renderContexts.get(rtState, rcMrtId, rcCallDepth, req.camera.isOrthographicCamera, rcClearDepth, rcClearStencil)
     r._currentRenderContext_id = .Some(renderContextIndex)
     r._currentRenderObjectFunction_id = r._renderObjectFunction_id
     p.handleObjectFunction = HANDLE_OBJECT_DIRECT
@@ -1782,7 +1836,8 @@ pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: Rend
     // background.update(sceneRef, renderList, renderContext)
     let _bg = p.background.update(sceneRef, req.background, r._clearColor.clone(), req.environmentBlendMode.clone(), r.autoClear, r.alpha, p.isWebGLBackend, r.autoClearColor, r.autoClearDepth, r.autoClearStencil, r.getClearDepth(), r.getClearStencil(), mut r._renderContexts, renderContextIndex)
 
-    backend_begin_render(mut p, renderContextIndex)
+    let rcForBackend = r._renderContexts.contexts[renderContextIndex].clone()
+    backend_begin_render(mut p, renderContextIndex, rcForBackend.clone())
 
     let bundles: Vec<u64> = renderList.bundles.clone()
     let opaqueObjects: Vec<RenderItem> = renderList.opaque.clone()
@@ -1811,7 +1866,7 @@ pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: Rend
         let _ = r._renderTransparents(mut p, transparentObjects, transparentDoublePassObjects, cameraId, sceneRef, listLightsNodeId)
     }
 
-    backend_finish_render(mut p, renderContextIndex)
+    backend_finish_render(mut p, renderContextIndex, rcForBackend)
 
     p.nodeFrameRenderId = previousRenderId
     r._currentRenderContext_id = previousRenderContext
@@ -2439,7 +2494,9 @@ pub fn Renderer._renderObjectDirect(mut r: Renderer, mut p: RendererPipeline, ca
     }
     hook_u64(p.hooks.pipelinesUpdateForRender, renderObjectId)
     if pipelines_is_ready(p, renderObjectId) == true {
-        backend_draw(mut p, renderObjectId, mut r.info)
+        // backend records are keyed by `RenderContext.id` (not the contexts-array index)
+        let backendContextId = if renderContextIndex < r._renderContexts.contexts.len() { r._renderContexts.contexts[renderContextIndex].id } else { renderContextIndex }
+        backend_draw(mut p, renderObjectId, mut r.info, backendContextId)
         if refreshType != three.constants.RenderObjectRefreshType_NONE {
             hook_u64(p.hooks.nodesUpdateAfter, renderObjectId)
         }
@@ -2595,7 +2652,11 @@ pub fn Renderer.pipelineCompileAsync(mut r: Renderer, mut p: RendererPipeline, r
         .Some(rt) => .Some(outputTargetRenderTargetState(rt))
         .None => .None
     }
-    let renderContextIndex = r._renderContexts.get(rtState, r._mrt_id, r._callDepth.to_u64(), req.camera.isOrthographicCamera, r.getClearDepth(), r.getClearStencil())
+    let rcMrtId = r._mrt_id
+    let rcCallDepth = r._callDepth.to_u64()
+    let rcClearDepth = r.getClearDepth()
+    let rcClearStencil = r.getClearStencil()
+    let renderContextIndex = r._renderContexts.get(rtState, rcMrtId, rcCallDepth, req.camera.isOrthographicCamera, rcClearDepth, rcClearStencil)
     p.nodeFrameRenderId += 1u64
     {
         let rc = r._renderContexts.contexts[renderContextIndex].clone()

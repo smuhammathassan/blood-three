@@ -1,0 +1,524 @@
+/// WebGPU frame builder: material graph -> WGSL -> shader programs -> pipeline,
+/// uniform buffers + writes, bind groups, geometry attributes, and the
+/// `RendererPipeline` drawable registration that lets `Renderer.render()` drive a
+/// full frame through `WebGPUBackend.beginRender -> draw -> finishRender`.
+///
+/// ## Material node graph -> WGSL
+///
+/// three.js runs a live `NodeBuilder.setup`/`analyze` traversal over `Node` objects
+/// and then `WGSLNodeBuilder.buildCode()`. The Blood `three.nodes.NodeBuilder` has no
+/// `setup`/`analyze` (and `WGSLNodeBuilder` is descriptor-driven), so this module is
+/// the material-node -> `buildCode` bridge: `buildMaterialGraph` resolves a material
+/// descriptor (`MeshBasicMaterial` / `MeshStandardMaterial`) plus the scene's
+/// directional lights into `WGSLNodeInfo` uniform nodes, allocates the shared
+/// uniform groups through `WGSLNodeBuilder.getUniformFromNode` (populating
+/// `uniformGroups`, `bindingsIndexes` and the per-stage binding group arrays), sorts
+/// the bind groups (`sortBindingGroups`: object = group 0, frame = group 1), and
+/// returns the `WGSLStageInput` records for `buildCode`.
+///
+/// - `MeshBasicMaterial`: `object` group (`modelViewMatrix`, `projectionMatrix`,
+///   `diffuse`); vertex `varyings.builtinClipSpace = projection * modelView * pos`;
+///   fragment `color = object.diffuse`.
+/// - `MeshStandardMaterial`: `object` group adds `normalMatrix`; `frame` group carries
+///   `ambientLightColor` + `light<i>Direction` / `light<i>Color` for each directional
+///   light; vertex interpolates `vNormal`; fragment runs the Lambert sum over the
+///   lights and outputs `vec4( color, 1.0 )` through `OutputStruct`.
+///
+/// The rest of the file is real GPU-resource assembly against `WebGPUBackend`'s
+/// device-op hooks: `createProgramPairFromBuildCode`, `createUniformBindGroupLayout`,
+/// `createUniformBuffer` + `writeBuffer`, `createUniformBindGroup`,
+/// `createVertexBufferLayoutDescriptor`, `createRenderPipelineForObject`,
+/// `createAttribute` / `createIndexAttribute` (from a real `BoxGeometry`), and
+/// `registerDrawable` + `registerWebGPUDrawable`.
+namespace three.renderers.webgpu
+
+/// One directional light in the frame's `frame` uniform group.
+pub struct WebGPUDirectionalLight {
+    pub direction: [f64; 3] = [0.0, -1.0, 0.0]
+    pub color: [f64; 3] = [1.0, 1.0, 1.0]
+    pub intensity: f64 = 1.0
+}
+
+/// Scene object descriptor handed to `RendererPipeline.addWebGPUSceneObject`.
+pub struct WebGPUSceneObject {
+    pub object_id: u64 = 0
+    pub render_object_id: u64 = 0
+    pub geometry_id: u64 = 0
+    pub material_id: u64 = 0
+    pub pipeline_id: u64 = 0
+    /// `"MeshBasicMaterial"` or `"MeshStandardMaterial"`.
+    pub material: str = "MeshBasicMaterial"
+    pub r: f64 = 1.0
+    pub g: f64 = 1.0
+    pub b: f64 = 1.0
+    pub a: f64 = 1.0
+    pub transparent: bool = false
+    pub vertex_program_id: u64 = 0
+    pub fragment_program_id: u64 = 0
+    /// Base ids; group `i` uses `+i`.
+    pub uniform_buffer_id: u64 = 0
+    pub bind_group_id: u64 = 0
+    pub attribute_id: u64 = 0
+    pub index_attribute_id: u64 = 0
+    pub version: u64 = 1
+    pub render_order: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+/// One member of a shared uniform group.
+pub struct WebGPUUniformMemberDesc {
+    pub name: str = ""
+    /// TSL type (`"mat4"`, `"mat3"`, `"vec3"`, `"color"`, `"float"`).
+    pub type_name: str = ""
+    pub values: Vec<f64> = Vec.new()
+}
+
+/// One shared uniform group (`object` / `frame`) and its packed buffer bytes.
+pub struct WebGPUUniformGroupDesc {
+    pub name: str = ""
+    pub order: i64 = 0
+    pub visibility: u32 = 0
+    pub members: Vec<WebGPUUniformMemberDesc> = Vec.new()
+    pub bytes: Vec<u8> = Vec.new()
+    pub byte_length: u64 = 0
+}
+
+/// Result of `buildMaterialGraph`: the builder with allocated uniform groups, the
+/// stage inputs for `buildCode`, and the uniform groups in bind-group order.
+pub struct WebGPUMaterialGraph {
+    pub material: str = ""
+    pub builder: WGSLNodeBuilder = WGSLNodeBuilder {}
+    pub vertex: WGSLStageInput = WGSLStageInput {}
+    pub fragment: WGSLStageInput = WGSLStageInput {}
+    pub groups: Vec<WebGPUUniformGroupDesc> = Vec.new()
+    pub group_names: Vec<str> = Vec.new()
+    pub attribute_names: Vec<str> = Vec.new()
+    pub attribute_types: Vec<str> = Vec.new()
+    pub light_count: u64 = 0
+}
+
+/// Handles / facts returned by `addWebGPUSceneObject` for assertions and inspection.
+pub struct WebGPUSceneObjectHandles {
+    pub pipeline_id: u64 = 0
+    pub vertex_program_id: u64 = 0
+    pub fragment_program_id: u64 = 0
+    pub vertex_shader: str = ""
+    pub fragment_shader: str = ""
+    pub group_names: Vec<str> = Vec.new()
+    pub layout_handles: Vec<u64> = Vec.new()
+    pub uniform_buffer_ids: Vec<u64> = Vec.new()
+    pub uniform_buffers: Vec<u64> = Vec.new()
+    pub bind_group_ids: Vec<u64> = Vec.new()
+    pub bind_group_handles: Vec<u64> = Vec.new()
+    pub vertex_layout: u64 = 0
+    pub pipeline: u64 = 0
+    pub pipeline_error: bool = false
+    pub vertex_attribute_ids: Vec<u64> = Vec.new()
+    pub index_attribute_id: u64 = 0
+    pub index_format: str = ""
+    pub vertex_count: u64 = 0
+    pub index_count: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// WGSL uniform layout helpers
+// ---------------------------------------------------------------------------
+
+/// WGSL uniform-address-space alignment of a TSL type.
+pub fn wgslUniformAlign(type_name: str) -> u64 {
+    if type_name == "float" || type_name == "int" || type_name == "uint" { return 4u64 }
+    if type_name == "vec2" || type_name == "ivec2" || type_name == "uvec2" { return 8u64 }
+    return 16u64
+}
+
+/// WGSL uniform-address-space size of a TSL type (mat3 = 3 padded columns).
+pub fn wgslUniformSize(type_name: str) -> u64 {
+    if type_name == "float" || type_name == "int" || type_name == "uint" { return 4u64 }
+    if type_name == "vec2" || type_name == "ivec2" || type_name == "uvec2" { return 8u64 }
+    if type_name == "mat3" { return 48u64 }
+    if type_name == "mat4" { return 64u64 }
+    if type_name == "vec4" || type_name == "ivec4" || type_name == "uvec4" { return 16u64 }
+    // vec3 / color: 12 bytes, next member aligns to 16
+    return 12u64
+}
+
+fn wgslPushF32(mut out: Vec<u8>, v: f64) {
+    let bits = std.f32.to_bits(std.f64.to_f32(v))
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn wgslPushU16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+}
+
+fn wgslPushU32(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+}
+
+/// Packs a uniform group's members into WGSL uniform-layout bytes (struct size
+/// rounded up to 16) and records `byte_length`.
+pub fn packUniformGroup(mut group: WebGPUUniformGroupDesc) {
+    let bytes: Vec<u8> = Vec.new()
+    let offset: u64 = 0u64
+    for i in 0..group.members.len() {
+        let m = group.members[i].clone()
+        let align = wgslUniformAlign(m.type_name.clone())
+        let rem = offset % align
+        if rem != 0u64 {
+            for _ in 0..(align - rem) { bytes.push(0u8) }
+        }
+        let start = bytes.len()
+        if m.type_name == "mat3" {
+            // 3 columns of vec3<f32>, each padded to 16 bytes
+            for col in 0..3u64 {
+                wgslPushF32(mut bytes, m.values[col * 3u64 + 0u64])
+                wgslPushF32(mut bytes, m.values[col * 3u64 + 1u64])
+                wgslPushF32(mut bytes, m.values[col * 3u64 + 2u64])
+                wgslPushF32(mut bytes, 0.0)
+            }
+        } else {
+            for k in 0..m.values.len() { wgslPushF32(mut bytes, m.values[k]) }
+            // scalar/vec3 padding up to the member size
+            let size = wgslUniformSize(m.type_name.clone())
+            while bytes.len() - start < size { bytes.push(0u8) }
+        }
+        offset = bytes.len()
+    }
+    let rem = bytes.len() % 16u64
+    if rem != 0u64 {
+        for _ in 0..(16u64 - rem) { bytes.push(0u8) }
+    }
+    group.bytes = bytes
+    group.byte_length = group.bytes.len()
+}
+
+fn uniformMember(name: str, type_name: str, values: Vec<f64>) -> WebGPUUniformMemberDesc {
+    return WebGPUUniformMemberDesc { name: name.clone(), type_name: type_name.clone(), values: values.clone() }
+}
+
+fn floatVec(vals: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    for i in 0..vals.len() { out.push(vals[i]) }
+    return out
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let len = std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if len == 0.0 { return [0.0, 0.0, -1.0] }
+    return [v[0] / len, v[1] / len, v[2] / len]
+}
+
+// ---------------------------------------------------------------------------
+// Material node graph -> WGSLNodeBuilder stage inputs
+// ---------------------------------------------------------------------------
+
+/// Builds the `WGSLNodeBuilder` state + stage inputs for a material graph.
+/// `lights` populates the `frame` uniform group for `MeshStandardMaterial`.
+pub fn buildMaterialGraph(material: str, lights: Vec<WebGPUDirectionalLight>, material_id: u64, r: f64, g: f64, b: f64, a: f64) -> WebGPUMaterialGraph {
+    let isStandard = material == "MeshStandardMaterial"
+    let graph = WebGPUMaterialGraph { material: material.clone(), light_count: lights.len() }
+    let builder = WGSLNodeBuilder.new(material_id)
+    let vertex = WGSLStageInput {}
+    let fragment = WGSLStageInput {}
+
+    // --- vertex attributes (consumed by the material graph) ---
+    vertex.attributes.push(three.nodes.NodeAttribute.new("position", "vec3"))
+    graph.attribute_names.push("position")
+    graph.attribute_types.push("vec3")
+    if isStandard == true {
+        vertex.attributes.push(three.nodes.NodeAttribute.new("normal", "vec3"))
+        graph.attribute_names.push("normal")
+        graph.attribute_types.push("vec3")
+    }
+
+    // --- object uniform group (vertex + fragment) ---
+    let object = WebGPUUniformGroupDesc { name: "object", order: 0i64, visibility: GPUShaderStage_VERTEX | GPUShaderStage_FRAGMENT }
+    object.members.push(uniformMember("modelViewMatrix", "mat4", floatVec([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -3.0, 1.0])))
+    object.members.push(uniformMember("projectionMatrix", "mat4", floatVec([1.299, 0.0, 0.0, 0.0, 0.0, 1.732, 0.0, 0.0, 0.0, 0.0, -1.002, -1.0, 0.0, 0.0, -0.2, 0.0])))
+    if isStandard == true {
+        object.members.push(uniformMember("normalMatrix", "mat3", floatVec([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])))
+    }
+    object.members.push(uniformMember("diffuse", "color", floatVec([r, g, b])))
+    packUniformGroup(mut object)
+    graph.groups.push(object.clone())
+
+    // --- frame uniform group (standard material: ambient + one entry per light) ---
+    if isStandard == true {
+        let frame = WebGPUUniformGroupDesc { name: "frame", order: 1i64, visibility: GPUShaderStage_FRAGMENT }
+        frame.members.push(uniformMember("ambientLightColor", "color", floatVec([0.02, 0.02, 0.02])))
+        for i in 0..lights.len() {
+            let light = lights[i].clone()
+            let dir = normalize3(light.direction)
+            let lc: Vec<f64> = Vec.new()
+            lc.push(light.color[0] * light.intensity)
+            lc.push(light.color[1] * light.intensity)
+            lc.push(light.color[2] * light.intensity)
+            frame.members.push(uniformMember("light${i}Direction", "vec3", floatVec([dir[0], dir[1], dir[2]])))
+            frame.members.push(uniformMember("light${i}Color", "color", lc))
+        }
+        packUniformGroup(mut frame)
+        graph.groups.push(frame.clone())
+    }
+
+    // --- allocate the shared uniform groups through the builder ---
+    let nodeBase = material_id * 1000u64
+    for gi in 0..graph.groups.len() {
+        let group = graph.groups[gi].clone()
+        for mi in 0..group.members.len() {
+            let m = group.members[mi].clone()
+            let node = WGSLNodeInfo {
+                id: nodeBase + gi * 100u64 + mi + 1u64,
+                name: m.name.clone(),
+                type_name: m.type_name.clone(),
+                isNodeUniform: true,
+                groupName: group.name.clone()
+            }
+            let uv = builder.getUniformFromNode(node.clone(), m.type_name.clone(), "vertex", .Some(m.name.clone()))
+            let uf = builder.getUniformFromNode(node, m.type_name.clone(), "fragment", .Some(m.name.clone()))
+            vertex.uniforms.push(uv)
+            fragment.uniforms.push(uf)
+        }
+    }
+
+    // --- bind group order (object = 0, frame = 1) ---
+    let orders: Vec<WGSLBindingGroupOrder> = Vec.new()
+    for gi in 0..graph.groups.len() {
+        let group = graph.groups[gi].clone()
+        orders.push(WGSLBindingGroupOrder { name: group.name.clone(), order: group.order })
+    }
+    graph.group_names = builder.sortBindingGroups(orders)
+
+    // --- varyings + stage flow ---
+    if isStandard == true {
+        let vN = three.nodes.NodeVarying.new("vNormal", "vec3", .None, .None)
+        vN.needs_interpolation = true
+        vertex.varyings.push(vN.clone())
+        fragment.varyings.push(vN)
+        vertex.flow = "let mvPosition = object.modelViewMatrix * vec4<f32>( position, 1.0 );\n\tvaryings.vNormal = object.normalMatrix * normal;"
+        // Lambert lighting over the frame group's directional lights
+        let flow = "let normal = normalize( vNormal );\n\tlet diffuseColor = object.diffuse;\n\tvar lighting = frame.ambientLightColor * diffuseColor;"
+        for i in 0..lights.len() {
+            flow = "${flow}\n\tlet l${i} = max( dot( normal, frame.light${i}Direction ), 0.0 );\n\tlighting = lighting + diffuseColor * frame.light${i}Color * l${i};"
+        }
+        flow = "${flow}\n\tlet color = lighting;"
+        fragment.flow = flow
+    } else {
+        vertex.flow = "let mvPosition = object.modelViewMatrix * vec4<f32>( position, 1.0 );"
+        fragment.flow = "let color = object.diffuse;"
+    }
+    vertex.result = "object.projectionMatrix * mvPosition"
+    fragment.result = "color"
+    fragment.resultType = "vec3"
+    fragment.outputType = "vec4"
+    let _ = a
+
+    graph.builder = builder
+    graph.vertex = vertex
+    graph.fragment = fragment
+    return graph
+}
+
+// ---------------------------------------------------------------------------
+// Geometry serialization (BoxGeometry attributes -> GPU bytes)
+// ---------------------------------------------------------------------------
+
+/// Packs a float `BufferAttribute` (itemSize components per element) into f32 bytes.
+pub fn attributeFloatBytes(attr: three.core.BufferAttribute) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = attr.count * attr.itemSize
+    for i in 0..n { wgslPushF32(mut out, attr.array.get_f64(i)) }
+    return out
+}
+
+/// Packs an index `BufferAttribute` into uint16 or uint32 bytes and returns
+/// `(bytes, format, kind, bytesPerElement)`.
+pub fn attributeIndexBytes(attr: three.core.BufferAttribute) -> (Vec<u8>, str, VertexArrayKind, u64) {
+    let out: Vec<u8> = Vec.new()
+    match attr.array.clone() {
+        .U32(v) => {
+            for i in 0..v.len() { wgslPushU32(mut out, v[i].to_u64()) }
+            return (out, "uint32", VertexArrayKind.Uint32, 4u64)
+        }
+        .U16(v) => {
+            for i in 0..v.len() { wgslPushU16(mut out, v[i].to_u64()) }
+            return (out, "uint16", VertexArrayKind.Uint16, 2u64)
+        }
+        _ => {}
+    }
+    let n = attr.count * attr.itemSize
+    for i in 0..n { wgslPushU16(mut out, attr.array.get_f64(i).to_u64()) }
+    return (out, "uint16", VertexArrayKind.Uint16, 2u64)
+}
+
+// ---------------------------------------------------------------------------
+// Frame builder: registers a full WebGPU scene object on the pipeline
+// ---------------------------------------------------------------------------
+
+/// Builds the material's WGSL programs, bind group layouts, uniform buffers (+ writes),
+/// bind groups, render pipeline, and geometry attributes, then registers the
+/// `DrawInput` + `WebGPUDrawable` + project item so `Renderer.render()` draws it
+/// through `WebGPUBackend.draw`.
+pub fn addWebGPUSceneObject(mut p: three.renderers.common.RendererPipeline, obj: WebGPUSceneObject, geometry: three.core.BufferGeometry, lights: Vec<WebGPUDirectionalLight>, camera_id: u64) -> WebGPUSceneObjectHandles {
+    let handles = WebGPUSceneObjectHandles {
+        pipeline_id: obj.pipeline_id,
+        vertex_program_id: obj.vertex_program_id,
+        fragment_program_id: obj.fragment_program_id
+    }
+    let isStandard = obj.material == "MeshStandardMaterial"
+
+    // 1. material graph -> WGSL (buildCode runs once, both stage programs created)
+    let graph = buildMaterialGraph(obj.material.clone(), lights.clone(), obj.material_id, obj.r, obj.g, obj.b, obj.a)
+    let vertex_input = graph.vertex.clone()
+    let fragment_input = graph.fragment.clone()
+    let groups = graph.groups.clone()
+    handles.group_names = graph.group_names.clone()
+    let (vp, fp) = p.webgpuBackend.createProgramPairFromBuildCode(obj.vertex_program_id, obj.fragment_program_id, obj.material.clone(), move graph.builder, true, getSignature(), "", vertex_input, fragment_input, WGSLStageInput {}, 1u64, 1u64, 1u64)
+    handles.vertex_shader = vp.code.clone()
+    handles.fragment_shader = fp.code.clone()
+
+    // 2. bind group layouts (one uniform buffer at binding 0 per group)
+    let layouts: Vec<u64> = Vec.new()
+    for gi in 0..groups.len() {
+        let group = groups[gi].clone()
+        let entries: Vec<WebGPULayoutEntryDesc> = Vec.new()
+        entries.push(WebGPULayoutEntryDesc { binding: 0u64, visibility: group.visibility, kind: "buffer", buffer_type: "uniform" })
+        let key = "layout:${layoutEntriesKey(entries)}"
+        let layout = p.webgpuBackend.createUniformBindGroupLayout(key, gi, [0u64], [group.visibility])
+        layouts.push(layout)
+        handles.layout_handles.push(layout)
+    }
+
+    // 3. uniform buffers + queue.writeBuffer uploads
+    let buffers: Vec<u64> = Vec.new()
+    for gi in 0..groups.len() {
+        let group = groups[gi].clone()
+        let buffer_id = obj.uniform_buffer_id + gi
+        let desc = WebGPUUniformBufferDesc { id: buffer_id, name: group.name.clone(), byte_length: group.byte_length, visibility: group.visibility }
+        let buffer = p.webgpuBackend.createUniformBuffer(desc)
+        let _wrote = p.webgpuBackend.writeBuffer(buffer, 0u64, group.bytes.clone())
+        buffers.push(buffer)
+        handles.uniform_buffer_ids.push(buffer_id)
+        handles.uniform_buffers.push(buffer)
+    }
+
+    // 4. bind groups (cache key + version)
+    for gi in 0..groups.len() {
+        let group = groups[gi].clone()
+        let bind_group_id = obj.bind_group_id + gi
+        let cache_key = "bindGroup:${obj.material}:${obj.material_id}:${group.name}"
+        let handle = p.webgpuBackend.createUniformBindGroup(bind_group_id, cache_key, obj.version, gi, [buffers[gi]], [group.byte_length])
+        handles.bind_group_ids.push(bind_group_id)
+        handles.bind_group_handles.push(handle)
+    }
+
+    // 5. vertex buffer layout descriptor (float32 vec3 per attribute)
+    let locations: Vec<u64> = Vec.new()
+    let item_sizes: Vec<u64> = Vec.new()
+    let instanced: Vec<bool> = Vec.new()
+    for ai in 0..graph.attribute_names.len() {
+        locations.push(ai)
+        item_sizes.push(3u64)
+        instanced.push(false)
+    }
+    handles.vertex_layout = p.webgpuBackend.createVertexBufferLayoutDescriptor(locations, item_sizes, instanced)
+
+    // 6. render pipeline (targets, depth, topology, sample count)
+    let input = WebGPURenderPipelineInput {
+        materialName: obj.material.clone(),
+        materialType: "NodeMaterial",
+        materialId: obj.material_id,
+        bindGroupLayouts: handles.layout_handles.clone(),
+        vertexModule: vp.module,
+        fragmentModule: fp.module,
+        vertexEntryPoint: "main",
+        fragmentEntryPoint: "main",
+        vertexBuffers: handles.vertex_layout,
+        currentColorFormat: "bgra8unorm",
+        blending: three.constants.NormalBlending,
+        transparent: obj.transparent,
+        colorWrite: true,
+        depthWrite: true,
+        depthTest: true,
+        depthFunc: three.constants.LessEqualDepth,
+        topology: .Some(GPUPrimitiveTopology_TriangleList),
+        side: three.constants.FrontSide,
+        isMesh: true,
+        depth: true,
+        stencil: false,
+        depthStencilFormat: "depth24plus",
+        sampleCount: 1u32,
+        reversedDepthBuffer: false,
+        compatibilityMode: p.webgpuBackend.compatibilityMode
+    }
+    let pipe = p.webgpuBackend.createRenderPipelineForObject(obj.pipeline_id, input, false)
+    handles.pipeline = pipe.pipeline
+    handles.pipeline_error = pipe.error
+
+    // 7. geometry attributes (real BoxGeometry position / normal / index)
+    let pos = geometry.getAttribute("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let pos_bytes = attributeFloatBytes(pos)
+    let pos_id = obj.attribute_id
+    let pos_desc = WebGPUAttributeDesc { id: pos_id, name: "position", kind: VertexArrayKind.Float32, item_size: 3u64, count: pos.count, array_length: pos.array.len(), byte_length: pos_bytes.len(), usage: 0u32 }
+    let _ = p.webgpuBackend.createAttribute(pos_id, pos_desc, pos_bytes)
+    handles.vertex_attribute_ids.push(pos_id)
+    if isStandard == true {
+        let nrm = geometry.getAttribute("normal") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+        let nrm_bytes = attributeFloatBytes(nrm)
+        let nrm_id = obj.attribute_id + 1u64
+        let nrm_desc = WebGPUAttributeDesc { id: nrm_id, name: "normal", kind: VertexArrayKind.Float32, item_size: 3u64, count: nrm.count, array_length: nrm.array.len(), byte_length: nrm_bytes.len(), usage: 0u32 }
+        let _ = p.webgpuBackend.createAttribute(nrm_id, nrm_desc, nrm_bytes)
+        handles.vertex_attribute_ids.push(nrm_id)
+    }
+    let idx = geometry.getIndex() ?? three.core.BufferAttribute.new_default(.U16(Vec.new<u16>()), 1u64)
+    let (idx_bytes, idx_format, idx_kind, idx_bpe) = attributeIndexBytes(idx)
+    let idx_id = obj.index_attribute_id
+    let idx_desc = WebGPUAttributeDesc { id: idx_id, name: "index", kind: idx_kind, item_size: 1u64, count: idx.count, array_length: idx.array.len(), byte_length: idx_bytes.len(), usage: GPUBufferUsage_INDEX }
+    let _ = p.webgpuBackend.createIndexAttribute(idx_id, idx_desc, idx_bytes)
+    handles.index_attribute_id = idx_id
+    handles.index_format = idx_format.clone()
+    handles.vertex_count = pos.count
+    handles.index_count = idx.count
+
+    // 8. register the drawable + project item for the default draw path
+    let draw_params = three.renderers.common.DrawParams { vertexCount: pos.count.to_f64(), firstVertex: 0.0, instanceCount: 1.0, firstInstance: 0.0 }
+    let draw_input = three.renderers.common.DrawInput {
+        objectKind: "Mesh",
+        pipelineId: obj.pipeline_id,
+        programGPU: fp.module,
+        indexed: true,
+        indexCount: idx.count.to_i32(),
+        indexType: 0x1403i32,
+        indexBytesPerElement: idx_bpe,
+        attribute_ids: handles.vertex_attribute_ids.clone()
+    }
+    p.registerDrawable(obj.render_object_id, obj.object_id, obj.geometry_id, obj.material_id, camera_id, draw_params, draw_input)
+    let gpu_drawable = WebGPUDrawable {
+        pipeline_id: obj.pipeline_id,
+        binding_ids: handles.bind_group_ids.clone(),
+        vertex_attribute_ids: handles.vertex_attribute_ids.clone(),
+        index_attribute_id: idx_id,
+        index_format: idx_format,
+        vertex_count: idx.count,
+        instance_count: 1u64,
+        object_kind: "Mesh",
+        object_id: obj.object_id
+    }
+    p.registerWebGPUDrawable(obj.render_object_id, gpu_drawable)
+    let item = three.renderers.common.RenderItem {
+        id: obj.render_object_id,
+        object_id: obj.object_id,
+        geometry_id: obj.geometry_id,
+        material_id: obj.material_id,
+        renderOrder: obj.render_order,
+        z: obj.z
+    }
+    p.projectItems.push(item)
+    return handles
+}

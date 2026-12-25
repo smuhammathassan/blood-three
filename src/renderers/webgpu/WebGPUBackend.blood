@@ -219,10 +219,13 @@ pub struct WebGPUDeviceOps {
     pub createCommandEncoder: Option<fn(u64, str) -> u64> = .None
     /// `commandEncoder.finish()` -> GPUCommandBuffer handle.
     pub finishEncoder: Option<fn(u64) -> u64> = .None
-    /// `device.queue.submit([commandBuffer])`.
-    pub queueSubmit: Option<fn(u64, u64)> = .None
-    /// `device.queue.writeBuffer(buffer, bufferOffset, data)`.
-    pub writeBuffer: Option<fn(u64, u64, u64, Vec<u8>)> = .None
+    /// `device.queue.submit([commandBuffer])`. Returns a recording token (0 from real
+    /// glue; the mock device encodes `(op, commandBuffer)`; appended to `WebGPUBackend.submits`).
+    pub queueSubmit: Option<fn(u64, u64) -> u64> = .None
+    /// `device.queue.writeBuffer(buffer, bufferOffset, data)`. Returns a recording token
+    /// (0 from real glue; the mock device encodes `(op, buffer, byteLength)`; appended to
+    /// `WebGPUBackend.writes` by `WebGPUBackend.writeBuffer`).
+    pub writeBuffer: Option<fn(u64, u64, u64, Vec<u8>) -> u64> = .None
     /// `device.queue.writeTexture(destination, data, layout, size)`.
     pub writeTexture: Option<fn(u64, u64, u32, u32, Vec<u8>, u64, u32, u32, u32, u32) -> bool> = .None
     /// `device.queue.copyExternalImageToTexture(source, destination, size)`.
@@ -296,6 +299,16 @@ pub struct WebGPUDeviceOps {
     /// Build a glue-side `GPURenderBundleEncoderDescriptor` handle from
     /// `(colorFormats, depthStencilFormat, sampleCount)`.
     pub buildRenderBundleEncoderDescriptor: Option<fn([str], str, u32) -> u64> = .None
+    /// Build a glue-side vertex-buffer layout array handle from
+    /// `(shaderLocations, itemSizes, instanced)` (one interleaved-less `float32` buffer
+    /// per entry, stride = itemSize * 4). Used by `createVertexBufferLayoutDescriptor`.
+    pub buildVertexBufferLayoutDescriptor: Option<fn([u64], [u64], [bool]) -> u64> = .None
+    /// Build a glue-side `GPUBindGroupLayoutDescriptor` handle for a uniform-buffer
+    /// group from `(groupIndex, bindings, visibilities)`.
+    pub buildBindGroupLayoutDescriptor: Option<fn(u64, [u64], [u32]) -> u64> = .None
+    /// Build a glue-side `GPUBindGroupDescriptor` handle for a uniform-buffer group from
+    /// `(groupIndex, bufferHandles, bindingSizes)`.
+    pub buildBindGroupDescriptor: Option<fn(u64, [u64], [u64]) -> u64> = .None
     /// `device.createRenderPipelineAsync(descriptor)` (sync handle in Blood).
     pub createRenderPipelineAsync: Option<fn(u64, u64) -> u64> = .None
     /// `device.createComputePipelineAsync(descriptor)` (sync handle in Blood).
@@ -454,6 +467,28 @@ pub struct WebGPURenderObject {
     pub object_id: u64 = 0
 }
 
+/// Backend-resource references registered for one render object by the frame builder
+/// (`RendererPipeline.registerWebGPUDrawable`). `resolveRenderObject` turns it into a
+/// `WebGPURenderObject` with the live pipeline / bind-group / vertex-buffer handles.
+pub struct WebGPUDrawable {
+    pub pipeline_id: u64 = 0
+    /// `bindGroups` keys, in bind-group index order (object, frame, ...).
+    pub binding_ids: Vec<u64> = Vec.new()
+    /// `attributes` keys of the vertex buffers, in vertex-buffer slot order.
+    pub vertex_attribute_ids: Vec<u64> = Vec.new()
+    /// `attributes` key of the index buffer (0 = non-indexed).
+    pub index_attribute_id: u64 = 0
+    pub index_format: str = "uint16"
+    /// Draw count: `drawIndexed` index count when indexed, else `draw` vertex count.
+    pub vertex_count: u64 = 0
+    pub instance_count: u64 = 1
+    pub first_vertex: u64 = 0
+    pub base_vertex: i64 = 0
+    pub first_instance: u64 = 0
+    pub object_kind: str = "Mesh"
+    pub object_id: u64 = 0
+}
+
 pub struct WebGPUBackend {
     pub backend: u64 = 0
     pub isWebGPUBackend: bool = true
@@ -511,6 +546,13 @@ pub struct WebGPUBackend {
     pub attributes: std.Map<u64, WebGPUAttributeRecord> = std.Map.new()
     pub uniformBuffers: std.Map<u64, u64> = std.Map.new()
     pub bindGroups: std.Map<u64, u64> = std.Map.new()
+    /// Recording log of `writeBuffer` hook tokens returned since creation (real glue
+    /// returns 0; the mock device encodes buffer handle + byte length). Inspectable
+    /// call log for uniform/attribute upload assertions.
+    pub writes: Vec<u64> = Vec.new()
+    /// Recording log of `queueSubmit` hook tokens returned since creation (real glue
+    /// returns 0; the mock device encodes command-buffer handle).
+    pub submits: Vec<u64> = Vec.new()
     pub next_texture_id: u64 = 1
     // timestamp query pool (WebGPUTimestampQueryPool)
     pub timestampPool: WebGPUTimestampQueryPool = WebGPUTimestampQueryPool {}
@@ -779,7 +821,8 @@ pub fn WebGPUBackend.finishEncoder(b: WebGPUBackend, encoder: u64) -> u64 {
 }
 
 /// `submit(device, command)` — finishes the encoder and submits the command buffer.
-pub fn WebGPUBackend.submit(b: WebGPUBackend, encoder: u64) -> bool {
+/// The `queueSubmit` hook token is appended to `b.submits`.
+pub fn WebGPUBackend.submit(mut b: WebGPUBackend, encoder: u64) -> bool {
     let command: u64 = 0
     match b.ops.finishEncoder {
         .Some(finish) => command = finish(encoder)
@@ -788,21 +831,55 @@ pub fn WebGPUBackend.submit(b: WebGPUBackend, encoder: u64) -> bool {
     if command == 0 { return false }
     match b.ops.queueSubmit {
         .Some(submitFn) => {
-            submitFn(b.device, command)
+            let token = submitFn(b.device, command)
+            b.submits.push(token)
             return true
         }
         .None => return false
     }
 }
 
-pub fn WebGPUBackend.writeBuffer(b: WebGPUBackend, buffer: u64, bufferOffset: u64, data: Vec<u8>) -> bool {
+/// `queue.writeBuffer(buffer, offset, data)`. The `writeBuffer` hook token is appended
+/// to `b.writes` (the recording device encodes buffer handle + byte length).
+pub fn WebGPUBackend.writeBuffer(mut b: WebGPUBackend, buffer: u64, bufferOffset: u64, data: Vec<u8>) -> bool {
     match b.ops.writeBuffer {
         .Some(f) => {
-            f(b.device, buffer, bufferOffset, data)
+            let token = f(b.device, buffer, bufferOffset, data)
+            b.writes.push(token)
             return true
         }
         .None => return false
     }
+}
+
+/// Builds the glue-side vertex-buffer layout array handle through
+/// `ops.buildVertexBufferLayoutDescriptor` (0 when unset).
+pub fn WebGPUBackend.createVertexBufferLayoutDescriptor(b: WebGPUBackend, locations: [u64], itemSizes: [u64], instanced: [bool]) -> u64 {
+    match b.ops.buildVertexBufferLayoutDescriptor {
+        .Some(f) => return f(locations, itemSizes, instanced)
+        .None => return 0
+    }
+}
+
+/// `createBindGroupLayout({ entries })` for a uniform-buffer group: builds the glue
+/// descriptor from `(groupIndex, bindings, visibilities)` and caches by `cache_key`.
+pub fn WebGPUBackend.createUniformBindGroupLayout(mut b: WebGPUBackend, cache_key: str, group_index: u64, bindings: [u64], visibilities: [u32]) -> u64 {
+    let descriptor: u64 = match b.ops.buildBindGroupLayoutDescriptor {
+        .Some(f) => f(group_index, bindings.clone(), visibilities.clone())
+        .None => 0
+    }
+    return b.bindingUtils.createBindGroupLayout(cache_key, descriptor)
+}
+
+/// `createBindGroup({ layout, entries })` for a uniform-buffer group: builds the glue
+/// descriptor from `(groupIndex, bufferHandles, bindingSizes)` and records the group
+/// under `bind_group_id` through `createBindings` (cache key + version).
+pub fn WebGPUBackend.createUniformBindGroup(mut b: WebGPUBackend, bind_group_id: u64, cache_key: str, version: u64, group_index: u64, buffers: [u64], binding_sizes: [u64]) -> u64 {
+    let descriptor: u64 = match b.ops.buildBindGroupDescriptor {
+        .Some(f) => f(group_index, buffers.clone(), binding_sizes.clone())
+        .None => 0
+    }
+    return b.createBindings(bind_group_id, cache_key, version, descriptor)
 }
 
 pub fn WebGPUBackend.writeTexture(b: WebGPUBackend, texture: u64, mipLevel: u32, originZ: u32, data: Vec<u8>, dataOffset: u64, bytesPerRow: u32, rowsPerImage: u32, width: u32, height: u32) -> bool {
@@ -1021,6 +1098,20 @@ pub fn WebGPUBackend.createProgramFromBuildCode(mut b: WebGPUBackend, program_id
     return WebGPUBackend.createProgramFromBuilder(mut b, program_id, stage, name, built)
 }
 
+/// Runs `WGSLNodeBuilder.buildCode(...)` once and creates BOTH the vertex and fragment
+/// shader programs from the generated WGSL (`vertex_program_id` / `fragment_program_id`).
+/// Returns `(vertex, fragment)`; empty records when `buildCode` fails.
+pub fn WebGPUBackend.createProgramPairFromBuildCode(mut b: WebGPUBackend, vertex_program_id: u64, fragment_program_id: u64, name: str, move builder: WGSLNodeBuilder, is_material: bool, signature: str, diagnostics: str, vertex: WGSLStageInput, fragment: WGSLStageInput, compute: WGSLStageInput, workgroupX: u64, workgroupY: u64, workgroupZ: u64) -> (WebGPUProgramData, WebGPUProgramData) {
+    let built = builder
+    let ok = built.buildCode(is_material, signature, diagnostics, vertex, fragment, compute, workgroupX, workgroupY, workgroupZ)
+    if ok == false {
+        return (WebGPUProgramData {}, WebGPUProgramData {})
+    }
+    let vp = WebGPUBackend.createProgramFromBuilder(mut b, vertex_program_id, "vertex", name.clone(), built)
+    let fp = WebGPUBackend.createProgramFromBuilder(mut b, fragment_program_id, "fragment", name, built)
+    return (vp, fp)
+}
+
 /// `_reportShaderDiagnostics` for a compiled program record: queries compilation
 /// info through `ops.getCompilationInfo` and returns the formatted diagnostics.
 pub fn WebGPUBackend.reportProgramDiagnostics(mut b: WebGPUBackend, program_id: u64, pipeline_label: str) -> Vec<WebGPUShaderDiagnostic> {
@@ -1194,6 +1285,40 @@ pub fn WebGPUBackend.createRenderPipelineForObject(mut b: WebGPUBackend, pipelin
 
 pub fn WebGPUBackend.getPipelineData(b: WebGPUBackend, pipeline_id: u64) -> WebGPURenderPipelineData {
     return b.pipelines.get(pipeline_id) ?? WebGPURenderPipelineData {}
+}
+
+/// Resolves a registered `WebGPUDrawable` into the GPU-side `WebGPURenderObject`
+/// `draw(renderObject, info)` consumes: live pipeline handle + error flag from
+/// `pipelines`, bind-group handles from `bindGroups`, vertex/index buffer handles from
+/// the attribute records in `attributes`, and the draw parameters.
+pub fn WebGPUBackend.resolveRenderObject(b: WebGPUBackend, context_id: u64, d: WebGPUDrawable) -> WebGPURenderObject {
+    let pipe = b.getPipelineData(d.pipeline_id)
+    let ro = WebGPURenderObject {
+        context_id: context_id,
+        pipeline: pipe.pipeline,
+        pipeline_error: pipe.error,
+        vertex_count: d.vertex_count,
+        instance_count: d.instance_count,
+        first_vertex: d.first_vertex,
+        base_vertex: d.base_vertex,
+        first_instance: d.first_instance,
+        object_kind: d.object_kind.clone(),
+        object_id: d.object_id
+    }
+    for i in 0..d.binding_ids.len() {
+        ro.bindings.push(b.getBindGroup(d.binding_ids[i]))
+    }
+    for i in 0..d.vertex_attribute_ids.len() {
+        let rec = b.getAttributeRecord(d.vertex_attribute_ids[i])
+        ro.vertex_buffers.push(rec.buffer)
+    }
+    if d.index_attribute_id != 0u64 {
+        let rec = b.getAttributeRecord(d.index_attribute_id)
+        ro.index_buffer = rec.buffer
+        ro.index_format = d.index_format.clone()
+        ro.has_index = rec.buffer != 0
+    }
+    return ro
 }
 
 pub fn WebGPUBackend.createComputePipelineForObject(mut b: WebGPUBackend, pipeline_id: u64, stage: str, name: str, module: u64, entryPoint: str, bindGroupLayouts: [u64], asyncMode: bool) -> WebGPUComputePipelineData {
@@ -1471,6 +1596,28 @@ pub fn WebGPUBackend.setXRRenderTargetTextures(mut b: WebGPUBackend, color_textu
 
 /// `context.configure({ device, format, usage, alphaMode, toneMapping })` through
 /// the `configureCanvas` hook. Returns the configured context handle.
+/// Creates the default canvas color + depth textures/views through the device hooks and
+/// records them as the backend's default framebuffer (`canvas_texture` / `canvas_view` /
+/// `depth_buffer` / `depth_buffer_view`). The host glue calls this after configuring the
+/// canvas context; `_getRenderPassDescriptor` resolves the default pass attachments from
+/// these handles.
+pub fn WebGPUBackend.setCanvasTargets(mut b: WebGPUBackend, width: u32, height: u32, format: str, depth_format: str) -> bool {
+    let usage: u32 = GPUTextureUsage_RENDER_ATTACHMENT | GPUTextureUsage_COPY_SRC
+    b.canvas_texture = b.createTexture("canvas", width, height, 1u32, 1u32, 1u32, GPUTextureDimension_TwoD, format.clone(), usage, "")
+    b.canvas_format = format.clone()
+    b.canvas_width = width
+    b.canvas_height = height
+    b.canvas_view = 0u64
+    b.canvas_view = b.createTextureView(b.canvas_texture, "canvas-view", format, GPUTextureViewDimension_TwoD, GPUTextureUsage_RENDER_ATTACHMENT, "", 0u32, 1u32, 0u32, 1u32, "")
+    b.depth_buffer = b.createTexture("depth", width, height, 1u32, 1u32, 1u32, GPUTextureDimension_TwoD, depth_format.clone(), usage, "")
+    b.depth_buffer_format = depth_format.clone()
+    b.depth_buffer_width = width
+    b.depth_buffer_height = height
+    b.depth_buffer_view = 0u64
+    b.depth_buffer_view = b.createTextureView(b.depth_buffer, "depth-view", depth_format, GPUTextureViewDimension_TwoD, GPUTextureUsage_RENDER_ATTACHMENT, "", 0u32, 1u32, 0u32, 1u32, "")
+    return b.canvas_texture != 0u64 && b.canvas_view != 0u64 && b.depth_buffer != 0u64 && b.depth_buffer_view != 0u64
+}
+
 pub fn WebGPUBackend.configureCanvas(mut b: WebGPUBackend, context: u64) -> u64 {
     if b.canvas_configured == true && b.canvas_context == context { return context }
     let outputType = b.parameters_outputType
@@ -2089,7 +2236,8 @@ pub fn WebGPUBackend.finishRender(mut b: WebGPUBackend, rc: three.renderers.comm
         if command != 0 {
             match b.ops.queueSubmit {
                 .Some(f) => {
-                    f(b.device, command)
+                    let token = f(b.device, command)
+                    b.submits.push(token)
                     submitted = true
                 }
                 .None => {}
@@ -2379,7 +2527,8 @@ pub fn WebGPUBackend.clear(mut b: WebGPUBackend, color: bool, depth: bool, stenc
     if command == 0 { return false }
     match b.ops.queueSubmit {
         .Some(f) => {
-            f(b.device, command)
+            let token = f(b.device, command)
+            b.submits.push(token)
             return true
         }
         .None => return false
@@ -2466,7 +2615,8 @@ pub fn WebGPUBackend.finishCompute(mut b: WebGPUBackend, compute_group_id: u64) 
         if command != 0 {
             match b.ops.queueSubmit {
                 .Some(f) => {
-                    f(b.device, command)
+                    let token = f(b.device, command)
+                    b.submits.push(token)
                     submitted = true
                 }
                 .None => {}
@@ -2562,7 +2712,8 @@ pub fn WebGPUBackend.copyFramebufferToTexture(mut b: WebGPUBackend, texture_id: 
     if command == 0 { return false }
     match b.ops.queueSubmit {
         .Some(f) => {
-            f(b.device, command)
+            let token = f(b.device, command)
+            b.submits.push(token)
             return true
         }
         .None => return false
@@ -2586,7 +2737,8 @@ pub fn WebGPUBackend.copyTextureToTextureRegion(mut b: WebGPUBackend, src_id: u6
     if command == 0 { return false }
     match b.ops.queueSubmit {
         .Some(f) => {
-            f(b.device, command)
+            let token = f(b.device, command)
+            b.submits.push(token)
             return true
         }
         .None => return false
@@ -2615,7 +2767,10 @@ pub fn WebGPUBackend.copyTextureToBuffer(mut b: WebGPUBackend, texture_id: u64, 
         let command = b.finishEncoder(encoder)
         if command != 0 {
             match b.ops.queueSubmit {
-                .Some(f) => f(b.device, command)
+                .Some(f) => {
+                    let token = f(b.device, command)
+                    b.submits.push(token)
+                }
                 .None => {}
             }
         }
