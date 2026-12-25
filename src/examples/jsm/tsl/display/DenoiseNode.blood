@@ -217,6 +217,308 @@ pub fn denoise_target_texture_name(kind: str) -> str {
     return "DenoiseNode.${kind}"
 }
 
+/// `createTarget( layout )` — half-float render target with one texture id per layout entry.
+/// Texture formats follow `denoise_target_format` (`depth` also gets `FloatType`).
+pub fn denoise_create_target(layout: Vec<str>) -> three.core.RenderTarget {
+    let opts = three.core.RenderTargetOptions.new()
+    opts.type = .Some(three.constants.HalfFloatType)
+    opts.depthBuffer = false
+    opts.count = layout.len()
+    let rt = three.core.RenderTarget.new(1.0, 1.0, opts)
+    let i: u64 = 0u64
+    while i < layout.len() {
+        rt.textures[i] = i + 1u64
+        i += 1u64
+    }
+    return rt
+}
+
+/// Texture node for one render-target texture (`DenoiseNode.<kind>`).
+pub fn denoise_rt_texture(rt: three.core.RenderTarget, index: u64, kind: str) -> three.nodes.TextureNode {
+    let id: u64 = 0u64
+    if index < rt.textures.len() { id = rt.textures[index] }
+    let t = three.textures.Texture {}
+    t.id = id
+    t.name = denoise_target_texture_name(kind)
+    t.type = three.constants.HalfFloatType
+    t.format = denoise_target_format(kind)
+    if kind == "depth" { t.type = three.constants.FloatType }
+    return three.nodes.TextureNode.new(.Some(t), .None, .None, .None)
+}
+
+priv fn dn_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
+}
+
+priv fn dn_push(stack: three.nodes.Node, item: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.stack_add_to_stack(stack, item, - 1i64)
+}
+
+priv fn dn_if(cond: three.nodes.Node, body: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.ConditionalNode.new(cond, body, .None).node
+}
+
+priv fn dn_assign(target: three.nodes.Node, source: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.assign_node(target, source)
+}
+
+/// `luminance( rgb )` with Rec.709 coefficients.
+priv fn dn_luma(rgb: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.dot_t(rgb, three.nodes.vec3_c(0.2126, 0.7152, 0.0722))
+}
+
+/// Nested runtime `for ( y = y0..y1 ) for ( x = x0..x1 )` loops around `body`.
+priv fn dn_loop2(x0: str, x1: str, y0: str, y1: str, body: three.nodes.Node) -> three.nodes.Node {
+    let xp: Vec<three.nodes.LoopParam> = Vec.new()
+    xp.push(three.nodes.LoopParam { type: "int", name: "x", start: x0.clone(), end: x1.clone(), condition: "<=" })
+    let inner = three.nodes.Node.with_kind(.Loop { params: xp, body: .Some(body.clone()) })
+    let yp: Vec<three.nodes.LoopParam> = Vec.new()
+    yp.push(three.nodes.LoopParam { type: "int", name: "y", start: y0.clone(), end: y1.clone(), condition: "<=" })
+    return three.nodes.Node.with_kind(.Loop { params: yp, body: .Some(inner.clone()) })
+}
+
+priv fn dn_x_ref() -> three.nodes.Node { return dn_ref("x", "int") }
+priv fn dn_y_ref() -> three.nodes.Node { return dn_ref("y", "int") }
+
+/// Material from a graph (`count === 1`: `fragmentNode = body`; `count > 1`: an
+/// `outputStruct( ...members )` of the first `count` members).
+/// Material whose fragment graph is the given (stack) output node.
+pub fn denoise_create_material_node(name: str, out: three.nodes.Node) -> three.materials.nodes.NodeMaterial {
+    let m = three.materials.nodes.NodeMaterial.new()
+    m.material.name = name.clone()
+    m.fragmentNode = .Some(out.clone())
+    return m
+}
+
+pub fn denoise_create_material(name: str, count: u64, members: Vec<three.nodes.Node>) -> three.materials.nodes.NodeMaterial {
+    let m = three.materials.nodes.NodeMaterial.new()
+    m.material.name = name.clone()
+    if count <= 1u64 {
+        if members.len() > 0u64 { m.fragmentNode = .Some(members[0].clone()) }
+        return m
+    }
+    let take: Vec<three.nodes.Node> = Vec.new()
+    let i: u64 = 0u64
+    while i < count && i < members.len() {
+        take.push(members[i].clone())
+        i += 1u64
+    }
+    m.fragmentNode = .Some(three.nodes.output_struct(take))
+    return m
+}
+
+struct DenoiseGuideNodes {
+    guideCoord: three.nodes.Node = three.nodes.Node.new("ivec2")
+    guideUV: three.nodes.Node = three.nodes.Node.new("vec2")
+    stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+struct DenoiseGBufferNodes {
+    position: three.nodes.Node = three.nodes.Node.new("vec4")
+    normal: three.nodes.Node = three.nodes.Node.new("vec4")
+    uv: three.nodes.Node = three.nodes.Node.new("vec2")
+    stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+struct DenoiseRays {
+    origin: three.nodes.Node = three.nodes.Node.new("vec3")
+    dx: three.nodes.Node = three.nodes.Node.new("vec3")
+    dy: three.nodes.Node = three.nodes.Node.new("vec3")
+    stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+struct DenoiseTap {
+    signal: three.nodes.Node = three.nodes.Node.new("vec2")
+    same: three.nodes.Node = three.nodes.Node.new("bool")
+}
+
+priv fn dn_dummy_tex() -> three.nodes.TextureNode {
+    return three.nodes.TextureNode.new(.None, .None, .None, .None)
+}
+
+priv fn dn_depth_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.depthNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+priv fn dn_normal_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.normalNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+priv fn dn_position_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.positionNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+priv fn dn_velocity_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.velocityNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+priv fn dn_roughness_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.roughnessNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+priv fn dn_hit_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.hitDistanceNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+priv fn dn_variance_tex(d: DenoiseNode) -> three.nodes.TextureNode {
+    return match d.varianceNode { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+}
+
+struct DenoiseNodeStack {
+    node: three.nodes.Node = three.nodes.Node.new("vec4")
+    stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+/// `_guideUV( coord )` node form: maps an input texel to the guide texel + uv.
+priv fn dn_guide_uv_nodes(d: DenoiseNode, coord: three.nodes.Node, stack: three.nodes.Node) -> DenoiseGuideNodes {
+    let st = stack.clone()
+    let ts = three.nodes.textureSize(dn_depth_tex(d).node, .None).node
+    let guideSize = three.nodes.vec2(ts.clone().x(), ts.clone().y()).toVarName("dnGuideSize")
+    st = dn_push(st, guideSize)
+    let gs_ref = dn_ref("dnGuideSize", "vec2")
+    let guideCoord = three.nodes.toIVec2(three.nodes.vec2_n(coord.clone()).add(three.nodes.float(0.5)).mul(gs_ref.clone()).div(d._size.clone())).toVarName("dnGuideCoord")
+    st = dn_push(st, guideCoord)
+    let gc_ref = dn_ref("dnGuideCoord", "ivec2")
+    let guideUV = three.nodes.vec2_n(gc_ref.clone()).add(three.nodes.float(0.5)).div(gs_ref.clone()).toVarName("dnGuideUV")
+    st = dn_push(st, guideUV)
+    return DenoiseGuideNodes { guideCoord: gc_ref, guideUV: dn_ref("dnGuideUV", "vec2"), stack: st }
+}
+
+/// `_viewPosition( coord, z, projectionMatrixInverse )`.
+priv fn dn_view_position(d: DenoiseNode, coord: three.nodes.Node, z: three.nodes.Node, projInv: three.nodes.Node, b: three.nodes.NodeBuilder, stack: three.nodes.Node) -> DenoiseNodeStack {
+    let g = dn_guide_uv_nodes(d, coord, stack)
+    let ray = three.nodes.getViewPosition(g.guideUV.clone(), three.nodes.float(0.5), projInv.clone(), b).toVarName("dnRay")
+    let st = dn_push(g.stack, ray)
+    let ray_ref = dn_ref("dnRay", "vec3")
+    let node = if d._isOrtho {
+        three.nodes.vec3(ray_ref.clone().x(), ray_ref.clone().y(), z)
+    } else {
+        ray_ref.clone().mul(z.div(ray_ref.clone().z()))
+    }
+    return DenoiseNodeStack { node, stack: st }
+}
+
+/// `_gBuffer( coord )` — view position with surface id, view normal with roughness, guide uv.
+priv fn dn_gbuffer(d: DenoiseNode, coord: three.nodes.Node, b: three.nodes.NodeBuilder, stack: three.nodes.Node) -> DenoiseGBufferNodes {
+    let g = dn_guide_uv_nodes(d, coord, stack)
+    let proj_inv = d._cameraProjectionMatrixInverse.clone()
+    let depth = dn_depth_tex(d).load(g.guideCoord.clone()).node.r().toVarName("dnGBDepth")
+    let st = dn_push(g.stack, depth)
+    let depth_ref = dn_ref("dnGBDepth", "float")
+    let position = three.nodes.getViewPosition(g.guideUV.clone(), depth_ref.clone(), proj_inv.clone(), b)
+    let normal = match d.normalNode {
+        .Some(nn) => nn.sample(g.guideUV.clone()).node.xyz(),
+        .None => three.nodes.getNormalFromDepth(g.guideUV.clone(), dn_depth_tex(d), proj_inv.clone(), b)
+    }
+    let roughness = match d.roughnessNode {
+        .Some(rn) => three.nodes.float_node(rn.sample(g.guideUV.clone()).node),
+        .None => three.nodes.float(1.0)
+    }
+    let id = three.nodes.isBackgroundDepth(depth_ref.clone(), b).select(three.nodes.float(0.0), three.nodes.float(1.0))
+    return DenoiseGBufferNodes {
+        position: three.nodes.vec4_4(position.x(), position.y(), position.z(), id),
+        normal: three.nodes.vec4_4(normal.x(), normal.y(), normal.z(), roughness),
+        uv: g.guideUV.clone(),
+        stack: st
+    }
+}
+
+/// `_packGuides` placeholder removed
+/// `_packGuides( guides, historyLength = 0, hitFactor = 1 )` — depth + normal guides.
+priv fn dn_pack_guides(guides: DenoiseGBufferNodes, historyLength: three.nodes.Node, hitFactor: three.nodes.Node) -> Vec<three.nodes.Node> {
+    let id = guides.position.w()
+    let depth_guide = three.nodes.vec4_4(
+        id.greaterThan(three.nodes.float(0.0)).select(guides.position.z(), three.nodes.float(0.0)),
+        id.mul(three.nodes.float(256.0)).add(historyLength),
+        three.nodes.float(0.0),
+        three.nodes.float(0.0)
+    )
+    let oct = denoise_oct_encode_node(guides.normal.xyz())
+    let normal_guide = three.nodes.vec4_4(oct.x(), oct.y(), guides.normal.w(), hitFactor)
+    let out: Vec<three.nodes.Node> = Vec.new()
+    out.push(depth_guide)
+    out.push(normal_guide)
+    return out
+}
+
+/// `_lengthAt( q )` from the depth guide.
+priv fn dn_length_at_guide(d: DenoiseNode, q: three.nodes.Node) -> three.nodes.Node {
+    let y = d._guideDepth.load(q).node.y()
+    return y.sub(y.div(three.nodes.float(256.0)).floor().mul(three.nodes.float(256.0)))
+}
+
+/// `_rays( coord )` — ray origin / dx / dy for affine view-position interpolation.
+priv fn dn_rays(d: DenoiseNode, coord: three.nodes.Node, b: three.nodes.NodeBuilder, stack: three.nodes.Node) -> DenoiseRays {
+    let proj_inv = d._cameraProjectionMatrixInverse.clone()
+    let size = d._size.clone()
+    // ray( 0.5, 0.5 )
+    let r0 = three.nodes.getViewPosition(three.nodes.vec2_n(coord.clone()).add(three.nodes.vec2_c(0.5, 0.5)).div(size.clone()), three.nodes.float(0.5), proj_inv.clone(), b)
+    let ray0 = if d._isOrtho { three.nodes.vec3(r0.x(), r0.y(), three.nodes.float(0.0)) } else { r0.div(r0.z()) }
+    let origin = ray0.toVarName("dnRayOrigin")
+    let st = dn_push(stack, origin)
+    let origin_ref = dn_ref("dnRayOrigin", "vec3")
+    let r1 = three.nodes.getViewPosition(three.nodes.vec2_n(coord.clone()).add(three.nodes.vec2_c(1.5, 0.5)).div(size.clone()), three.nodes.float(0.5), proj_inv.clone(), b)
+    let ray1 = if d._isOrtho { three.nodes.vec3(r1.x(), r1.y(), three.nodes.float(0.0)) } else { r1.div(r1.z()) }
+    let dx = ray1.sub(origin_ref.clone()).toVarName("dnRayDx")
+    st = dn_push(st, dx)
+    let r2 = three.nodes.getViewPosition(three.nodes.vec2_n(coord.clone()).add(three.nodes.vec2_c(0.5, 1.5)).div(size.clone()), three.nodes.float(0.5), proj_inv.clone(), b)
+    let ray2 = if d._isOrtho { three.nodes.vec3(r2.x(), r2.y(), three.nodes.float(0.0)) } else { r2.div(r2.z()) }
+    let dy = ray2.sub(origin_ref.clone()).toVarName("dnRayDy")
+    st = dn_push(st, dy)
+    return DenoiseRays { origin: origin_ref, dx: dn_ref("dnRayDx", "vec3"), dy: dn_ref("dnRayDy", "vec3"), stack: st }
+}
+
+/// `rays( q, z )` — view position of texel `q` from its view depth.
+priv fn dn_ray_at(d: DenoiseNode, rays: DenoiseRays, coord: three.nodes.Node, q: three.nodes.Node, z: three.nodes.Node, stack: three.nodes.Node) -> DenoiseNodeStack {
+    let px = three.nodes.float_node(q.x().sub(coord.x()))
+    let py = three.nodes.float_node(q.y().sub(coord.y()))
+    let p = rays.origin.clone().add(rays.dx.clone().mul(px)).add(rays.dy.clone().mul(py)).toVarName("dnRayP")
+    let st = dn_push(stack, p)
+    let p_ref = dn_ref("dnRayP", "vec3")
+    let node = if d._isOrtho {
+        three.nodes.vec3(p_ref.clone().x(), p_ref.clone().y(), z)
+    } else {
+        p_ref.clone().mul(z)
+    }
+    return DenoiseNodeStack { node, stack: st }
+}
+
+/// `_texelAt( q, rays ).surface`.
+priv fn dn_texel_surface(d: DenoiseNode, coord: three.nodes.Node, rays: DenoiseRays, q: three.nodes.Node, stack: three.nodes.Node) -> DenoiseNodeStack {
+    if d.positionNode.is_some() {
+        return DenoiseNodeStack { node: dn_position_tex(d).load(q).node, stack: stack.clone() }
+    }
+    let g = d._guideDepth.load(q).node.xy().toVarName("dnTexelGuide")
+    let st = dn_push(stack, g)
+    let g_ref = dn_ref("dnTexelGuide", "vec2")
+    let pos = dn_ray_at(d, rays, coord, q, g_ref.clone().x(), st)
+    let node = three.nodes.vec4_4(pos.node.x(), pos.node.y(), pos.node.z(), g_ref.clone().y().div(three.nodes.float(256.0)).floor())
+    return DenoiseNodeStack { node, stack: pos.stack }
+}
+
+/// `_texelAt( q, rays ).normal()` — normal + roughness (texture space: world normal, 1).
+priv fn dn_texel_normal(d: DenoiseNode, q: three.nodes.Node, stack: three.nodes.Node) -> DenoiseNodeStack {
+    if d.positionNode.is_some() {
+        let n = dn_normal_tex(d).load(q).node.xyz()
+        return DenoiseNodeStack { node: three.nodes.vec4_4(n.x(), n.y(), n.z(), three.nodes.float(1.0)), stack: stack.clone() }
+    }
+    let n = d._guideNormal.load(q).node
+    let oct = denoise_oct_decode_node(n.xy())
+    let rough = if d.roughnessNode.is_some() { n.z() } else { three.nodes.float(1.0) }
+    return DenoiseNodeStack { node: three.nodes.vec4_4(oct.x(), oct.y(), oct.z(), rough), stack: stack.clone() }
+}
+
+/// `load( q )` of the temporal pass (premultiplied by coverage when `coverage`).
+priv fn dn_load_value(input: three.nodes.TextureNode, q: three.nodes.Node, coverage: bool, alpha: bool) -> three.nodes.Node {
+    let value = input.load(q).node
+    if coverage {
+        let a = value.a().clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+        return three.nodes.vec4_4(value.rgb().x().mul(a.clone()), value.rgb().y().mul(a.clone()), value.rgb().z().mul(a.clone()), a)
+    }
+    let a_out = if alpha { value.a() } else { three.nodes.float(1.0) }
+    return three.nodes.vec4_4(value.rgb().x(), value.rgb().y(), value.rgb().z(), a_out)
+}
+
 pub struct DenoiseNode {
     pub node: three.nodes.Node = three.nodes.Node.new("vec4")
     pub inputNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
@@ -256,6 +558,31 @@ pub struct DenoiseNode {
     pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
     pub _hasError: bool = false
     pub _error: str = ""
+    // render targets / textures (see DenoiseNode.js constructor)
+    pub _targets: Vec<three.core.RenderTarget> = Vec.new()
+    pub _renderTarget: Option<three.core.RenderTarget> = .None
+    pub _prepareTarget: Option<three.core.RenderTarget> = .None
+    pub _historyTargets: Option<Vec<three.core.RenderTarget>> = .None
+    pub _input: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _inputAlpha: Option<three.nodes.TextureNode> = .None
+    pub _guideDepth: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _guideNormal: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _currentColor: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _currentFast: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _historyColor: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _historyFast: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _historyDepth: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _historyNormal: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    pub _cameraProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _cameraWorldMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _previousViewMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _previousProjectionMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _previousProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub _isOrtho: bool = false
+    pub _temporalMaterial: Option<three.materials.nodes.NodeMaterial> = .None
+    pub _prepareMaterial: Option<three.materials.nodes.NodeMaterial> = .None
+    pub _filterMaterials: Vec<Option<three.materials.nodes.NodeMaterial>> = Vec.new()
+    pub _resolveMaterial: Option<three.materials.nodes.NodeMaterial> = .None
 }
 
 /// `new DenoiseNode( inputNode, options = {} )`. Validation errors are recorded in
@@ -268,7 +595,9 @@ pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptio
     let temporal = options.temporal
     let quality = options.quality.clone()
     let zero = three.math.Vector2 { x: 0.0, y: 0.0 }
-    return DenoiseNode {
+    let specular = options.hitDistance.is_some() && options.roughness.is_some()
+    let direct = options.quality == "fast" && temporal
+    let d = DenoiseNode {
         inputNode: three.nodes.tsl_copy_texture_node(inputNode),
         depthNode: match options.depth { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
         normalNode: match options.normal { .Some(n) => .Some(three.nodes.tsl_copy_texture_node(n)), .None => .None },
@@ -288,8 +617,8 @@ pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptio
         planePhi: three.nodes.uniform(.F64(0.2), "float"),
         relativeNoise: three.nodes.uniform(.F64(0.05), "float"),
         maxFrames: three.nodes.uniform(.F64(8.0), "float"),
-        _specular: options.hitDistance.is_some() && options.roughness.is_some(),
-        _direct: options.quality == "fast" && temporal,
+        _specular: specular,
+        _direct: direct,
         _size: three.nodes.uniform(.Vec2(zero.clone()), "vec2"),
         _step: three.nodes.uniform(.F64(1.0), "int"),
         _blurDeviation: three.nodes.uniform(.Bool(false), "bool"),
@@ -297,9 +626,76 @@ pub fn DenoiseNode.new(inputNode: three.nodes.TextureNode, options: DenoiseOptio
         _viewHeight: three.nodes.uniform(.F64(1.0), "float"),
         _jitterDelta: three.nodes.uniform(.Vec2(zero), "vec2"),
         _historyValid: three.nodes.uniform(.Bool(false), "bool"),
+        _cameraProjectionMatrixInverse: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("cameraProjectionMatrixInverse"),
+        _cameraWorldMatrix: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
+        _previousViewMatrix: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
+        _previousProjectionMatrix: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
+        _previousProjectionMatrixInverse: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
         _hasError: hasError,
         _error: match err { .Some(e) => e.clone(), .None => "" }
     }
+    // ---- render target layouts ----
+    let values: Vec<str> = Vec.new()
+    values.push("value")
+    if alpha { values.push("alpha") }
+    let guides: Vec<str> = Vec.new()
+    guides.push("depth")
+    if options.roughness.is_some() { guides.push("normalSpecular") } else { guides.push("normal") }
+    d._targets.push(denoise_create_target(values.clone()))
+    d._targets.push(denoise_create_target(values.clone()))
+    let filter_slots: Vec<Option<three.materials.nodes.NodeMaterial>> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < 4u64 {
+        filter_slots.push(.None)
+        fi += 1u64
+    }
+    d._filterMaterials = filter_slots
+    if screenSpace {
+        let out_layout: Vec<str> = Vec.new()
+        out_layout.push("output")
+        d._renderTarget = .Some(denoise_create_target(out_layout))
+        let need_prepare = temporal == false || (alpha && ! direct)
+        if need_prepare {
+            let pl: Vec<str> = Vec.new()
+            if temporal {
+                for v in values { pl.push(v.clone()) }
+            } else {
+                for v in values { pl.push(v.clone()) }
+                for g in guides { pl.push(g.clone()) }
+            }
+            d._prepareTarget = .Some(denoise_create_target(pl))
+        }
+        if temporal {
+            let hl: Vec<str> = Vec.new()
+            hl.push("color")
+            hl.push("fast")
+            for g in guides { hl.push(g.clone()) }
+            let h0 = denoise_create_target(hl.clone())
+            let h1 = denoise_create_target(hl.clone())
+            let hs: Vec<three.core.RenderTarget> = Vec.new()
+            hs.push(h0.clone())
+            hs.push(h1.clone())
+            d._historyTargets = .Some(hs)
+            d._guideDepth = denoise_rt_texture(h0.clone(), 2u64, "depth")
+            d._guideNormal = denoise_rt_texture(h0.clone(), 3u64, "normal")
+            d._currentColor = denoise_rt_texture(h0.clone(), 0u64, "color")
+            d._currentFast = denoise_rt_texture(h0.clone(), 1u64, "fast")
+            d._historyColor = denoise_rt_texture(h1.clone(), 0u64, "color")
+            d._historyFast = denoise_rt_texture(h1.clone(), 1u64, "fast")
+            d._historyDepth = denoise_rt_texture(h1.clone(), 2u64, "depth")
+            d._historyNormal = denoise_rt_texture(h1.clone(), 3u64, "normal")
+        } else {
+            let pt = match d._prepareTarget.clone() { .Some(t) => t, .None => denoise_create_target(values.clone()) }
+            d._guideDepth = denoise_rt_texture(pt.clone(), values.len(), "depth")
+            d._guideNormal = denoise_rt_texture(pt.clone(), values.len() + 1u64, "normal")
+        }
+    }
+    d._input = denoise_rt_texture(d._targets[0].clone(), 0u64, "value")
+    if alpha {
+        let kind = if d._targets[0].textures.len() > 1u64 { "alpha" } else { "value" }
+        d._inputAlpha = .Some(denoise_rt_texture(d._targets[0].clone(), 1u64, kind))
+    }
+    return d
 }
 
 /// `getTextureNode()`.
@@ -307,13 +703,30 @@ pub fn DenoiseNode.getTextureNode(d: DenoiseNode) -> three.nodes.PassTextureNode
     return d._textureNode.clone()
 }
 
-/// `setSize( width, height )` — no-op when unchanged; updates `_size` and clears history.
+/// `setSize( width, height )` — no-op when unchanged; updates `_size`, all targets, clears history.
 pub fn DenoiseNode.setSize(mut d: DenoiseNode, width: f64, height: f64) {
     match d._size.value {
         .Vec2(v) => {
             if v.x == width && v.y == height { return }
         }
         _ => {}
+    }
+    let i: u64 = 0u64
+    while i < d._targets.len() {
+        d._targets[i].setSize2(width, height)
+        i += 1u64
+    }
+    match d._renderTarget.clone() { .Some(t) => { t.setSize2(width, height) }, .None => {} }
+    match d._prepareTarget.clone() { .Some(t) => { t.setSize2(width, height) }, .None => {} }
+    match d._historyTargets.clone() {
+        .Some(hs) => {
+            let j: u64 = 0u64
+            while j < hs.len() {
+                hs[j].setSize2(width, height)
+                j += 1u64
+            }
+        },
+        .None => {}
     }
     d._size.value = .Vec2(three.math.Vector2 { x: width, y: height })
     d._historyValid.value = .Bool(false)
@@ -364,4 +777,921 @@ pub fn denoise(inputNode: three.nodes.TextureNode, options: DenoiseOptions) -> D
 /// `temporalDenoise( node, options )` — forces `temporal: true`.
 pub fn temporalDenoise(inputNode: three.nodes.TextureNode, options: DenoiseOptions) -> DenoiseNode {
     return DenoiseNode.new(inputNode, denoise_options_with_temporal(options, true))
+}
+
+/// Screen-space camera flags: `isOrthographicCamera`.
+pub fn DenoiseNode.set_orthographic(mut d: DenoiseNode, isOrtho: bool) {
+    d._isOrtho = isOrtho
+}
+
+/// `_createTemporalMaterial()` — writes history: colour (deviation in alpha without
+/// `alpha`), fast history with temporal variance of luminance, and the packed guides.
+pub fn denoise_create_temporal_material(d: DenoiseNode, builder: three.nodes.NodeBuilder) -> three.materials.nodes.NodeMaterial {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let size = d._size.clone()
+    let input = d.inputNode.clone()
+    let alpha = d.alpha
+    let coverage = d.coverage
+    let stack = three.nodes.stack_node(.None)
+    let coord = three.nodes.toIVec2(three.nodes.screenCoordinate(b)).toVarName("dnTCoord")
+    stack = dn_push(stack, coord)
+    let coord_ref = dn_ref("dnTCoord", "ivec2")
+    let uv = three.nodes.vec2_n(coord_ref.clone()).add(three.nodes.float(0.5)).div(size.clone()).toVarName("dnTUv")
+    stack = dn_push(stack, uv)
+    let uv_ref = dn_ref("dnTUv", "vec2")
+    let gb = dn_gbuffer(d, coord_ref.clone(), b, stack)
+    stack = gb.stack.clone()
+    let guides = gb.clone()
+    let surface = guides.position.toVarName("dnTSurface")
+    stack = dn_push(stack, surface)
+    let surface_ref = dn_ref("dnTSurface", "vec4")
+    let normal = guides.normal.toVarName("dnTNormal")
+    stack = dn_push(stack, normal)
+    let normal_ref = dn_ref("dnTNormal", "vec4")
+    let current = dn_load_value(input.clone(), coord_ref.clone(), coverage, alpha).toVarName("dnTCurrent")
+    stack = dn_push(stack, current)
+    let current_ref = dn_ref("dnTCurrent", "vec4")
+    let result = current_ref.clone().toVarName("dnTResult")
+    stack = dn_push(stack, result)
+    let result_ref = dn_ref("dnTResult", "vec4")
+    let fast = current_ref.clone().rgb().toVarName("dnTFast")
+    stack = dn_push(stack, fast)
+    let fast_ref = dn_ref("dnTFast", "vec3")
+    let variance = three.nodes.float(0.0).toVarName("dnTVariance")
+    stack = dn_push(stack, variance)
+    let variance_ref = dn_ref("dnTVariance", "float")
+    let historyLength = three.nodes.float(1.0).toVarName("dnTHistoryLength")
+    stack = dn_push(stack, historyLength)
+    let hist_len_ref = dn_ref("dnTHistoryLength", "float")
+    let hitFactor = three.nodes.float(1.0).toVarName("dnTHitFactor")
+    stack = dn_push(stack, hitFactor)
+    let hit_ref = dn_ref("dnTHitFactor", "float")
+    if d._specular {
+        let h = three.nodes.float_node(dn_hit_tex(d).sample(uv_ref.clone()).node)
+        let dist = if d._isOrtho { d._viewHeight.clone() } else { surface_ref.clone().xyz().length() }
+        let hf_val = h.lessThan(three.nodes.float(1e3)).and(h.greaterThan(three.nodes.float(0.0))).select(h.div(h.add(dist)), three.nodes.float(1.0))
+        stack = dn_push(stack, dn_assign(hit_ref.clone(), hf_val))
+    }
+    let current_hit = hit_ref.clone()
+    // 3x3 neighbourhood of the input
+    let m1 = three.nodes.float(0.0).toVarName("dnTM1")
+    stack = dn_push(stack, m1)
+    let m1_ref = dn_ref("dnTM1", "float")
+    let m2 = three.nodes.float(0.0).toVarName("dnTM2")
+    stack = dn_push(stack, m2)
+    let m2_ref = dn_ref("dnTM2", "float")
+    let cur_min = current_ref.clone().toVarName("dnTMin")
+    stack = dn_push(stack, cur_min)
+    let cur_min_ref = dn_ref("dnTMin", "vec4")
+    let cur_max = current_ref.clone().toVarName("dnTMax")
+    stack = dn_push(stack, cur_max)
+    let cur_max_ref = dn_ref("dnTMax", "vec4")
+    let size_i = three.nodes.toIVec2(size.clone()).toVarName("dnTSizeI")
+    stack = dn_push(stack, size_i)
+    let size_i_ref = dn_ref("dnTSizeI", "ivec2")
+    let offsets: [i64; 18] = [1i64, 0i64, - 1i64, 0i64, 0i64, 1i64, 0i64, - 1i64, 1i64, 1i64, - 1i64, - 1i64, 1i64, - 1i64, - 1i64, 1i64, 0i64, 0i64]
+    let k: u64 = 0u64
+    while k < 9u64 {
+        let dx = offsets[k * 2u64]
+        let dy = offsets[k * 2u64 + 1u64]
+        let n_node = if k == 0u64 {
+            current_ref.clone()
+        } else {
+            let q = coord_ref.clone().add(three.nodes.ivec2_c(dx, dy)).clamp(three.nodes.ivec2_c(0i64, 0i64), size_i_ref.clone().sub(three.nodes.ivec2_c(1i64, 1i64)))
+            dn_load_value(input.clone(), q, coverage, alpha)
+        }
+        let n = n_node.toVarName("dnTNeighbor${k}")
+        stack = dn_push(stack, n)
+        let n_ref = dn_ref("dnTNeighbor${k}", "vec4")
+        let l = dn_luma(n_ref.clone().rgb())
+        stack = dn_push(stack, dn_assign(m1_ref.clone(), m1_ref.clone().add(l.clone())))
+        stack = dn_push(stack, dn_assign(m2_ref.clone(), m2_ref.clone().add(l.mul(l))))
+        stack = dn_push(stack, dn_assign(cur_min_ref.clone(), cur_min_ref.clone().min(n_ref.clone())))
+        stack = dn_push(stack, dn_assign(cur_max_ref.clone(), cur_max_ref.clone().max(n_ref.clone())))
+        k += 1u64
+    }
+    stack = dn_push(stack, dn_assign(m1_ref.clone(), m1_ref.clone().div(three.nodes.float(9.0))))
+    stack = dn_push(stack, dn_assign(m2_ref.clone(), m2_ref.clone().div(three.nodes.float(9.0))))
+    // If( surface.w > 0 && _historyValid ) { ... }
+    let hist = three.nodes.stack_node(.None)
+    let cam_world = d._cameraWorldMatrix.clone()
+    let prev_view = d._previousViewMatrix.clone()
+    let prev_proj = d._previousProjectionMatrix.clone()
+    let prev_proj_inv = d._previousProjectionMatrixInverse.clone()
+    let world = cam_world.clone().mul(three.nodes.vec4_4(surface_ref.clone().x(), surface_ref.clone().y(), surface_ref.clone().z(), three.nodes.float(1.0)))
+    let previous = prev_view.clone().mul(world).xyz().toVarName("dnTPrevious")
+    hist = dn_push(hist, previous)
+    let previous_ref = dn_ref("dnTPrevious", "vec3")
+    let prev_normal = prev_view.clone().mul(cam_world.clone().mul(three.nodes.vec4_4(normal_ref.clone().x(), normal_ref.clone().y(), normal_ref.clone().z(), three.nodes.float(0.0)))).xyz().normalize().toVarName("dnTPreviousNormal")
+    hist = dn_push(hist, prev_normal)
+    let prev_normal_ref = dn_ref("dnTPreviousNormal", "vec3")
+    let velocity = dn_velocity_tex(d).sample(guides.uv.clone()).node.xy()
+    let history_uv0 = uv_ref.clone().sub(velocity.mul(three.nodes.vec2_c(0.5, - 0.5))).add(d._jitterDelta.clone()).toVarName("dnTHistoryUv")
+    hist = dn_push(hist, history_uv0)
+    let history_uv_ref = dn_ref("dnTHistoryUv", "vec2")
+    if d._specular {
+        let hitDistance = three.nodes.float_node(dn_hit_tex(d).sample(uv_ref.clone()).node).toVarName("dnTHitDistance")
+        hist = dn_push(hist, hitDistance)
+        let hd_ref = dn_ref("dnTHitDistance", "float")
+        let view_dir = if d._isOrtho { three.nodes.vec3_c(0.0, 0.0, - 1.0) } else { surface_ref.clone().xyz().normalize() }
+        let virtual_pos = surface_ref.clone().xyz().add(view_dir.mul(hd_ref.clone()))
+        let clip = prev_proj.clone().mul(prev_view.clone().mul(cam_world.clone().mul(three.nodes.vec4_4(virtual_pos.x(), virtual_pos.y(), virtual_pos.z(), three.nodes.float(1.0))))).toVarName("dnTVirtualClip")
+        hist = dn_push(hist, clip)
+        let clip_ref = dn_ref("dnTVirtualClip", "vec4")
+        let virtual_uv = clip_ref.clone().xy().div(clip_ref.clone().w()).mul(three.nodes.vec2_c(0.5, - 0.5)).add(three.nodes.float(0.5))
+        let smooth = three.nodes.float(1.0).sub(normal_ref.clone().w().mul(three.nodes.float(2.0))).clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+            .mul(hd_ref.clone().greaterThan(three.nodes.float(0.0)).and(hd_ref.clone().lessThan(three.nodes.float(1e3))).and(clip_ref.clone().w().greaterThan(three.nodes.float(0.0))).select(three.nodes.float(1.0), three.nodes.float(0.0)))
+        hist = dn_push(hist, dn_assign(history_uv_ref.clone(), three.nodes.mix_t(history_uv_ref.clone(), virtual_uv, smooth)))
+    }
+    let p = history_uv_ref.clone().mul(size.clone()).sub(three.nodes.float(0.5)).toVarName("dnTHistoryP")
+    hist = dn_push(hist, p)
+    let p_ref = dn_ref("dnTHistoryP", "vec2")
+    let base = three.nodes.toIVec2(p_ref.clone().floor()).toVarName("dnTHistoryBase")
+    hist = dn_push(hist, base)
+    let base_ref = dn_ref("dnTHistoryBase", "ivec2")
+    let f = p_ref.clone().sub(p_ref.clone().floor()).toVarName("dnTHistoryF")
+    hist = dn_push(hist, f)
+    let f_ref = dn_ref("dnTHistoryF", "vec2")
+    let tolerance = previous_ref.clone().z().abs().mul(three.nodes.float(DENOISE_PLANE_TOLERANCE)).toVarName("dnTTolerance")
+    hist = dn_push(hist, tolerance)
+    let tol_ref = dn_ref("dnTTolerance", "float")
+    let sumColor = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVarName("dnTSumColor")
+    hist = dn_push(hist, sumColor)
+    let sumColor_ref = dn_ref("dnTSumColor", "vec4")
+    let sumFast = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVarName("dnTSumFast")
+    hist = dn_push(hist, sumFast)
+    let sumFast_ref = dn_ref("dnTSumFast", "vec4")
+    let sumLength = three.nodes.float(0.0).toVarName("dnTSumLength")
+    hist = dn_push(hist, sumLength)
+    let sumLength_ref = dn_ref("dnTSumLength", "float")
+    let sumHit = three.nodes.float(0.0).toVarName("dnTSumHit")
+    hist = dn_push(hist, sumHit)
+    let sumHit_ref = dn_ref("dnTSumHit", "float")
+    let sumWeight = three.nodes.float(0.0).toVarName("dnTSumWeight")
+    hist = dn_push(hist, sumWeight)
+    let sumWeight_ref = dn_ref("dnTSumWeight", "float")
+    let fastMin = three.nodes.vec3_c(1e9, 1e9, 1e9).toVarName("dnTFastMin")
+    hist = dn_push(hist, fastMin)
+    let fastMin_ref = dn_ref("dnTFastMin", "vec3")
+    let fastMax = three.nodes.vec3_c(- 1e9, - 1e9, - 1e9).toVarName("dnTFastMax")
+    hist = dn_push(hist, fastMax)
+    let fastMax_ref = dn_ref("dnTFastMax", "vec3")
+    let ty: u64 = 0u64
+    while ty < 2u64 {
+        let tx: u64 = 0u64
+        while tx < 2u64 {
+            let tag = "${tx}${ty}"
+            let q = base_ref.clone().add(three.nodes.ivec2_c(tx.to_i64(), ty.to_i64())).toVarName("dnTHistoryQ${tag}")
+            hist = dn_push(hist, q)
+            let q_ref = dn_ref("dnTHistoryQ${tag}", "ivec2")
+            let inside = q_ref.clone().x().greaterThanEqual(three.nodes.int(0i64)).and(q_ref.clone().y().greaterThanEqual(three.nodes.int(0i64)))
+                .and(q_ref.clone().x().lessThan(size_i_ref.clone().x())).and(q_ref.clone().y().lessThan(size_i_ref.clone().y()))
+            let in_body = three.nodes.stack_node(.None)
+            let g2 = d._historyDepth.load(q_ref.clone()).node.xy().toVarName("dnTHistoryG${tag}")
+            in_body = dn_push(in_body, g2)
+            let g2_ref = dn_ref("dnTHistoryG${tag}", "vec2")
+            let tapId = g2_ref.clone().y().div(three.nodes.float(256.0)).floor()
+            let tap_step = dn_view_position(d, q_ref.clone(), g2_ref.clone().x(), prev_proj_inv.clone(), b, in_body)
+            let tap = tap_step.node.toVarName("dnTHistoryTap${tag}")
+            in_body = dn_push(tap_step.stack, tap)
+            let tap_ref = dn_ref("dnTHistoryTap${tag}", "vec3")
+            let tapNormal = d._historyNormal.load(q_ref.clone()).node.toVarName("dnTHistoryTapNormal${tag}")
+            in_body = dn_push(in_body, tapNormal)
+            let tn_ref = dn_ref("dnTHistoryTapNormal${tag}", "vec4")
+            let tapOct = denoise_oct_decode_node(tn_ref.clone().xy())
+            let plane = tapOct.clone().dot(tap_ref.clone().sub(previous_ref.clone())).abs()
+            let prevOct = denoise_oct_decode_node(tn_ref.clone().xy())
+            let valid = tapId.equal(surface_ref.clone().w()).and(plane.lessThan(tol_ref.clone())).and(prevOct.dot(prev_normal_ref.clone()).greaterThan(three.nodes.float(0.9)))
+            let valid_body = three.nodes.stack_node(.None)
+            let wx = if tx == 0u64 { f_ref.clone().x().oneMinus() } else { f_ref.clone().x() }
+            let wy = if ty == 0u64 { f_ref.clone().y().oneMinus() } else { f_ref.clone().y() }
+            let w = wx.mul(wy).toVarName("dnTHistoryW${tag}")
+            valid_body = dn_push(valid_body, w)
+            let w_ref = dn_ref("dnTHistoryW${tag}", "float")
+            let tapFast = d._historyFast.load(q_ref.clone()).node.toVarName("dnTHistoryTapFast${tag}")
+            valid_body = dn_push(valid_body, tapFast)
+            let tf_ref = dn_ref("dnTHistoryTapFast${tag}", "vec4")
+            let hc = d._historyColor.load(q_ref.clone()).node
+            valid_body = dn_push(valid_body, dn_assign(sumColor_ref.clone(), sumColor_ref.clone().add(hc.mul(w_ref.clone()))))
+            valid_body = dn_push(valid_body, dn_assign(sumFast_ref.clone(), sumFast_ref.clone().add(tf_ref.clone().mul(w_ref.clone()))))
+            let len_term = g2_ref.clone().y().sub(tapId.mul(three.nodes.float(256.0))).mul(w_ref.clone())
+            valid_body = dn_push(valid_body, dn_assign(sumLength_ref.clone(), sumLength_ref.clone().add(len_term)))
+            if d._specular {
+                valid_body = dn_push(valid_body, dn_assign(sumHit_ref.clone(), sumHit_ref.clone().add(tn_ref.clone().w().mul(w_ref.clone()))))
+            }
+            valid_body = dn_push(valid_body, dn_assign(sumWeight_ref.clone(), sumWeight_ref.clone().add(w_ref.clone())))
+            valid_body = dn_push(valid_body, dn_assign(fastMin_ref.clone(), fastMin_ref.clone().min(tf_ref.clone().rgb())))
+            valid_body = dn_push(valid_body, dn_assign(fastMax_ref.clone(), fastMax_ref.clone().max(tf_ref.clone().rgb())))
+            in_body = dn_push(in_body, dn_if(valid, valid_body))
+            hist = dn_push(hist, dn_if(inside, in_body))
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    // If( sumWeight > 0.01 ) { ... ReLAX anti-lag ... }
+    let sw_body = three.nodes.stack_node(.None)
+    let previousColor = sumColor_ref.clone().div(sumWeight_ref.clone()).toVarName("dnTPreviousColor")
+    sw_body = dn_push(sw_body, previousColor)
+    let prevColor_ref = dn_ref("dnTPreviousColor", "vec4")
+    let previousFast = sumFast_ref.clone().div(sumWeight_ref.clone()).toVarName("dnTPreviousFast")
+    sw_body = dn_push(sw_body, previousFast)
+    let prevFast_ref = dn_ref("dnTPreviousFast", "vec4")
+    let age = sumLength_ref.clone().div(sumWeight_ref.clone()).add(three.nodes.float(1.0)).min(d.maxFrames.clone()).toVarName("dnTAge")
+    sw_body = dn_push(sw_body, age)
+    let age_ref = dn_ref("dnTAge", "float")
+    let fastAge = age_ref.clone().min(three.nodes.float(DENOISE_FAST_FRAMES))
+    let range = cur_max_ref.clone().rgb().sub(cur_min_ref.clone().rgb())
+    let fast_clamped = prevFast_ref.clone().rgb().clamp(cur_min_ref.clone().rgb().sub(range.clone()), cur_max_ref.clone().rgb().add(range.clone()))
+    let fast_val = three.nodes.mix_t(current_ref.clone().rgb(), fast_clamped, fastAge.clone().sub(three.nodes.float(1.0)).div(fastAge))
+    sw_body = dn_push(sw_body, dn_assign(fast_ref.clone(), fast_val))
+    let spread = fastMax_ref.clone().sub(fastMin_ref.clone()).max(range.clone()).max(fast_ref.clone().mul(three.nodes.float(0.05))).add(three.nodes.float(1e-3))
+    let excess = prevColor_ref.clone().rgb().sub(fast_ref.clone()).abs().div(spread)
+    let lag = excess.x().max(excess.y()).max(excess.z()).smoothstep(three.nodes.float(1.0), three.nodes.float(2.0)).toVarName("dnTLag")
+    sw_body = dn_push(sw_body, lag)
+    let lag_ref = dn_ref("dnTLag", "float")
+    sw_body = dn_push(sw_body, dn_assign(age_ref.clone(), three.nodes.mix_t(age_ref.clone(), three.nodes.float(1.0), lag_ref.clone())))
+    sw_body = dn_push(sw_body, dn_assign(fast_ref.clone(), three.nodes.mix_t(fast_ref.clone(), current_ref.clone().rgb(), lag_ref.clone())))
+    let minimum = fastMin_ref.clone().min(fast_ref.clone()).min(current_ref.clone().rgb())
+    let maximum = fastMax_ref.clone().max(fast_ref.clone()).max(current_ref.clone().rgb())
+    let alphaRange = cur_max_ref.clone().a().sub(cur_min_ref.clone().a())
+    let bounded_a = if alpha { prevColor_ref.clone().a().clamp(cur_min_ref.clone().a().sub(alphaRange.clone()), cur_max_ref.clone().a().add(alphaRange)) } else { three.nodes.float(1.0) }
+    let bounded = three.nodes.vec4_4(
+        prevColor_ref.clone().rgb().clamp(minimum.clone(), maximum.clone()).x(),
+        prevColor_ref.clone().rgb().clamp(minimum.clone(), maximum.clone()).y(),
+        prevColor_ref.clone().rgb().clamp(minimum.clone(), maximum).z(),
+        bounded_a
+    )
+    let a_val = three.nodes.float(1.0).div(age_ref.clone()).toVarName("dnTA")
+    sw_body = dn_push(sw_body, a_val)
+    let a_ref = dn_ref("dnTA", "float")
+    sw_body = dn_push(sw_body, dn_assign(result_ref.clone(), three.nodes.mix_t(bounded, current_ref.clone(), a_ref.clone())))
+    let d_l = dn_luma(current_ref.clone().rgb()).sub(dn_luma(prevColor_ref.clone().rgb()))
+    let var_val = three.nodes.float(1.0).sub(a_ref.clone()).mul(prevFast_ref.clone().w().add(a_ref.clone().mul(d_l.clone()).mul(d_l)))
+    sw_body = dn_push(sw_body, dn_assign(variance_ref.clone(), var_val))
+    sw_body = dn_push(sw_body, dn_assign(hist_len_ref.clone(), age_ref.clone()))
+    if d._specular {
+        let hf_val = three.nodes.mix_t(sumHit_ref.clone().div(sumWeight_ref.clone()), current_hit.clone(), a_ref.clone())
+        sw_body = dn_push(sw_body, dn_assign(hit_ref.clone(), hf_val))
+    }
+    hist = dn_push(hist, dn_if(sumWeight_ref.clone().greaterThan(three.nodes.float(0.01)), sw_body))
+    stack = dn_push(stack, dn_if(surface_ref.clone().w().greaterThan(three.nodes.float(0.0)).and(d._historyValid.clone()), hist))
+    // frameVariance
+    let frameVariance = three.nodes.mix_t(
+        m2_ref.clone().sub(m1_ref.clone().mul(m1_ref.clone())).max(three.nodes.float(0.0)),
+        variance_ref.clone(),
+        hist_len_ref.clone().sub(three.nodes.float(1.0)).div(three.nodes.float(DENOISE_HISTORY_FIX - 1.0)).clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+    )
+    if ! alpha {
+        let dev = surface_ref.clone().w().greaterThan(three.nodes.float(0.0)).select(frameVariance.clone().sqrt(), three.nodes.float(- 1.0))
+        stack = dn_push(stack, dn_assign(result_ref.clone().a(), dev))
+    }
+    let hlen_out = surface_ref.clone().w().greaterThan(three.nodes.float(0.0)).select(hist_len_ref.clone(), three.nodes.float(0.0))
+    let packed = dn_pack_guides(guides, hlen_out, hit_ref.clone())
+    let fast_out = three.nodes.vec4_4(fast_ref.clone().x(), fast_ref.clone().y(), fast_ref.clone().z(), if d._direct { frameVariance.clone() } else { variance_ref.clone() })
+    let members: Vec<three.nodes.Node> = Vec.new()
+    members.push(result_ref.clone())
+    members.push(fast_out)
+    members.push(packed[0].clone())
+    members.push(packed[1].clone())
+    let out = three.nodes.stack_set_output(stack, three.nodes.output_struct(members))
+    out.node_type = .Some("vec4")
+    return denoise_create_material_node("Denoise.temporal", out)
+}
+
+/// `spatialVariance( coord, surface, load )` — 21-tap 5x5 second-difference variance.
+/// `kind` selects the load: `"temporal"` (`_currentColor` + guide surface) or `"screen"`
+/// (`inputNode` + `_gBuffer`).
+priv fn dn_spatial_variance(d: DenoiseNode, coord: three.nodes.Node, surface: three.nodes.Node, rays: DenoiseRays, kind: str, b: three.nodes.NodeBuilder) -> three.nodes.Node {
+    let stack = three.nodes.stack_node(.None)
+    let size_i = three.nodes.toIVec2(d._size.clone()).toVarName("dnSVSizeI")
+    stack = dn_push(stack, size_i)
+    let size_i_ref = dn_ref("dnSVSizeI", "ivec2")
+    let taps: Vec<DenoiseTap> = Vec.new()
+    let y: i64 = - 2i64
+    while y <= 2i64 {
+        let x: i64 = - 2i64
+        while x <= 2i64 {
+            if ! (std.f64.abs(x.to_f64()) == 2.0 && std.f64.abs(y.to_f64()) == 2.0) {
+                let q = coord.clone().add(three.nodes.ivec2_c(x, y)).clamp(three.nodes.ivec2_c(0i64, 0i64), size_i_ref.clone().sub(three.nodes.ivec2_c(1i64, 1i64)))
+                let other_value = if kind == "temporal" { d._currentColor.load(q.clone()).node } else { dn_load_value(d.inputNode.clone(), q.clone(), d.coverage, false) }
+                let surf_step = if kind == "temporal" {
+                    dn_texel_surface(d, coord.clone(), rays, q.clone(), stack)
+                } else {
+                    let sgb = dn_gbuffer(d, q.clone(), b, stack)
+                    DenoiseNodeStack { node: sgb.position.clone(), stack: sgb.stack }
+                }
+                stack = surf_step.stack.clone()
+                let other_surface = surf_step.node
+                let tag = "${x}_${y}"
+                let sig = three.nodes.vec2(dn_luma(other_value.rgb()), other_value.a()).toVarName("dnSVTapSignal${tag}")
+                stack = dn_push(stack, sig)
+                let sig_ref = dn_ref("dnSVTapSignal${tag}", "vec2")
+                let same = other_surface.w().equal(surface.w()).and(other_surface.z().sub(surface.z()).abs().lessThan(surface.z().abs().mul(three.nodes.float(0.05)).add(three.nodes.float(1e-6))))
+                let same_v = same.toVarName("dnSVTapSame${tag}")
+                stack = dn_push(stack, same_v)
+                taps.push(DenoiseTap { signal: sig_ref, same: dn_ref("dnSVTapSame${tag}", "bool") })
+            }
+            x += 1i64
+        }
+        y += 1i64
+    }
+    let sum = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnSVSum")
+    stack = dn_push(stack, sum)
+    let sum_ref = dn_ref("dnSVSum", "vec3")
+    let cy: i64 = - 1i64
+    while cy <= 1i64 {
+        let cx: i64 = - 1i64
+        while cx <= 1i64 {
+            let ci = denoise_sv_tap_index(cx, cy).to_u64()
+            let c = taps[ci]
+            let dirs: [i64; 4] = [1i64, 0i64, 0i64, 1i64]
+            let di: u64 = 0u64
+            while di < 2u64 {
+                let ddx = dirs[di * 2u64]
+                let ddy = dirs[di * 2u64 + 1u64]
+                let ai = denoise_sv_tap_index(cx - ddx, cy - ddy).to_u64()
+                let bi = denoise_sv_tap_index(cx + ddx, cy + ddy).to_u64()
+                let a = taps[ai]
+                let bb = taps[bi]
+                let cond = c.same.clone().and(a.same.clone()).and(bb.same.clone())
+                let diff = a.signal.clone().add(bb.signal.clone()).sub(c.signal.clone().mul(three.nodes.float(2.0)))
+                let term = three.nodes.vec3(diff.clone().x().mul(diff.clone().x()), diff.clone().y().mul(diff.clone().y()), three.nodes.float(1.0))
+                stack = dn_push(stack, dn_if(cond, dn_assign(sum_ref.clone(), sum_ref.clone().add(term))))
+                di += 1u64
+            }
+            cx += 1i64
+        }
+        cy += 1i64
+    }
+    let variance = sum_ref.clone().xy().div(sum_ref.clone().z().mul(three.nodes.float(6.0)).max(three.nodes.float(1e-6))).toVarName("dnSVVariance")
+    stack = dn_push(stack, variance)
+    let var_ref = dn_ref("dnSVVariance", "vec2")
+    let center_tap = taps[denoise_sv_tap_index(0i64, 0i64).to_u64()]
+    let fallback = center_tap.signal.clone().x().pow2()
+    let fb_vec = three.nodes.vec2(fallback.clone(), center_tap.signal.clone().y().pow2())
+    stack = dn_push(stack, dn_if(sum_ref.clone().z().equal(three.nodes.float(0.0)), dn_assign(var_ref.clone(), fb_vec)))
+    let out = three.nodes.stack_set_output(stack, var_ref.clone())
+    out.node_type = .Some("vec2")
+    return out
+}
+
+priv fn denoise_sv_tap_index(x: i64, y: i64) -> i64 {
+    if y == - 2i64 { return x + 1i64 }
+    if y == - 1i64 { return 3i64 + (x + 2i64) }
+    if y == 0i64 { return 8i64 + (x + 2i64) }
+    if y == 1i64 { return 13i64 + (x + 2i64) }
+    return 18i64 + (x + 1i64)
+}
+
+/// `_createPrepareMaterial()` — estimates the noise deviation per texel and writes the
+/// filter input (+ guides in screen space without temporal).
+pub fn denoise_create_prepare_material(d: DenoiseNode, builder: three.nodes.NodeBuilder) -> three.materials.nodes.NodeMaterial {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let size = d._size.clone()
+    let alpha = d.alpha
+    let coord = three.nodes.toIVec2(three.nodes.screenCoordinate(b)).toVarName("dnPCoord")
+    let coord_ref = dn_ref("dnPCoord", "ivec2")
+    let members: Vec<three.nodes.Node> = Vec.new()
+    let count: u64 = 1u64
+    let stack = three.nodes.stack_node(.None)
+    if d.temporal {
+        stack = three.nodes.stack_node(.None)
+        stack = dn_push(stack, coord)
+        let accumulated = d._currentColor.clone()
+        let fastHistory = d._currentFast.clone()
+        let value = accumulated.load(coord_ref.clone()).node.toVarName("dnPValue")
+        stack = dn_push(stack, value)
+        let value_ref = dn_ref("dnPValue", "vec4")
+        let rays_step = dn_rays(d, coord_ref.clone(), b, stack)
+        stack = rays_step.stack.clone()
+        let rays = rays_step.clone()
+        let surf_step = dn_texel_surface(d, coord_ref.clone(), rays, coord_ref.clone(), stack)
+        stack = surf_step.stack.clone()
+        let surface = surf_step.node.toVarName("dnPSurface")
+        stack = dn_push(stack, surface)
+        let surface_ref = dn_ref("dnPSurface", "vec4")
+        let historyLength = dn_length_at_guide(d, coord_ref.clone()).max(three.nodes.float(1.0)).toVarName("dnPHistoryLength")
+        stack = dn_push(stack, historyLength)
+        let hlen_ref = dn_ref("dnPHistoryLength", "float")
+        let frameVariance = dn_spatial_variance(d, coord_ref.clone(), surface_ref.clone(), rays, "temporal", b).mul(hlen_ref.clone()).toVarName("dnPFrameVariance")
+        stack = dn_push(stack, frameVariance)
+        let fv_ref = dn_ref("dnPFrameVariance", "vec2")
+        let fast_w = fastHistory.load(coord_ref.clone()).node.w()
+        let mix_t = hlen_ref.clone().sub(three.nodes.float(1.0)).div(three.nodes.float(DENOISE_HISTORY_FIX - 1.0)).clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+        let variance = three.nodes.vec2(
+            three.nodes.mix_t(fv_ref.clone().x(), fast_w, mix_t.clone()),
+            fv_ref.clone().y()
+        ).toVarName("dnPVariance")
+        stack = dn_push(stack, variance)
+        let var_ref = dn_ref("dnPVariance", "vec2")
+        let deviation = var_ref.clone().sqrt().toVarName("dnPDeviation")
+        stack = dn_push(stack, deviation)
+        let dev_ref = dn_ref("dnPDeviation", "vec2")
+        let noData = surface_ref.clone().w().equal(three.nodes.float(0.0))
+        let m0 = three.nodes.vec4_4(value_ref.clone().x(), value_ref.clone().y(), value_ref.clone().z(), noData.clone().select(three.nodes.float(- 1.0), dev_ref.clone().x()))
+        let m1 = three.nodes.vec4_4(value_ref.clone().w(), noData.clone().select(three.nodes.float(- 1.0), dev_ref.clone().y()), three.nodes.float(0.0), three.nodes.float(0.0))
+        members.push(m0)
+        members.push(m1)
+        count = 2u64
+    } else if d.positionNode.is_none() {
+        stack = three.nodes.stack_node(.None)
+        stack = dn_push(stack, coord)
+        let gb = dn_gbuffer(d, coord_ref.clone(), b, stack)
+        stack = gb.stack.clone()
+        let guides = gb.clone()
+        let surface = guides.position.toVarName("dnPSurface")
+        stack = dn_push(stack, surface)
+        let surface_ref = dn_ref("dnPSurface", "vec4")
+        let value = dn_load_value(d.inputNode.clone(), coord_ref.clone(), d.coverage, false).toVarName("dnPValue")
+        stack = dn_push(stack, value)
+        let value_ref = dn_ref("dnPValue", "vec4")
+        let rays_step = dn_rays(d, coord_ref.clone(), b, stack)
+        stack = rays_step.stack.clone()
+        let rays = rays_step.clone()
+        let variance = dn_spatial_variance(d, coord_ref.clone(), surface_ref.clone(), rays, "screen", b).toVarName("dnPVariance")
+        stack = dn_push(stack, variance)
+        let var_ref = dn_ref("dnPVariance", "vec2")
+        let deviation = var_ref.clone().sqrt().toVarName("dnPDeviation")
+        stack = dn_push(stack, deviation)
+        let dev_ref = dn_ref("dnPDeviation", "vec2")
+        let noData = surface_ref.clone().w().equal(three.nodes.float(0.0))
+        let m0 = three.nodes.vec4_4(value_ref.clone().x(), value_ref.clone().y(), value_ref.clone().z(), noData.clone().select(three.nodes.float(- 1.0), dev_ref.clone().x()))
+        members.push(m0.clone())
+        count = 1u64
+        if alpha {
+            let m1 = three.nodes.vec4_4(value_ref.clone().w(), noData.clone().select(three.nodes.float(- 1.0), dev_ref.clone().y()), three.nodes.float(0.0), three.nodes.float(0.0))
+            members.push(m1)
+            count += 1u64
+        }
+        let packed = dn_pack_guides(guides, three.nodes.float(0.0), three.nodes.float(1.0))
+        members.push(packed[0].clone())
+        members.push(packed[1].clone())
+        count += 2u64
+    } else {
+        // texture space
+        stack = three.nodes.stack_node(.None)
+        stack = dn_push(stack, coord)
+        let texel = d.inputNode.load(coord_ref.clone()).node.toVarName("dnPTexel")
+        stack = dn_push(stack, texel)
+        let texel_ref = dn_ref("dnPTexel", "vec4")
+        let value = texel_ref.clone().rgb().toVarName("dnPValue")
+        stack = dn_push(stack, value)
+        let value_ref = dn_ref("dnPValue", "vec3")
+        let uncovered = if d.coverage { texel_ref.clone().a().lessThanEqual(three.nodes.float(0.0)) } else { three.nodes.bool(false) }
+        if d.varianceNode.is_none() {
+            let deviation = dn_luma(value_ref.clone()).mul(d.relativeNoise.clone())
+            let out_a = if d.coverage { uncovered.clone().select(three.nodes.float(- 1.0), deviation.clone()) } else { deviation.clone() }
+            let m0 = three.nodes.vec4_4(value_ref.clone().x(), value_ref.clone().y(), value_ref.clone().z(), out_a)
+            members.push(m0)
+            count = 1u64
+        } else {
+            let variance_tex = dn_variance_tex(d)
+            let position_tex = dn_position_tex(d)
+            let id = position_tex.load(coord_ref.clone()).node.w().toVarName("dnPId")
+            stack = dn_push(stack, id)
+            let id_ref = dn_ref("dnPId", "float")
+            let sum = three.nodes.vec2_c(0.0, 0.0).toVarName("dnPSum")
+            stack = dn_push(stack, sum)
+            let sum_ref = dn_ref("dnPSum", "vec2")
+            let size_i = three.nodes.toIVec2(size.clone()).toVarName("dnPSizeI")
+            stack = dn_push(stack, size_i)
+            let size_i_ref = dn_ref("dnPSizeI", "ivec2")
+            let body = three.nodes.stack_node(.None)
+            let xr = dn_x_ref()
+            let yr = dn_y_ref()
+            let q = coord_ref.clone().add(three.nodes.ivec2(xr.clone(), yr.clone())).clamp(three.nodes.ivec2_c(0i64, 0i64), size_i_ref.clone().sub(three.nodes.ivec2_c(1i64, 1i64))).toVarName("dnPQ")
+            body = dn_push(body, q)
+            let q_ref = dn_ref("dnPQ", "ivec2")
+            let v = variance_tex.load(q_ref.clone()).node.r().toVarName("dnPV")
+            body = dn_push(body, v)
+            let v_ref = dn_ref("dnPV", "float")
+            let weight = three.nodes.float(2.0).sub(three.nodes.float_node(xr.clone()).abs()).mul(three.nodes.float(2.0).sub(three.nodes.float_node(yr.clone()).abs()))
+            let cond = v_ref.clone().greaterThanEqual(three.nodes.float(0.0)).and(position_tex.load(q_ref.clone()).node.w().equal(id_ref.clone()))
+            let term = three.nodes.vec2(v_ref.clone().mul(weight.clone()), weight)
+            body = dn_push(body, dn_if(cond, dn_assign(sum_ref.clone(), sum_ref.clone().add(term))))
+            stack = dn_push(stack, dn_loop2("- 1", "1", "- 1", "1", body))
+            let var_center = variance_tex.load(coord_ref.clone()).node.r()
+            let noData = if d.coverage { var_center.clone().lessThan(three.nodes.float(0.0)).or(uncovered.clone()) } else { var_center.clone().lessThan(three.nodes.float(0.0)) }
+            let dev = sum_ref.clone().x().div(sum_ref.clone().y().max(three.nodes.float(1e-6))).sqrt()
+            let m0 = three.nodes.vec4_4(value_ref.clone().x(), value_ref.clone().y(), value_ref.clone().z(), noData.clone().select(three.nodes.float(- 1.0), dev))
+            members.push(m0)
+            count = 1u64
+        }
+    }
+    let frag_out = if count <= 1u64 { members[0].clone() } else { three.nodes.output_struct(members) }
+    let out = three.nodes.stack_set_output(stack, frag_out)
+    out.node_type = .Some("vec4")
+    return denoise_create_material_node("Denoise.prepare", out)
+}
+
+/// `_getFilterMaterial( final, direct )` key: `( final ? 1 : 0 ) + ( direct ? 2 : 0 )`.
+pub fn DenoiseNode.getFilterMaterialIndex(final: bool, direct: bool) -> u64 {
+    let key: u64 = 0u64
+    if final { key += 1u64 }
+    if direct { key += 2u64 }
+    return key
+}
+
+/// `_createFilterMaterial( final, direct )` — edge-aware à-trous filter pass (flat kernel
+/// for `fast`, 1-2-1 weights + weighted linear fit for `quality`).
+pub fn denoise_create_filter_material(d: DenoiseNode, final: bool, direct: bool, builder: three.nodes.NodeBuilder) -> three.materials.nodes.NodeMaterial {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let size = d._size.clone()
+    let size_i = three.nodes.toIVec2(size.clone()).toVarName("dnFSizeI")
+    let size_i_ref = dn_ref("dnFSizeI", "ivec2")
+    let input = d._input.clone()
+    let input_alpha = match d._inputAlpha { .Some(t) => t.clone(), .None => dn_dummy_tex() }
+    let step = d._step.clone()
+    let alpha = d.alpha
+    let roughness = d.roughnessNode.is_some()
+    let fit = d.quality != "fast"
+    let stack = three.nodes.stack_node(.None)
+    stack = dn_push(stack, size_i)
+    let coord = three.nodes.toIVec2(three.nodes.screenCoordinate(b)).toVarName("dnFCoord")
+    stack = dn_push(stack, coord)
+    let coord_ref = dn_ref("dnFCoord", "ivec2")
+    let loaded = input.load(coord_ref.clone()).node.toVarName("dnFLoaded")
+    stack = dn_push(stack, loaded)
+    let loaded_ref = dn_ref("dnFLoaded", "vec4")
+    let rays_step = dn_rays(d, coord_ref.clone(), b, stack)
+    stack = rays_step.stack.clone()
+    let rays = rays_step.clone()
+    let surf_step = dn_texel_surface(d, coord_ref.clone(), rays, coord_ref.clone(), stack)
+    stack = surf_step.stack.clone()
+    let surface = surf_step.node.toVarName("dnFSurface")
+    stack = dn_push(stack, surface)
+    let surface_ref = dn_ref("dnFSurface", "vec4")
+    let center_raw = if direct {
+        three.nodes.vec4_4(loaded_ref.clone().x(), loaded_ref.clone().y(), loaded_ref.clone().z(),
+            surface_ref.clone().w().greaterThan(three.nodes.float(0.0)).select(d._currentFast.load(coord_ref.clone()).node.w().max(three.nodes.float(0.0)).sqrt(), three.nodes.float(- 1.0)))
+    } else { loaded_ref.clone() }
+    let center = center_raw.toVarName("dnFCenter")
+    stack = dn_push(stack, center)
+    let center_ref = dn_ref("dnFCenter", "vec4")
+    let center_alpha = if alpha {
+        let ca = if direct { three.nodes.vec4_4(loaded_ref.clone().w(), three.nodes.float(0.0), three.nodes.float(0.0), three.nodes.float(0.0)) } else { input_alpha.load(coord_ref.clone()).node }
+        ca.toVarName("dnFCenterAlpha")
+    } else { three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0) }
+    stack = dn_push(stack, center_alpha)
+    let center_alpha_ref = dn_ref("dnFCenterAlpha", "vec4")
+    let result = center_ref.clone().toVarName("dnFResult")
+    stack = dn_push(stack, result)
+    let result_ref = dn_ref("dnFResult", "vec4")
+    let result_alpha = if alpha { center_alpha_ref.clone().toVarName("dnFResultAlpha") } else { three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0) }
+    stack = dn_push(stack, result_alpha)
+    let result_alpha_ref = dn_ref("dnFResultAlpha", "vec4")
+    // If( surface.w > 0 && center.a >= 0 )
+    let main_body = three.nodes.stack_node(.None)
+    let nr_step = dn_texel_normal(d, coord_ref.clone(), main_body)
+    main_body = nr_step.stack.clone()
+    let normal_roughness = nr_step.node.toVarName("dnFNormalRoughness")
+    main_body = dn_push(main_body, normal_roughness)
+    let nr_ref = dn_ref("dnFNormalRoughness", "vec4")
+    let normal = nr_ref.clone().xyz()
+    let center_lum = dn_luma(center_ref.clone().rgb()).toVarName("dnFCenterLuminance")
+    main_body = dn_push(main_body, center_lum)
+    let center_lum_ref = dn_ref("dnFCenterLuminance", "float")
+    let center_dev = center_ref.clone().a().toVarName("dnFCenterDeviation")
+    main_body = dn_push(main_body, center_dev)
+    let center_dev_ref = dn_ref("dnFCenterDeviation", "float")
+    // If( _blurDeviation )
+    let bd_body = three.nodes.stack_node(.None)
+    let bd_sum = three.nodes.vec2_c(0.0, 0.0).toVarName("dnFBdSum")
+    bd_body = dn_push(bd_body, bd_sum)
+    let bd_sum_ref = dn_ref("dnFBdSum", "vec2")
+    let bd_inner = three.nodes.stack_node(.None)
+    let xr = dn_x_ref()
+    let yr = dn_y_ref()
+    let q = coord_ref.clone().add(three.nodes.ivec2(xr.clone(), yr.clone())).clamp(three.nodes.ivec2_c(0i64, 0i64), size_i_ref.clone().sub(three.nodes.ivec2_c(1i64, 1i64))).toVarName("dnFBdQ")
+    bd_inner = dn_push(bd_inner, q)
+    let q_ref = dn_ref("dnFBdQ", "ivec2")
+    let v = input.load(q_ref.clone()).node.a().toVarName("dnFBdV")
+    bd_inner = dn_push(bd_inner, v)
+    let v_ref = dn_ref("dnFBdV", "float")
+    let kk = three.nodes.float(2.0).sub(three.nodes.float_node(xr.clone()).abs()).mul(three.nodes.float(2.0).sub(three.nodes.float_node(yr.clone()).abs()))
+    let cond_step = dn_texel_surface(d, coord_ref.clone(), rays, q_ref.clone(), bd_inner)
+    bd_inner = cond_step.stack
+    let cond = v_ref.clone().greaterThanEqual(three.nodes.float(0.0)).and(cond_step.node.w().equal(surface_ref.clone().w()))
+    let term = three.nodes.vec2(v_ref.clone().mul(v_ref.clone()).mul(kk.clone()), kk)
+    bd_inner = dn_push(bd_inner, dn_if(cond, dn_assign(bd_sum_ref.clone(), bd_sum_ref.clone().add(term))))
+    bd_body = dn_push(bd_body, dn_loop2("- 1", "1", "- 1", "1", bd_inner))
+    let bd_val = bd_sum_ref.clone().x().div(bd_sum_ref.clone().y().max(three.nodes.float(1e-6))).sqrt()
+    bd_body = dn_push(bd_body, dn_assign(center_dev_ref.clone(), bd_val))
+    main_body = dn_push(main_body, dn_if(d._blurDeviation.clone(), bd_body))
+    let lum_scale = three.nodes.float(1.0).div(d.luminancePhi.clone().mul(center_dev_ref.clone()).add(three.nodes.float(1e-6))).toVarName("dnFLuminanceScale")
+    main_body = dn_push(main_body, lum_scale)
+    let lum_scale_ref = dn_ref("dnFLuminanceScale", "float")
+    let alpha_scale = if alpha && ! direct {
+        three.nodes.float(1.0).div(d.luminancePhi.clone().mul(center_alpha_ref.clone().y()).add(three.nodes.float(1e-6))).toVarName("dnFAlphaScale")
+    } else { three.nodes.float(1.0) }
+    main_body = dn_push(main_body, alpha_scale)
+    let alpha_scale_ref = dn_ref("dnFAlphaScale", "float")
+    let normal_phi_node = d.normalPhi.clone()
+    let footprint = three.nodes.float(1.0).toVarName("dnFFootprint")
+    main_body = dn_push(main_body, footprint)
+    let footprint_ref = dn_ref("dnFFootprint", "float")
+    let center_hit = three.nodes.float(1.0).toVarName("dnFCenterHit")
+    main_body = dn_push(main_body, center_hit)
+    let center_hit_ref = dn_ref("dnFCenterHit", "float")
+    let has_footprint = false
+    if roughness {
+        let a_val = nr_ref.clone().w().mul(nr_ref.clone().w())
+        let lobe = a_val.clone().mul(three.nodes.float(1.5)).atan().max(three.nodes.float(0.02))
+        let np_val = d.normalPhi.clone().max(three.nodes.float(1.386).div(lobe.clone().mul(lobe)).min(three.nodes.float(2048.0))).toVarName("dnFNormalPhi")
+        main_body = dn_push(main_body, np_val)
+        normal_phi_node = dn_ref("dnFNormalPhi", "float")
+        if d._specular && d.temporal {
+            has_footprint = true
+            main_body = dn_push(main_body, dn_assign(center_hit_ref.clone(), d._guideNormal.load(coord_ref.clone()).node.w()))
+            let fp_val = a_val.clone().mul(three.nodes.float(1.7)).mul(center_hit_ref.clone()).mul(d._footprintScale.clone()).max(three.nodes.float(0.5))
+            main_body = dn_push(main_body, dn_assign(footprint_ref.clone(), fp_val))
+        }
+    }
+    // accumulators
+    let moments = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFMoments")
+    main_body = dn_push(main_body, moments)
+    let moments_ref = dn_ref("dnFMoments", "vec3")
+    let spread = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFSpread")
+    main_body = dn_push(main_body, spread)
+    let spread_ref = dn_ref("dnFSpread", "vec3")
+    let sum = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFSum")
+    main_body = dn_push(main_body, sum)
+    let sum_ref = dn_ref("dnFSum", "vec3")
+    let sumX = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFSumX")
+    main_body = dn_push(main_body, sumX)
+    let sumX_ref = dn_ref("dnFSumX", "vec3")
+    let sumY = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFSumY")
+    main_body = dn_push(main_body, sumY)
+    let sumY_ref = dn_ref("dnFSumY", "vec3")
+    let noise = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFNoise")
+    main_body = dn_push(main_body, noise)
+    let noise_ref = dn_ref("dnFNoise", "vec3")
+    let noiseSpread = three.nodes.vec3_c(0.0, 0.0, 0.0).toVarName("dnFNoiseSpread")
+    main_body = dn_push(main_body, noiseSpread)
+    let noise_spread_ref = dn_ref("dnFNoiseSpread", "vec3")
+    let sumA = three.nodes.float(0.0).toVarName("dnFSumA")
+    main_body = dn_push(main_body, sumA)
+    let sumA_ref = dn_ref("dnFSumA", "float")
+    let noiseA = three.nodes.float(0.0).toVarName("dnFNoiseA")
+    main_body = dn_push(main_body, noiseA)
+    let noiseA_ref = dn_ref("dnFNoiseA", "float")
+    // Loop y,x taps
+    let tap_body = three.nodes.stack_node(.None)
+    let fx = three.nodes.float_node(xr.clone()).toVarName("dnFFx")
+    tap_body = dn_push(tap_body, fx)
+    let fx_ref = dn_ref("dnFFx", "float")
+    let fy = three.nodes.float_node(yr.clone()).toVarName("dnFFy")
+    tap_body = dn_push(tap_body, fy)
+    let fy_ref = dn_ref("dnFFy", "float")
+    let kern_x = if fit { three.nodes.float(2.0).sub(fx_ref.clone().abs()).div(three.nodes.float(4.0)) } else { three.nodes.float(1.0) }
+    let kern_y = if fit { three.nodes.float(2.0).sub(fy_ref.clone().abs()).div(three.nodes.float(4.0)) } else { three.nodes.float(1.0) }
+    let kernel_weight = kern_x.mul(kern_y).toVarName("dnFKernelWeight")
+    tap_body = dn_push(tap_body, kernel_weight)
+    let kw_ref = dn_ref("dnFKernelWeight", "float")
+    let q = coord_ref.clone().add(three.nodes.ivec2(xr.clone(), yr.clone()).mul(three.nodes.toIVec2(step.clone()))).toVarName("dnFTapQ")
+    tap_body = dn_push(tap_body, q)
+    let q_ref = dn_ref("dnFTapQ", "ivec2")
+    let q_inside = q_ref.clone().x().greaterThanEqual(three.nodes.int(0i64)).and(q_ref.clone().y().greaterThanEqual(three.nodes.int(0i64)))
+        .and(q_ref.clone().x().lessThan(size_i_ref.clone().x())).and(q_ref.clone().y().lessThan(size_i_ref.clone().y()))
+    let tap_inner = three.nodes.stack_node(.None)
+    let other_step = dn_texel_surface(d, coord_ref.clone(), rays, q_ref.clone(), tap_inner)
+    tap_inner = other_step.stack.clone()
+    let other = other_step.node.toVarName("dnFOther")
+    tap_inner = dn_push(tap_inner, other)
+    let other_ref = dn_ref("dnFOther", "vec4")
+    let tap_loaded = input.load(q_ref.clone()).node.toVarName("dnFTapLoaded")
+    tap_inner = dn_push(tap_inner, tap_loaded)
+    let tap_loaded_ref = dn_ref("dnFTapLoaded", "vec4")
+    let value = if direct {
+        three.nodes.vec4_4(tap_loaded_ref.clone().x(), tap_loaded_ref.clone().y(), tap_loaded_ref.clone().z(), center_dev_ref.clone())
+    } else { tap_loaded_ref.clone() }
+    let value_v = value.toVarName("dnFValue")
+    tap_inner = dn_push(tap_inner, value_v)
+    let value_ref = dn_ref("dnFValue", "vec4")
+    let same_cond = other_ref.clone().w().equal(surface_ref.clone().w()).and(value_ref.clone().a().greaterThanEqual(three.nodes.float(0.0)))
+    let same_body = three.nodes.stack_node(.None)
+    let on_step = dn_texel_normal(d, q_ref.clone(), same_body)
+    same_body = on_step.stack.clone()
+    let other_normal = on_step.node.toVarName("dnFOtherNormal")
+    same_body = dn_push(same_body, other_normal)
+    let on_ref = dn_ref("dnFOtherNormal", "vec4")
+    let offset = other_ref.clone().xyz().sub(surface_ref.clone().xyz())
+    let plane = normal.clone().dot(offset.clone()).abs().div(offset.clone().length().add(three.nodes.float(1e-9)))
+    let similarity = normal.clone().dot(on_ref.clone().xyz()).max(three.nodes.float(0.0)).pow(normal_phi_node.clone())
+    let difference = dn_luma(value_ref.clone().rgb()).sub(center_lum_ref.clone()).abs().mul(lum_scale_ref.clone()).toVarName("dnFDifference")
+    same_body = dn_push(same_body, difference)
+    let diff_ref = dn_ref("dnFDifference", "float")
+    let value_alpha = if alpha {
+        let va = if direct { three.nodes.vec4_4(tap_loaded_ref.clone().w(), three.nodes.float(0.0), three.nodes.float(0.0), three.nodes.float(0.0)) } else { input_alpha.load(q_ref.clone()).node }
+        va.toVarName("dnFValueAlpha")
+    } else { three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0) }
+    same_body = dn_push(same_body, value_alpha)
+    let value_alpha_ref = dn_ref("dnFValueAlpha", "vec4")
+    if alpha && ! direct {
+        let da = value_alpha_ref.clone().x().sub(center_alpha_ref.clone().x()).abs().mul(alpha_scale_ref.clone())
+        same_body = dn_push(same_body, dn_assign(diff_ref.clone(), diff_ref.clone().add(da)))
+    }
+    let mut_exp = plane.div(d.planePhi.clone()).add(diff_ref.clone()).toVarName("dnFExponent")
+    same_body = dn_push(same_body, mut_exp)
+    let exp_ref = dn_ref("dnFExponent", "float")
+    if roughness {
+        let re = on_ref.clone().w().sub(nr_ref.clone().w()).abs().mul(three.nodes.float(DENOISE_ROUGHNESS_PHI))
+        same_body = dn_push(same_body, dn_assign(exp_ref.clone(), exp_ref.clone().add(re)))
+    }
+    if has_footprint {
+        let distance = three.nodes.vec2(fx_ref.clone(), fy_ref.clone()).mul(three.nodes.float_node(step.clone()))
+        let foot_term = distance.clone().dot(distance.clone()).div(footprint_ref.clone().mul(footprint_ref.clone()))
+        same_body = dn_push(same_body, dn_assign(exp_ref.clone(), exp_ref.clone().add(foot_term)))
+        let hit_term = d._guideNormal.load(q_ref.clone()).node.w().sub(center_hit_ref.clone()).abs().mul(three.nodes.float(DENOISE_HIT_DISTANCE_PHI))
+        same_body = dn_push(same_body, dn_assign(exp_ref.clone(), exp_ref.clone().add(hit_term)))
+    }
+    let weight = similarity.mul(exp_ref.clone().negate().exp()).mul(kw_ref.clone()).toVarName("dnFWeight")
+    same_body = dn_push(same_body, weight)
+    let w_ref = dn_ref("dnFWeight", "float")
+    let deviation2 = w_ref.clone().pow2().mul(value_ref.clone().a().pow2()).toVarName("dnFDeviation2")
+    same_body = dn_push(same_body, deviation2)
+    let d2_ref = dn_ref("dnFDeviation2", "float")
+    let wfx = w_ref.clone().mul(fx_ref.clone())
+    let wfy = w_ref.clone().mul(fy_ref.clone())
+    same_body = dn_push(same_body, dn_assign(moments_ref.clone(), moments_ref.clone().add(three.nodes.vec3(weight.clone(), wfx.clone(), wfy.clone()))))
+    same_body = dn_push(same_body, dn_assign(sum_ref.clone(), sum_ref.clone().add(three.nodes.vec3(value_ref.clone().x().mul(w_ref.clone()), value_ref.clone().y().mul(w_ref.clone()), value_ref.clone().z().mul(w_ref.clone())))))
+    same_body = dn_push(same_body, dn_assign(noise_ref.clone(), noise_ref.clone().add(three.nodes.vec3(deviation2.clone(), deviation2.clone().mul(fx_ref.clone()), deviation2.clone().mul(fy_ref.clone())))))
+    if fit {
+        let fxx = fx_ref.clone().mul(fx_ref.clone())
+        let fxy = fx_ref.clone().mul(fy_ref.clone())
+        let fyy = fy_ref.clone().mul(fy_ref.clone())
+        same_body = dn_push(same_body, dn_assign(spread_ref.clone(), spread_ref.clone().add(three.nodes.vec3(w_ref.clone().mul(fxx.clone()), w_ref.clone().mul(fxy.clone()), w_ref.clone().mul(fyy.clone())))))
+        same_body = dn_push(same_body, dn_assign(sumX_ref.clone(), sumX_ref.clone().add(three.nodes.vec3(value_ref.clone().x().mul(wfx.clone()), value_ref.clone().y().mul(wfx.clone()), value_ref.clone().z().mul(wfx.clone())))))
+        same_body = dn_push(same_body, dn_assign(sumY_ref.clone(), sumY_ref.clone().add(three.nodes.vec3(value_ref.clone().x().mul(wfy.clone()), value_ref.clone().y().mul(wfy.clone()), value_ref.clone().z().mul(wfy.clone())))))
+        same_body = dn_push(same_body, dn_assign(noise_spread_ref.clone(), noise_spread_ref.clone().add(three.nodes.vec3(deviation2.clone().mul(fxx), deviation2.clone().mul(fxy), deviation2.clone().mul(fyy)))))
+    }
+    if alpha {
+        same_body = dn_push(same_body, dn_assign(sumA_ref.clone(), sumA_ref.clone().add(w_ref.clone().mul(value_alpha_ref.clone().x()))))
+        same_body = dn_push(same_body, dn_assign(noiseA_ref.clone(), noiseA_ref.clone().add(w_ref.clone().pow2().mul(value_alpha_ref.clone().y().pow2()))))
+    }
+    tap_inner = dn_push(tap_inner, dn_if(same_cond, same_body))
+    tap_body = dn_push(tap_body, dn_if(q_inside, tap_inner))
+    main_body = dn_push(main_body, dn_loop2("- 1", "1", "- 1", "1", tap_body))
+    // If( moments.x > 0 )
+    let mom_body = three.nodes.stack_node(.None)
+    if fit {
+        let ridge = moments_ref.clone().x().mul(three.nodes.float(0.1))
+        let a_m = moments_ref.clone().x()
+        let b_m = moments_ref.clone().y()
+        let c_m = moments_ref.clone().z()
+        let d_m = spread_ref.clone().x().add(ridge.clone())
+        let e_m = spread_ref.clone().y()
+        let f_m = spread_ref.clone().z().add(ridge.clone())
+        let row = three.nodes.vec3(d_m.clone().mul(f_m.clone()).sub(e_m.clone().pow2()), c_m.clone().mul(e_m.clone()).sub(b_m.clone().mul(f_m.clone())), b_m.clone().mul(e_m.clone()).sub(c_m.clone().mul(d_m.clone()))).toVarName("dnFRow")
+        mom_body = dn_push(mom_body, row)
+        let row_ref = dn_ref("dnFRow", "vec3")
+        let determinant = a_m.clone().mul(row_ref.clone().x()).add(b_m.clone().mul(row_ref.clone().y())).add(c_m.clone().mul(row_ref.clone().z()))
+        mom_body = dn_push(mom_body, dn_assign(row_ref.clone(), row_ref.clone().div(determinant)))
+        let fit_val = sum_ref.clone().mul(row_ref.clone().x()).add(sumX_ref.clone().mul(row_ref.clone().y())).add(sumY_ref.clone().mul(row_ref.clone().z())).max(three.nodes.float(0.0))
+        let fit_noise = row_ref.clone().x().pow2().mul(noise_ref.clone().x())
+            .add(row_ref.clone().y().pow2().mul(noise_spread_ref.clone().x()))
+            .add(row_ref.clone().z().pow2().mul(noise_spread_ref.clone().z()))
+            .add(row_ref.clone().x().mul(row_ref.clone().y()).mul(noise_ref.clone().y()).mul(three.nodes.float(2.0)))
+            .add(row_ref.clone().x().mul(row_ref.clone().z()).mul(noise_ref.clone().z()).mul(three.nodes.float(2.0)))
+            .add(row_ref.clone().y().mul(row_ref.clone().z()).mul(noise_spread_ref.clone().y()).mul(three.nodes.float(2.0)))
+        let res_val = three.nodes.vec4_4(fit_val, fit_noise.max(three.nodes.float(0.0)).sqrt(), three.nodes.float(0.0), three.nodes.float(0.0))
+        mom_body = dn_push(mom_body, dn_assign(result_ref.clone(), res_val))
+    } else {
+        let avg = sum_ref.clone().div(moments_ref.clone().x())
+        let dev = noise_ref.clone().x().sqrt().div(moments_ref.clone().x())
+        let res_val = three.nodes.vec4_4(avg.x(), avg.y(), avg.z(), dev)
+        mom_body = dn_push(mom_body, dn_assign(result_ref.clone(), res_val))
+    }
+    if alpha {
+        let a_x = sumA_ref.clone().div(moments_ref.clone().x())
+        let a_y = if direct { three.nodes.float(1e3) } else { noiseA_ref.clone().sqrt().div(moments_ref.clone().x()) }
+        mom_body = dn_push(mom_body, dn_assign(result_alpha_ref.clone(), three.nodes.vec4_4(a_x, a_y, three.nodes.float(0.0), three.nodes.float(0.0))))
+    }
+    main_body = dn_push(main_body, dn_if(moments_ref.clone().x().greaterThan(three.nodes.float(0.0)), mom_body))
+    stack = dn_push(stack, dn_if(surface_ref.clone().w().greaterThan(three.nodes.float(0.0)).and(center_ref.clone().a().greaterThanEqual(three.nodes.float(0.0))), main_body))
+    // output
+    let members: Vec<three.nodes.Node> = Vec.new()
+    let count: u64 = 1u64
+    if final {
+        let out_node = if d.coverage {
+            let cond = result_alpha_ref.clone().x().greaterThan(three.nodes.float(1e-4))
+            let rgb = result_ref.clone().rgb().div(result_alpha_ref.clone().x().max(three.nodes.float(1e-4)))
+            let rgb_safe = three.nodes.vec3(cond.clone().select(rgb.clone().x(), three.nodes.float(0.0)), cond.clone().select(rgb.clone().y(), three.nodes.float(0.0)), cond.clone().select(rgb.clone().z(), three.nodes.float(0.0)))
+            three.nodes.vec4_4(rgb_safe.x(), rgb_safe.y(), rgb_safe.z(), result_alpha_ref.clone().x().clamp(three.nodes.float(0.0), three.nodes.float(1.0)))
+        } else if alpha {
+            three.nodes.vec4_4(result_ref.clone().x(), result_ref.clone().y(), result_ref.clone().z(), result_alpha_ref.clone().x())
+        } else {
+            let a_out = if d.temporal { three.nodes.float(1.0).div(dn_length_at_guide(d, coord_ref.clone()).max(three.nodes.float(1.0))) } else { three.nodes.float(1.0) }
+            three.nodes.vec4_4(result_ref.clone().x(), result_ref.clone().y(), result_ref.clone().z(), a_out)
+        }
+        members.push(out_node)
+        count = 1u64
+    } else if alpha {
+        members.push(result_ref.clone())
+        members.push(result_alpha_ref.clone())
+        count = 2u64
+    } else {
+        members.push(result_ref.clone())
+        count = 1u64
+    }
+    let frag_out = if count <= 1u64 { members[0].clone() } else { three.nodes.output_struct(members) }
+    let out = three.nodes.stack_set_output(stack, frag_out)
+    out.node_type = .Some("vec4")
+    return denoise_create_material_node(if final { "Denoise.final" } else { "Denoise.filter" }, out)
+}
+
+/// `_createResolveMaterial()` — texture space: writes the output and fills texels without
+/// data with the mean of denoised texels within two texels (padding).
+pub fn denoise_create_resolve_material(d: DenoiseNode, builder: three.nodes.NodeBuilder) -> three.materials.nodes.NodeMaterial {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let size = d._size.clone()
+    let input = d._input.clone()
+    let coverage = d.coverage
+    let stack = three.nodes.stack_node(.None)
+    let coord = three.nodes.toIVec2(three.nodes.screenCoordinate(b)).toVarName("dnRCoord")
+    stack = dn_push(stack, coord)
+    let coord_ref = dn_ref("dnRCoord", "ivec2")
+    let center = input.load(coord_ref.clone()).node.toVarName("dnRCenter")
+    stack = dn_push(stack, center)
+    let center_ref = dn_ref("dnRCenter", "vec4")
+    let a_out = if coverage { center_ref.clone().a().greaterThanEqual(three.nodes.float(0.0)).select(three.nodes.float(1.0), three.nodes.float(0.0)) } else { three.nodes.float(1.0) }
+    let result = three.nodes.vec4_4(center_ref.clone().x(), center_ref.clone().y(), center_ref.clone().z(), a_out).toVarName("dnRResult")
+    stack = dn_push(stack, result)
+    let result_ref = dn_ref("dnRResult", "vec4")
+    let body = three.nodes.stack_node(.None)
+    let sum = three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVarName("dnRSum")
+    body = dn_push(body, sum)
+    let sum_ref = dn_ref("dnRSum", "vec4")
+    let size_i = three.nodes.toIVec2(size.clone()).toVarName("dnRSizeI")
+    body = dn_push(body, size_i)
+    let size_i_ref = dn_ref("dnRSizeI", "ivec2")
+    let inner = three.nodes.stack_node(.None)
+    let xr = dn_x_ref()
+    let yr = dn_y_ref()
+    let q = coord_ref.clone().add(three.nodes.ivec2(xr.clone(), yr.clone())).clamp(three.nodes.ivec2_c(0i64, 0i64), size_i_ref.clone().sub(three.nodes.ivec2_c(1i64, 1i64)))
+    let value = input.load(q).node.toVarName("dnRValue")
+    inner = dn_push(inner, value)
+    let value_ref = dn_ref("dnRValue", "vec4")
+    let add = three.nodes.vec4_4(value_ref.clone().x(), value_ref.clone().y(), value_ref.clone().z(), three.nodes.float(1.0))
+    inner = dn_push(inner, dn_if(value_ref.clone().a().greaterThanEqual(three.nodes.float(0.0)), dn_assign(sum_ref.clone(), sum_ref.clone().add(add))))
+    body = dn_push(body, dn_loop2("- 2", "2", "- 2", "2", inner))
+    let sum_body = three.nodes.stack_node(.None)
+    let rgb = sum_ref.clone().rgb().div(sum_ref.clone().a())
+    let a_val = if coverage { three.nodes.float(0.0) } else { three.nodes.float(1.0) }
+    sum_body = dn_push(sum_body, dn_assign(result_ref.clone(), three.nodes.vec4_4(rgb.x(), rgb.y(), rgb.z(), a_val)))
+    body = dn_push(body, dn_if(sum_ref.clone().a().greaterThan(three.nodes.float(0.0)), sum_body))
+    stack = dn_push(stack, dn_if(center_ref.clone().a().lessThan(three.nodes.float(0.0)), body))
+    let out = three.nodes.stack_set_output(stack, result_ref.clone())
+    out.node_type = .Some("vec4")
+    return denoise_create_material_node("Denoise.resolve", out)
+}
+
+/// `setup( builder )` — builds the temporal / prepare / resolve materials and returns
+/// `_textureNode` (the filter materials are created on demand by
+/// `DenoiseNode.get_filter_material`).
+pub fn DenoiseNode.setup(mut d: DenoiseNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    let b = builder.clone()
+    if d._temporalMaterial.is_none() && d._prepareMaterial.is_none() {
+        if d.temporal {
+            let m = denoise_create_temporal_material(d.clone(), b.clone())
+            d._temporalMaterial = .Some(m)
+        }
+        if d.positionNode.is_some() || d._prepareTarget.is_some() {
+            let m = denoise_create_prepare_material(d.clone(), b.clone())
+            d._prepareMaterial = .Some(m)
+        }
+        if d.positionNode.is_some() {
+            let m = denoise_create_resolve_material(d.clone(), b.clone())
+            d._resolveMaterial = .Some(m)
+        }
+    }
+    return d._textureNode.clone()
+}
+
+/// `_getFilterMaterial( final, direct )` — creates and caches the filter material.
+pub fn DenoiseNode.get_filter_material(mut d: DenoiseNode, final: bool, direct: bool, builder: three.nodes.NodeBuilder) -> three.materials.nodes.NodeMaterial {
+    let key = DenoiseNode.getFilterMaterialIndex(final, direct)
+    match d._filterMaterials[key] {
+        .Some(m) => return m.clone(),
+        .None => {}
+    }
+    let created = denoise_create_filter_material(d.clone(), final, direct, builder)
+    d._filterMaterials[key] = .Some(created.clone())
+    return created
+}
+
+/// `dispose()` — clears the material graphs.
+pub fn DenoiseNode.dispose(mut d: DenoiseNode) {
+    d._temporalMaterial = .None
+    d._prepareMaterial = .None
+    d._resolveMaterial = .None
+    let i: u64 = 0u64
+    while i < d._filterMaterials.len() {
+        d._filterMaterials[i] = .None
+        i += 1u64
+    }
 }

@@ -235,9 +235,25 @@ the `webgpu/utils/*` line references). What actually remains:
   `WebGPUTextureUtils`. The backend's records are plain maps keyed by id
   (no `WeakMap` `backend.get`), and the exact three.js descriptor fields are
   built only where the hook table accepts them.
-- **`WGSLNodeBuilder` code generation** — tables and templates are ported, the
-  stateful builder that emits shader modules is stubbed (so
-  `createShaderModule` gets no generated WGSL yet).
+- **`WGSLNodeBuilder` code generation** — tables, templates and the descriptor-driven
+  stateful builder are ported (`getPropertyName` / `getDeclarationName`,
+  `getUniformFromNode` binding-group arrays, node-data caches, `sortBindingGroups`,
+  `flowShaderNode` / `buildFunctionCode` with `wgslCodeCache`, `getOutputType`,
+  `getSignature`, `format`, texture-dimension / gather `VarNode` records, `buildCode`).
+  `WebGPUBackend.createProgramFromBuilder` / `createProgramFromBuildCode` feed that
+  WGSL into `createShaderModule`, and `reportProgramDiagnostics` formats compilation
+  info via `WebGPUPipelineUtils._reportShaderDiagnostics`. What remains is the live
+  three.js node-graph traversal (`NodeBuilder.setup`/`analyze` over real nodes), which
+  is replaced here by `WGSLNodeInfo` / `WGSLUniform` / `WGSLFunctionNode` records.
+- **Upload / resource managers (round 3)** — image, data and cube texture uploads
+  (`uploadTextureData`, `uploadTextureImage`, `uploadCubeTexture` with `_flipMap` and
+  mip levels), attribute manager (integer widening, vec3 storage padding, merged update
+  ranges, vertex-buffer layouts + cache key), uniform-buffer manager (visibility label
+  `bindingBuffer<id>_<name>_(...)`), bind-group cache (`createBindings` / `updateBinding`
+  / `layoutEntriesKey`) and `_reportShaderDiagnostics` are implemented against the
+  `WebGPUDeviceOps` hooks (new optional hooks: `copyExternalImageToTextureEx`,
+  `getCompilationInfo`). `common.Renderer` now owns an `Animation` controller
+  (`setAnimationLoop` / `getAnimationLoop` / `runAnimationFrame` / `updateFrame` sync).
 
 ## Renderer wiring (`WebGPURenderer`)
 

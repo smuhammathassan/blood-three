@@ -49,6 +49,11 @@
 ///   `temporal_reproject_variance_clip` are ported.
 namespace three.examples.tsl.display
 
+pub struct TemporalReprojectStep {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
 pub const VARIANCE_CLIP_LUMA_SCALE: f64 = 10.0
 pub const DEFAULT_MAX_VELOCITY_LENGTH: f64 = 128.0
 pub const VARIANCE_GAMMA_MIN: f64 = 0.5
@@ -95,6 +100,19 @@ pub struct TemporalReprojectNode {
     pub _previousNormalNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
     pub _needsPostProcessingSync: bool = false
     pub _externalHistoryRenderTarget: Option<three.core.RenderTarget> = .None
+    pub cameraWorldMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub cameraViewMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub cameraProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub previousCameraWorldMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub previousCameraViewMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub previousCameraProjectionMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub previousCameraProjectionMatrixInverse: three.nodes.Node = three.nodes.Node.new("mat4")
+    pub cameraWorldPosition: three.nodes.Node = three.nodes.Node.new("vec3")
+    pub _reprojection: three.examples.utils.Reprojection = temporal_reproject_reprojection_default()
+}
+
+pub fn temporal_reproject_reprojection_default() -> three.examples.utils.Reprojection {
+    return three.examples.utils.Reprojection.new(three.examples.utils.ReprojectionCamera {})
 }
 
 pub fn temporal_reproject_rt_default() -> three.core.RenderTarget {
@@ -111,6 +129,8 @@ pub fn TemporalReprojectNode.new(beautyNode: three.nodes.Node, depthNode: three.
         .Some(v) => v,
         .None => options.mode == "specular"
     }
+    let zero = three.math.Vector2 { x: 0.0, y: 0.0 }
+    let mat = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4")
     let n = TemporalReprojectNode {
         beautyNode: beautyNode.clone(),
         depthNode: depthNode.clone(),
@@ -120,9 +140,20 @@ pub fn TemporalReprojectNode.new(beautyNode: three.nodes.Node, depthNode: three.
         camera: cameraId,
         mode: options.mode.clone(),
         accumulate: options.accumulate,
-        hitPointReprojection: three.nodes.Node.new("bool")
+        maxFrames: three.nodes.uniform(.F64(32.0), "float"),
+        hitPointReprojection: three.nodes.uniform(.Bool(hitPoint), "bool"),
+        clampIntensity: three.nodes.uniform(.F64(1.0), "float"),
+        flickerSuppression: three.nodes.uniform(.F64(1.0), "float"),
+        _resolution: three.nodes.uniform(.Vec2(zero), "vec2"),
+        cameraWorldMatrix: mat.clone(),
+        cameraViewMatrix: mat.clone(),
+        cameraProjectionMatrixInverse: mat.clone(),
+        previousCameraWorldMatrix: mat.clone(),
+        previousCameraViewMatrix: mat.clone(),
+        previousCameraProjectionMatrix: mat.clone(),
+        previousCameraProjectionMatrixInverse: mat.clone(),
+        cameraWorldPosition: three.nodes.uniform(.Vec3(three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }), "vec3")
     }
-    let _ = hitPoint
     return n
 }
 
@@ -154,6 +185,85 @@ pub fn TemporalReprojectNode.swap_targets(mut n: TemporalReprojectNode) {
     n._resolveRenderTarget = tmp
 }
 
+/// Syncs the camera matrices from a `ReprojectionCamera` snapshot (current frame), copying
+/// the current values into the previous-frame uniforms (`Reprojection.update` semantics).
+pub fn TemporalReprojectNode.update_camera(mut n: TemporalReprojectNode, cam: three.examples.utils.ReprojectionCamera) {
+    let prev = three.examples.utils.ReprojectionCamera {
+        matrixWorld: n._reprojection.previousCameraWorldMatrix.clone(),
+        matrixWorldInverse: n._reprojection.previousCameraViewMatrix.clone(),
+        projectionMatrix: n._reprojection.previousCameraProjectionMatrix.clone(),
+        projectionMatrixInverse: n._reprojection.previousCameraProjectionMatrixInverse.clone(),
+        near: n._reprojection.previousCameraNearFar.x,
+        far: n._reprojection.previousCameraNearFar.y,
+        isOrthographicCamera: n._reprojection.orthographic
+    }
+    let _ = prev
+    n.cameraWorldMatrix.value = .Mat4(cam.matrixWorld.clone())
+    n.cameraViewMatrix.value = .Mat4(cam.matrixWorldInverse.clone())
+    n.cameraProjectionMatrixInverse.value = .Mat4(cam.projectionMatrixInverse.clone())
+    n.previousCameraWorldMatrix.value = .Mat4(n._reprojection.previousCameraWorldMatrix.clone())
+    n.previousCameraViewMatrix.value = .Mat4(n._reprojection.previousCameraViewMatrix.clone())
+    n.previousCameraProjectionMatrix.value = .Mat4(n._reprojection.previousCameraProjectionMatrix.clone())
+    n.previousCameraProjectionMatrixInverse.value = .Mat4(n._reprojection.previousCameraProjectionMatrixInverse.clone())
+    n.cameraWorldPosition.value = .Vec3(three.math.Vector3 { x: cam.matrixWorld.elements[12], y: cam.matrixWorld.elements[13], z: cam.matrixWorld.elements[14] })
+}
+
+/// `reprojectHitPoint( rayOrig, rayLength, cameraWorldPosition, previousViewMatrix, previousProjectionMatrix )`
+/// — parallax-corrected hit-point UV in the previous frame:
+/// `rayOrig + normalize( rayOrig - cameraWorldPosition ) * rayLength`, projected by the
+/// previous view / projection matrices (`projectWorldToUV`; -1 when `|clipW| <= 1e-5`).
+pub fn temporal_reproject_hit_point_uv(worldPos: three.nodes.Node, rayLength: three.nodes.Node, cameraWorldPos: three.nodes.Node, previousViewMatrix: three.nodes.Node, previousProjectionMatrix: three.nodes.Node, stack: three.nodes.Node) -> TemporalReprojectStep {
+    let camera_ray = worldPos.clone().sub(cameraWorldPos.clone()).normalize().toVarName("trHitCameraRay")
+    let st = three.nodes.stack_add_to_stack(stack, camera_ray, - 1i64)
+    let cr_ref = tr_ref("trHitCameraRay", "vec3")
+    let parallax = worldPos.clone().add(cr_ref.clone().mul(rayLength.clone())).toVarName("trParallaxHitPoint")
+    let st1 = three.nodes.stack_add_to_stack(st, parallax, - 1i64)
+    let p_ref = tr_ref("trParallaxHitPoint", "vec3")
+    let view_space = previousViewMatrix.clone().mul(three.nodes.vec4_4(p_ref.clone().x(), p_ref.clone().y(), p_ref.clone().z(), three.nodes.float(1.0))).toVarName("trHitViewSpace")
+    let st2 = three.nodes.stack_add_to_stack(st1, view_space, - 1i64)
+    let vs_ref = tr_ref("trHitViewSpace", "vec4")
+    let clip_space = previousProjectionMatrix.clone().mul(vs_ref.clone()).toVarName("trHitClipSpace")
+    let st3 = three.nodes.stack_add_to_stack(st2, clip_space, - 1i64)
+    let cs_ref = tr_ref("trHitClipSpace", "vec4")
+    let clip_w = cs_ref.clone().w().toVarName("trHitClipW")
+    let st4 = three.nodes.stack_add_to_stack(st3, clip_w, - 1i64)
+    let cw_ref = tr_ref("trHitClipW", "float")
+    let result_uv = three.nodes.vec2_c(- 1.0, - 1.0).toVarName("trHitUv")
+    let st5 = three.nodes.stack_add_to_stack(st4, result_uv, - 1i64)
+    let uv_ref = tr_ref("trHitUv", "vec2")
+    let ndc = cs_ref.clone().xyz().div(cw_ref.clone())
+    let assigned_y = ndc.y().mul(three.nodes.float(0.5)).add(three.nodes.float(0.5)).oneMinus()
+    let new_uv = three.nodes.vec2(ndc.x().mul(three.nodes.float(0.5)).add(three.nodes.float(0.5)), assigned_y)
+    let if_body = three.nodes.stack_node(.None)
+    if_body = three.nodes.stack_add_to_stack(if_body, three.nodes.assign_node(uv_ref.clone(), new_uv), - 1i64)
+    let cond = cw_ref.clone().abs().greaterThan(three.nodes.float(1e-5))
+    let st6 = three.nodes.stack_add_to_stack(st5, tr_if(cond, if_body), - 1i64)
+    return TemporalReprojectStep { node: uv_ref, stack: st6 }
+}
+
+/// `projectWorldToUV( worldPos, previousViewMatrix, previousProjectionMatrix )`.
+pub fn temporal_reproject_project_world_to_uv(worldPos: three.nodes.Node, previousViewMatrix: three.nodes.Node, previousProjectionMatrix: three.nodes.Node, stack: three.nodes.Node) -> TemporalReprojectStep {
+    let view_space = previousViewMatrix.clone().mul(three.nodes.vec4_4(worldPos.clone().x(), worldPos.clone().y(), worldPos.clone().z(), three.nodes.float(1.0))).toVarName("trProjViewSpace")
+    let st = three.nodes.stack_add_to_stack(stack, view_space, - 1i64)
+    let vs_ref = tr_ref("trProjViewSpace", "vec4")
+    let clip_space = previousProjectionMatrix.clone().mul(vs_ref.clone()).toVarName("trProjClipSpace")
+    let st1 = three.nodes.stack_add_to_stack(st, clip_space, - 1i64)
+    let cs_ref = tr_ref("trProjClipSpace", "vec4")
+    let clip_w = cs_ref.clone().w().toVarName("trProjClipW")
+    let st2 = three.nodes.stack_add_to_stack(st1, clip_w, - 1i64)
+    let cw_ref = tr_ref("trProjClipW", "float")
+    let result_uv = three.nodes.vec2_c(- 1.0, - 1.0).toVarName("trProjUv")
+    let st3 = three.nodes.stack_add_to_stack(st2, result_uv, - 1i64)
+    let uv_ref = tr_ref("trProjUv", "vec2")
+    let ndc = cs_ref.clone().xyz().div(cw_ref.clone())
+    let new_uv = three.nodes.vec2(ndc.x().mul(three.nodes.float(0.5)).add(three.nodes.float(0.5)), ndc.y().mul(three.nodes.float(0.5)).add(three.nodes.float(0.5)).oneMinus())
+    let if_body = three.nodes.stack_node(.None)
+    if_body = three.nodes.stack_add_to_stack(if_body, three.nodes.assign_node(uv_ref.clone(), new_uv), - 1i64)
+    let cond = cw_ref.clone().abs().greaterThan(three.nodes.float(1e-5))
+    let st4 = three.nodes.stack_add_to_stack(st3, tr_if(cond, if_body), - 1i64)
+    return TemporalReprojectStep { node: uv_ref, stack: st4 }
+}
+
 /// `setup( builder )` — builds the real resolve and seed fragment graphs into
 /// `_resolveMaterial` / `_seedMaterial` and returns `_textureNode`:
 ///   Seed: `safeHalfFloat( beautyNode.load( ivec2( floor( screenCoordinate - 0.5 ) ) ) )`
@@ -179,14 +289,23 @@ pub fn TemporalReprojectNode.swap_targets(mut n: TemporalReprojectNode) {
 ///     currentFrameCount = min( ( 1 / max( historyFrameWeight, EPSILON ) ) * totalConfidence + 1, maxFrames );
 ///     return vec4( historyColor.rgb, 1 / currentFrameCount ).
 ///
-/// Port notes: the JS `Reprojection` helper is not ported as nodes; `historyUV` comes from
-/// the velocity node (`getHistoryUV` formula), `historyTrust` is 0 and the specular
-/// hit-point reprojection branch is not built (`hitPointReprojection` is stored but the
-/// surface history path is used); custom `normalDecode` callbacks stored in
-/// `normalDecode: Option<fn>` cannot be called through the field in this compiler, so the
-/// default `temporal_reproject_normal_decode` (`unpackRGBToNormal`) is always used; the seed/resolve `outputStruct` results are emitted as
-/// `vec4` (`color.rgb`, `frameWeight`); `normalDecode` defaults to
-/// `temporal_reproject_normal_decode` (`unpackRGBToNormal( value.rgb )`).
+/// Port notes: `historyUV` comes from the velocity node (`getHistoryUV` formula) and the
+/// previous-frame camera uniforms are synced by `update_camera( ReprojectionCamera )`
+/// (which also drives the `Reprojection` state struct, `three.examples.utils.Reprojection`);
+/// the specular hit-point reprojection branch is built in `setup` when `mode == "specular"`
+/// and `hitDistance` is given: world position (`cameraWorldMatrix * viewPosition`), world
+/// normal (`transpose( mat3( cameraViewMatrix ) ) * viewNormal`), ray length from the hit
+/// distance sample, `temporal_reproject_hit_point_uv` (`reprojectHitPoint` +
+/// `projectWorldToUV` with the previous view / projection matrices, gated by the runtime
+/// `hitPointReprojection` uniform and the [0,1] UV range), a 4-tap-free history sample at
+/// the hit UV and the surface/hit blend (`trSpecularColor` / `trSpecularFrameWeight`) with
+/// the no-coverage fallback to the current frame. `historyTrust` stays 0 (the full
+/// confidence-weighted specular resolve with env probability and ray-length stats is not
+/// built). Custom `normalDecode` callbacks stored in `normalDecode: Option<fn>` cannot be
+/// invoked through the field in this compiler, so the default
+/// `temporal_reproject_normal_decode` (`unpackRGBToNormal( value.rgb )`) is always used;
+/// the seed/resolve `outputStruct` results are emitted as `vec4` (`color.rgb`,
+/// `frameWeight`).
 pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
     let b = builder.clone()
     b.set_shader_stage("fragment")
@@ -229,6 +348,53 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
     let history_weight = n._historyFrameWeightNode.sample(history_uv_ref.clone()).node.r().toVarName("trHistoryFrameWeight")
     stack = three.nodes.stack_add_to_stack(stack, history_weight, - 1i64)
     let weight_ref = tr_ref("trHistoryFrameWeight", "float")
+    // specular: parallax hit-point reprojection on top of the surface history
+    let is_specular = n.mode == "specular"
+    let has_hit_distance = n.hitDistanceNode.is_some()
+    if is_specular && has_hit_distance {
+        let hit_tex = three.nodes.texture_node_from_node(match n.hitDistanceNode { .Some(t) => t.clone(), .None => three.nodes.float(0.0) })
+        let view_position = three.nodes.getViewPosition(uv_node.clone(), depth_ref.clone(), n.cameraProjectionMatrixInverse.clone(), b).toVarName("trViewPosition")
+        stack = three.nodes.stack_add_to_stack(stack, view_position, - 1i64)
+        let vp_ref = tr_ref("trViewPosition", "vec3")
+        let world_position = n.cameraWorldMatrix.clone().mul(three.nodes.vec4_4(vp_ref.clone().x(), vp_ref.clone().y(), vp_ref.clone().z(), three.nodes.float(1.0))).xyz().toVarName("trWorldPosition")
+        stack = three.nodes.stack_add_to_stack(stack, world_position, - 1i64)
+        let wp_ref = tr_ref("trWorldPosition", "vec3")
+        let world_normal = three.nodes.transpose(three.nodes.mat3_1(n.cameraViewMatrix.clone())).mul(view_normal_ref.clone()).normalize().toVarName("trWorldNormal")
+        stack = three.nodes.stack_add_to_stack(stack, world_normal, - 1i64)
+        let wn_ref = tr_ref("trWorldNormal", "vec3")
+        let ray_length = hit_tex.sample(uv_node.clone()).node.r().max(three.nodes.float(0.0)).toVarName("trRayLength")
+        stack = three.nodes.stack_add_to_stack(stack, ray_length, - 1i64)
+        let rl_ref = tr_ref("trRayLength", "float")
+        let hit_step = temporal_reproject_hit_point_uv(wp_ref.clone(), rl_ref.clone(), n.cameraWorldPosition.clone(), n.previousCameraViewMatrix.clone(), n.previousCameraProjectionMatrix.clone(), stack)
+        stack = hit_step.stack
+        let hit_uv_ref = hit_step.node
+        let hit_valid = hit_uv_ref.clone().x().greaterThanEqual(three.nodes.float(0.0)).and(hit_uv_ref.clone().x().lessThanEqual(three.nodes.float(1.0))).and(hit_uv_ref.clone().y().greaterThanEqual(three.nodes.float(0.0))).and(hit_uv_ref.clone().y().lessThanEqual(three.nodes.float(1.0))).and(n.hitPointReprojection.clone()).toVarName("trHitValid")
+        stack = three.nodes.stack_add_to_stack(stack, hit_valid, - 1i64)
+        let hv_ref = tr_ref("trHitValid", "bool")
+        let hit_color = three.nodes.safeHalfFloat(n._historyTextureNode.sample(hit_uv_ref.clone()).node).toVarName("trHitColor")
+        stack = three.nodes.stack_add_to_stack(stack, hit_color, - 1i64)
+        let hc_ref = tr_ref("trHitColor", "vec4")
+        let hit_weight = n._historyFrameWeightNode.sample(hit_uv_ref.clone()).node.r().toVarName("trHitFrameWeight")
+        stack = three.nodes.stack_add_to_stack(stack, hit_weight, - 1i64)
+        let hw_ref = tr_ref("trHitFrameWeight", "float")
+        let w_hit = hv_ref.clone().select(three.nodes.float(1.0), three.nodes.float(0.0)).toVarName("trHitWeight")
+        stack = three.nodes.stack_add_to_stack(stack, w_hit, - 1i64)
+        let wh_ref = tr_ref("trHitWeight", "float")
+        let mixed_color = three.nodes.mix_t(history_ref.clone(), hc_ref.clone(), wh_ref.clone()).toVarName("trSpecularColor")
+        stack = three.nodes.stack_add_to_stack(stack, mixed_color, - 1i64)
+        let mc_ref = tr_ref("trSpecularColor", "vec4")
+        let mixed_weight = three.nodes.mix_t(weight_ref.clone(), hw_ref.clone(), wh_ref.clone()).toVarName("trSpecularFrameWeight")
+        stack = three.nodes.stack_add_to_stack(stack, mixed_weight, - 1i64)
+        let mw_ref = tr_ref("trSpecularFrameWeight", "float")
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(history_ref.clone(), mc_ref.clone()), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(weight_ref.clone(), mw_ref.clone()), - 1i64)
+        // no usable tap or no coverage: fall back to the current frame
+        let fallback_body = three.nodes.stack_node(.None)
+        fallback_body = three.nodes.stack_add_to_stack(fallback_body, three.nodes.assign_node(history_ref.clone(), input_ref.clone()), - 1i64)
+        fallback_body = three.nodes.stack_add_to_stack(fallback_body, three.nodes.assign_node(weight_ref.clone(), three.nodes.float(1.0)), - 1i64)
+        let fallback_cond = mc_ref.clone().a().lessThan(three.nodes.float(std.f64.EPSILON))
+        stack = three.nodes.stack_add_to_stack(stack, tr_if(fallback_cond, fallback_body), - 1i64)
+    }
     // neighborhood: center + 8 offsets (YCoCg, dampened)
     let center_c = tr_ycocg(tr_dampen(input_ref.clone().rgb(), n.flickerSuppression.clone()))
     stack = three.nodes.stack_add_to_stack(stack, center_c.toVarName("trMoment1"), - 1i64)
