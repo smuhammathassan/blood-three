@@ -519,7 +519,7 @@ modules. All 14 loader files previously missing landed (`collada/ColladaComposer
 | `curves` | 5 | 5 | 5 | 26 | NURBS curves/surfaces/volumes/utils, CurveExtras |
 | `effects` | 5 | 5 | 4 | 14 | full (needs host renderer for `render()`); Anaglyph/Stereo/ParallaxBarrier/Ascii/Outline |
 | `environments` | 3 | 3 | 3 | 8 | Room/Debug/Color environments as data |
-| `exporters` | 8 | 9 | 5 | 43 | GLTF (skins/morphs/instancing/groups/KHR+EXT), OBJ, PLY, STL, USDZ (animations/blendShapes/map connections) ported; `KTX2Exporter`, `DRACOExporter`, `EXRExporter` are gap stubs (external WASM/fflate/renderer readback unavailable); `ExportCommon.blood` helper |
+| `exporters` | 8 | 9 | 7 | 55 | GLTF (skins/morphs/instancing/groups/KHR+EXT), OBJ, PLY, STL, USDZ (animations/blendShapes/map connections) ported; `KTX2Exporter` writes the full KTX2 container (header/level index/BASICFORMAT DFD/KVD/level data) for DataTexture/Data3DTexture; `EXRExporter` encodes DataTexture (RGBA float/half) with NONE/RLE/ZIPS/ZIP (fixed-Huffman deflate + LZ77); `DRACOExporter` remains a gap stub (external draco_encoder WASM); render-target readback variants of KTX2/EXR need a renderer; PIZ not ported; `ExportCommon.blood` helper |
 | `generators` | 16 | 16 | 7 | 36 | partial: all files present (incl. `CityGenerator`); all `create*Material` TSL node materials dropped (plain materials); geometry + seeded RNG match |
 | `geometries` | 9 | 9 | 8 | 27 | BoxLine, Convex, Decal, Loft, Parametric, RoundedBox, Teapot, Text (+`ParametricFunctions`) |
 | `gpgpu` | 3 | 3 | 3 | 12 | partial CPU-only: BitonicSort/PrefixSum/CountingSort are CPU reference + step metadata; `compute()` no-op; TSL compute kernels absent |
@@ -545,7 +545,7 @@ modules. All 14 loader files previously missing landed (`collada/ColladaComposer
 | `textures` | 1 | 1 | 1 | 2 | full: `FlakesTexture` returns RGBA bytes + alias |
 | `transpiler` | 8 | 8 | 2 | 24 | partial: AST, Linker, ShaderToyDecoder ported; `WGSLEncoder`/`TSLEncoder` surface only; `GLSLDecoder` tokenizer only (no preprocessor/parser/polyfills) |
 | `tsl` | 73 | 73 | 73 | 359 | **73/73 present** — `math` 3/3, `utils` 10/10, `lighting` 3/3 + `lighting/data` 5/5, `display` 49/49, `shadows` 2/2, `WebGLNodesHandler`. Pass graphs upgraded after AUDIT-25: SSGI, SSR, SSS, SMAA, TAAU, TemporalReproject, RecurrentDenoise, GTAO, MotionBlur, Outline, StereoPass, Transition, SSAO, FXAA now have `setup()` node graphs; documented gaps remain (TAAU history UV = `uv()` because the TSL `Reprojection` helper is not ported; Bloom/DOF blur mips simplified; `SSGINode.blood` has a syntax error at snapshot time) |
-| `utils` | 23 | 23 | 14 | 84 | partial: BufferGeometryUtils, CameraUtils, ColorUtils, GeometryUtils, SkeletonUtils (retargetClip), SceneUtils, SortUtils, LDrawUtils, GaussianSplatUtils, GeometryCompressionUtils, UVsDebug layout ported; `WorkerPool` (state), `ShadowMapViewer*`, `unwrapUVs`, `SceneOptimizer`, `GutterFillGenerator`, `ImpostorAtlas`, `SeamStitchGenerator`, `MeshletGeometryUtils`, `Reprojection`, `WebGL/WebGPUTextureUtils.decompress` are stubs/placeholders (no workers/GL) |
+| `utils` | 23 | 23 | 14 | 84 | partial: BufferGeometryUtils, CameraUtils, ColorUtils, GeometryUtils, SkeletonUtils (retargetClip), SceneUtils, SortUtils, LDrawUtils, GaussianSplatUtils, GeometryCompressionUtils, UVsDebug layout ported; `WorkerPool` (state), `ShadowMapViewer*`, `unwrapUVs`, `SceneOptimizer`, `GutterFillGenerator`, `ImpostorAtlas`, `SeamStitchGenerator`, `MeshletGeometryUtils`, `WebGL/WebGPUTextureUtils.decompress` are stubs/placeholders (no workers/GL); `Reprojection` has the CPU state/math (history UV, previous-depth reprojection, motion depth test, history reset/update) with its TSL node graph omitted |
 | `webxr` | 13 | 13 | 1 | 4 | partial/surface: constants, labels, state machines, vertex/index generation, raycast math, OculusHandPointerModel geometry+pinch; DOM buttons, `navigator.xr`, session/controller events, GLTF loading, mesh creation are host hooks |
 | `libs` | 20 | 0 | 0 | 0 | not started (vendored third-party JS: basis, chevrotain, draco, fflate, ktx-parse, lil-gui, meshopt, mikktspace, motion-controllers, potpack, stats, tween, utif, zstddec, …) |
 
@@ -604,12 +604,12 @@ Files that expose the three.js names but do not perform the real work:
   - `src/loaders/ImageBitmapLoader.blood`, `ImageLoader.blood`, `TextureLoader.blood`,
     `AudioLoader.blood`, `FileLoader.blood` — host-callback shells (by design).
 - **External modules not available**
-  - `src/examples/jsm/exporters/KTX2Exporter.blood`, `DRACOExporter.blood`,
-    `EXRExporter.blood` — constants/options only; `parse` returns `.None`.
+  - `src/examples/jsm/exporters/DRACOExporter.blood` — constants/options + colour helper only; `parseAsync` returns `.None` (needs the external `draco_encoder` WASM).
+  - `KTX2Exporter.blood` / `EXRExporter.blood` now encode DataTexture input (see the exporters row); their renderer/render-target readback variants and EXR PIZ compression are not ported.
   - `src/examples/jsm/utils/WorkerPool.blood`, `ShadowMapViewer.blood`,
     `ShadowMapViewerGPU.blood`, `unwrapUVs.blood`, `SceneOptimizer.blood`,
     `GutterFillGenerator.blood`, `ImpostorAtlas.blood`, `SeamStitchGenerator.blood`,
-    `MeshletGeometryUtils.blood`, `Reprojection.blood`, `WebGLTextureUtils.blood`,
+    `MeshletGeometryUtils.blood`, `WebGLTextureUtils.blood`,
     `WebGPUTextureUtils.blood` — placeholders (some state-only).
   - `src/examples/jsm/pipelines/*` — constants/bit-pack helpers only.
   - `src/examples/jsm/transpiler/WGSLEncoder.blood`, `TSLEncoder.blood`,
