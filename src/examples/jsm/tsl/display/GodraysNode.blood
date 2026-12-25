@@ -2,23 +2,26 @@
 /// `godrays( depthNode, camera, light )` — raymarched volumetric light scattering through
 /// a shadow-mapped light frustum.
 ///
-/// Port notes / gaps:
+/// Port notes:
 /// - `GodraysNode extends Node` becomes a struct embedding `node: Node`; `camera` and
 ///   `light` are opaque ids (`u64`) and `_light` / `_camera` are ids too.
-/// - `setup()` is built around `Loop` / `If` closures (box clipping + raymarch +
-///   in-shadow tests): the full node graph is a documented gap. The port keeps:
-///   - all tunables (`raymarchSteps` uniform 60, `density` 0.7, `maxDensity` 0.5,
-///     `distanceAttenuation` 2, `resolutionScale` 0.5),
-///   - `godrays_directions()` (the 6 axis directions), `_updateLightParams()` for point
-///     lights (`update_light_params_point`), scalar plane / ray / illumination helpers
-///     (`godrays_sd_plane`, `godrays_intersect_ray_plane`, `godrays_illum_term`,
-///     `godrays_output_alpha`, `godrays_sample_pos`, `godrays_samples_count`), and
-///   - closure-free node helpers `godrays_sample_depth_node`,
-///     `godrays_compute_shadow_coord_node`, `godrays_box_distance_node`.
-///   Directional-light frustum planes (`Frustum.setFromProjectionMatrix`) are left to
-///   `three.math.Frustum` and not wired here.
-/// - `updateBefore( frame )` renderer work is renderer-owned; it sizes the target and
-///   returns true.
+/// - Light state is owned by the node (`_lightData: three.nodes.LightData`) because Blood
+///   has no module-level mutable globals; `_lightUniforms` holds the per-light uniform
+///   nodes (`lightPosition_<id>`, `lightShadowMatrix_<id>`) built from that state. Feed
+///   it with `GodraysNode.setLightState( data )` (e.g. from
+///   `three.nodes.update_light_shadow( light.shadow, shadowLight )` plus the light's
+///   matrixWorld / target / isPointLight / shadow map) and call `updateLightParams()`.
+///   Camera state goes through `GodraysNode.setCameraState(...)`.
+/// - `_fNormals` / `_fConstants` are kept as CPU plane data (the JS `uniformArray`
+///   `.array` views) and mirrored into the uniform arrays `_fNormalsUniform` /
+///   `_fConstantsUniform`, which the setup graph indexes with `element( i )`.
+/// - `setup()` builds the real TSL graph: the 6-plane box clip (early out / ray
+///   clipping), the interleaved-gradient-noise sample count, the raymarch `Loop`, the
+///   in-shadow tests (cube depth compare for point lights, 2D depth compare + frustum
+///   test for directional lights) and the exponential scattering accumulation into
+///   `vec4( clamp( 1 - exp( -illum ), 0, maxDensity ), depth )`.
+/// - `updateBefore( frame )` renderer work is renderer-owned; `updateBefore( width, height )`
+///   sizes the target and returns true.
 namespace three.examples.tsl.display
 
 pub struct GodraysNode {
@@ -42,6 +45,10 @@ pub struct GodraysNode {
     pub _shadowCameraFar: three.nodes.Node = three.nodes.Node.new("float")
     pub _fNormals: Vec<three.math.Vector3> = Vec.new()
     pub _fConstants: Vec<f64> = Vec.new()
+    pub _fNormalsUniform: three.nodes.UniformArrayNode = three.nodes.UniformArrayNode.new(Vec.new<f64>(), .Some("vec3"))
+    pub _fConstantsUniform: three.nodes.UniformArrayNode = three.nodes.UniformArrayNode.new(Vec.new<f64>(), .Some("float"))
+    pub _lightData: three.nodes.LightData = three.nodes.LightData {}
+    pub _lightUniforms: three.nodes.LightUniforms = three.nodes.LightUniforms {}
     pub _godraysRenderTarget: three.core.RenderTarget = three.core.RenderTarget.new_default()
     pub _material: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
     pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
@@ -63,12 +70,16 @@ pub fn GodraysNode.new(depthNode: three.nodes.TextureNode, cameraId: u64, lightI
         density: three.nodes.uniform(.F64(0.7), "float"),
         maxDensity: three.nodes.uniform(.F64(0.5), "float"),
         distanceAttenuation: three.nodes.uniform(.F64(2.0), "float"),
-        _premultipliedLightCameraMatrix: three.nodes.uniform(.Mat4(three.math.Matrix4 {}), "mat4"),
+        _cameraMatrixWorld: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
+        _cameraProjectionMatrixInverse: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
+        _premultipliedLightCameraMatrix: three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4"),
         _cameraPosition: three.nodes.uniform(.Vec3(three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }), "vec3"),
-        _cameraNear: three.nodes.reference("near", "float", .Some(cameraId)).node,
-        _cameraFar: three.nodes.reference("far", "float", .Some(cameraId)).node,
-        _shadowCameraNear: three.nodes.reference("near", "float", .Some(lightId)).node,
-        _shadowCameraFar: three.nodes.reference("far", "float", .Some(lightId)).node,
+        _cameraNear: three.nodes.uniform(.F64(1.0), "float"),
+        _cameraFar: three.nodes.uniform(.F64(2000.0), "float"),
+        _shadowCameraNear: three.nodes.uniform(.F64(1.0), "float"),
+        _shadowCameraFar: three.nodes.uniform(.F64(1000.0), "float"),
+        _lightData: three.nodes.LightData {},
+        _lightUniforms: three.nodes.light_uniforms(lightId, three.nodes.LightData {}),
         _godraysRenderTarget: three.core.RenderTarget.new(1.0, 1.0, godrays_rt_options())
     }
     let dirs = godrays_directions()
@@ -79,7 +90,36 @@ pub fn GodraysNode.new(depthNode: three.nodes.TextureNode, cameraId: u64, lightI
         g._fConstants.push(0.0)
         i += 1u64
     }
+    g.syncPlaneUniforms()
     return g
+}
+
+/// Mirrors the CPU plane data (`_fNormals` / `_fConstants`) into the padded uniform arrays
+/// (`vec3` elements: stride 4, `float` elements: stride 4).
+pub fn GodraysNode.syncPlaneUniforms(mut g: GodraysNode) {
+    let normals: Vec<f64> = Vec.new<f64>()
+    let constants: Vec<f64> = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let n = g._fNormals[i]
+        normals.push(n.x)
+        normals.push(n.y)
+        normals.push(n.z)
+        normals.push(0.0)
+        constants.push(g._fConstants[i])
+        constants.push(0.0)
+        constants.push(0.0)
+        constants.push(0.0)
+        i += 1u64
+    }
+    g._fNormalsUniform.array = normals.clone()
+    g._fNormalsUniform.value = normals
+    g._fNormalsUniform.bufferCount = 6u64
+    g._fNormalsUniform.sync()
+    g._fConstantsUniform.array = constants.clone()
+    g._fConstantsUniform.value = constants
+    g._fConstantsUniform.bufferCount = 6u64
+    g._fConstantsUniform.sync()
 }
 
 /// `_DIRECTIONS` — the six axis-aligned directions.
@@ -99,9 +139,31 @@ pub fn GodraysNode.setSize(mut g: GodraysNode, width: f64, height: f64) {
     g._godraysRenderTarget.setSize2(w, h)
 }
 
-/// `updateBefore( frame )` — sizes the target and returns true (renderer runs the pass).
+/// Camera state update (`_cameraMatrixWorld`, `_cameraProjectionMatrixInverse`,
+/// `_cameraPosition`, `_cameraNear`, `_cameraFar` uniforms).
+pub fn GodraysNode.setCameraState(mut g: GodraysNode, matrixWorld: three.math.Matrix4, projectionMatrixInverse: three.math.Matrix4, position: three.math.Vector3, near: f64, far: f64) {
+    g._cameraMatrixWorld.value = .Mat4(matrixWorld)
+    g._cameraProjectionMatrixInverse.value = .Mat4(projectionMatrixInverse)
+    g._cameraPosition.value = .Vec3(position)
+    g._cameraNear.value = .F64(near)
+    g._cameraFar.value = .F64(far)
+}
+
+/// Light state update: stores the snapshot, syncs `_lightUniforms` (light position /
+/// shadow matrix uniforms) and the shadow camera near/far uniforms.
+pub fn GodraysNode.setLightState(mut g: GodraysNode, data: three.nodes.LightData) {
+    g._lightData = data
+    three.nodes.sync_light_uniforms(g._lightUniforms, data)
+    g._shadowCameraNear.value = .F64(data.shadow_camera_near)
+    g._shadowCameraFar.value = .F64(data.shadow_camera_far)
+}
+
+/// `updateBefore( frame )` — sizes the target, refreshes the plane uniforms from the
+/// light state and returns true (renderer runs the pass).
 pub fn GodraysNode.updateBefore(mut g: GodraysNode, width: f64, height: f64) -> bool {
     g.setSize(width, height)
+    g._shadowCameraNear.value = .F64(g._lightData.shadow_camera_near)
+    g._shadowCameraFar.value = .F64(g._lightData.shadow_camera_far)
     return true
 }
 
@@ -117,6 +179,7 @@ pub fn GodraysNode.updateLightParams_point(mut g: GodraysNode, lightPosition: th
         g._fConstants[i] = - (n.x * (lightPosition.x + n.x * shadowCameraFar) + n.y * (lightPosition.y + n.y * shadowCameraFar) + n.z * (lightPosition.z + n.z * shadowCameraFar))
         i += 1u64
     }
+    g.syncPlaneUniforms()
 }
 
 /// `_updateLightParams()` for a directional light given the 6 frustum planes
@@ -128,6 +191,33 @@ pub fn GodraysNode.updateLightParams_directional(mut g: GodraysNode, planes: [[f
         g._fNormals[i] = three.math.Vector3 { x: - p[0], y: - p[1], z: - p[2] }
         g._fConstants[i] = p[3] * - 1.0
         i += 1u64
+    }
+    g.syncPlaneUniforms()
+}
+
+/// `_updateLightParams()` from the light registry: point lights build the 6 axis planes
+/// around the light position; directional lights take the frustum planes of
+/// `shadowCamera.projectionMatrix * shadowCamera.matrixWorldInverse`.
+pub fn GodraysNode.updateLightParams(mut g: GodraysNode) {
+    let shadowMatrix = g._lightUniforms.shadow_matrix.value.clone()
+    let mat = match shadowMatrix {
+        .Mat4(m) => m,
+        _ => three.math.Matrix4.IDENTITY
+    }
+    g._premultipliedLightCameraMatrix.value = .Mat4(mat)
+    if g._lightData.is_point {
+        g.updateLightParams_point(g._lightData.position, g._lightData.shadow_camera_far)
+    } else {
+        let frustum = three.math.Frustum.empty()
+        frustum.setFromProjectionMatrix(mat, three.math.CoordinateSystem.WebGL, false)
+        let planes: [[f64; 4]; 6] = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let p = frustum.planes[i]
+            planes[i] = [p.normal.x, p.normal.y, p.normal.z, p.constant]
+            i += 1u64
+        }
+        g.updateLightParams_directional(planes)
     }
 }
 
@@ -176,7 +266,7 @@ pub fn godrays_sample_depth_node(depthNode: three.nodes.TextureNode, uvNode: thr
 
 /// Node: `computeShadowCoord( worldPos )` — `vec3( x, 1 - y, z )` of `matrix * worldPos` normalized by `w`.
 pub fn godrays_compute_shadow_coord_node(lightShadowMatrixNode: three.nodes.Node, worldPos: three.nodes.Node) -> three.nodes.Node {
-    let shadowPosition = lightShadowMatrixNode.mul(worldPos)
+    let shadowPosition = lightShadowMatrixNode.mul(three.nodes.vec4_w(worldPos, three.nodes.float(1.0)))
     let shadowCoord = shadowPosition.xyz().div(shadowPosition.w())
     return three.nodes.vec3(shadowCoord.x(), shadowCoord.y().oneMinus(), shadowCoord.z())
 }
@@ -186,12 +276,264 @@ pub fn godrays_box_distance_node(inBoxDist: three.nodes.Node, p: three.nodes.Nod
     return inBoxDist.max(p.dot(normal).add(constant))
 }
 
-/// `setup( builder )` — placeholder graph: outputs `vec4( 0, 0, 0, 1 )` (full raymarch
-/// loop is a documented gap, see header).
+// ---------------------------------------------------------------------------
+// Graph helpers (closures are replaced by explicit stacks / refs)
+// ---------------------------------------------------------------------------
+
+/// Reference to a named shader variable declared earlier with `.toVarName( name )`.
+priv fn gr_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
+}
+
+/// `sdPlane( p, n, h )` node form.
+priv fn gr_sd_plane(p: three.nodes.Node, n: three.nodes.Node, h: three.nodes.Node) -> three.nodes.Node {
+    return p.dot(n).add(h)
+}
+
+/// `intersectRayPlane( rayOrigin, rayDirection, planeNormal, planeDistance )` node form:
+/// `- sdPlane( rayOrigin, planeNormal, planeDistance ) / dot( planeNormal, rayDirection )`.
+priv fn gr_intersect_ray_plane(rayOrigin: three.nodes.Node, rayDirection: three.nodes.Node, planeNormal: three.nodes.Node, planeDistance: three.nodes.Node) -> three.nodes.Node {
+    let denom = planeNormal.dot(rayDirection)
+    return gr_sd_plane(rayOrigin, planeNormal, planeDistance).div(denom).negate()
+}
+
+/// `If( cond, body )` statement (body is a `stack_node`).
+priv fn gr_if(cond: three.nodes.Node, body: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.ConditionalNode.new(cond, body, .None).node
+}
+
+/// `If( cond, ifBody ).Else( elseBody )` statement.
+priv fn gr_if_else(cond: three.nodes.Node, if_body: three.nodes.Node, else_body: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.ConditionalNode.new(cond, if_body, .Some(else_body.clone())).node
+}
+
+/// `Loop( 6, ( { i } ) => body )` — `for ( int i = 0; i < 6; i ++ ) { body }`.
+priv fn gr_loop6(body: three.nodes.Node) -> three.nodes.Node {
+    let params: Vec<three.nodes.LoopParam> = Vec.new()
+    params.push(three.nodes.LoopParam { type: "int", start: "0", end: "6", condition: "<" })
+    return three.nodes.Node.with_kind(.Loop { params, body: .Some(body) })
+}
+
+/// `Loop( samples, ( { i } ) => body )` — `for ( uint i = 0u; i < grSamples; i ++ ) { body }`.
+priv fn gr_loop_samples(body: three.nodes.Node) -> three.nodes.Node {
+    let params: Vec<three.nodes.LoopParam> = Vec.new()
+    params.push(three.nodes.LoopParam { type: "uint", start: "0u", end: "grSamples", condition: "<" })
+    return three.nodes.Node.with_kind(.Loop { params, body: .Some(body) })
+}
+
+/// Shadow map depth texture for the light, falling back to a fresh depth texture (the
+/// default `shadow.map.depthTexture` stand-in).
+priv fn gr_shadow_depth_texture(g: GodraysNode) -> three.textures.Texture {
+    match three.nodes.light_shadow_depth_texture_of(g._lightData) {
+        .Some(t) => return t,
+        .None => return three.textures.DepthTexture.default().texture
+    }
+}
+
+/// `inShadow( worldPos )` for point lights: cube depth compare on the absolute light
+/// direction, returns `vec2( 1 - result + 0.005, -viewZ )`.
+priv fn gr_in_shadow_point(g: GodraysNode, worldPos: three.nodes.Node) -> three.nodes.Node {
+    let lightPos = g._lightUniforms.position
+    let lightToPos = worldPos.sub(lightPos).toConst()
+    let absPos = lightToPos.abs().toConst()
+    let viewZ = absPos.x().max(absPos.y()).max(absPos.z()).negate()
+    let depth = three.nodes.viewZToPerspectiveDepth(viewZ, g._shadowCameraNear, g._shadowCameraFar)
+    let cube = three.nodes.cubeTextureNode(.Some(gr_shadow_depth_texture(g)), .Some(lightToPos), .None, .None).compare(depth)
+    let result = cube.node.r()
+    return three.nodes.vec2(result.oneMinus().add(three.nodes.float(0.005)), viewZ.negate())
+}
+
+/// `inShadow( worldPos )` for directional lights: shadow coord frustum test + 2D depth
+/// compare, returns `select( inFrustum, vec2( 1 - result, -viewZ ), vec2( 1, 0 ) )`.
+priv fn gr_in_shadow_directional(g: GodraysNode, worldPos: three.nodes.Node) -> three.nodes.Node {
+    let shadowCoord = godrays_compute_shadow_coord_node(g._lightUniforms.shadow_matrix, worldPos).toConst()
+    let zero = three.nodes.float(0.0)
+    let one = three.nodes.float(1.0)
+    let frustumTest = shadowCoord.x().greaterThanEqual(zero)
+        .and(shadowCoord.x().lessThanEqual(one))
+        .and(shadowCoord.y().greaterThanEqual(zero))
+        .and(shadowCoord.y().lessThanEqual(one))
+        .and(shadowCoord.z().greaterThanEqual(zero))
+        .and(shadowCoord.z().lessThanEqual(one))
+    let tex = three.nodes.texture(.Some(gr_shadow_depth_texture(g)), .Some(shadowCoord.xy()), .None, .None)
+    let result = tex.compare(shadowCoord.z()).node.r()
+    let viewZ = three.nodes.orthographicDepthToViewZ(shadowCoord.z(), g._shadowCameraNear, g._shadowCameraFar, false)
+    let inside = three.nodes.vec2(result.oneMinus(), viewZ.negate())
+    return frustumTest.select(inside, three.nodes.vec2_c(1.0, 0.0))
+}
+
+/// `inShadow( worldPos )` dispatch on the light type from the registry.
+priv fn gr_in_shadow(g: GodraysNode, worldPos: three.nodes.Node) -> three.nodes.Node {
+    if g._lightData.is_point {
+        return gr_in_shadow_point(g, worldPos)
+    }
+    return gr_in_shadow_directional(g, worldPos)
+}
+
+/// `setup( builder )` — builds the effect's TSL graph and assigns it to the effect
+/// material's `fragmentNode`; returns the pass texture node.
 pub fn GodraysNode.setup(mut g: GodraysNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let uvNode = three.nodes.uv(0u64)
+    let cameraPositionRef = g._cameraPosition
+    let nLoop = gr_ref("i", "int")
+    let cLoop = gr_ref("i", "int")
+    let stack = three.nodes.stack_node(.None)
+    // output = vec4( 0, 0, 0, 1 ).toVar()
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec4_c(0.0, 0.0, 0.0, 1.0).toVarName("grOutput"), - 1i64)
+    let outputRef = gr_ref("grOutput", "vec4")
+    // isEarlyOut = bool( false ).toVar()
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.bool(false).toVarName("grIsEarlyOut"), - 1i64)
+    let isEarlyOutRef = gr_ref("grIsEarlyOut", "bool")
+    // depth = sampleDepth( uv ).toConst()
+    let depth = godrays_sample_depth_node(g.depthNode, uvNode, g._cameraNear, g._cameraFar).toConst()
+    stack = three.nodes.stack_add_to_stack(stack, depth.toVarName("grDepth"), - 1i64)
+    let depthRef = gr_ref("grDepth", "float")
+    // viewPosition = getViewPosition( uv, depth, cameraProjectionMatrixInverse ).toConst()
+    let viewPosition = three.nodes.getViewPosition(uvNode, depthRef, g._cameraProjectionMatrixInverse, b).toConst()
+    stack = three.nodes.stack_add_to_stack(stack, viewPosition.toVarName("grViewPosition"), - 1i64)
+    let viewPositionRef = gr_ref("grViewPosition", "vec3")
+    // worldPosition = cameraMatrixWorld.mul( viewPosition )
+    let worldPositionInit = g._cameraMatrixWorld.mul(three.nodes.vec4_w(viewPositionRef, three.nodes.float(1.0))).xyz()
+    stack = three.nodes.stack_add_to_stack(stack, worldPositionInit.toVarName("grWorldPosition"), - 1i64)
+    let worldPositionRef = gr_ref("grWorldPosition", "vec3")
+    // inBoxDist = float( -10000.0 ).toVar()
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(- 10000.0).toVarName("grInBoxDist"), - 1i64)
+    let inBoxDistRef = gr_ref("grInBoxDist", "float")
+    // Loop( 6, i => inBoxDist = max( inBoxDist, sdPlane( cameraPosition, fNormals[i], fConstants[i] ) ) )
+    let inBoxLoopBody = three.nodes.stack_node(.None)
+    let inBoxTerm = godrays_box_term(g, cameraPositionRef, nLoop, cLoop)
+    inBoxLoopBody = three.nodes.stack_add_to_stack(inBoxLoopBody, inBoxDistRef.assign(inBoxDistRef.max(inBoxTerm)), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, gr_loop6(inBoxLoopBody), - 1i64)
+    // startPosition = cameraPosition.toVar()
+    stack = three.nodes.stack_add_to_stack(stack, cameraPositionRef.toVarName("grStartPosition"), - 1i64)
+    let startPositionRef = gr_ref("grStartPosition", "vec3")
+    // ---- If( inBoxDist < 0 ) ----
+    let ifBody = three.nodes.stack_node(.None)
+    // Loop( 6, i => If( sdPlane( worldPosition, n_i, c_i ) > 0, () => {
+    //   direction = worldPosition - cameraPosition; t = intersectRayPlane( cameraPosition, direction, n_i, c_i );
+    //   worldPosition = cameraPosition + t * direction } ) )
+    let clipLoopBody = three.nodes.stack_node(.None)
+    let clipIfBody = three.nodes.stack_node(.None)
+    clipIfBody = three.nodes.stack_add_to_stack(clipIfBody, worldPositionRef.sub(cameraPositionRef).toVarName("grClipDirection"), - 1i64)
+    let clipDirectionRef = gr_ref("grClipDirection", "vec3")
+    let clipT = gr_intersect_ray_plane(cameraPositionRef, clipDirectionRef, godrays_plane_normal(g, nLoop), godrays_plane_constant(g, cLoop))
+    clipIfBody = three.nodes.stack_add_to_stack(clipIfBody, worldPositionRef.assign(cameraPositionRef.add(clipT.mul(clipDirectionRef))), - 1i64)
+    clipLoopBody = three.nodes.stack_add_to_stack(clipLoopBody, gr_if(gr_sd_plane(worldPositionRef, godrays_plane_normal(g, nLoop), godrays_plane_constant(g, cLoop)).greaterThan(three.nodes.float(0.0)), clipIfBody), - 1i64)
+    ifBody = three.nodes.stack_add_to_stack(ifBody, gr_loop6(clipLoopBody), - 1i64)
+    // ---- Else ----
+    let elseBody = three.nodes.stack_node(.None)
+    // direction = worldPosition - cameraPosition
+    elseBody = three.nodes.stack_add_to_stack(elseBody, worldPositionRef.sub(cameraPositionRef).toVarName("grDirection"), - 1i64)
+    let directionRef = gr_ref("grDirection", "vec3")
+    // minT = float( 10000 ).toVar()
+    elseBody = three.nodes.stack_add_to_stack(elseBody, three.nodes.float(10000.0).toVarName("grMinT"), - 1i64)
+    let minTRef = gr_ref("grMinT", "float")
+    // Loop( 6, i => t = intersectRayPlane( cameraPosition, direction, n_i, c_i ); If( t < minT && t > 0 ) minT = t )
+    let minTLoopBody = three.nodes.stack_node(.None)
+    minTLoopBody = three.nodes.stack_add_to_stack(minTLoopBody, gr_intersect_ray_plane(cameraPositionRef, directionRef, godrays_plane_normal(g, nLoop), godrays_plane_constant(g, cLoop)).toVarName("grEntryT"), - 1i64)
+    let entryTRef = gr_ref("grEntryT", "float")
+    let setMinTBody = three.nodes.stack_node(.None)
+    setMinTBody = three.nodes.stack_add_to_stack(setMinTBody, minTRef.assign(entryTRef), - 1i64)
+    minTLoopBody = three.nodes.stack_add_to_stack(minTLoopBody, gr_if(entryTRef.lessThan(minTRef).and(entryTRef.greaterThan(three.nodes.float(0.0))), setMinTBody), - 1i64)
+    elseBody = three.nodes.stack_add_to_stack(elseBody, gr_loop6(minTLoopBody), - 1i64)
+    // If( minT == 10000 ) isEarlyOut = true; Else { ... }
+    let earlyOutBody = three.nodes.stack_node(.None)
+    earlyOutBody = three.nodes.stack_add_to_stack(earlyOutBody, isEarlyOutRef.assign(three.nodes.bool(true)), - 1i64)
+    let minTFoundBody = three.nodes.stack_node(.None)
+    // startPosition = cameraPosition + ( minT + 0.001 ) * direction
+    minTFoundBody = three.nodes.stack_add_to_stack(minTFoundBody, startPositionRef.assign(cameraPositionRef.add(minTRef.add(three.nodes.float(0.001)).mul(directionRef))), - 1i64)
+    // endInBoxDist = float( -10000 ).toVar()
+    minTFoundBody = three.nodes.stack_add_to_stack(minTFoundBody, three.nodes.float(- 10000.0).toVarName("grEndInBoxDist"), - 1i64)
+    let endInBoxDistRef = gr_ref("grEndInBoxDist", "float")
+    // Loop( 6, i => endInBoxDist = max( endInBoxDist, sdPlane( worldPosition, n_i, c_i ) ) )
+    let endBoxLoopBody = three.nodes.stack_node(.None)
+    endBoxLoopBody = three.nodes.stack_add_to_stack(endBoxLoopBody, endInBoxDistRef.assign(endInBoxDistRef.max(godrays_box_term(g, worldPositionRef, nLoop, cLoop))), - 1i64)
+    minTFoundBody = three.nodes.stack_add_to_stack(minTFoundBody, gr_loop6(endBoxLoopBody), - 1i64)
+    // If( endInBoxDist >= 0 ) { minT = 10000; Loop(6, i => If( sdPlane( worldPosition, n_i, c_i ) > 0, () => {
+    //   t = intersectRayPlane( startPosition, direction, n_i, c_i ); If( t < minT && t > 0 ) minT = t } ) );
+    //   If( minT < worldPosition.distance( startPosition ) ) worldPosition = startPosition + minT * direction }
+    let endClipBody = three.nodes.stack_node(.None)
+    endClipBody = three.nodes.stack_add_to_stack(endClipBody, three.nodes.float(10000.0).toVarName("grExitMinT"), - 1i64)
+    let exitMinTRef = gr_ref("grExitMinT", "float")
+    let exitLoopBody = three.nodes.stack_node(.None)
+    let exitInnerBody = three.nodes.stack_node(.None)
+    exitInnerBody = three.nodes.stack_add_to_stack(exitInnerBody, gr_intersect_ray_plane(startPositionRef, directionRef, godrays_plane_normal(g, nLoop), godrays_plane_constant(g, cLoop)).toVarName("grExitT"), - 1i64)
+    let exitTRef = gr_ref("grExitT", "float")
+    let setExitMinTBody = three.nodes.stack_node(.None)
+    setExitMinTBody = three.nodes.stack_add_to_stack(setExitMinTBody, exitMinTRef.assign(exitTRef), - 1i64)
+    exitInnerBody = three.nodes.stack_add_to_stack(exitInnerBody, gr_if(exitTRef.lessThan(exitMinTRef).and(exitTRef.greaterThan(three.nodes.float(0.0))), setExitMinTBody), - 1i64)
+    exitLoopBody = three.nodes.stack_add_to_stack(exitLoopBody, gr_if(gr_sd_plane(worldPositionRef, godrays_plane_normal(g, nLoop), godrays_plane_constant(g, cLoop)).greaterThan(three.nodes.float(0.0)), exitInnerBody), - 1i64)
+    endClipBody = three.nodes.stack_add_to_stack(endClipBody, gr_loop6(exitLoopBody), - 1i64)
+    let clipWorldBody = three.nodes.stack_node(.None)
+    clipWorldBody = three.nodes.stack_add_to_stack(clipWorldBody, worldPositionRef.assign(startPositionRef.add(exitMinTRef.mul(directionRef))), - 1i64)
+    let worldDistance = worldPositionRef.sub(startPositionRef).length()
+    endClipBody = three.nodes.stack_add_to_stack(endClipBody, gr_if(exitMinTRef.lessThan(worldDistance), clipWorldBody), - 1i64)
+    minTFoundBody = three.nodes.stack_add_to_stack(minTFoundBody, gr_if(endInBoxDistRef.greaterThanEqual(three.nodes.float(0.0)), endClipBody), - 1i64)
+    elseBody = three.nodes.stack_add_to_stack(elseBody, gr_if_else(minTRef.equal(three.nodes.float(10000.0)), earlyOutBody, minTFoundBody), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, gr_if_else(inBoxDistRef.lessThan(three.nodes.float(0.0)), ifBody, elseBody), - 1i64)
+    // ---- If( isEarlyOut == false ) ----
+    let marchBody = three.nodes.stack_node(.None)
+    // illum = float( 0 ).toVar()
+    marchBody = three.nodes.stack_add_to_stack(marchBody, three.nodes.float(0.0).toVarName("grIllum"), - 1i64)
+    let illumRef = gr_ref("grIllum", "float")
+    // noise = interleavedGradientNoise( screenCoordinate ).toConst()
+    let noise = three.nodes.interleavedGradientNoise(three.nodes.screenCoordinate(b)).toConst()
+    marchBody = three.nodes.stack_add_to_stack(marchBody, noise.toVarName("grNoise"), - 1i64)
+    let noiseRef = gr_ref("grNoise", "float")
+    // samplesFloat = round( raymarchSteps + ( raymarchSteps / 8 + 2 ) * noise ).toConst()
+    let samplesFloat = g.raymarchSteps.add(g.raymarchSteps.div(three.nodes.float(8.0)).add(three.nodes.float(2.0)).mul(noiseRef)).round().toConst()
+    marchBody = three.nodes.stack_add_to_stack(marchBody, samplesFloat.toVarName("grSamplesFloat"), - 1i64)
+    let samplesFloatRef = gr_ref("grSamplesFloat", "float")
+    // samples = uint( samplesFloat ).toConst()
+    let samples = three.nodes.uint_node(samplesFloatRef).toConst()
+    marchBody = three.nodes.stack_add_to_stack(marchBody, samples.toVarName("grSamples"), - 1i64)
+    // Loop( samples, i => { samplePos = mix( startPosition, worldPosition, float( i ) / samplesFloat ); shadowInfo = inShadow( samplePos );
+    //   shadowAmount = 1 - shadowInfo.x; illum += shadowAmount * ( distance( start, world ) * density / 100 ) * pow( 1 - shadowInfo.y / shadowCameraFar, distanceAttenuation ) } )
+    let marchLoopBody = three.nodes.stack_node(.None)
+    let iMarch = gr_ref("i", "int")
+    let samplePos = startPositionRef.mix(worldPositionRef, iMarch.toFloat().div(samplesFloatRef)).toConst()
+    marchLoopBody = three.nodes.stack_add_to_stack(marchLoopBody, samplePos.toVarName("grSamplePos"), - 1i64)
+    let samplePosRef = gr_ref("grSamplePos", "vec3")
+    let shadowInfo = gr_in_shadow(g, samplePosRef).toVarName("grShadowInfo")
+    marchLoopBody = three.nodes.stack_add_to_stack(marchLoopBody, shadowInfo, - 1i64)
+    let shadowInfoRef = gr_ref("grShadowInfo", "vec2")
+    let shadowAmount = shadowInfoRef.x().oneMinus().toConst()
+    let marchDistance = startPositionRef.sub(worldPositionRef).length()
+    let attenuation = shadowInfoRef.y().div(g._shadowCameraFar).oneMinus().pow(g.distanceAttenuation)
+    let illumTerm = shadowAmount.mul(marchDistance.mul(g.density.div(three.nodes.float(100.0)))).mul(attenuation)
+    marchLoopBody = three.nodes.stack_add_to_stack(marchLoopBody, illumRef.assign(illumRef.add(illumTerm)), - 1i64)
+    marchBody = three.nodes.stack_add_to_stack(marchBody, gr_loop_samples(marchLoopBody), - 1i64)
+    // illum /= samplesFloat
+    marchBody = three.nodes.stack_add_to_stack(marchBody, illumRef.assign(illumRef.div(samplesFloatRef)), - 1i64)
+    // output = vec4( vec3( clamp( 1 - exp( -illum ), 0, maxDensity ) ), depth )
+    let alpha = illumRef.negate().exp().oneMinus().clamp(three.nodes.float(0.0), g.maxDensity)
+    let finalColor = three.nodes.vec4(three.nodes.vec3(alpha, alpha, alpha), depthRef)
+    marchBody = three.nodes.stack_add_to_stack(marchBody, outputRef.assign(finalColor), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, gr_if(isEarlyOutRef.equal(three.nodes.bool(false)), marchBody), - 1i64)
+
+    let graph = three.nodes.stack_set_output(stack, outputRef)
+    graph.node_type = .Some("vec4")
     g._material.material.name = "Godrays"
-    g._material.fragmentNode = .Some(three.nodes.vec4_c(0.0, 0.0, 0.0, 1.0))
+    g._material.fragmentNode = .Some(graph)
+    g._material.material.needsUpdate()
     return g._textureNode.clone()
+}
+
+/// `sdPlane( p, fNormals.element( i ), fConstants.element( i ) )` term helper.
+priv fn godrays_box_term(g: GodraysNode, p: three.nodes.Node, iN: three.nodes.Node, iC: three.nodes.Node) -> three.nodes.Node {
+    return gr_sd_plane(p, g._fNormalsUniform.element(iN), g._fConstantsUniform.element(iC))
+}
+
+/// `fNormals.element( i )` — `vec3` normal of plane `i`.
+priv fn godrays_plane_normal(g: GodraysNode, iN: three.nodes.Node) -> three.nodes.Node {
+    return g._fNormalsUniform.element(iN)
+}
+
+/// `fConstants.element( i )` — `float` constant of plane `i`.
+priv fn godrays_plane_constant(g: GodraysNode, iC: three.nodes.Node) -> three.nodes.Node {
+    return g._fConstantsUniform.element(iC)
 }
 
 /// `dispose()`.
