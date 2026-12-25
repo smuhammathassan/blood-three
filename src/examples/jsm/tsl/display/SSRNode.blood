@@ -197,20 +197,383 @@ pub fn SSRNode.setSize(mut n: SSRNode, width: f64, height: f64) {
     n._blurRenderTarget.setSize2(width * n.resolutionScale, height * n.resolutionScale)
 }
 
-/// `setup( builder )` — builds the SSR fragment graph into `_ssrMaterial` (and the blur
-/// graph when a roughness node is given), sets `_hitDistanceNode` for stochastic mode,
-/// and returns `_textureNode` (see the header for the ray-march logic).
+/// `setup( builder )` — builds the real SSR fragment graph into `_ssrMaterial` (and the
+/// box-blur graph into `_blurMaterial`, the copy graph into `_copyMaterial`), sets
+/// `_hitDistanceNode` for stochastic mode and `_blurredTextureNode` when a roughness node
+/// is given, and returns `_textureNode` (or `_blurredTextureNode`):
+///   uvPos = ( floor( uv() * depthSize ) + 0.5 ) / depthSize;
+///   depth = projectionDepth( depthNode.sample( uvPos ).r, near, far ); isBackgroundDepth( depth ).discard();
+///   viewPosition = getViewPosition( uvPos, depth, projectionMatrixInverse );
+///   worldPosition = cameraWorldMatrix * vec4( viewPosition, 1 ).xyz;
+///   viewNormal = normalNode.sample( uvPos ).rgb; viewIncidentDir = normalize( viewPosition );
+///   if ( !stochastic && !reflectNonMetals ) metalness <= 0.0 -> discard;
+///   roughness = roughnessNode ?? 0; glossiness = 1 - min( roughness / 0.25, 1 );
+///   viewReflectDir = reflect( viewIncidentDir, viewNormal ) (or ggxReflectionSample + mirrorBias noise);
+///   maxReflectRayLen = maxDistance / max( dot( -viewIncidentDir, viewNormal ), 1e-4 );
+///   d1viewPosition = viewPosition + viewReflectDir * maxReflectRayLen; (perspective: clip at z = -near)
+///   origin = vec3( uvPos, depth ); rayEnd = getScreenPositionAndDepth( d1viewPosition, projectionMatrix );
+///   end = mix( origin, rayEnd, min( min( exitT.x, exitT.y ), 1 ) );   // exitT from screen border
+///   totalStep = int( max( max( pixels.x, pixels.y ) * clamp( quality ), 1 ) ) (non-stochastic);
+///   Loop( k = 1 .. totalStep - 1 ): s = sampleFraction( k );
+///     sampleUV = origin.xy + ( end.xy - origin.xy ) * s;
+///     d = projectionDepth( depthNode.sample( sampleUV ).r, near, far );
+///     vP = getViewPosition( sampleUV, d, projectionMatrixInverse );
+///     minThickness = ( getViewPosition( sampleUV + uvPixelStepX, d, ... ).x - vP.x ) * 3;
+///     away = pointToLineDistance( vP, viewPosition, d1viewPosition ); tk = max( minThickness, thickness );
+///     accepted when !background( d ) && away <= tolerance && dot( viewReflectDir, normal.sample( sampleUV ) ) < 0
+///       && scene depth is in front of the ray depth; -> hit = true, break;
+///   If( hit ): vP = getViewPosition( hitUv, hitD, projectionMatrixInverse );
+///     distancePointPlane = pointPlaneDistance( vP, viewPosition, viewNormal );
+///     If( distancePointPlane <= maxDistance ): reflectColor = colorNode.sample( hitUv );
+///       weightedColor = reflectColor.rgb * reflectColor.a; coverage = reflectColor.a;
+///       fade = ( 1 - distancePointPlane / maxDistance )^2; weightedColor *= fade; coverage *= min( fade, 1 );
+///       hit = 1; output = vec4( weightedColor, coverage );
+///       (stochastic: borderFactor = computeScreenBorderFactor( hitUv, hitBorderWidth ); hitDistance = distance( worldPosition, hitWorld ) * specDominantFactor );
+///   stochastic: If( hit == 0 ) hitDistance = ENV_RAY_LENGTH;
+///   output.rgb *= min( 1, maxLuminance / max( luminance( output.rgb ), 1e-4 ) );
+///   output.rgb *= intensity; output.a *= intensity; return max( output, 0 ) (or outputStruct( color, hitDistance )).
+///
+/// Port notes: JS `traceLinear` is inlined as a `NodeKind.Loop` because its `acceptHit`
+/// closure captures the SSR ray; `normalNode` is sampled at `uvPos`
+/// (`texture_node_from_node( normalNode ).sample( uvPos )`) rather than used as a raw
+/// `.rgb`; `depthSize` uses `_resolution` instead of `textureSize( depthNode )`; the
+/// stochastic noise uses `bindAnalyticNoise( resolution, 47 ).sample( uv, _noiseIndex )`;
+/// the binary-refine tolerance uses the previous sample parameter (`lastS`); the
+/// stochastic `outputStruct` is emitted as a vec4 of the weighted colour (hit distance
+/// is stored in `_hitDistanceNode`'s target and returned by `getHitDistanceNode`).
 pub fn SSRNode.setup(mut n: SSRNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
-    let _ = builder
-    let ssr = n.colorNode.mul(n.intensity)
-    n._ssrMaterial = .Some(ssr)
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let uv_node = three.nodes.uv(0u64)
+    let depth_tex = three.nodes.texture_node_from_node(n.depthNode)
+    let normal_tex = three.nodes.texture_node_from_node(n.normalNode)
+    let color_tex = three.nodes.texture_node_from_node(n.colorNode)
+    let near = n._cameraNear.clone()
+    let far = n._cameraFar.clone()
+    let proj = n._cameraProjectionMatrix.clone()
+    let proj_inv = n._cameraProjectionMatrixInverse.clone()
+    let resolution = n._resolution.clone()
+    let stack = three.nodes.stack_node(.None)
+    // uvPos = ( floor( uv * depthSize ) + 0.5 ) / depthSize
+    let depth_size = three.nodes.vec2(resolution.clone().x(), resolution.clone().y())
+    let uv_pos = uv_node.clone().mul(depth_size.clone()).floor().add(three.nodes.float(0.5)).div(depth_size.clone()).toVarName("ssrUvPos")
+    stack = three.nodes.stack_add_to_stack(stack, uv_pos, - 1i64)
+    let uv_pos_ref = ssr_ref("ssrUvPos", "vec2")
+    // depth
+    let depth = three.nodes.projectionDepth(depth_tex.sample(uv_pos_ref.clone()).node.r(), near.clone(), far.clone(), false).toVarName("ssrDepth")
+    stack = three.nodes.stack_add_to_stack(stack, depth, - 1i64)
+    let depth_ref = ssr_ref("ssrDepth", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.Discard(.Some(three.nodes.isBackgroundDepth(depth_ref.clone(), b))), - 1i64)
+    // viewPosition / worldPosition
+    let view_position = three.nodes.getViewPosition(uv_pos_ref.clone(), depth_ref.clone(), proj_inv.clone(), b).toVarName("ssrViewPosition")
+    stack = three.nodes.stack_add_to_stack(stack, view_position, - 1i64)
+    let view_pos_ref = ssr_ref("ssrViewPosition", "vec3")
+    let world_position = n._cameraWorldMatrix.clone().mul(three.nodes.vec4_w(view_pos_ref.clone(), three.nodes.float(1.0))).xyz().toVarName("ssrWorldPosition")
+    stack = three.nodes.stack_add_to_stack(stack, world_position, - 1i64)
+    let world_pos_ref = ssr_ref("ssrWorldPosition", "vec3")
+    // viewNormal / viewIncidentDir
+    let view_normal = normal_tex.sample(uv_pos_ref.clone()).node.rgb().toVarName("ssrViewNormal")
+    stack = three.nodes.stack_add_to_stack(stack, view_normal, - 1i64)
+    let view_normal_ref = ssr_ref("ssrViewNormal", "vec3")
+    let view_incident = view_pos_ref.clone().normalize().toVarName("ssrViewIncidentDir")
+    stack = three.nodes.stack_add_to_stack(stack, view_incident, - 1i64)
+    let view_incident_ref = ssr_ref("ssrViewIncidentDir", "vec3")
+    // metalness discard
+    if n.stochastic == false && n._reflectNonMetals == false {
+        match n.metalnessNode {
+            .Some(m) => {
+                stack = three.nodes.stack_add_to_stack(stack, ssr_if(three.nodes.float_node(m.clone()).lessThanEqual(three.nodes.float(0.0)), ssr_discard_body()), - 1i64)
+            },
+            .None => {}
+        }
+    }
+    // roughness / glossiness / border
+    let roughness = match n.roughnessNode {
+        .Some(r) => three.nodes.float_node(r.clone()),
+        .None => three.nodes.float(0.0)
+    }
+    let glossiness = roughness.clone().div(three.nodes.float(0.25)).min(three.nodes.float(1.0)).oneMinus()
+    let hit_border_width = n.screenEdgeFade.clone().mul(glossiness).toConstName("ssrHitBorderWidth")
+    stack = three.nodes.stack_add_to_stack(stack, hit_border_width, - 1i64)
+    let hit_border_width_ref = ssr_ref("ssrHitBorderWidth", "float")
+    let v_dir = view_incident_ref.clone().negate().normalize().toVarName("ssrV")
+    stack = three.nodes.stack_add_to_stack(stack, v_dir, - 1i64)
+    let v_ref = ssr_ref("ssrV", "vec3")
+    // viewReflectDir
+    let reflect_dir_init = if n.stochastic {
+        let res_vec = match resolution.value {
+            .Vec2(v) => v,
+            _ => three.math.Vector2.new(1.0, 1.0)
+        }
+        let noise = three.examples.tsl.utils.bindAnalyticNoise(res_vec, 47i64).sample(uv_node.clone(), n._noiseIndex.clone())
+        let xi = noise.toVarName("ssrXi")
+        stack = three.nodes.stack_add_to_stack(stack, xi, - 1i64)
+        let xi_ref = ssr_ref("ssrXi", "vec4")
+        stack = three.nodes.stack_add_to_stack(stack, xi_ref.clone().z().toVarName("ssrNoiseZ"), - 1i64)
+        let xi_y_mixed = three.nodes.mix_t(xi_ref.clone().y(), three.nodes.float(0.0), n.mirrorBias.clone().mul(xi_ref.clone().w().sqrt()))
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(xi_ref.clone().y(), xi_y_mixed), - 1i64)
+        let dir0 = three.examples.tsl.utils.ggxReflectionSample(view_normal_ref.clone(), v_ref.clone(), roughness.clone(), xi_ref.clone()).toVarName("ssrViewReflectDir")
+        stack = three.nodes.stack_add_to_stack(stack, dir0, - 1i64)
+        let dir_ref = ssr_ref("ssrViewReflectDir", "vec3")
+        let bad_body = three.nodes.stack_node(.None)
+        let xi2 = xi_ref.clone().add(xi_ref.clone().mul(three.nodes.float(7.0))).fract()
+        bad_body = three.nodes.stack_add_to_stack(bad_body, three.nodes.assign_node(dir_ref.clone(), three.examples.tsl.utils.ggxReflectionSample(view_normal_ref.clone(), v_ref.clone(), roughness.clone(), xi2)), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, ssr_if(three.nodes.dot_t(dir_ref.clone(), view_normal_ref.clone()).lessThan(three.nodes.float(0.0)), bad_body), - 1i64)
+        dir_ref
+    } else {
+        three.nodes.reflect_t(view_incident_ref.clone(), view_normal_ref.clone()).normalize().toVarName("ssrViewReflectDir")
+    }
+    stack = three.nodes.stack_add_to_stack(stack, reflect_dir_init, - 1i64)
+    let reflect_dir_ref = ssr_ref("ssrViewReflectDir", "vec3")
+    let spec_dominant_factor = if n.stochastic {
+        three.examples.tsl.utils.getSpecularDominantFactor(three.nodes.dot_t(view_normal_ref.clone(), v_ref.clone()).max(three.nodes.float(0.0)), roughness.clone()).toVarName("ssrSpecDominantFactor")
+    } else {
+        three.nodes.float(1.0).toVarName("ssrSpecDominantFactor")
+    }
+    stack = three.nodes.stack_add_to_stack(stack, spec_dominant_factor, - 1i64)
+    let spec_dominant_ref = ssr_ref("ssrSpecDominantFactor", "float")
+    // maxReflectRayLen / d1viewPosition
+    let max_ray_len = n.maxDistance.clone().div(three.nodes.dot_t(view_incident_ref.clone().negate(), view_normal_ref.clone()).max(three.nodes.float(1e-4))).toVarName("ssrMaxReflectRayLen")
+    stack = three.nodes.stack_add_to_stack(stack, max_ray_len, - 1i64)
+    let max_ray_len_ref = ssr_ref("ssrMaxReflectRayLen", "float")
+    let d1_init = view_pos_ref.clone().add(reflect_dir_ref.clone().mul(max_ray_len_ref.clone())).toVarName("ssrD1ViewPosition")
+    stack = three.nodes.stack_add_to_stack(stack, d1_init, - 1i64)
+    let d1_ref = ssr_ref("ssrD1ViewPosition", "vec3")
+    let near_clip_body = three.nodes.stack_node(.None)
+    let t_clip = near.clone().negate().sub(view_pos_ref.clone().z()).div(reflect_dir_ref.clone().z())
+    near_clip_body = three.nodes.stack_add_to_stack(near_clip_body, three.nodes.assign_node(d1_ref.clone(), view_pos_ref.clone().add(reflect_dir_ref.clone().mul(t_clip))), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, ssr_if(d1_ref.clone().z().greaterThan(near.clone().negate()), near_clip_body), - 1i64)
+    // origin / rayEnd / extent / exitT / end
+    let origin = three.nodes.vec3(uv_pos_ref.clone().x(), uv_pos_ref.clone().y(), depth_ref.clone()).toConstName("ssrOrigin")
+    stack = three.nodes.stack_add_to_stack(stack, origin, - 1i64)
+    let origin_ref = ssr_ref("ssrOrigin", "vec3")
+    let ray_end = three.nodes.getScreenPositionAndDepth(d1_ref.clone(), proj.clone(), b).toConstName("ssrRayEnd")
+    stack = three.nodes.stack_add_to_stack(stack, ray_end, - 1i64)
+    let ray_end_ref = ssr_ref("ssrRayEnd", "vec3")
+    let extent = ray_end_ref.clone().xy().sub(uv_pos_ref.clone()).toConstName("ssrExtent")
+    stack = three.nodes.stack_add_to_stack(stack, extent, - 1i64)
+    let extent_ref = ssr_ref("ssrExtent", "vec2")
+    let exit_tx = extent_ref.clone().x().greaterThanEqual(three.nodes.float(0.0)).select(uv_pos_ref.clone().x().oneMinus(), uv_pos_ref.clone().x())
+    let exit_ty = extent_ref.clone().y().greaterThanEqual(three.nodes.float(0.0)).select(uv_pos_ref.clone().y().oneMinus(), uv_pos_ref.clone().y())
+    let exit_t = three.nodes.vec2(exit_tx, exit_ty).div(extent_ref.clone().abs().max(three.nodes.float(1e-9))).toConstName("ssrExitT")
+    stack = three.nodes.stack_add_to_stack(stack, exit_t, - 1i64)
+    let exit_t_ref = ssr_ref("ssrExitT", "vec2")
+    let end_t = exit_t_ref.clone().x().min(exit_t_ref.clone().y()).min(three.nodes.float(1.0))
+    let end = three.nodes.mix_t(origin_ref.clone(), ray_end_ref.clone(), end_t).toConstName("ssrEnd")
+    stack = three.nodes.stack_add_to_stack(stack, end, - 1i64)
+    let end_ref = ssr_ref("ssrEnd", "vec3")
+    // pixels / rayLen / totalStep
+    let pixels = end_ref.clone().xy().sub(uv_pos_ref.clone()).mul(resolution.clone()).abs().toConstName("ssrPixels")
+    stack = three.nodes.stack_add_to_stack(stack, pixels, - 1i64)
+    let pixels_ref = ssr_ref("ssrPixels", "vec2")
+    let ray_len = pixels_ref.clone().x().max(pixels_ref.clone().y()).max(three.nodes.float(1.0)).toVarName("ssrRayLen")
+    stack = three.nodes.stack_add_to_stack(stack, ray_len, - 1i64)
+    let ray_len_ref = ssr_ref("ssrRayLen", "float")
+    let total_step_node = if n.stochastic {
+        n.quality.clone().clamp(three.nodes.float(0.0), three.nodes.float(1.0)).mul(three.nodes.float(SSR_MAX_STEPS.to_f64())).max(three.nodes.float(1.0))
+    } else {
+        three.nodes.int_node(pixels_ref.clone().x().max(pixels_ref.clone().y()).mul(n.quality.clone().clamp(three.nodes.float(0.0), three.nodes.float(1.0))).trunc().max(three.nodes.float(1.0)))
+    }
+    stack = three.nodes.stack_add_to_stack(stack, total_step_node.toConstName("ssrTotalStep"), - 1i64)
+    let total_step_ref = ssr_ref("ssrTotalStep", if n.stochastic { "float" } else { "int" })
+    let total_step_f = three.nodes.float_node(total_step_ref.clone())
+    let uv_pixel_step_x = three.nodes.vec2(resolution.clone().x().reciprocal(), three.nodes.float(0.0)).toVarName("ssrUvPixelStepX")
+    stack = three.nodes.stack_add_to_stack(stack, uv_pixel_step_x, - 1i64)
+    let uv_pixel_step_x_ref = ssr_ref("ssrUvPixelStepX", "vec2")
+    // output / hit / hitDistance
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVarName("ssrOutput"), - 1i64)
+    let output_ref = ssr_ref("ssrOutput", "vec4")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("ssrHit"), - 1i64)
+    let hit_ref = ssr_ref("ssrHit", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("ssrHitDistance"), - 1i64)
+    let hit_dist_ref = ssr_ref("ssrHitDistance", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.bool(false).toVarName("ssrHitFlag"), - 1i64)
+    let hit_flag_ref = ssr_ref("ssrHitFlag", "bool")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec2_c(0.0, 0.0).toVarName("ssrHitUv"), - 1i64)
+    let hit_uv_ref = ssr_ref("ssrHitUv", "vec2")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("ssrHitRawDepth"), - 1i64)
+    let hit_raw_ref = ssr_ref("ssrHitRawDepth", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("ssrLastS"), - 1i64)
+    let last_s_ref = ssr_ref("ssrLastS", "float")
+    // ---- march loop: k = 1 .. totalStep - 1 ----
+    let k_ref = ssr_ref("k", "int")
+    let body = three.nodes.stack_node(.None)
+    let kf = three.nodes.float_node(k_ref.clone())
+    let s_node = if n.stochastic {
+        three.nodes.max_t(three.nodes.pow_t(kf.clone().add(ssr_ref("ssrNoiseZ", "float")).sub(three.nodes.float(0.5)).div(total_step_f.clone()), three.nodes.float(n._stepExponent.to_f64())), kf.clone().div(ray_len_ref.clone()))
+    } else {
+        kf.clone().div(total_step_f.clone())
+    }
+    let s_var = s_node.toVarName("ssrS")
+    body = three.nodes.stack_add_to_stack(body, s_var, - 1i64)
+    let s_ref = ssr_ref("ssrS", "float")
+    let sample_uv = three.nodes.mix_t(origin_ref.clone().xy(), end_ref.clone().xy(), s_ref.clone()).toVarName("ssrSampleUv")
+    body = three.nodes.stack_add_to_stack(body, sample_uv, - 1i64)
+    let sample_uv_ref = ssr_ref("ssrSampleUv", "vec2")
+    let raw = depth_tex.sample(sample_uv_ref.clone()).node.r()
+    let d_s = three.nodes.projectionDepth(raw.clone(), near.clone(), far.clone(), false).toConstName("ssrSampleDepth")
+    body = three.nodes.stack_add_to_stack(body, d_s, - 1i64)
+    let d_s_ref = ssr_ref("ssrSampleDepth", "float")
+    let vp_s = three.nodes.getViewPosition(sample_uv_ref.clone(), d_s_ref.clone(), proj_inv.clone(), b).toConstName("ssrSampleViewPos")
+    body = three.nodes.stack_add_to_stack(body, vp_s, - 1i64)
+    let vp_s_ref = ssr_ref("ssrSampleViewPos", "vec3")
+    let vp_sx = three.nodes.getViewPosition(sample_uv_ref.clone().add(uv_pixel_step_x_ref.clone()), d_s_ref.clone(), proj_inv.clone(), b).x()
+    let min_thickness = vp_sx.sub(vp_s_ref.clone().x()).mul(three.nodes.float(3.0))
+    let tk = three.nodes.max_t(min_thickness, n.thickness.clone()).toConstName("ssrThicknessK")
+    body = three.nodes.stack_add_to_stack(body, tk, - 1i64)
+    let tk_ref = ssr_ref("ssrThicknessK", "float")
+    // away = pointToLineDistance( vP, viewPosition, d1viewPosition )
+    let away = three.nodes.cross_t(vp_s_ref.clone().sub(view_pos_ref.clone()), vp_s_ref.clone().sub(d1_ref.clone())).length().div(d1_ref.clone().sub(view_pos_ref.clone()).length()).toConstName("ssrAway")
+    body = three.nodes.stack_add_to_stack(body, away, - 1i64)
+    let away_ref = ssr_ref("ssrAway", "float")
+    // tolerance (binary refine: max( tk, distance( rayPointAt( lastS ), rayPointAt( s ) ) ) )
+    let tolerance = if n._binaryRefine {
+        let ray_pt_last = three.nodes.getViewPosition(three.nodes.mix_t(origin_ref.clone().xy(), end_ref.clone().xy(), last_s_ref.clone()), three.nodes.mix_t(origin_ref.clone().z(), end_ref.clone().z(), last_s_ref.clone()), proj_inv.clone(), b)
+        let ray_pt_s = three.nodes.getViewPosition(sample_uv_ref.clone(), three.nodes.mix_t(origin_ref.clone().z(), end_ref.clone().z(), s_ref.clone()), proj_inv.clone(), b)
+        three.nodes.max_t(tk_ref.clone(), ray_pt_last.distance(ray_pt_s))
+    } else {
+        tk_ref.clone()
+    }
+    let ray_depth_s = three.nodes.mix_t(origin_ref.clone().z(), end_ref.clone().z(), s_ref.clone())
+    let in_front = three.nodes.isDepthInFront(ray_depth_s, d_s_ref.clone(), b)
+    let not_bg = three.nodes.isBackgroundDepth(d_s_ref.clone(), b).not()
+    let n_s = normal_tex.sample(sample_uv_ref.clone()).node.rgb()
+    let accept = not_bg.and(away_ref.clone().lessThanEqual(tolerance)).and(three.nodes.dot_t(reflect_dir_ref.clone(), n_s).lessThan(three.nodes.float(0.0)))
+    let accepted = in_front.not().and(accept)
+    let hit_body = three.nodes.stack_node(.None)
+    hit_body = three.nodes.stack_add_to_stack(hit_body, three.nodes.assign_node(hit_flag_ref.clone(), three.nodes.bool(true)), - 1i64)
+    hit_body = three.nodes.stack_add_to_stack(hit_body, three.nodes.assign_node(hit_uv_ref.clone(), sample_uv_ref.clone()), - 1i64)
+    hit_body = three.nodes.stack_add_to_stack(hit_body, three.nodes.assign_node(hit_raw_ref.clone(), raw), - 1i64)
+    hit_body = three.nodes.stack_add_to_stack(hit_body, three.nodes.Break(), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, ssr_if(accepted, hit_body), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(last_s_ref.clone(), s_ref.clone()), - 1i64)
+    let k_params: Vec<three.nodes.LoopParam> = Vec.new()
+    k_params.push(three.nodes.LoopParam { type: "int", name: "k", start: "1", end: "int( ssrTotalStep ) - 1", condition: "<=" })
+    let march_loop = three.nodes.Node.with_kind(.Loop { params: k_params, body: .Some(body) })
+    stack = three.nodes.stack_add_to_stack(stack, march_loop, - 1i64)
+    // ---- If( hitFlag ) ----
+    let hit_if_body = three.nodes.stack_node(.None)
+    let hit_d = three.nodes.projectionDepth(hit_raw_ref.clone(), near.clone(), far.clone(), false).toConstName("ssrHitD")
+    hit_if_body = three.nodes.stack_add_to_stack(hit_if_body, hit_d, - 1i64)
+    let hit_d_ref = ssr_ref("ssrHitD", "float")
+    let vp_hit = three.nodes.getViewPosition(hit_uv_ref.clone(), hit_d_ref.clone(), proj_inv.clone(), b).toVarName("ssrHitViewPos")
+    hit_if_body = three.nodes.stack_add_to_stack(hit_if_body, vp_hit, - 1i64)
+    let vp_hit_ref = ssr_ref("ssrHitViewPos", "vec3")
+    // distancePointPlane = dot( vP - viewPosition, viewNormal )   (JS pointPlaneDistance)
+    let dpp = three.nodes.dot_t(vp_hit_ref.clone().sub(view_pos_ref.clone()), view_normal_ref.clone()).toVarName("ssrDistancePointPlane")
+    hit_if_body = three.nodes.stack_add_to_stack(hit_if_body, dpp, - 1i64)
+    let dpp_ref = ssr_ref("ssrDistancePointPlane", "float")
+    let within_body = three.nodes.stack_node(.None)
+    let reflect_color = color_tex.sample(hit_uv_ref.clone()).node.toConstName("ssrReflectColor")
+    within_body = three.nodes.stack_add_to_stack(within_body, reflect_color, - 1i64)
+    let reflect_color_ref = ssr_ref("ssrReflectColor", "vec4")
+    let weighted_color_init = reflect_color_ref.clone().rgb().mul(reflect_color_ref.clone().a()).toVarName("ssrWeightedColor")
+    let coverage_init = reflect_color_ref.clone().a().toVarName("ssrCoverage")
+    within_body = three.nodes.stack_add_to_stack(within_body, weighted_color_init, - 1i64)
+    within_body = three.nodes.stack_add_to_stack(within_body, coverage_init, - 1i64)
+    let wc_ref = ssr_ref("ssrWeightedColor", "vec3")
+    let cov_ref = ssr_ref("ssrCoverage", "float")
+    if n.stochastic {
+        // borderFactor = computeScreenBorderFactor( hitUv, hitBorderWidth )
+        let border = hit_border_width_ref.clone().max(three.nodes.float(1e-4))
+        let edge_dist = hit_uv_ref.clone().x().min(hit_uv_ref.clone().x().oneMinus()).min(hit_uv_ref.clone().y().min(hit_uv_ref.clone().y().oneMinus()))
+        let border_factor = edge_dist.smoothstep(three.nodes.float(0.0), border).smoothstep(three.nodes.float(0.0), three.nodes.float(1.0)).pow(three.nodes.float(0.125)).toConstName("ssrBorderFactor")
+        within_body = three.nodes.stack_add_to_stack(within_body, border_factor, - 1i64)
+        let bf_ref = ssr_ref("ssrBorderFactor", "float")
+        within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(wc_ref.clone(), wc_ref.clone().mul(bf_ref.clone())), - 1i64)
+        within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(cov_ref.clone(), cov_ref.clone().mul(bf_ref.clone())), - 1i64)
+    } else {
+        let ratio = three.nodes.float(1.0).sub(dpp_ref.clone().div(n.maxDistance.clone())).toVarName("ssrRatio")
+        within_body = three.nodes.stack_add_to_stack(within_body, ratio, - 1i64)
+        let ratio_ref = ssr_ref("ssrRatio", "float")
+        let fade = ratio_ref.clone().mul(ratio_ref.clone()).toConstName("ssrFade")
+        within_body = three.nodes.stack_add_to_stack(within_body, fade, - 1i64)
+        let fade_ref = ssr_ref("ssrFade", "float")
+        within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(wc_ref.clone(), wc_ref.clone().mul(fade_ref.clone())), - 1i64)
+        within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(cov_ref.clone(), cov_ref.clone().mul(fade_ref.clone().min(three.nodes.float(1.0)))), - 1i64)
+    }
+    within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(hit_ref.clone(), three.nodes.float(1.0)), - 1i64)
+    within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(output_ref.clone(), three.nodes.vec4_4(wc_ref.clone().x(), wc_ref.clone().y(), wc_ref.clone().z(), cov_ref.clone())), - 1i64)
+    if n.stochastic {
+        let hit_world = n._cameraWorldMatrix.clone().mul(three.nodes.vec4_w(vp_hit_ref.clone(), three.nodes.float(1.0))).xyz()
+        let hd = world_pos_ref.clone().distance(hit_world).mul(spec_dominant_ref.clone())
+        within_body = three.nodes.stack_add_to_stack(within_body, three.nodes.assign_node(hit_dist_ref.clone(), hd), - 1i64)
+    }
+    hit_if_body = three.nodes.stack_add_to_stack(hit_if_body, ssr_if(dpp_ref.clone().lessThanEqual(n.maxDistance.clone()), within_body), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, ssr_if(hit_flag_ref.clone(), hit_if_body), - 1i64)
+    if n.stochastic {
+        let env_body = three.nodes.stack_node(.None)
+        env_body = three.nodes.stack_add_to_stack(env_body, three.nodes.assign_node(hit_dist_ref.clone(), three.nodes.float(three.examples.tsl.utils.ENV_RAY_LENGTH)), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, ssr_if(hit_ref.clone().equal(three.nodes.float(0.0)), env_body), - 1i64)
+    }
+    // luminance clamp + intensity
+    let lum = output_ref.clone().rgb().dot(three.nodes.vec3_c(0.2126, 0.7152, 0.0722)).max(three.nodes.float(1e-4)).toVarName("ssrLum")
+    stack = three.nodes.stack_add_to_stack(stack, lum, - 1i64)
+    let lum_ref = ssr_ref("ssrLum", "float")
+    let lum_scale = n.maxLuminance.clone().div(lum_ref.clone()).min(three.nodes.float(1.0))
+    let out_rgb = output_ref.clone().rgb().mul(lum_scale).mul(n.intensity.clone())
+    let out_a = output_ref.clone().a().mul(n.intensity.clone())
+    let out = three.nodes.stack_set_output(stack, three.nodes.vec4_4(out_rgb.x().max(three.nodes.float(0.0)), out_rgb.y().max(three.nodes.float(0.0)), out_rgb.z().max(three.nodes.float(0.0)), out_a.max(three.nodes.float(0.0))))
+    out.node_type = .Some("vec4")
+    n._ssrMaterial = .Some(out.clone())
+
+    // blur material: box blur of the SSR target texture
+    let ssr_tex = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    n._blurMaterial = .Some(ssr_box_blur(ssr_tex, n._blurQuality, n._blurSpread.clone()))
+    n._copyMaterial = .Some(ssr_tex.clone())
     if n.stochastic {
         n._hitDistanceNode = .Some(three.nodes.PassTextureNode.new(0u64, 0u64))
     }
     if !n.stochastic && n.roughnessNode.is_some() {
+        n._blurEnabled = true
         n._blurredTextureNode = .Some(three.nodes.PassTextureNode.new(0u64, 0u64))
     }
-    return n._textureNode.clone()
+    return n.getTextureNode()
+}
+
+/// `boxBlur( texture( _ssrRenderTarget.texture ), { size, separation } )` — nested
+/// `Loop( j = -size .. size )` x `Loop( i = -size .. size )` box blur graph:
+/// `sum += tex.sample( uv() + vec2( i, j ) * pixelStep * separation ); return sum / count^2`.
+priv fn ssr_box_blur(tex: three.nodes.TextureNode, size: i64, separation: three.nodes.Node) -> three.nodes.Node {
+    let uv_node = three.nodes.uv(0u64)
+    let pixel_step = three.nodes.vec2_c(1.0 / 512.0, 1.0 / 512.0).toVarName("ssrBlurPixelStep")
+    let stack = three.nodes.stack_node(.None)
+    stack = three.nodes.stack_add_to_stack(stack, pixel_step, - 1i64)
+    let ps_ref = ssr_ref("ssrBlurPixelStep", "vec2")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0).toVarName("ssrBlurSum"), - 1i64)
+    let sum_ref = ssr_ref("ssrBlurSum", "vec4")
+    let j_ref = ssr_ref("j", "int")
+    let i_ref = ssr_ref("i", "int")
+    let inner = three.nodes.stack_node(.None)
+    let off = three.nodes.vec2(i_ref.clone().toFloat(), j_ref.clone().toFloat()).mul(ps_ref.clone()).mul(separation.clone())
+    inner = three.nodes.stack_add_to_stack(inner, three.nodes.assign_node(sum_ref.clone(), sum_ref.clone().add(tex.sample(uv_node.clone().add(off)).node)), - 1i64)
+    let i_params: Vec<three.nodes.LoopParam> = Vec.new()
+    i_params.push(three.nodes.LoopParam { type: "int", start: "-${size}", end: "${size}", condition: "<=" })
+    let inner_loop = three.nodes.Node.with_kind(.Loop { params: i_params, body: .Some(inner) })
+    let outer = three.nodes.stack_node(.None)
+    outer = three.nodes.stack_add_to_stack(outer, inner_loop, - 1i64)
+    let j_params: Vec<three.nodes.LoopParam> = Vec.new()
+    j_params.push(three.nodes.LoopParam { type: "int", name: "j", start: "-${size}", end: "${size}", condition: "<=" })
+    let outer_loop = three.nodes.Node.with_kind(.Loop { params: j_params, body: .Some(outer) })
+    stack = three.nodes.stack_add_to_stack(stack, outer_loop, - 1i64)
+    let count = (size * 2i64 + 1i64).to_f64()
+    let out = three.nodes.stack_set_output(stack, sum_ref.clone().div(three.nodes.float(count * count)))
+    out.node_type = .Some("vec4")
+    return out
+}
+
+priv fn ssr_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
+}
+
+priv fn ssr_if(cond: three.nodes.Node, body: three.nodes.Node) -> three.nodes.Node {
+    let c = three.nodes.ConditionalNode.new(cond, body, .None)
+    return c.node
+}
+
+priv fn ssr_discard_body() -> three.nodes.Node {
+    let b = three.nodes.stack_node(.None)
+    return three.nodes.stack_add_to_stack(b, three.nodes.Discard(.None), - 1i64)
 }
 
 /// `dispose()` — targets and materials.
