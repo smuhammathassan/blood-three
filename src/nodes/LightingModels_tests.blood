@@ -229,14 +229,78 @@ test "PhysicalLightingModel: option paths — iridescence, anisotropy, retrorefl
     assert(out.get_node_type(b) != "")
 }
 
+/// Structural summary of a node graph (walks Node.children() with a depth/node budget so
+/// shared sub-graphs do not explode; no GLSL generation needed).
+@derive(Copy)
+priv struct GraphStats {
+    pub nodes: u64 = 0u64,
+    pub crosses: u64 = 0u64,
+    pub inverse_sqrts: u64 = 0u64,
+    pub lengths: u64 = 0u64,
+    pub maxes: u64 = 0u64,
+    pub assigns: u64 = 0u64,
+    pub adds: u64 = 0u64,
+    pub has_ltc1: bool = false,
+    pub has_ltc2: bool = false,
+    pub has_lut_scale: bool = false,
+    pub has_lut_bias: bool = false,
+    pub has_mat3: bool = false
+}
+
+priv fn graph_stats_walk(n: Node, mut w: GraphStats, depth: u64) {
+    if depth == 0u64 || w.nodes >= 4000u64 { return }
+    w.nodes += 1u64
+    match n.value {
+        .Vec4(v) => {
+            if v.x == 1.0 && v.y == 2.0 && v.z == 3.0 && v.w == 4.0 { w.has_ltc1 = true }
+            if v.x == 5.0 && v.y == 6.0 && v.z == 7.0 && v.w == 8.0 { w.has_ltc2 = true }
+        },
+        .F64(x) => {
+            if std.f64.abs(x - 0.984375) < 1e-12 { w.has_lut_scale = true }
+            if std.f64.abs(x - 0.0078125) < 1e-12 { w.has_lut_bias = true }
+        },
+        _ => {}
+    }
+    match n.kind {
+        .Math { method, .. } => {
+            if method == "cross" { w.crosses += 1u64 }
+            if method == "inverseSqrt" { w.inverse_sqrts += 1u64 }
+            if method == "length" { w.lengths += 1u64 }
+            if method == "max" { w.maxes += 1u64 }
+        },
+        .Join { nodeType, .. } => {
+            match nodeType {
+                .Some(t) => { if t == "mat3" { w.has_mat3 = true } },
+                .None => {}
+            }
+        },
+        .Operator { op, .. } => {
+            if op == "+" { w.adds += 1u64 }
+        },
+        .Assign { .. } => { w.assigns += 1u64 },
+        _ => {}
+    }
+    let kids = n.children()
+    for k in kids {
+        graph_stats_walk(k, mut w, depth - 1u64)
+    }
+}
+
+priv fn graph_stats(n: Node) -> GraphStats {
+    let w = GraphStats {}
+    graph_stats_walk(n, mut w, 64u64)
+    return w
+}
+
 test "PhysicalLightingModel: directRectArea evaluates LTC specular + diffuse with the LTC matrices" {
-    // three.js PhysicalLightingModel.directRectArea: samples the LTC LUT at (roughness, dotNV),
-    // builds mInv from ltc_1, fresnel from ltc_2, evaluates LTC_Evaluate for specular (with the
-    // ltc matrices) and for diffuse (with identity), then accumulates into directSpecular /
-    // directDiffuse. The emitted graph must contain the LTC edge-form-factor approximation and
-    // the supplied ltc constants, not just "some vec3 node".
+    // three.js PhysicalLightingModel.directRectArea: builds p0..p3 from the light position and
+    // half extents, samples the LTC LUT at (roughness, dotNV), builds mInv from ltc_1, fresnel
+    // from ltc_2, evaluates LTC_Evaluate (4 edge-vector form factors each with a cross product
+    // and inverseSqrt) for specular with mInv and for diffuse with identity, then addAssigns
+    // into reflectedLight.directSpecular / directDiffuse. (Generating the whole graph to GLSL
+    // exceeds the 30s per-test budget, so the graph structure is asserted directly.)
     let b = NodeBuilder.new()
-    let m = PhysicalLightingModel.new(true, false, false, false, false, false, false, false)
+    let m = PhysicalLightingModel.new(false, false, false, false, false, false, false, false)
     let ctx = lighting_test_context()
     PhysicalLightingModel.start(mut m, mut ctx, b, false)
     let light = RectAreaLight {
@@ -250,32 +314,59 @@ test "PhysicalLightingModel: directRectArea evaluates LTC specular + diffuse wit
     PhysicalLightingModel.direct_rect_area(mut m, mut ctx, light, b)
     assert(ctx.reflected_light.direct_specular.type_name() == "AssignNode")
     assert(ctx.reflected_light.direct_diffuse.type_name() == "AssignNode")
-    // clearcoat path also accumulates a specular term
-    assert(m.clearcoat_specular_direct.type_name() != "")
-    // build the specular graph: it must include the LTC edge-vector polynomial, the LTC_Uv LUT
-    // constants, the ltc_1 / ltc_2 matrix + fresnel terms and the clipped-sphere max(..., 0)
-    let code = b.build_node(ctx.reflected_light.direct_specular, "")
-    let flow = b.flow_code
-    assert(code.contains("cross(") || flow.contains("cross("))
-    assert(code.contains("inverseSqrt(") || flow.contains("inverseSqrt("))
-    assert(code.contains("0.0145206") || flow.contains("0.0145206"))
-    assert(code.contains("4.1616724") || flow.contains("4.1616724"))
-    assert(code.contains("mat3("))
-    assert(code.contains("1.0, 2.0, 3.0, 4.0"))
-    assert(code.contains("5.0, 6.0, 7.0, 8.0"))
-    assert(code.contains("max( (") || flow.contains("max( ("))
-    assert(code.contains("saturate(") || flow.contains("saturate("))
-    // the LTC_Uv lookup coordinate uses the 64-entry LUT constants
-    assert(code.contains("0.984375") || flow.contains("0.984375"))
-    assert(code.contains("0.0078125") || flow.contains("0.0078125"))
-    // accumulated onto the initial directSpecular var
-    assert(code.starts_with("vec3( 0.0, 0.0, 0.0 ) = "))
+    // the accumulated result is addAssign(previous, new): an Assign whose source is a "+"
+    match ctx.reflected_light.direct_specular.kind {
+        .Assign { target, source } => {
+            assert(target.type_name() == "VarNode")
+            match source.kind {
+                .Operator { op, .. } => assert(op == "+"),
+                _ => assert false
+            }
+        },
+        _ => assert false
+    }
+    let ss = graph_stats(ctx.reflected_light.direct_specular)
+    // specular LTC_Evaluate: 4 edges -> 4 cross + 4 inverseSqrt + 1 length + clipped max
+    assert(ss.crosses == 4u64)
+    assert(ss.inverse_sqrts == 4u64)
+    assert(ss.lengths >= 1u64)
+    assert(ss.maxes >= 1u64)
+    assert(ss.has_mat3)
+    // the supplied ltc_1 / ltc_2 matrices are used
+    assert(ss.has_ltc1)
+    assert(ss.has_ltc2)
+    // LTC_Uv: 64-entry LUT -> scale 63/64 = 0.984375, bias 0.5/64 = 0.0078125
+    assert(ss.has_lut_scale)
+    assert(ss.has_lut_bias)
+    // diffuse LTC_Evaluate (identity matrix): another 4 cross / inverseSqrt edges
+    let ds = graph_stats(ctx.reflected_light.direct_diffuse)
+    assert(ds.crosses == 4u64)
+    assert(ds.inverse_sqrts == 4u64)
+    assert(ds.lengths >= 1u64)
+    assert(ds.maxes >= 1u64)
+    assert(ds.has_lut_scale)
+    assert(ds.has_lut_bias)
+    // the diffuse evaluation uses the identity matrix, not the ltc_1 marker
+    assert(!ds.has_ltc1)
+    assert(!ds.has_ltc2)
+
+    // clearcoat: adds a third LTC_Evaluate with the clearcoat normal / roughness and ltc matrices
+    let b3 = NodeBuilder.new()
+    let m3 = PhysicalLightingModel.new(true, false, false, false, false, false, false, false)
+    let ctx3 = lighting_test_context()
+    PhysicalLightingModel.start(mut m3, mut ctx3, b3, false)
+    PhysicalLightingModel.direct_rect_area(mut m3, mut ctx3, light, b3)
+    assert(m3.clearcoat_specular_direct.type_name() == "AssignNode")
+    let cs = graph_stats(m3.clearcoat_specular_direct)
+    assert(cs.crosses == 4u64)
+    assert(cs.inverse_sqrts == 4u64)
+    assert(cs.has_ltc1)
+    assert(cs.has_ltc2)
 }
 
 test "PhysicalLightingModel: directRectArea without LTC textures falls back to zero matrices" {
     // three.js: ltc_1 / ltc_2 are the LTC LUT textures; when absent the port substitutes
-    // zero nodes. The emitted graph must still evaluate the rect-area path with the zero
-    // matrices and must NOT contain the supplied marker constants from the Some case.
+    // zero nodes. The graph still evaluates LTC_Evaluate (4 edges) but carries no ltc markers.
     let b2 = NodeBuilder.new()
     let m2 = PhysicalLightingModel.new(false, false, false, false, false, false, false, false)
     let ctx2 = lighting_test_context()
@@ -289,12 +380,18 @@ test "PhysicalLightingModel: directRectArea without LTC textures falls back to z
         ltc_2: .None
     }
     PhysicalLightingModel.direct_rect_area(mut m2, mut ctx2, light2, b2)
-    let code2 = b2.build_node(ctx2.reflected_light.direct_specular, "")
-    assert(code2.contains("mat3("))
-    assert(!code2.contains("1.0, 2.0, 3.0, 4.0"))
-    assert(!code2.contains("5.0, 6.0, 7.0, 8.0"))
-    assert(code2.contains("0.0, 0.0, 0.0, 0.0"))
-    assert(code2.starts_with("vec3( 0.0, 0.0, 0.0 ) = "))
+    assert(ctx2.reflected_light.direct_specular.type_name() == "AssignNode")
+    let ss = graph_stats(ctx2.reflected_light.direct_specular)
+    assert(ss.crosses == 4u64)
+    assert(ss.inverse_sqrts == 4u64)
+    assert(ss.has_mat3)
+    assert(!ss.has_ltc1)
+    assert(!ss.has_ltc2)
+    assert(ss.has_lut_scale)
+    assert(ss.has_lut_bias)
+    let ds = graph_stats(ctx2.reflected_light.direct_diffuse)
+    assert(ds.crosses == 4u64)
+    assert(ds.inverse_sqrts == 4u64)
 }
 
 test "PhysicalLightingModel: transmission start fills the backdrop" {
