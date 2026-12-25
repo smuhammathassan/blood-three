@@ -443,10 +443,39 @@ What the Blood renderer does now (w115):
   material is converted through the PMREM generator and the generated PMREM cube is
   bound as the material's `envMap` sampler (tested).
 
+What the Blood renderer does now (w117 — equirectangular background):
+
+- `renderBackground` implements `environments.get(background)` -> `CreateCube`
+  (`WebGLCubeRenderTarget.fromEquirectangularTexture`) for non-blurred equirectangular
+  `scene.background` textures: `ensureBackgroundCubeTarget` allocates a cube render
+  target of size `texture.image.height` (`createEquirectCubeTargetGpu`, texture type /
+  colorSpace / minFilter / magFilter / generateMipmaps copied from the source, mapping
+  mapped to `CubeReflectionMapping` / `CubeRefractionMapping`), registers the
+  `CubemapFromEquirect` copy shader material (`tEquirect` sampler, `equirectUv`
+  lookup), and renders all 6 cube faces through `drawEquirectCubePassGpu` on the
+  pipeline render path (`drawFullscreenQuad` into each face framebuffer; source
+  texture bound with `LinearFilter` during conversion to avoid blurred poles). The
+  generated cube is registered in `environments.cubeMaps` and the background box draw
+  binds the generated cube handle (never the raw source texture). Counters:
+  `backgroundCubeGenerations` / `backgroundCubeReuses` / `backgroundCubeDraws` /
+  `backgroundCubeFramebufferBinds` / `backgroundCubePasses`.
+- Cache entries (`backgroundCubeEntries`, `backgroundCubeTargets`) are keyed by
+  source texture id and record texture version, mapping and `backgroundRotation`;
+  the target is reused when unchanged (same-size target reused and redrawn when the
+  version, mapping or rotation changes). Pre-registered cubes
+  (`environments.registerCube`) still win when no generated entry exists.
+- `backgroundIntensity` / `backgroundRotation` / `backgroundBlurriness` uniforms are
+  passed to the `backgroundCube` shader; blurred equirect (`backgroundBlurriness > 0`)
+  and raw / PMREM cube backgrounds keep using their existing paths.
+- Other texture background kinds: any non-env-mapped `Texture` (including
+  `DataTexture`, `VideoTexture`, `CompressedTexture` with `UVMapping`) is drawn with
+  the plane background shader via its resolved texture id; cube-mapped textures use
+  the box path. Only equirectangular-mapped textures go through the cube conversion.
+  `DataTexture`/`VideoTexture` with equirectangular mapping are converted the same way
+  as any equirect `Texture` (readiness is `source.height > 0`).
+
 Remaining gaps:
 
-- A non-blurred equirectangular `scene.background` (`environments.get(background)` ->
-  `CreateCube` / `WebGLCubeRenderTarget.fromEquirectangularTexture`) still falls back
-  to the source texture id (drawn as a plane) instead of generating a cube render
-  target; cube backgrounds (raw or PMREM) are drawn as cube boxes.
-- Only the recording GL stub (no real GL driver) has been exercised.
+- Only the recording GL stub (no real GL driver) has been exercised; `DataTexture` /
+  `VideoTexture` upload/update paths themselves are not exercised by the background
+  conversion (only their texture descriptors).
