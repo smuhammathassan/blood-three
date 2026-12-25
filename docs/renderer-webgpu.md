@@ -292,7 +292,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated after w109)
+## Remaining gaps (updated after w109; WGSL round 3 w120, w143, w147 status)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -308,7 +308,11 @@ Verified in scratch after w109: **src/renderers/webgpu 184/184**, **common 159/1
 Verified sweep v2 re-check at `cf82aa2`: **webgpu 201/201**, **webgpu/nodes 55/55**,
 **common 161/161**, **renderers 772/772** — 0 failed / 0 refused. The live traversal
 landed in w112/w116 (`nodes/WGSLNodeGraph.blood`); the former
-`WebGPUFrame.blood:547` `view_escapes` refusal is fixed.
+`WebGPUFrame.blood:547` `view_escapes` refusal is fixed. **Sweep v3 (w145, `07043cc`
+dirty tree)**: webgpu 233 blocks / nodes 76 blocks / common 167 blocks; the 3
+WebGPU-area failures at that snapshot (DFG_LUT single binding, distinct WGSL texture
+names, `WebGPURenderer` API surface) were fixed by **w143 `wgslfix`** (WGSLNodeGraph
+31/31) except the API surface, which **w147 `webgpufix`** is fixing (in flight).
 
 What actually remains:
 
@@ -427,34 +431,31 @@ What actually remains:
   fields are built only where the hook table accepts them. `Renderer.setWebGPUBackend`
   takes the pipeline explicitly because Blood cannot `std.mem.replace` a struct
   containing function-pointer fields out of `Renderer`.
-- **AUDIT-38 WGSL / WebGPU gaps (still open)**:
-  - **Unfilterable texture paths emit an undeclared `tsl_coord_*` helper** —
-    `WGSLNodeBuilder.generateWrapFunction` stores the generated
-    `tsl_coord_<wrapS>S_<wrapT>T_2d/3d` function in `b.wrapFunctions` but never
-    emits its body into the shader (`wrapFunctions` is never read; three.js does
-    `nodeCode.build( this )` on the CodeNode). Affects every unfilterable sample
-    (`generateTextureLod`) and every `generateFilteredTexture` path (Nearest/Nearest
-    textures, integer textures, float32 without `float32Filterable`, multisampled,
-    Short/UnsignedShort normalized): the module fails WGSL validation. The unit
-    test only checks `b.wrapFunctions.contains(name)`, not the emitted shader.
-  - **`SetNode` ignores which components are set** — the traversal always places the
-    target components at the leading positions (`"y"` → `vec3(0.9, src.y, src.z)`
-    instead of `vec3(src.x, 0.9, src.z)`; `"yz"`/`"xz"` likewise wrong). three.js
-    inserts the target at `components[0]` and skips the following components. Only
-    `"x"` is covered by tests.
-  - **WebGPU texture format ignores `colorSpace`** — `WebGPUFrame` calls `getFormat`
-    with `transfer: ""` instead of `ColorManagement.getTransfer(texture.colorSpace)`,
-    so an `SRGBColorSpace` texture is uploaded/bound as `rgba8unorm` (no hardware sRGB
-    decode) even though `getFormat` supports `rgba8unorm-srgb`. Same hard-coded `""`
-    for storage textures in `WGSLNodeGraph`.
-  - **WebGPU texture upload is single-face / single-mip / single-layer** —
-    `WebGPUFrame` hard-codes `mip_levels: 1` even when `generateMipmaps` is true, and
-    the `updateTexture` write covers only `height` rows (one face/layer) for cube
-    (`depth = 6`) or array textures.
-- **Known failing test** — none: the previously failing `WGSLNodeBuilder_tests.blood`
-  texture-dimension/gather record test passes (w109 scratch 184/184; sweep v2
-  re-check at `cf82aa2`: webgpu 201/201, webgpu/nodes 55/55; current tree at
-  `6aa7657`: 210 webgpu / 64 webgpu/nodes test blocks).
+- **AUDIT-38 WGSL / WebGPU gaps — fixed** (kept for the record; w120/w122/w143):
+  - unfilterable texture paths emit the `tsl_coord_*` wrap function declarations
+    (`wrapFunctions` are written into the shader; `buildCode` emits the generated
+    helpers) — fixed in w120;
+  - `SetNode` places target components at their named positions (`y`/`z`/`yz`/`xz`)
+    — fixed in w120;
+  - WebGPU texture format uses `color_space_transfer(texture.colorSpace)` so sRGB
+    textures bind as `*-srgb` (same for storage textures) — fixed in w120;
+  - texture upload derives `mip_levels` from `texture.mipmaps` and writes every cube
+    face / array layer with `originZ` — fixed in w120;
+  - cube render target `depthBuffer = false` in the equirect path remains a
+    documented WebGL-side deviation (no visual effect; see
+    [renderer-webgl.md](renderer-webgl.md)).
+- **AUDIT-43 (WebGL quad-pass shader validity, P0/P1)** — not a WebGPU area, but
+  listed here because the same generated-shader tests live in the WebGPU frame
+  suites: open at HEAD `304a3d6`, being fixed by **w148** (in flight); details in
+  [renderer-webgl.md](renderer-webgl.md).
+- **Known failing test** — none in the WebGPU area after w143; the one remaining
+  sweep-v3 failure (`WebGPURenderer API surface`: setAnimationLoop / host bridge /
+  dispose delegate to common Renderer, `WebGPUBackend_tests.blood`) is owned by
+  **w147 `webgpufix`** (in flight at HEAD `304a3d6`). `WebGPURenderer.blood` already
+  has `setAnimationLoop`/`getAnimationLoop`/`setAnimationLoopHost`/`dispose`
+  methods delegating to the embedded common renderer; the failing assertion at
+  `07043cc` is `r.common.info.frame == 1` after one `runAnimationFrame` tick
+  (`3 != 1`), i.e. the frame counter advances too far per tick.
 - **PMREM / equirect background / background blur** — landed on the WebGL renderer
   pipeline (`src/extras/PMREMGenerator.blood`, `BackgroundBlurGenerator.blood`,
   `WebGLRendererPipeline.backgroundBlurEntries` / `backgroundCubeEntries`, w111/w115/

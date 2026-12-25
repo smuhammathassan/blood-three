@@ -219,7 +219,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `6aa7657` + working tree changes)
+## Renderer status and remaining gaps (HEAD `304a3d6` + working tree changes)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is:
@@ -318,6 +318,39 @@ WebGL renderer layer is:
   `WebGLBackground.setClear`, so `setClearColor()` / `setClearAlpha()` / `clear()`
   encode to the output colour space on the canvas and stay linear when a render
   target is bound (premultiplied alpha is applied as in WebGLState).
+
+**Landed after the w110/w113 pass (w134 → w142, w136, `304a3d6`):**
+
+- **w134 / w140 display-node quad passes** (section below): `buildNodeQuadShader`
+  (node graph → GLSL, MRT via `OutputStruct`), `renderNodeMaterialQuad`,
+  `copyTextureToTexture` (GPU `copyTexSubImage2D`/`blitFramebuffer` + CPU DataTexture /
+  CompressedTexture + mipmaps), `NodeFrame` display-node `updateBefore` dispatch,
+  `TemporalReprojectNode.executePlan` / `DenoiseNode.executePlan`, real camera
+  snapshot passed into `executePlan`, PBR quad build options (pipeline lights +
+  lighting model/variants), Denoise resize second filter; `QuadMesh.renderNodeMaterial`,
+  `Bindings.updateFor*`; gl_stub kinds 21–24 + upload hash.
+- **w136 `testbugfix`**: `WebGLTextures` re-uploads when the source fingerprint changes,
+  `WebGLRenderer.initTexture` uses the real texture id + targets, `compile` pushes
+  live `targetScene` lights before scene lights, `WebGLUniforms` uploads recursive
+  struct / struct-array members (WebGLTextures 19/19, WebGLRenderer 16/16, Pipeline
+  33/33, FramePath 5/5, Gaps 9/9, AUDIT33 15/15, Pmrem 17/17, webgl 239/239).
+- **`304a3d6`**: `compilePipeline` targetScene light push order fixed
+  (`WebGLRenderer_tests` 16/16), `EffectComposer` buffer aliasing / `FullScreenQuad.render`
+  / `setRenderTarget` auto view in postprocessing (39/39).
+- **AUDIT-43 (open at HEAD `304a3d6`, w148 in flight)** — the quad-pass API is
+  landed and tested, but the generated shaders still have two P0 validity bugs:
+  **P0-1** `buildNodeQuadShader` emits `b.flow_code`/uniforms/varyings/structs but
+  never declares `b.vars`, so `nodeVarN` temporaries are assigned but undeclared
+  (invalid GLSL on a real driver); **P0-2** Denoise passes whose output struct is
+  wrapped in a `StackNode` are emitted as single-output `gl_FragColor` instead of
+  MRT (`layout(location = N) out`); **P1-1** `renderNodeMaterialQuad` skips textures
+  with id 0 (`if t.id == 0 { continue }`), leaving a literal `sampler2D` in the
+  shader; **P1-2** synthetic quad material ids start at 1 and share the pipeline's
+  material-id tables with real materials; **P1-3** MRT attachments all use
+  `target.texture_options.format` ignoring per-texture formats. The QuadPass tests
+  only check shader substrings and `hasMrt || hasSingle`, so they pass despite these.
+  w148 is fixing them (declare `b.vars`, unwrap Stack-wrapped `OutputStruct` to MRT,
+  id-0 binding, id-table isolation, per-attachment formats).
 
 **Remaining gaps (after w110 + w111 + audit-36 fixes):**
 
@@ -419,7 +452,7 @@ WebGL renderer layer is:
      `p.copiedTextureSrc/Dst`.
   4. `QuadMesh.renderNodeMaterial( pipeline, material_node, target, width, height )`
      binds the material and draws through `renderNodeMaterialQuad`; `QuadMesh.render`
-     still only records the renderer id. `Bindings.updateForRender` /
+     still only records the renderer id (AUDIT-41 item 7, unchanged). `Bindings.updateForRender` /
      `updateForCompute` / `updateSharedForRender` record their passes and counters
      (`renderUpdates`, `computeUpdates`, `sharedUpdates`, last ids).
   `buildNodeQuadShader` receives real `NodeMaterialBuildOptions` from
@@ -437,7 +470,8 @@ WebGL renderer layer is:
   near/far); the denoise second filter is triggered by an input-size change between
   frames (not by a pass-node resize during the same first frame); temporal reproject
   uses the CPU `Reprojection` state (no TSL history node graph); only the recording
-  stub (no real GL driver) has been exercised.
+  stub (no real GL driver) has been exercised. **Generated quad shaders are not yet
+  valid GLSL for the reasons in AUDIT-43 P0-1/P0-2 (w148 in flight).**
 - **PMREM background** — covered by the recording-stub test `PMREM background:
   ENVMAP_TYPE_PMREM define, PMREM handle bound at box draw, lod uniforms`
   (`WebGLRendererPmrem_tests.blood`): a PMREM cube `scene.backgroundTexture` is bound
@@ -448,7 +482,8 @@ WebGL renderer layer is:
 - **Misc** — material arrays / groups, custom sort comparators,
   `Material.onBeforeRender` / `scene.onBeforeRender`, and program variants (full
   re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; only
-  the recording stub (no real GL driver) has been exercised.
+  the recording stub (no real GL driver) has been exercised; AUDIT-43 P0/P1
+  (quad-pass shader validity) open at `304a3d6`, w148 in flight.
 
 ### `scene.environment` / PMREM — implemented (w111)
 

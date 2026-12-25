@@ -2,6 +2,23 @@
 
 ## Verified sweep v3 (w145, HEAD `07043cc`)
 
+> **Post-snapshot status (docs refresh round 3, HEAD `304a3d6` + working tree):** all 5
+> distinct failures recorded in sweep v3 were fixed after the snapshot, and are no
+> longer current:
+> 1. `WebGLRenderer: compile compiles scene materials once and honours targetScene` —
+>    fixed in `304a3d6` (compile pipeline pushes `targetScene` lights into the target
+>    render state before scene lights); `WebGLRenderer_tests` 16/16.
+> 2. `DFG_LUT single texture binding` (`WebGPUFrame_tsl_tests`) — fixed by
+>    `w143-wgslfix` (WGSLNodeGraph 31/31; the DFG_LUT test passes).
+> 3. `WGSLNodeGraph distinct WGSL texture names` — fixed by `w143-wgslfix`.
+> 4. `WebGPURenderer API surface (setAnimationLoop / host bridge / dispose)` —
+>    `w147-webgpufix` in flight at the time of this refresh; not yet landed on `main`.
+> 5. `EffectComposer.setSize/setPixelRatio buffer aliasing` — fixed by `w142-ppfix`
+>    (in `304a3d6`; Postprocessing 39/39).
+>
+> The sweep v3 tables below are kept as recorded at `07043cc` (dirty tree). Test files
+> and blocks have grown since (895 test files / 4,369 blocks; see README "Status").
+
 Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
 `07043cc` **with its working-tree changes** (dirty files at copy time:
 `src/examples/jsm/tsl/display/DenoiseNode.blood`,
