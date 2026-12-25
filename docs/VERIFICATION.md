@@ -1,5 +1,118 @@
 # Verification snapshot — `blood test` by area
 
+## Verified sweep v4 (w173, HEAD `3c106ec`)
+
+Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
+`3c106ec` (clean tree at copy time; shared HEAD moved to `6338a25` — docs-only — during
+the sweep, and the 3 failing tests were re-checked on `6338a25` + the in-flight
+w170/w172 perf working-tree changes and still fail). One `blood test <area> --format=json`
+at a time, each wrapped in `perl -e 'alarm 300; exec @ARGV'`; every area ran
+whole-directory (no per-file batching, no timeouts, no OOM kills, no retries).
+**1035 row-files / 894 distinct test files, 5357 picked / 4309 executed / 5353 passed / 4 failed / 0 refused / 0 skipped**
+(1048 of the passes were cached verdicts from the parent-directory runs in the same
+scratch; `picked = passed + failed + refused`). No stray scratch/probe test files
+(`Probe43_tests`, `Zprobe_tests`, `TmpGraph_tests`, `zz_probe_tests`) were present.
+
+| area | files | picked | executed | passed | failed | refused | skipped | cached | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| area | files | picked | executed | passed | failed | refused | skipped | cached | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| src/math | 24 | 250 | 0 | 250 | 0 | 0 | 0 | 250 | pre-sweep probe run cached (same result) |
+| src/core | 14 | 108 | 108 | 108 | 0 | 0 | 0 | 0 |  |
+| src/objects | 14 | 103 | 103 | 103 | 0 | 0 | 0 | 0 |  |
+| src/cameras | 6 | 36 | 0 | 36 | 0 | 0 | 0 | 36 | cached from pre-sweep probe run |
+| src/scenes | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/lights | 11 | 35 | 35 | 35 | 0 | 0 | 0 | 0 |  |
+| src/geometries | 22 | 89 | 89 | 89 | 0 | 0 | 0 | 0 |  |
+| src/materials | 39 | 115 | 115 | 114 | 1 | 0 | 0 | 0 | incl. nodes; 1 failure (also listed under materials/nodes) |
+| src/materials/nodes | 20 | 77 | 1 | 76 | 1 | 0 | 0 | 76 | same MeshPhysicalNodeMaterial failure |
+| src/textures | 17 | 60 | 60 | 60 | 0 | 0 | 0 | 0 |  |
+| src/animation | 8 | 86 | 86 | 86 | 0 | 0 | 0 | 0 |  |
+| src/loaders | 18 | 52 | 52 | 52 | 0 | 0 | 0 | 0 |  |
+| src/extras | 26 | 122 | 122 | 122 | 0 | 0 | 0 | 0 |  |
+| src/helpers | 13 | 61 | 61 | 61 | 0 | 0 | 0 | 0 |  |
+| src/audio | 5 | 24 | 24 | 24 | 0 | 0 | 0 | 0 |  |
+| src/renderers | 140 | 873 | 873 | 873 | 0 | 0 | 0 | 0 | incl. all subdirs |
+| src/renderers/webgl | 28 | 239 | 10 | 239 | 0 | 0 | 0 | 229 | cached from renderers run |
+| src/renderers/common | 51 | 169 | 23 | 169 | 0 | 0 | 0 | 146 | cached from renderers run |
+| src/renderers/webgpu | 37 | 239 | 4 | 239 | 0 | 0 | 0 | 235 | cached from renderers run |
+| src/renderers/webgpu/nodes | 5 | 76 | 0 | 76 | 0 | 0 | 0 | 76 | cached from renderers run |
+| src/nodes | 159 | 539 | 539 | 538 | 1 | 0 | 0 | 0 | 1 failure, see below |
+| src/examples/jsm/animation | 2 | 5 | 5 | 5 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/capabilities | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/controls | 9 | 95 | 95 | 95 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/csm | 4 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/curves | 5 | 38 | 38 | 38 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/effects | 4 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/environments | 3 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/exporters | 8 | 55 | 55 | 55 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/generators | 7 | 36 | 36 | 36 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/geometries | 8 | 35 | 35 | 35 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/gpgpu | 3 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/helpers | 14 | 74 | 74 | 74 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/inspector | 15 | 135 | 135 | 135 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/interaction | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/interactive | 2 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lighting | 2 | 15 | 15 | 15 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lights | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lines | 7 | 36 | 36 | 36 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/loaders | 57 | 346 | 346 | 346 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/materials | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/math | 11 | 39 | 39 | 39 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/misc | 17 | 63 | 63 | 63 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/modifiers | 4 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/objects | 13 | 75 | 75 | 75 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/offscreen | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/physics | 3 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/pipelines | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/postprocessing | 25 | 105 | 105 | 105 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/renderers | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/shaders | 35 | 85 | 85 | 85 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/textures | 1 | 2 | 2 | 2 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/transpiler | 2 | 24 | 24 | 24 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/tsl | 74 | 466 | 466 | 465 | 1 | 0 | 0 | 0 | whole-dir 32 s; 1 failure, see below |
+| src/examples/jsm/utils | 15 | 93 | 93 | 93 | 0 | 0 | 0 | 0 | whole-dir 17 s (no OOM this time) |
+| src/examples/jsm/webxr | 14 | 30 | 30 | 30 | 0 | 0 | 0 | 0 |  |
+| **TOTAL** | **1035** | **5357** | **4309** | **5353** | **4** | **0** | **0** | **1048** | 894 distinct test files |
+
+Notes:
+- `files` is the per-row sum; parent `src/renderers`, `src/materials` and
+  `src/renderers/webgpu` rows include their subdirectories (whose rows are cached
+  re-runs), hence 1035 rows vs 894 distinct covered test files. 898 `*_tests.blood`
+  are in the tree: 3 top-level files are not covered (`src/Three_tests.blood`,
+  `src/utils_tests.blood`, `src/examples/jsm/Addons_tests.blood`) and
+  `src/examples/demo/SceneDemo_tests.blood` is outside the listed areas — run
+  separately it passed **8/8** (1 file, 0 failed, 0 cached). `src/web` has no tests.
+- Whole sweep wall time was ~10 min (the scratch started with a cold verdict cache);
+  largest areas: `src/renderers` 68 s, `src/nodes` 36 s, `jsm/tsl` 32 s, `jsm/loaders` 26 s.
+- Delta vs sweep v3 (5136 picked / 5127 passed / 9 failed): **+221 picked, +226 passed,
+  +1 distinct test file covered**; test waves landed since v3: ShaderValidity 9,
+  TslEmitHardening, VolumetricLightingModel 6, w162 (50 files) + w164 (19 files),
+  postprocessing 84→105, shaders 43→85, jsm/objects 59→75, curves 26→38,
+  geometries 27→35, webgpu 233→239, common 167→169, renderers 843→873,
+  nodes 521→539, tsl 408→466, extras 119→122, utils 89→93, math 249→250.
+- `jsm/utils` no longer OOMs whole-directory (17 s; v3 needed 3 batches of 5).
+
+### Remaining failures at `3c106ec` / re-checked at `6338a25` (dirty perf tree) — 3 distinct tests (4 failed rows)
+
+All three are **stale test expectations left by w156 (`06c237b`)**, which changed
+`MathNode.saturate` to lower to `clamp( value, 0.0, 1.0 )` (GLSL has no `saturate`
+builtin). They assert the old `"saturate"` method name / emitted `saturate(` text; the
+port's emitted GLSL is valid and no runtime behaviour is wrong. Not fixed in this
+docs-only task (tests/src untouched).
+
+| area | test | location | detail |
+|---|---|---|---|
+| materials / materials/nodes | MeshPhysicalNodeMaterial: anisotropy normalisation, saturation and TBN vectors | src/materials/nodes/MeshPhysicalNodeMaterial_tests.blood:111 | `"clamp" != "saturate"` — asserts `aniso.kind.Math.method == "saturate"`, now `"clamp"` |
+| nodes | Schlick_to_F0 builds a Node | src/nodes/Schlick_to_F0_tests.blood:42 | assert failed — expects `saturate( ( 1.0 - 0.5 ) )` in emitted code; now emitted as `clamp(...)` |
+| examples/jsm/tsl | TileShadowNodeHelper: vertex and output nodes generate GLSL | src/examples/jsm/tsl/shadows/TileShadowNodeHelper_tests.blood:104 | assert failed — expects `otext.contains("saturate(")`; now emitted as `clamp(...)` |
+
+### Remaining refusals at `3c106ec`: **0**
+
+All areas exited with `refused=0` and no refusal entries in the JSON output.
+
+---
+
 ## Verified sweep v3 (w145, HEAD `07043cc`)
 
 > **Post-snapshot status (docs refresh round 4, HEAD `1d84531`, 2026-12-26):** all 5
