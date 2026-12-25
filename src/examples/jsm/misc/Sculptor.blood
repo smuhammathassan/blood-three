@@ -1,0 +1,1225 @@
+/// Port of three/examples/jsm/misc/Sculptor.js (three.js r189dev).
+/// Sculptor: stroke-driven sculpting controller for a single-material Mesh with a
+/// BufferGeometry. Owns a SculptorMesh, picks faces with its octree, applies the
+/// active brush tool (optionally with dynamic subdivision/decimation) and syncs
+/// the result back into the Mesh geometry.
+///
+/// Port notes / gaps:
+/// - No DOM: `connect(element)` / `disconnect()` pointer listeners are replaced by
+///   `setViewportRect(left, top, width, height)` plus explicit
+///   `pointerDown(clientX, clientY, pointerId, button, isPrimary)`,
+///   `pointerMove(clientX, clientY, pointerId)` and `pointerUp(pointerId)` calls
+///   (the bodies of `_onPointerDown` / `_onPointerMove` / `_onPointerUp`).
+///   `disconnect()` just ends the active stroke. Without a rect, pointer-coordinate
+///   calls return false (JS throws).
+/// - `EventDispatcher` is embedded (`dispatcher`) and `addEventListener` /
+///   `removeEventListener` / `hasEventListener` / `dispatchEvent` are forwarded.
+///   Events are `three.core.Event { kind: "start" | "change" | "end" }`.
+/// - `camera` is a `three.cameras.Camera` value (build it with
+///   `Camera.fromPerspectiveCamera(pcam)`); it is a snapshot, so callers refresh it
+///   with `setCamera(camera)` after moving the camera. Likewise the Mesh is owned by
+///   value (`s.mesh`); `getMesh()` hands back a copy.
+/// - No exceptions: validation failures return `false` (`setTool`, `setSize`,
+///   `setStrength`, `setDetail`, `pickFromRay`, `strokeFromRay`, ...); a Mesh whose
+///   geometry is rejected by `SculptorMesh.initFromGeometry` leaves `isValid()`
+///   false. `SkinnedMesh` / `InstancedMesh` / `BatchedMesh` / multi-material checks
+///   are type-level in Blood and do not exist.
+/// - `strokeFromRay(ray, worldRadius)` becomes
+///   `strokeFromRay(origin: Vector3, direction: Vector3, worldRadius)` (same for
+///   `pickFromRay`).
+/// - Buffer sharing: Blood attributes own their arrays, so `_syncGeometry` always
+///   replaces the geometry's `position`, `normal` and `index` attributes with fresh
+///   arrays carrying `version + 1` (the JS `replace*` branch) instead of sharing the
+///   SculptorMesh typed arrays; update ranges are therefore not needed for those
+///   attributes (the `addVertexUpdateRanges` helper is still provided).
+///   The geometry object itself is never swapped/disposed.
+/// - Optional-argument forms get suffixed wrappers: `_intersectionRayMesh(x, y)`
+///   computes the picking matrices, `_intersectionRayMeshScaled(x, y, scale2)` takes
+///   them; `_applyStroke(delta)` (JS default 0).
+/// - `setViewportRect` replaces `domElement.getBoundingClientRect()`.
+namespace three.examples.misc
+
+const SC_MAX_FLOAT32: f64 = 3.4028234663852886e38
+const SC_MAX_UPDATE_RANGES: u64 = 8u64
+const SC_MAX_UPDATE_GAP_COMPONENTS: u64 = 96u64
+const SC_STAMP_SPACING_RATIO: f64 = 0.15
+const SC_TOPOLOGY_HYSTERESIS2: f64 = 2.05 * 2.05
+const SC_UNIFORM_SCALE_TOLERANCE: f64 = 1e-10
+const SC_CLAY_OFFSET_RATIO: f64 = 0.1
+
+@derive(Copy)
+pub struct ToolSetting {
+    pub size: f64 = 50.0
+    pub strength: f64 = 0.5
+    pub negative: bool = false
+}
+
+pub struct Sculptor {
+    pub dispatcher: three.core.EventDispatcher = three.core.EventDispatcher.new()
+    pub _toolSettings: Vec<ToolSetting> = Vec.new()
+    pub _tool: str = "clay"
+    pub _size: f64 = 50.0
+    pub _strength: f64 = 0.5
+    pub _negative: bool = false
+    pub _detail: f64 = 0.75
+    pub mesh: three.objects.Mesh = three.objects.Mesh.new_default()
+    pub camera: three.cameras.Camera = three.cameras.Camera.new()
+    pub enabled: bool = true
+    pub mirrorAxis: str = "none"
+    pub _sculptMesh: SculptorMesh = SculptorMesh.new()
+    pub _sculpting: bool = false
+    pub _activePointerId: Option<u64> = .None
+    pub _lastPointerX: f64 = 0.0
+    pub _lastPointerY: f64 = 0.0
+    pub _hitFace: i64 = -1i64
+    pub _rayOrigin: [f64; 3] = [0.0, 0.0, 0.0]
+    pub _rayDirection: [f64; 3] = [0.0, 0.0, 0.0]
+    pub _hitPoint: [f64; 3] = [0.0, 0.0, 0.0]
+    pub _hitNormal: [f64; 3] = [0.0, 0.0, 0.0]
+    pub _localRadius2: f64 = 0.0
+    pub _worldRadius2: f64 = 0.0
+    pub _dragDirection: [f64; 3] = [0.0, 0.0, 0.0]
+    /// Replaces `domElement.getBoundingClientRect()`; `hasRect` = rect available.
+    pub hasRect: bool = false
+    pub rectLeft: f64 = 0.0
+    pub rectTop: f64 = 0.0
+    pub rectWidth: f64 = 1.0
+    pub rectHeight: f64 = 1.0
+    pub _lastTopologyVersion: i64 = -1i64
+    pub _dirtyVertices: Vec<u64> = Vec.new()
+    pub _geometrySynced: bool = false
+    pub _boundsDirty: bool = false
+    pub _matInverse: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+}
+
+// ---------------------------------------------------------------------------
+// module helpers
+// ---------------------------------------------------------------------------
+
+priv fn sc_isFinite(x: f64) -> bool {
+    !std.f64.is_nan(x) && x != std.f64.INFINITY && x != -std.f64.INFINITY
+}
+
+priv fn sc_hypot3(a: f64, b: f64, c: f64) -> f64 {
+    std.f64.hypot(std.f64.hypot(a, b), c)
+}
+
+/// Index into the TOOL_DEFAULTS table (clay, brush, inflate, smooth, flatten,
+/// pinch, crease, drag, scale) or `.None` for an unknown tool name.
+pub fn sc_toolIndex(name: str) -> Option<u64> {
+    if name == "clay" { return .Some(0u64) }
+    if name == "brush" { return .Some(1u64) }
+    if name == "inflate" { return .Some(2u64) }
+    if name == "smooth" { return .Some(3u64) }
+    if name == "flatten" { return .Some(4u64) }
+    if name == "pinch" { return .Some(5u64) }
+    if name == "crease" { return .Some(6u64) }
+    if name == "drag" { return .Some(7u64) }
+    if name == "scale" { return .Some(8u64) }
+    .None
+}
+
+pub fn sc_toolName(index: u64) -> str {
+    if index == 0u64 { return "clay" }
+    if index == 1u64 { return "brush" }
+    if index == 2u64 { return "inflate" }
+    if index == 3u64 { return "smooth" }
+    if index == 4u64 { return "flatten" }
+    if index == 5u64 { return "pinch" }
+    if index == 6u64 { return "crease" }
+    if index == 7u64 { return "drag" }
+    if index == 8u64 { return "scale" }
+    ""
+}
+
+priv fn sc_defaultSettings() -> Vec<ToolSetting> {
+    let v = Vec.new<ToolSetting>()
+    v.push(ToolSetting { size: 50.0, strength: 0.5, negative: false })
+    v.push(ToolSetting { size: 50.0, strength: 0.5, negative: false })
+    v.push(ToolSetting { size: 50.0, strength: 0.3, negative: false })
+    v.push(ToolSetting { size: 50.0, strength: 0.75, negative: false })
+    v.push(ToolSetting { size: 50.0, strength: 0.75, negative: true })
+    v.push(ToolSetting { size: 50.0, strength: 0.75, negative: false })
+    v.push(ToolSetting { size: 25.0, strength: 0.75, negative: true })
+    v.push(ToolSetting { size: 150.0, strength: 0.5, negative: false })
+    v.push(ToolSetting { size: 50.0, strength: 0.5, negative: false })
+    v
+}
+
+/// `validateRayTool(tool)`: false for "drag" and "scale" (JS throws).
+pub fn sc_validateRayTool(tool: str) -> bool {
+    tool != "drag" && tool != "scale"
+}
+
+/// `compactDirtyVertices(vertices, vertexCount)`: sorts, dedupes and drops
+/// out-of-range entries in place. Returns true when any vertex remains.
+pub fn compactDirtyVertices(mut vertices: Vec<u64>, vertexCount: u64) -> bool {
+    vertices.sort()
+    let mut_writeIndex: u64 = 0u64
+    let mut_previous: i64 = -1i64
+    let mut_i: u64 = 0u64
+    while mut_i < vertices.len() {
+        let vertex = vertices[mut_i]
+        if vertex >= vertexCount {
+            break
+        }
+        if vertex.to_i64() != mut_previous {
+            vertices[mut_writeIndex] = vertex
+            mut_writeIndex += 1u64
+            mut_previous = vertex.to_i64()
+        }
+        mut_i += 1u64
+    }
+    vertices.truncate(mut_writeIndex)
+    mut_writeIndex > 0u64
+}
+
+/// `addVertexUpdateRanges(attribute, vertices)`: turns a sorted dirty-vertex list
+/// into merged component ranges (3 components per vertex) on a BufferAttribute.
+pub fn addVertexUpdateRanges(mut attribute: three.core.BufferAttribute, vertices: Vec<u64>) {
+    if vertices.len() == 0u64 {
+        return
+    }
+    let mut_start = vertices[0]
+    let mut_previous = mut_start
+    let mut_i: u64 = 1u64
+    while mut_i < vertices.len() {
+        let current = vertices[mut_i]
+        if current != mut_previous {
+            if current != mut_previous + 1u64 {
+                attribute.addUpdateRange(mut_start * 3u64, (mut_previous - mut_start + 1u64) * 3u64)
+                mut_start = current
+            }
+            mut_previous = current
+        }
+        mut_i += 1u64
+    }
+    attribute.addUpdateRange(mut_start * 3u64, (mut_previous - mut_start + 1u64) * 3u64)
+    let ranges = attribute.updateRanges
+    // insertion sort by start (ranges are usually already ordered)
+    let mut_a: u64 = 1u64
+    while mut_a < ranges.len() {
+        let mut_b = mut_a
+        while mut_b > 0u64 && ranges[mut_b - 1u64].start > ranges[mut_b].start {
+            let tmp = ranges[mut_b - 1u64]
+            ranges[mut_b - 1u64] = ranges[mut_b]
+            ranges[mut_b] = tmp
+            mut_b -= 1u64
+        }
+        mut_a += 1u64
+    }
+    let mut_writeIndex: u64 = 0u64
+    let mut_i2: u64 = 1u64
+    while mut_i2 < ranges.len() {
+        let previousRange = ranges[mut_writeIndex]
+        let range = ranges[mut_i2]
+        let previousEnd = previousRange.start + previousRange.count
+        if range.start > previousEnd && range.start - previousEnd <= SC_MAX_UPDATE_GAP_COMPONENTS {
+            let endA = previousEnd
+            let endB = range.start + range.count
+            ranges[mut_writeIndex].count = (if endA > endB { endA } else { endB }) - previousRange.start
+        } else if range.start <= previousEnd {
+            let endA = previousEnd
+            let endB = range.start + range.count
+            ranges[mut_writeIndex].count = (if endA > endB { endA } else { endB }) - previousRange.start
+        } else {
+            mut_writeIndex += 1u64
+            ranges[mut_writeIndex] = range
+        }
+        mut_i2 += 1u64
+    }
+    ranges.truncate(mut_writeIndex + 1u64)
+    if ranges.len() <= SC_MAX_UPDATE_RANGES {
+        return
+    }
+    let splitIndices = Vec.new<u64>()
+    let mut_i3: u64 = 1u64
+    while mut_i3 < ranges.len() {
+        splitIndices.push(mut_i3)
+        mut_i3 += 1u64
+    }
+    // sort split indices by descending gap
+    let mut_s: u64 = 1u64
+    while mut_s < splitIndices.len() {
+        let mut_t = mut_s
+        while mut_t > 0u64 {
+            let a = splitIndices[mut_t - 1u64]
+            let b = splitIndices[mut_t]
+            let gapA = ranges[a].start - ranges[a - 1u64].start - ranges[a - 1u64].count
+            let gapB = ranges[b].start - ranges[b - 1u64].start - ranges[b - 1u64].count
+            if gapB > gapA {
+                splitIndices[mut_t - 1u64] = b
+                splitIndices[mut_t] = a
+                mut_t -= 1u64
+            } else {
+                break
+            }
+        }
+        mut_s += 1u64
+    }
+    splitIndices.truncate(SC_MAX_UPDATE_RANGES - 1u64)
+    splitIndices.sort()
+    let mut_writeIndex2: u64 = 0u64
+    let mut_splitIndex: u64 = 0u64
+    let mut_i4: u64 = 1u64
+    while mut_i4 < ranges.len() {
+        let range = ranges[mut_i4]
+        let mut_isSplit = false
+        if mut_splitIndex < splitIndices.len() && mut_i4 == splitIndices[mut_splitIndex] {
+            mut_isSplit = true
+        }
+        if mut_isSplit {
+            mut_writeIndex2 += 1u64
+            ranges[mut_writeIndex2] = range
+            mut_splitIndex += 1u64
+        } else {
+            let previousRange = ranges[mut_writeIndex2]
+            let endA = previousRange.start + previousRange.count
+            let endB = range.start + range.count
+            ranges[mut_writeIndex2].count = (if endA > endB { endA } else { endB }) - previousRange.start
+        }
+        mut_i4 += 1u64
+    }
+    ranges.truncate(mut_writeIndex2 + 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// constructor / lifecycle
+// ---------------------------------------------------------------------------
+
+/// `new Sculptor(mesh, camera)`. `mesh.geometry` must be a BufferGeometry with a
+/// valid triangle position/index layout; otherwise `isValid()` is false.
+pub fn Sculptor.new(move mesh: three.objects.Mesh, camera: three.cameras.Camera) -> Sculptor {
+    let s = Sculptor {
+        _toolSettings: sc_defaultSettings(),
+        mesh: mesh,
+        camera: camera
+    }
+    s._sculptMesh.initFromGeometry(s.mesh.geometry)
+    s._prepareGeometry()
+    s._syncGeometry()
+    s._computeExactBounds()
+    s
+}
+
+/// True when the Mesh geometry was accepted by `SculptorMesh.initFromGeometry`.
+pub fn Sculptor.isValid(s: Sculptor) -> bool {
+    s._sculptMesh.getNbVertices() > 0u64
+}
+
+pub fn Sculptor.addEventListener(mut s: Sculptor, kind: str, listener: fn(three.core.Event)) -> u64 {
+    s.dispatcher.addEventListener(kind, listener)
+}
+
+pub fn Sculptor.removeEventListener(mut s: Sculptor, kind: str, id: u64) {
+    s.dispatcher.removeEventListener(kind, id)
+}
+
+pub fn Sculptor.hasEventListener(s: Sculptor, kind: str, id: u64) -> bool {
+    s.dispatcher.hasEventListener(kind, id)
+}
+
+pub fn Sculptor.dispatchEvent(mut s: Sculptor, event: three.core.Event) {
+    s.dispatcher.dispatchEvent(event)
+}
+
+/// Replaces the snapshot of the camera used for unproject/project.
+pub fn Sculptor.setCamera(mut s: Sculptor, camera: three.cameras.Camera) {
+    s.camera = camera
+}
+
+/// Copy of the owned Mesh (mesh transforms edited through this copy are not kept).
+pub fn Sculptor.getMesh(s: Sculptor) -> three.objects.Mesh {
+    s.mesh.clone()
+}
+
+/// `setViewportRect(left, top, width, height)`: the viewport rectangle that
+/// `getBoundingClientRect()` would have returned (CSS pixels).
+pub fn Sculptor.setViewportRect(mut s: Sculptor, left: f64, top: f64, width: f64, height: f64) {
+    s.hasRect = true
+    s.rectLeft = left
+    s.rectTop = top
+    s.rectWidth = width
+    s.rectHeight = height
+}
+
+/// `disconnect()`: ends the current stroke (no DOM listeners to remove).
+pub fn Sculptor.disconnect(mut s: Sculptor) {
+    s.endStroke()
+    s.hasRect = false
+    s._clearHit()
+}
+
+pub fn Sculptor.dispose(mut s: Sculptor) {
+    s.disconnect()
+}
+
+pub fn Sculptor._prepareGeometry(mut s: Sculptor) {
+    let geometry = three.core.BufferGeometry.new()
+    geometry.name = s.mesh.geometry.name.clone()
+    s.mesh.geometry = geometry
+}
+
+// ---------------------------------------------------------------------------
+// projection helpers
+// ---------------------------------------------------------------------------
+
+pub fn Sculptor._unproject(s: Sculptor, clientX: f64, clientY: f64, z: f64, mut target: three.math.Vector3) -> bool {
+    if !s.hasRect {
+        return false
+    }
+    let x = ((clientX - s.rectLeft) / s.rectWidth) * 2.0 - 1.0
+    let y = -((clientY - s.rectTop) / s.rectHeight) * 2.0 + 1.0
+    target.set(x, y, z)
+    target.unprojectCamera(s.camera)
+    true
+}
+
+pub fn Sculptor._project(s: Sculptor, point: three.math.Vector3, mut target: three.math.Vector3) -> bool {
+    if !s.hasRect {
+        return false
+    }
+    target.to_copy(point)
+    target.projectCamera(s.camera)
+    target.x = (target.x * 0.5 + 0.5) * s.rectWidth + s.rectLeft
+    target.y = (-target.y * 0.5 + 0.5) * s.rectHeight + s.rectTop
+    true
+}
+
+pub fn Sculptor._updatePointerRay(s: Sculptor, clientX: f64, clientY: f64) -> bool {
+    let reversed = three.cameras.Camera.reversedDepth(s.camera)
+    let nearDepth: f64 = if reversed { 1.0 } else { if s.camera.coordinateSystem == three.constants.WebGPUCoordinateSystem { 0.0 } else { -1.0 } }
+    let farDepth: f64 = if reversed { 0.0 } else { 1.0 }
+    let directionDepth = nearDepth + (farDepth - nearDepth) * 0.1
+    let mut_nearWorld = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let mut_farWorld = three.math.Vector3.new(0.0, 0.0, 0.0)
+    if !s._unproject(clientX, clientY, nearDepth, mut mut_nearWorld) {
+        return false
+    }
+    if !s._unproject(clientX, clientY, directionDepth, mut mut_farWorld) {
+        return false
+    }
+    let mut_nearLocal = mut_nearWorld.clone()
+    mut_nearLocal.applyMatrix4(s._matInverse)
+    let mut_farLocal = mut_farWorld.clone()
+    mut_farLocal.applyMatrix4(s._matInverse)
+    s._rayOrigin = [mut_nearLocal.x, mut_nearLocal.y, mut_nearLocal.z]
+    s._rayDirection = [mut_farLocal.x - mut_nearLocal.x, mut_farLocal.y - mut_nearLocal.y, mut_farLocal.z - mut_nearLocal.z]
+    let length = sc_hypot3(s._rayDirection[0], s._rayDirection[1], s._rayDirection[2])
+    if length == 0.0 || !sc_isFinite(length) {
+        return false
+    }
+    s._rayDirection[0] /= length
+    s._rayDirection[1] /= length
+    s._rayDirection[2] /= length
+    true
+}
+
+/// `_updateMeshMatrix()`: validates a uniform, shear-free, non-zero world scale,
+/// stores the inverse world matrix and returns the mean squared scale (0 on error,
+/// where JS throws).
+pub fn Sculptor._updateMeshMatrix(mut s: Sculptor) -> f64 {
+    let _ = three.core.Object3D.updateWorldMatrix(mut s.mesh.object, true, false, false)
+    let elements = s.mesh.object.matrixWorld.elements
+    let sx2 = elements[0] * elements[0] + elements[1] * elements[1] + elements[2] * elements[2]
+    let sy2 = elements[4] * elements[4] + elements[5] * elements[5] + elements[6] * elements[6]
+    let sz2 = elements[8] * elements[8] + elements[9] * elements[9] + elements[10] * elements[10]
+    let scaleMax2 = if sx2 > sy2 { (if sx2 > sz2 { sx2 } else { sz2 }) } else { (if sy2 > sz2 { sy2 } else { sz2 }) }
+    let scaleMin2 = if sx2 < sy2 { (if sx2 < sz2 { sx2 } else { sz2 }) } else { (if sy2 < sz2 { sy2 } else { sz2 }) }
+    let tolerance = scaleMax2 * SC_UNIFORM_SCALE_TOLERANCE
+    let dotXY = elements[0] * elements[4] + elements[1] * elements[5] + elements[2] * elements[6]
+    let dotXZ = elements[0] * elements[8] + elements[1] * elements[9] + elements[2] * elements[10]
+    let dotYZ = elements[4] * elements[8] + elements[5] * elements[9] + elements[6] * elements[10]
+    if !sc_isFinite(scaleMin2) || !sc_isFinite(scaleMax2) || !sc_isFinite(dotXY) || !sc_isFinite(dotXZ) || !sc_isFinite(dotYZ) ||
+        scaleMin2 <= std.f64.EPSILON || scaleMax2 - scaleMin2 > tolerance ||
+        std.f64.abs(dotXY) > tolerance || std.f64.abs(dotXZ) > tolerance || std.f64.abs(dotYZ) > tolerance {
+        return 0.0
+    }
+    s._matInverse.to_copy(s.mesh.object.matrixWorld)
+    s._matInverse.invert()
+    (sx2 + sy2 + sz2) / 3.0
+}
+
+pub fn Sculptor._updatePickingMatrices(mut s: Sculptor) -> f64 {
+    let scale2 = s._updateMeshMatrix()
+    let _ = three.cameras.Camera.updateWorldMatrix(mut s.camera, true, false, false)
+    scale2
+}
+
+pub fn Sculptor._clearHit(mut s: Sculptor) {
+    s._hitFace = -1i64
+    s._localRadius2 = 0.0
+    s._worldRadius2 = 0.0
+    s._hitPoint = [0.0, 0.0, 0.0]
+    s._hitNormal = [0.0, 0.0, 0.0]
+}
+
+pub fn Sculptor._pickClosestFace(mut s: Sculptor, rayOrigin: [f64; 3], rayDirection: [f64; 3]) -> bool {
+    let candidateFaces = s._sculptMesh.intersectRay(rayOrigin, rayDirection)
+    let mut_distance = std.f64.INFINITY
+    s._hitFace = -1i64
+    let tmpInter: [f64; 3] = [0.0, 0.0, 0.0]
+    let mut_i: u64 = 0u64
+    while mut_i < candidateFaces.len() {
+        let faceIndex = candidateFaces[mut_i]
+        let faceOffset = faceIndex * 4u64
+        let offset1 = s._sculptMesh._facesABCD[faceOffset] * 3u64
+        let offset2 = s._sculptMesh._facesABCD[faceOffset + 1u64] * 3u64
+        let offset3 = s._sculptMesh._facesABCD[faceOffset + 2u64] * 3u64
+        let v1: [f64; 3] = [s._sculptMesh._verticesXYZ[offset1], s._sculptMesh._verticesXYZ[offset1 + 1u64], s._sculptMesh._verticesXYZ[offset1 + 2u64]]
+        let v2: [f64; 3] = [s._sculptMesh._verticesXYZ[offset2], s._sculptMesh._verticesXYZ[offset2 + 1u64], s._sculptMesh._verticesXYZ[offset2 + 2u64]]
+        let v3: [f64; 3] = [s._sculptMesh._verticesXYZ[offset3], s._sculptMesh._verticesXYZ[offset3 + 1u64], s._sculptMesh._verticesXYZ[offset3 + 2u64]]
+        let hitDistance = intersectionRayTriangle(rayOrigin, rayDirection, v1, v2, v3, mut tmpInter)
+        if hitDistance >= 0.0 && hitDistance < mut_distance {
+            mut_distance = hitDistance
+            s._hitPoint = [tmpInter[0], tmpInter[1], tmpInter[2]]
+            s._hitFace = faceIndex.to_i64()
+        }
+        mut_i += 1u64
+    }
+    s._hitFace != -1i64
+}
+
+pub fn Sculptor._intersectionRayMesh(mut s: Sculptor, clientX: f64, clientY: f64) -> bool {
+    let scale2 = s._updatePickingMatrices()
+    s._intersectionRayMeshScaled(clientX, clientY, scale2)
+}
+
+pub fn Sculptor._intersectionRayMeshScaled(mut s: Sculptor, clientX: f64, clientY: f64, scale2: f64) -> bool {
+    if !s.hasRect || !sc_isFinite(clientX) || !sc_isFinite(clientY) ||
+        !sc_isFinite(s.rectWidth) || !sc_isFinite(s.rectHeight) || s.rectWidth <= 0.0 || s.rectHeight <= 0.0 {
+        s._clearHit()
+        return false
+    }
+    if scale2 <= 0.0 {
+        s._clearHit()
+        return false
+    }
+    if !s._updatePointerRay(clientX, clientY) {
+        s._clearHit()
+        return false
+    }
+    if !s._pickClosestFace(s._rayOrigin, s._rayDirection) {
+        s._clearHit()
+        return false
+    }
+    s._updateRadii(scale2)
+    true
+}
+
+pub fn Sculptor._updateRadii(mut s: Sculptor, scale2: f64) {
+    let mut_worldPoint = three.math.Vector3.new(s._hitPoint[0], s._hitPoint[1], s._hitPoint[2])
+    mut_worldPoint.applyMatrix4(s.mesh.object.matrixWorld)
+    let mut_screenPoint = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let _ = s._project(mut_worldPoint, mut mut_screenPoint)
+    let mut_worldRadiusPoint = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let _ = s._unproject(mut_screenPoint.x + s._size, mut_screenPoint.y, mut_screenPoint.z, mut mut_worldRadiusPoint)
+    s._worldRadius2 = mut_worldPoint.distanceToSquared(mut_worldRadiusPoint)
+    s._localRadius2 = s._worldRadius2 / scale2
+}
+
+pub fn Sculptor._pickVerticesInSphere(mut s: Sculptor, radius2: f64) -> Vec<u64> {
+    let facesInCells = s._sculptMesh.intersectSphereCollect(s._hitPoint, radius2, true)
+    let verticesInCells = s._sculptMesh.getVerticesFromFaces(facesInCells)
+    let sculptFlag = s._sculptMesh.nextSculptFlag()
+    let pickedVertices = Vec.new<u64>()
+    let ix = s._hitPoint[0]
+    let iy = s._hitPoint[1]
+    let iz = s._hitPoint[2]
+    let mut_i: u64 = 0u64
+    while mut_i < verticesInCells.len() {
+        let vertexIndex = verticesInCells[mut_i]
+        let offset = vertexIndex * 3u64
+        let dx = ix - s._sculptMesh._verticesXYZ[offset]
+        let dy = iy - s._sculptMesh._verticesXYZ[offset + 1u64]
+        let dz = iz - s._sculptMesh._verticesXYZ[offset + 2u64]
+        if dx * dx + dy * dy + dz * dz < radius2 {
+            s._sculptMesh._vertSculptFlags[vertexIndex] = sculptFlag
+            pickedVertices.push(vertexIndex)
+        }
+        mut_i += 1u64
+    }
+    pickedVertices
+}
+
+pub fn Sculptor._computePickedNormal(mut s: Sculptor) -> bool {
+    if s._hitFace < 0i64 {
+        return false
+    }
+    let faceOffset = s._hitFace.to_u64() * 4u64
+    let offset1 = s._sculptMesh._facesABCD[faceOffset] * 3u64
+    let offset2 = s._sculptMesh._facesABCD[faceOffset + 1u64] * 3u64
+    let offset3 = s._sculptMesh._facesABCD[faceOffset + 2u64] * 3u64
+    let hx = s._hitPoint[0]
+    let hy = s._hitPoint[1]
+    let hz = s._hitPoint[2]
+    let dx1 = hx - s._sculptMesh._verticesXYZ[offset1]
+    let dy1 = hy - s._sculptMesh._verticesXYZ[offset1 + 1u64]
+    let dz1 = hz - s._sculptMesh._verticesXYZ[offset1 + 2u64]
+    let dx2 = hx - s._sculptMesh._verticesXYZ[offset2]
+    let dy2 = hy - s._sculptMesh._verticesXYZ[offset2 + 1u64]
+    let dz2 = hz - s._sculptMesh._verticesXYZ[offset2 + 2u64]
+    let dx3 = hx - s._sculptMesh._verticesXYZ[offset3]
+    let dy3 = hy - s._sculptMesh._verticesXYZ[offset3 + 1u64]
+    let dz3 = hz - s._sculptMesh._verticesXYZ[offset3 + 2u64]
+    let distance1 = sc_hypot3(dx1, dy1, dz1)
+    let distance2 = sc_hypot3(dx2, dy2, dz2)
+    let distance3 = sc_hypot3(dx3, dy3, dz3)
+    if distance1 == 0.0 || distance2 == 0.0 || distance3 == 0.0 {
+        let offset = if distance1 == 0.0 { offset1 } else { (if distance2 == 0.0 { offset2 } else { offset3 }) }
+        s._hitNormal = [s._sculptMesh._normalsXYZ[offset], s._sculptMesh._normalsXYZ[offset + 1u64], s._sculptMesh._normalsXYZ[offset + 2u64]]
+    } else {
+        let weight1 = 1.0 / distance1
+        let weight2 = 1.0 / distance2
+        let weight3 = 1.0 / distance3
+        let inverseSum = 1.0 / (weight1 + weight2 + weight3)
+        s._hitNormal = [
+            (s._sculptMesh._normalsXYZ[offset1] * weight1 + s._sculptMesh._normalsXYZ[offset2] * weight2 + s._sculptMesh._normalsXYZ[offset3] * weight3) * inverseSum,
+            (s._sculptMesh._normalsXYZ[offset1 + 1u64] * weight1 + s._sculptMesh._normalsXYZ[offset2 + 1u64] * weight2 + s._sculptMesh._normalsXYZ[offset3 + 1u64] * weight3) * inverseSum,
+            (s._sculptMesh._normalsXYZ[offset1 + 2u64] * weight1 + s._sculptMesh._normalsXYZ[offset2 + 2u64] * weight2 + s._sculptMesh._normalsXYZ[offset3 + 2u64] * weight3) * inverseSum
+        ]
+    }
+    let length = sc_hypot3(s._hitNormal[0], s._hitNormal[1], s._hitNormal[2])
+    if length > 0.0 {
+        s._hitNormal[0] /= length
+        s._hitNormal[1] /= length
+        s._hitNormal[2] /= length
+    }
+    true
+}
+
+pub fn Sculptor._dynamicTopology(mut s: Sculptor, pickedVertices: Vec<u64>) -> Vec<u64> {
+    let detail = s._detail
+    if detail == 0.0 {
+        return pickedVertices.clone()
+    }
+    let originalPickedVertices = pickedVertices.clone()
+    let topologyVersion = s._sculptMesh.getTopologyVersion()
+    let mut_picked = pickedVertices.clone()
+    if mut_picked.len() == 0u64 {
+        let hitFace = if s._hitFace >= 0i64 { s._hitFace.to_u64() } else { 0u64 }
+        mut_picked = s._sculptMesh.getVerticesFromFaces([hitFace])
+    }
+    let mut_faces = s._sculptMesh.getFacesFromVertices(mut_picked)
+    let radius2 = s._localRadius2
+    let edgeMax2 = radius2 * (1.1 - detail) * 0.2
+    let edgeMin2 = edgeMax2 / SC_TOPOLOGY_HYSTERESIS2
+    mut_faces = subdivisionPass(mut s._sculptMesh, mut_faces, s._hitPoint, radius2, edgeMax2)
+    mut_faces = decimationPass(mut s._sculptMesh, mut_faces, s._hitPoint, radius2, edgeMin2)
+    if s._sculptMesh.getTopologyVersion() == topologyVersion {
+        return originalPickedVertices
+    }
+    let mut_affected = s._sculptMesh.getVerticesFromFaces(mut_faces)
+    mut_faces = s._sculptMesh.getFacesFromVertices(mut_affected)
+    mut_affected = s._sculptMesh.getVerticesFromFaces(mut_faces)
+    let sculptFlag = s._sculptMesh.getSculptFlag()
+    let result = Vec.new<u64>()
+    let mut_i: u64 = 0u64
+    while mut_i < mut_affected.len() {
+        let vertexIndex = mut_affected[mut_i]
+        if s._sculptMesh._vertSculptFlags[vertexIndex] == sculptFlag {
+            result.push(vertexIndex)
+        }
+        mut_i += 1u64
+    }
+    s._sculptMesh.updateTopology(mut_faces, mut_affected)
+    s._sculptMesh._updateGeometry(mut_faces, mut_affected)
+    s._markVerticesDirty(mut_affected)
+    result
+}
+
+/// `_intersectionFromRay(ray, worldRadius)` with the ray split into origin and
+/// direction vectors. Returns false on invalid input or miss.
+pub fn Sculptor._intersectionFromRay(mut s: Sculptor, origin: three.math.Vector3, direction: three.math.Vector3, worldRadius: f64) -> bool {
+    if !sc_isFinite(worldRadius) || worldRadius <= 0.0 {
+        return false
+    }
+    let directionLengthSq = direction.lengthSq()
+    if !sc_isFinite(origin.x) || !sc_isFinite(origin.y) || !sc_isFinite(origin.z) ||
+        !sc_isFinite(direction.x) || !sc_isFinite(direction.y) || !sc_isFinite(direction.z) ||
+        !sc_isFinite(directionLengthSq) || directionLengthSq == 0.0 {
+        return false
+    }
+    let scale2 = s._updateMeshMatrix()
+    if scale2 <= 0.0 {
+        return false
+    }
+    let worldRadius2 = worldRadius * worldRadius
+    let localRadius = worldRadius / std.f64.sqrt(scale2)
+    let localRadius2 = localRadius * localRadius
+    if !sc_isFinite(worldRadius2) || !sc_isFinite(localRadius2) || localRadius2 == 0.0 || localRadius > SC_MAX_FLOAT32 {
+        return false
+    }
+    let mut_nearLocal = origin.clone()
+    mut_nearLocal.applyMatrix4(s._matInverse)
+    let mut_farLocal = direction.clone()
+    mut_farLocal.transformDirection(s._matInverse)
+    s._rayOrigin = [mut_nearLocal.x, mut_nearLocal.y, mut_nearLocal.z]
+    s._rayDirection = [mut_farLocal.x, mut_farLocal.y, mut_farLocal.z]
+    if !s._pickClosestFace(s._rayOrigin, s._rayDirection) {
+        s._clearHit()
+        return false
+    }
+    s._worldRadius2 = worldRadius2
+    s._localRadius2 = localRadius2
+    true
+}
+
+pub fn Sculptor.strokeFromRay(mut s: Sculptor, origin: three.math.Vector3, direction: three.math.Vector3, worldRadius: f64) -> bool {
+    if s._activePointerId is .Some(_) {
+        return false
+    }
+    let tool = s._tool.clone()
+    if !sc_validateRayTool(tool) {
+        return false
+    }
+    if !s.pickFromRay(origin, direction, worldRadius) {
+        return false
+    }
+    s.beginStroke()
+    if !s._sculpting {
+        return false
+    }
+    if s._tool != tool {
+        if !sc_validateRayTool(s._tool) {
+            return false
+        }
+    }
+    s._applyStroke(0.0)
+    s._applyMirroredStroke()
+    s._syncGeometry()
+    true
+}
+
+pub fn Sculptor.beginStroke(mut s: Sculptor) {
+    if s._sculpting {
+        return
+    }
+    s._sculpting = true
+    s.dispatcher.dispatchEvent(three.core.Event { kind: "start" })
+}
+
+pub fn Sculptor.endStroke(mut s: Sculptor) {
+    if !s._sculpting {
+        return
+    }
+    s._activePointerId = .None
+    s._sculpting = false
+    s._sculptMesh.balanceOctree()
+    if s._boundsDirty {
+        s._computeExactBounds()
+    }
+    s.dispatcher.dispatchEvent(three.core.Event { kind: "end" })
+}
+
+pub fn Sculptor._applyStroke(mut s: Sculptor, scaleDelta: f64) {
+    let tool = s._tool.clone()
+    let strength = s._strength
+    let deforms = strength != 0.0 || tool == "drag" || tool == "scale"
+    let remeshes = tool != "smooth" && s._detail != 0.0
+    if !deforms && !remeshes {
+        return
+    }
+    let radius2 = s._localRadius2
+    let mut_picked = s._pickVerticesInSphere(radius2)
+    if remeshes {
+        mut_picked = s._dynamicTopology(mut_picked)
+    }
+    if !deforms || mut_picked.len() == 0u64 {
+        return
+    }
+    let hitPoint = s._hitPoint
+    let negative = s._negative
+    if tool == "clay" || tool == "flatten" {
+        let frontVertices = getFrontVertices(s._sculptMesh, mut_picked, s._rayDirection)
+        let planeNormalOpt = areaNormal(s._sculptMesh, frontVertices)
+        if planeNormalOpt is .Some(planeNormal) {
+            let mut_planePoint = areaCenter(s._sculptMesh, frontVertices)
+            if tool == "clay" {
+                let offset = std.f64.sqrt(radius2) * SC_CLAY_OFFSET_RATIO * (if negative { -1.0 } else { 1.0 })
+                mut_planePoint[0] += planeNormal[0] * offset
+                mut_planePoint[1] += planeNormal[1] * offset
+                mut_planePoint[2] += planeNormal[2] * offset
+            }
+            toolFlatten(mut s._sculptMesh, mut_picked, planeNormal, mut_planePoint, hitPoint, radius2, strength, negative)
+        } else {
+            return
+        }
+    } else if tool == "brush" {
+        toolBrush(mut s._sculptMesh, mut_picked, s._hitNormal, hitPoint, radius2, strength, negative)
+    } else if tool == "inflate" {
+        toolInflate(mut s._sculptMesh, mut_picked, hitPoint, radius2, strength, negative)
+    } else if tool == "smooth" {
+        toolSmooth(mut s._sculptMesh, mut_picked, strength)
+    } else if tool == "pinch" {
+        toolPinch(mut s._sculptMesh, mut_picked, hitPoint, radius2, strength, negative)
+    } else if tool == "crease" {
+        toolCrease(mut s._sculptMesh, mut_picked, s._hitNormal, hitPoint, radius2, strength, negative)
+    } else if tool == "drag" {
+        toolDrag(mut s._sculptMesh, mut_picked, hitPoint, radius2, s._dragDirection)
+    } else if tool == "scale" {
+        toolScale(mut s._sculptMesh, mut_picked, hitPoint, radius2, scaleDelta)
+    }
+    let faces = s._sculptMesh.getFacesFromVertices(mut_picked)
+    let affectedVertices = s._sculptMesh.getVerticesFromFaces(faces)
+    s._sculptMesh._updateGeometry(faces, affectedVertices)
+    s._markVerticesDirty(affectedVertices)
+}
+
+pub fn Sculptor._applyMirroredStroke(mut s: Sculptor) {
+    let axis: i64 = if s.mirrorAxis == "x" { 0i64 } else if s.mirrorAxis == "y" { 1i64 } else if s.mirrorAxis == "z" { 2i64 } else { -1i64 }
+    if axis == -1i64 || s._tool == "drag" || s._tool == "scale" {
+        return
+    }
+    let a = axis.to_u64()
+    s._rayOrigin[a] = -s._rayOrigin[a]
+    s._rayDirection[a] = -s._rayDirection[a]
+    if s._pickClosestFace(s._rayOrigin, s._rayDirection) {
+        let _ = s._computePickedNormal()
+        s._applyStroke(0.0)
+    }
+    s._rayOrigin[a] = -s._rayOrigin[a]
+    s._rayDirection[a] = -s._rayDirection[a]
+    if s._pickClosestFace(s._rayOrigin, s._rayDirection) {
+        let _ = s._computePickedNormal()
+    }
+}
+
+pub fn Sculptor._makeStroke(mut s: Sculptor, clientX: f64, clientY: f64, scale2: f64) -> bool {
+    if !s._intersectionRayMeshScaled(clientX, clientY, scale2) {
+        return false
+    }
+    let _ = s._computePickedNormal()
+    s._applyStroke(0.0)
+    s._applyMirroredStroke()
+    true
+}
+
+pub fn Sculptor._sculptStroke(mut s: Sculptor, clientX: f64, clientY: f64) -> bool {
+    let dx = clientX - s._lastPointerX
+    let dy = clientY - s._lastPointerY
+    let distance = std.f64.hypot(dx, dy)
+    let minSpacing = SC_STAMP_SPACING_RATIO * s._size
+    if distance <= minSpacing {
+        return false
+    }
+    let count = std.f64.floor(distance / minSpacing).to_u64()
+    let stepX = dx / count.to_f64()
+    let stepY = dy / count.to_f64()
+    let mut_x = s._lastPointerX + stepX
+    let mut_y = s._lastPointerY + stepY
+    let mut_stamped = false
+    let mut_pointerSampled = false
+    let scale2 = s._updatePickingMatrices()
+    let mut_i: u64 = 0u64
+    while mut_i < count {
+        mut_pointerSampled = mut_i == count - 1u64
+        if !s._makeStroke(mut_x, mut_y, scale2) {
+            break
+        }
+        mut_stamped = true
+        mut_x += stepX
+        mut_y += stepY
+        mut_i += 1u64
+    }
+    s._lastPointerX = clientX
+    s._lastPointerY = clientY
+    if mut_stamped {
+        s._syncGeometry()
+    }
+    mut_pointerSampled
+}
+
+pub fn Sculptor._updateDragDirection(mut s: Sculptor, clientX: f64, clientY: f64, scale2: f64) -> bool {
+    if !s._updatePointerRay(clientX, clientY) {
+        return false
+    }
+    let abx = s._rayDirection[0]
+    let aby = s._rayDirection[1]
+    let abz = s._rayDirection[2]
+    let px = s._hitPoint[0] - s._rayOrigin[0]
+    let py = s._hitPoint[1] - s._rayOrigin[1]
+    let pz = s._hitPoint[2] - s._rayOrigin[2]
+    let denominator = abx * abx + aby * aby + abz * abz
+    let projection: f64 = if denominator > 0.0 { (abx * px + aby * py + abz * pz) / denominator } else { 0.0 }
+    let x = s._rayOrigin[0] + abx * projection
+    let y = s._rayOrigin[1] + aby * projection
+    let z = s._rayOrigin[2] + abz * projection
+    s._dragDirection = [x - s._hitPoint[0], y - s._hitPoint[1], z - s._hitPoint[2]]
+    s._hitPoint = [x, y, z]
+    s._updateRadii(scale2)
+    true
+}
+
+pub fn Sculptor._sculptStrokeDrag(mut s: Sculptor, clientX: f64, clientY: f64) -> bool {
+    let dx = clientX - s._lastPointerX
+    let dy = clientY - s._lastPointerY
+    let distance = std.f64.hypot(dx, dy)
+    if distance == 0.0 {
+        return false
+    }
+    let minSpacing = SC_STAMP_SPACING_RATIO * s._size
+    let rawCount = std.f64.floor(distance / minSpacing).to_u64()
+    let count: u64 = if rawCount < 1u64 { 1u64 } else { rawCount }
+    let stepX = dx / count.to_f64()
+    let stepY = dy / count.to_f64()
+    let mut_x = s._lastPointerX + stepX
+    let mut_y = s._lastPointerY + stepY
+    let mut_stamped = false
+    let scale2 = s._updatePickingMatrices()
+    let mut_i: u64 = 0u64
+    while mut_i < count {
+        if !s._updateDragDirection(mut_x, mut_y, scale2) {
+            break
+        }
+        let _ = s._computePickedNormal()
+        s._applyStroke(0.0)
+        mut_stamped = true
+        mut_x += stepX
+        mut_y += stepY
+        mut_i += 1u64
+    }
+    s._lastPointerX = clientX
+    s._lastPointerY = clientY
+    if mut_stamped {
+        s._syncGeometry()
+    }
+    mut_stamped
+}
+
+pub fn Sculptor._sculptStrokeScale(mut s: Sculptor, clientX: f64, clientY: f64) -> bool {
+    let scaleDelta = clientX - s._lastPointerX
+    s._lastPointerX = clientX
+    s._lastPointerY = clientY
+    if scaleDelta == 0.0 {
+        return false
+    }
+    s._applyStroke(scaleDelta)
+    s._syncGeometry()
+    true
+}
+
+pub fn Sculptor._markVerticesDirty(mut s: Sculptor, vertices: Vec<u64>) {
+    if vertices.len() == 0u64 {
+        return
+    }
+    s._boundsDirty = true
+    let mut_radius2: f64 = 0.0
+    if s.mesh.geometry.boundingSphere is .Some(sphere0) {
+        mut_radius2 = sphere0.radius * sphere0.radius
+    }
+    let hasBox = s.mesh.geometry.boundingBox is .Some(_)
+    let mut_box = three.math.Box3.empty()
+    if s.mesh.geometry.boundingBox is .Some(box0) {
+        mut_box = box0
+    }
+    let mut_center = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let hasSphere = s.mesh.geometry.boundingSphere is .Some(_)
+    if s.mesh.geometry.boundingSphere is .Some(sphere1) {
+        mut_center = sphere1.center.clone()
+    }
+    let mut_i: u64 = 0u64
+    while mut_i < vertices.len() {
+        let vertexIndex = vertices[mut_i]
+        let offset = vertexIndex * 3u64
+        s._dirtyVertices.push(vertexIndex)
+        let vx = s._sculptMesh._verticesXYZ[offset]
+        let vy = s._sculptMesh._verticesXYZ[offset + 1u64]
+        let vz = s._sculptMesh._verticesXYZ[offset + 2u64]
+        if hasBox {
+            mut_box.expandByPoint(three.math.Vector3.new(vx, vy, vz))
+        }
+        if hasSphere {
+            let dx = vx - mut_center.x
+            let dy = vy - mut_center.y
+            let dz = vz - mut_center.z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > mut_radius2 {
+                mut_radius2 = d2
+            }
+        }
+        mut_i += 1u64
+    }
+    if hasBox {
+        s.mesh.geometry.boundingBox = .Some(mut_box)
+    }
+    if hasSphere {
+        if s.mesh.geometry.boundingSphere is .Some(sphere2) {
+            let mut_sphere = sphere2
+            mut_sphere.center = mut_center
+            mut_sphere.radius = std.f64.sqrt(mut_radius2)
+            s.mesh.geometry.boundingSphere = .Some(mut_sphere)
+        }
+    }
+}
+
+priv fn sc_copyF64Prefix(source: Vec<f64>, count: u64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < count && i < source.len() {
+        out.push(source[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn sc_copyU64Prefix(source: Vec<u64>, count: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < count && i < source.len() {
+        out.push(source[i])
+        i += 1u64
+    }
+    out
+}
+
+/// `_syncGeometry()`: copies vertices, render normals and triangles into the
+/// Mesh geometry as fresh BufferAttributes (version bumped), sets the draw range
+/// and dispatches "change" when something changed.
+pub fn Sculptor._syncGeometry(mut s: Sculptor) {
+    let vertexCount = s._sculptMesh.getNbVertices()
+    let indexLength = s._sculptMesh.getNbTriangles() * 3u64
+    let vertexDataLength = vertexCount * 3u64
+    let mut_prevPosVersion: u64 = 0u64
+    if s.mesh.geometry.getAttribute("position") is .Some(prev) {
+        mut_prevPosVersion = prev.version
+    }
+    let mut_prevNormVersion: u64 = 0u64
+    if s.mesh.geometry.getAttribute("normal") is .Some(prev) {
+        mut_prevNormVersion = prev.version
+    }
+    let mut_prevIndexVersion: u64 = 0u64
+    if s.mesh.geometry.getIndex() is .Some(prev) {
+        mut_prevIndexVersion = prev.version
+    }
+    let hasDirtyVertices = s._dirtyVertices.len() > 0u64
+    let topologyVersion = s._sculptMesh.getTopologyVersion()
+    let changed = s._geometrySynced && (hasDirtyVertices || topologyVersion != s._lastTopologyVersion)
+    let mut_posAttr = three.core.BufferAttribute.new(.F64(sc_copyF64Prefix(s._sculptMesh._verticesXYZ, vertexDataLength)), 3u64, false)
+    mut_posAttr.version = mut_prevPosVersion + 1u64
+    s.mesh.geometry.setAttribute("position", mut_posAttr)
+    let mut_normAttr = three.core.BufferAttribute.new(.F64(sc_copyF64Prefix(s._sculptMesh._renderNormalsXYZ, vertexDataLength)), 3u64, false)
+    mut_normAttr.version = mut_prevNormVersion + 1u64
+    s.mesh.geometry.setAttribute("normal", mut_normAttr)
+    let mut_idxAttr = three.core.BufferAttribute.new(.F64(sc_copyF64Prefix(s._sculptMesh._trianglesABC, indexLength)), 1u64, false)
+    mut_idxAttr.version = mut_prevIndexVersion + 1u64
+    s.mesh.geometry.setIndex(mut_idxAttr)
+    s.mesh.geometry.setDrawRange(0u64, indexLength)
+    s._lastTopologyVersion = topologyVersion
+    s._dirtyVertices.clear()
+    s._geometrySynced = true
+    if changed {
+        s.dispatcher.dispatchEvent(three.core.Event { kind: "change" })
+    }
+}
+
+pub fn Sculptor._computeExactBounds(mut s: Sculptor) {
+    let length = s._sculptMesh.getNbVertices() * 3u64
+    let mut_box = three.math.Box3.empty()
+    if s.mesh.geometry.boundingBox is .Some(box0) {
+        mut_box = box0
+    }
+    let mut_sphere = three.math.Sphere.empty()
+    if s.mesh.geometry.boundingSphere is .Some(sphere0) {
+        mut_sphere = sphere0
+    }
+    mut_box.makeEmpty()
+    let mut_tmp = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let mut_i: u64 = 0u64
+    while mut_i < length {
+        mut_tmp.set(s._sculptMesh._verticesXYZ[mut_i], s._sculptMesh._verticesXYZ[mut_i + 1u64], s._sculptMesh._verticesXYZ[mut_i + 2u64])
+        mut_box.expandByPoint(mut_tmp)
+        mut_i += 3u64
+    }
+    mut_box.getCenter(mut mut_sphere.center)
+    let mut_radius2: f64 = 0.0
+    mut_i = 0u64
+    while mut_i < length {
+        let dx = s._sculptMesh._verticesXYZ[mut_i] - mut_sphere.center.x
+        let dy = s._sculptMesh._verticesXYZ[mut_i + 1u64] - mut_sphere.center.y
+        let dz = s._sculptMesh._verticesXYZ[mut_i + 2u64] - mut_sphere.center.z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 > mut_radius2 {
+            mut_radius2 = d2
+        }
+        mut_i += 3u64
+    }
+    mut_sphere.radius = std.f64.sqrt(mut_radius2)
+    s.mesh.geometry.boundingBox = .Some(mut_box)
+    s.mesh.geometry.boundingSphere = .Some(mut_sphere)
+    s._boundsDirty = false
+}
+
+/// `getGeometry()`: a new BufferGeometry holding copies of the sculpted
+/// positions, render normals and triangle indices.
+pub fn Sculptor.getGeometry(s: Sculptor) -> three.core.BufferGeometry {
+    let geometry = three.core.BufferGeometry.new()
+    geometry.name = s.mesh.geometry.name.clone()
+    let vertexLength = s._sculptMesh.getNbVertices() * 3u64
+    let indexLength = s._sculptMesh.getNbTriangles() * 3u64
+    let posAttr = three.core.BufferAttribute.new(.F64(sc_copyF64Prefix(s._sculptMesh._verticesXYZ, vertexLength)), 3u64, false)
+    geometry.setAttribute("position", posAttr)
+    let normAttr = three.core.BufferAttribute.new(.F64(sc_copyF64Prefix(s._sculptMesh._renderNormalsXYZ, vertexLength)), 3u64, false)
+    geometry.setAttribute("normal", normAttr)
+    let indices = sc_copyU64Prefix(s._sculptMesh._trianglesABC, indexLength)
+    geometry.setIndexArray(indices)
+    geometry
+}
+
+// ---------------------------------------------------------------------------
+// pointer entry points (replace the DOM pointer handlers)
+// ---------------------------------------------------------------------------
+
+/// `_onPointerDown(event)`: primary button 0 press at client (clientX, clientY).
+pub fn Sculptor.pointerDown(mut s: Sculptor, clientX: f64, clientY: f64, pointerId: u64, button: i64, isPrimary: bool) {
+    if !s.enabled || button != 0i64 || !isPrimary || s._sculpting {
+        return
+    }
+    if !s._intersectionRayMesh(clientX, clientY) {
+        return
+    }
+    let _ = s._computePickedNormal()
+    s._activePointerId = .Some(pointerId)
+    s._lastPointerX = clientX
+    s._lastPointerY = clientY
+    s.beginStroke()
+}
+
+/// `_onPointerMove(event)`: move of the active pointer.
+pub fn Sculptor.pointerMove(mut s: Sculptor, clientX: f64, clientY: f64, pointerId: u64) {
+    if !s.enabled || !s._sculpting {
+        return
+    }
+    let activeOpt = s._activePointerId
+    if activeOpt is .Some(active) {
+        if active != pointerId {
+            return
+        }
+    } else {
+        return
+    }
+    let tool = s._tool.clone()
+    if tool == "drag" {
+        let _ = s._sculptStrokeDrag(clientX, clientY)
+    } else if tool == "scale" {
+        let _ = s._sculptStrokeScale(clientX, clientY)
+    } else {
+        let pointerSampled = s._sculptStroke(clientX, clientY)
+        if !pointerSampled && s._intersectionRayMesh(clientX, clientY) {
+            let _ = s._computePickedNormal()
+        }
+    }
+}
+
+/// `_onPointerUp(event)`: releases the stroke when the active pointer goes up.
+pub fn Sculptor.pointerUp(mut s: Sculptor, pointerId: u64) {
+    let activeOpt = s._activePointerId
+    if activeOpt is .Some(active) {
+        if active == pointerId {
+            s.endStroke()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tool settings / state
+// ---------------------------------------------------------------------------
+
+pub fn Sculptor.getTool(s: Sculptor) -> str { s._tool.clone() }
+pub fn Sculptor.getSize(s: Sculptor) -> f64 { s._size }
+pub fn Sculptor.getStrength(s: Sculptor) -> f64 { s._strength }
+pub fn Sculptor.getNegative(s: Sculptor) -> bool { s._negative }
+pub fn Sculptor.getDetail(s: Sculptor) -> f64 { s._detail }
+pub fn Sculptor.isSculpting(s: Sculptor) -> bool { s._sculpting }
+pub fn Sculptor.hasHit(s: Sculptor) -> bool { s._hitFace >= 0i64 }
+pub fn Sculptor.getWorldRadius(s: Sculptor) -> f64 { std.f64.sqrt(s._worldRadius2) }
+
+/// `getHitPoint(target)`: writes the last hit point (local mesh space) into target.
+pub fn Sculptor.getHitPoint(s: Sculptor, mut target: three.math.Vector3) -> bool {
+    target.set(s._hitPoint[0], s._hitPoint[1], s._hitPoint[2])
+    s._hitFace >= 0i64
+}
+
+/// `getHitNormal(target)`: writes the interpolated hit normal into target.
+pub fn Sculptor.getHitNormal(s: Sculptor, mut target: three.math.Vector3) -> bool {
+    target.set(s._hitNormal[0], s._hitNormal[1], s._hitNormal[2])
+    s._hitFace >= 0i64
+}
+
+/// `setTool(value)`: returns false for an unknown tool name (JS throws).
+pub fn Sculptor.setTool(mut s: Sculptor, value: str) -> bool {
+    let idxOpt = sc_toolIndex(value)
+    if idxOpt is .None {
+        return false
+    }
+    if idxOpt is .Some(idx) {
+        if value == s._tool {
+            return true
+        }
+        let settings = s._toolSettings[idx]
+        s._tool = value
+        s._size = settings.size
+        s._strength = settings.strength
+        s._negative = settings.negative
+        true
+    } else {
+        false
+    }
+}
+
+/// `setSize(value)`: valid for finite sizes in [5, 500]; false otherwise (JS throws).
+pub fn Sculptor.setSize(mut s: Sculptor, value: f64) -> bool {
+    if !sc_isFinite(value) || value < 5.0 || value > 500.0 {
+        return false
+    }
+    s._size = value
+    if sc_toolIndex(s._tool) is .Some(idx) {
+        s._toolSettings[idx].size = value
+    }
+    true
+}
+
+/// `setStrength(value)`: valid for finite values in [0, 1].
+pub fn Sculptor.setStrength(mut s: Sculptor, value: f64) -> bool {
+    if !sc_isFinite(value) || value < 0.0 || value > 1.0 {
+        return false
+    }
+    s._strength = value
+    if sc_toolIndex(s._tool) is .Some(idx) {
+        s._toolSettings[idx].strength = value
+    }
+    true
+}
+
+pub fn Sculptor.setNegative(mut s: Sculptor, value: bool) {
+    s._negative = value
+    if sc_toolIndex(s._tool) is .Some(idx) {
+        s._toolSettings[idx].negative = value
+    }
+}
+
+/// `setDetail(value)`: valid for finite values in [0, 1].
+pub fn Sculptor.setDetail(mut s: Sculptor, value: f64) -> bool {
+    if !sc_isFinite(value) || value < 0.0 || value > 1.0 {
+        return false
+    }
+    s._detail = value
+    true
+}
+
+/// `pickFromRay(ray, worldRadius)` with explicit origin/direction vectors.
+pub fn Sculptor.pickFromRay(mut s: Sculptor, origin: three.math.Vector3, direction: three.math.Vector3, worldRadius: f64) -> bool {
+    if !s._intersectionFromRay(origin, direction, worldRadius) {
+        return false
+    }
+    let _ = s._computePickedNormal()
+    true
+}
+
+pub fn Sculptor.pickFromPointer(mut s: Sculptor, clientX: f64, clientY: f64) -> bool {
+    if !s._intersectionRayMesh(clientX, clientY) {
+        return false
+    }
+    let _ = s._computePickedNormal()
+    true
+}

@@ -1,0 +1,315 @@
+/// Port of three/examples/jsm/loaders/DRACOLoader.js (three.js r189dev).
+/// Draco geometry loader: full public API surface and state (decoder paths, config,
+/// worker pool counters, default attribute IDs/types, task cache key logic, geometry
+/// assembly from decoded attribute arrays).
+///
+/// Port notes (decoder hook):
+/// - The Draco decoder is WASM (`draco_wasm_wrapper.js` + `draco_decoder.wasm`, or the
+///   JS fallback) run inside a Web Worker (DRACOWorker). Blood has no WebAssembly, no
+///   Worker, no Blob/URL and no Promises, so the actual decode step is a host-supplied
+///   function pointer:
+///     `decode: Option<fn(Vec<u8>, DRACOTaskConfig) -> Result<DRACOGeometryData, str>>`
+///   set on the loader (`setDecoder(f)`). `DRACOGeometryData` mirrors the worker's
+///   `{ index: { array, ... }, attributes: [{ name, array, itemSize, stride,
+///   vertexColorSpace }] }` message. `DRACOLoader.parse(buffer, onLoad)` runs the hook
+///   synchronously and builds the `BufferGeometry` with `_createGeometry`.
+/// - Without a hook, `parse` returns `Err("THREE.DRACOLoader: no decoder ...")`.
+/// - `_taskCache` (WeakMap keyed by the transferred ArrayBuffer) is not kept across
+///   calls: `decodeGeometry` stores `lastTaskKey` / `lastTaskBufferLength` and raises
+///   the three.js "Unable to re-decode a buffer with different settings" error when a
+///   zero-length buffer is decoded again with a different key (documented deviation).
+/// - Interleaved attributes: when `itemSize != stride`, three.js wraps the array in an
+///   `InterleavedBuffer` + `InterleavedBufferAttribute`. Blood's core has no interleaved
+///   attribute type, so the array is copied into a plain `BufferAttribute(array,
+///   itemSize)` (stride padding dropped) — documented gap.
+/// - `preload()`, `_initDecoder()`, `_getWorker()`, `_releaseTask()`, `debug()`,
+///   `dispose()` keep their state effects (worker pool load bookkeeping,
+///   `workerSourceURL`, `decoderPending` flag) without spawning workers.
+namespace three.examples.loaders
+
+pub struct DRACODecoderPaths {
+    pub js: str = ""
+    pub wasm: str = ""
+    pub dep_js: Option<str> = .Some("")
+}
+
+pub struct DRACODecoderConfig {
+    pub type_: str = ""
+    pub wasmBinary: Option<Vec<u8>> = .None
+}
+
+pub struct DRACOAttributeIDs {
+    pub position: str = "POSITION"
+    pub normal: str = "NORMAL"
+    pub color: str = "COLOR"
+    pub uv: str = "TEX_COORD"
+}
+
+pub struct DRACOAttributeTypes {
+    pub position: str = "Float32Array"
+    pub normal: str = "Float32Array"
+    pub color: str = "Float32Array"
+    pub uv: str = "Float32Array"
+}
+
+pub struct DRACOTaskConfig {
+    pub attributeIDs: DRACOAttributeIDs = DRACOAttributeIDs {}
+    pub attributeTypes: DRACOAttributeTypes = DRACOAttributeTypes {}
+    pub useUniqueIDs: bool = false
+    pub vertexColorSpace: str = three.constants.LinearSRGBColorSpace
+}
+
+pub struct DRACOAttributeData {
+    pub name: str = ""
+    pub array: Vec<f64> = Vec.new()
+    pub itemSize: u64 = 0u64
+    pub stride: u64 = 0u64
+    pub vertexColorSpace: str = three.constants.LinearSRGBColorSpace
+    pub isFloat32: bool = true
+    pub isU8: bool = false
+}
+
+pub struct DRACOGeometryData {
+    pub hasIndex: bool = false
+    pub index: Vec<u64> = Vec.new()
+    pub attributes: Vec<DRACOAttributeData> = Vec.new()
+}
+
+pub struct DRACOLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub decoderPaths: DRACODecoderPaths = DRACODecoderPaths {}
+    pub decoderConfig: DRACODecoderConfig = DRACODecoderConfig {}
+    pub decoderBinary: Option<Vec<u8>> = .None
+    pub decoderPending: bool = false
+    pub workerLimit: u64 = 4u64
+    pub workerTaskLoads: Vec<u64> = Vec.new()
+    pub workerNextTaskID: u64 = 1u64
+    pub workerSourceURL: str = ""
+    pub defaultAttributeIDs: DRACOAttributeIDs = DRACOAttributeIDs {}
+    pub defaultAttributeTypes: DRACOAttributeTypes = DRACOAttributeTypes {}
+    pub lastTaskKey: str = ""
+    pub lastTaskBufferLength: u64 = 0u64
+    pub hasLastTask: bool = false
+    /// Host decoder hook (replaces DRACOWorker + draco3d WASM).
+    pub decode: Option<fn(Vec<u8>, DRACOTaskConfig) -> Result<DRACOGeometryData, str>> = .None
+}
+
+pub fn DRACOLoader.new(manager: three.loaders.LoadingManager) -> DRACOLoader {
+    let l = DRACOLoader { loader: three.loaders.Loader.new(manager) }
+    l.decoderPaths = DRACODecoderPaths {
+        js: "../libs/draco/draco_wasm_wrapper.js",
+        wasm: "../libs/draco/draco_decoder.wasm",
+        dep_js: .Some("../libs/draco/draco_decoder.js"),
+    }
+    return l
+}
+
+pub fn DRACOLoader.default() -> DRACOLoader { return DRACOLoader {} }
+
+/// The glTF decoder configuration (`DRACO_GLTF_CONFIG`).
+pub fn DRACOLoader.gltf_config_js() -> str { return "../libs/draco/gltf/draco_wasm_wrapper.js" }
+pub fn DRACOLoader.gltf_config_wasm() -> str { return "../libs/draco/gltf/draco_decoder.wasm" }
+
+pub fn DRACOLoader.setPath(mut l: DRACOLoader, path: str) { l.loader.setPath(path) }
+pub fn DRACOLoader.setResourcePath(mut l: DRACOLoader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn DRACOLoader.setCrossOrigin(mut l: DRACOLoader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn DRACOLoader.setWithCredentials(mut l: DRACOLoader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn DRACOLoader.setRequestHeader(mut l: DRACOLoader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn DRACOLoader.setPriority(mut l: DRACOLoader, value: str) { l.loader.setPriority(value) }
+pub fn DRACOLoader.setCache(mut l: DRACOLoader, value: str) { l.loader.setCache(value) }
+
+/// `setDecoder( fn )` — attaches the host decoder hook (Blood-only, see header).
+pub fn DRACOLoader.setDecoder(mut l: DRACOLoader, f: fn(Vec<u8>, DRACOTaskConfig) -> Result<DRACOGeometryData, str>) {
+    l.decode = .Some(f)
+}
+
+/// `setDecoderPath( path )` for a string directory (LoaderUtils.resolveURL).
+pub fn DRACOLoader.setDecoderPath(mut l: DRACOLoader, path: str) {
+    l.decoderPaths.js = "${path}draco_wasm_wrapper.js"
+    l.decoderPaths.js = "${path}draco_wasm_wrapper.js"
+    l.decoderPaths.wasm = "${path}draco_decoder.wasm"
+    l.decoderPaths.dep_js = .Some("${path}draco_decoder.js")
+}
+
+/// `setDecoderPath( { js, wasm, dep_js } )` object form (dep_js becomes null).
+pub fn DRACOLoader.setDecoderPaths(mut l: DRACOLoader, js: str, wasm: str) {
+    l.decoderPaths.js = js.clone()
+    l.decoderPaths.wasm = wasm.clone()
+    l.decoderPaths.dep_js = .None
+}
+
+/// `setDecoderConfig( config )` (deprecated in three.js r194; kept with same effect).
+pub fn DRACOLoader.setDecoderConfig(mut l: DRACOLoader, config: DRACODecoderConfig) {
+    l.decoderConfig = config
+}
+
+/// `setWorkerLimit( workerLimit )`.
+pub fn DRACOLoader.setWorkerLimit(mut l: DRACOLoader, worker_limit: u64) {
+    l.workerLimit = worker_limit
+}
+
+/// `preload()` — marks the decoder pending (no WASM/Worker to load).
+pub fn DRACOLoader.preload(mut l: DRACOLoader) {
+    l.decoderPending = true
+}
+
+fn draco_task_config_key(cfg: DRACOTaskConfig) -> str {
+    return "${cfg.attributeIDs.position}|${cfg.attributeIDs.normal}|${cfg.attributeIDs.color}|${cfg.attributeIDs.uv}|${cfg.attributeTypes.position}|${cfg.useUniqueIDs}|${cfg.vertexColorSpace}"
+}
+
+fn draco_assign_vertex_color_space(mut array: [f64], input_color_space: str) {
+    if input_color_space != three.constants.SRGBColorSpace { return }
+    let c = three.math.Color.new(0.0, 0.0, 0.0)
+    let i: u64 = 0u64
+    while i + 2u64 < array.len() {
+        c.r = array[i]
+        c.g = array[i + 1u64]
+        c.b = array[i + 2u64]
+        three.math.colorSpaceToWorking(mut c, .Srgb)
+        array[i] = c.r
+        array[i + 1u64] = c.g
+        array[i + 2u64] = c.b
+        i += 3u64
+    }
+}
+
+/// `_createGeometry( geometryData )` -> BufferGeometry.
+pub fn DRACOLoader.createGeometry(l: DRACOLoader, geometryData: DRACOGeometryData) -> three.core.BufferGeometry {
+    let geometry = three.core.BufferGeometry.new()
+    if geometryData.hasIndex {
+        geometry.setIndexArray(geometryData.index.clone())
+    }
+    for i in 0..geometryData.attributes.len() {
+        let a = geometryData.attributes[i]
+        let mut_arr = a.array.clone()
+        let mut_normalized = false
+        if a.name == "color" {
+            draco_assign_vertex_color_space(mut mut_arr, a.vertexColorSpace)
+            mut_normalized = !a.isFloat32
+        }
+        let attr = three.core.BufferAttribute.new(.F64(mut_arr), a.itemSize, mut_normalized)
+        geometry.setAttribute(a.name.clone(), attr)
+    }
+    return geometry
+}
+
+/// `decodeGeometry( buffer, taskConfig )` — runs the decoder hook synchronously.
+pub fn DRACOLoader.decodeGeometry(mut l: DRACOLoader, buffer: Vec<u8>, taskConfig: DRACOTaskConfig) -> Result<three.core.BufferGeometry, str> {
+    let taskKey = draco_task_config_key(taskConfig)
+    if l.hasLastTask && l.lastTaskKey == taskKey {
+        if l.lastTaskBufferLength == 0u64 && buffer.len() == 0u64 {
+            return .Ok { value: three.core.BufferGeometry.new() }
+        }
+    }
+    if l.hasLastTask && l.lastTaskKey != taskKey && buffer.len() == 0u64 {
+        return .Err("THREE.DRACOLoader: Unable to re-decode a buffer with different settings. Buffer has already been transferred.")
+    }
+    l.lastTaskKey = taskKey.clone()
+    l.lastTaskBufferLength = buffer.len()
+    l.hasLastTask = true
+    let taskID = l.workerNextTaskID
+    l.workerNextTaskID += 1u64
+    // worker pool bookkeeping (workerTaskLoads tracks per-worker _taskLoad)
+    if l.workerTaskLoads.len() < l.workerLimit {
+        l.workerTaskLoads.push(0u64)
+    }
+    let workerIndex = l.workerTaskLoads.len() - 1u64
+    l.workerTaskLoads[workerIndex] += buffer.len()
+    if l.decode is .None {
+        return .Err("THREE.DRACOLoader: no decoder (WASM draco3d not ported; call DRACOLoader.setDecoder with a host decode hook).")
+    }
+    let dec = l.decode ?? draco_no_decoder
+    let decoded = dec(buffer, taskConfig)
+    match decoded {
+        .Ok(g) => {
+            let ownedG = g.clone()
+            let geom = DRACOLoader.createGeometry(l, ownedG)
+            l.workerTaskLoads[workerIndex] -= l.lastTaskBufferLength
+            return .Ok { value: geom }
+        }
+        .Err(e) => {
+            let msg: str = ""
+            msg.push(e)
+            l.workerTaskLoads[workerIndex] -= l.lastTaskBufferLength
+            return .Err(msg)
+        }
+    }
+}
+
+fn draco_no_decoder(buffer: Vec<u8>, cfg: DRACOTaskConfig) -> Result<DRACOGeometryData, str> {
+    return .Err("THREE.DRACOLoader: no decoder.")
+}
+
+/// `decodeDracoFile( buffer, callback, attributeIDs, attributeTypes, vertexColorSpace )`.
+pub fn DRACOLoader.decodeDracoFile(
+    mut l: DRACOLoader,
+    buffer: Vec<u8>,
+    attributeIDs: Option<DRACOAttributeIDs>,
+    attributeTypes: Option<DRACOAttributeTypes>,
+    vertexColorSpace: str
+) -> Result<three.core.BufferGeometry, str> {
+    let cfg = DRACOTaskConfig {}
+    cfg.useUniqueIDs = attributeIDs is .Some(_)
+    if attributeIDs is .Some(ids) {
+        cfg.attributeIDs = ids.clone()
+    } else {
+        cfg.attributeIDs = l.defaultAttributeIDs.clone()
+    }
+    if attributeTypes is .Some(types) {
+        cfg.attributeTypes = types.clone()
+    } else {
+        cfg.attributeTypes = l.defaultAttributeTypes.clone()
+    }
+    cfg.vertexColorSpace = vertexColorSpace.clone()
+    return DRACOLoader.decodeGeometry(mut l, buffer, cfg)
+}
+
+/// `parse( buffer, onLoad, onError )` — decodes with SRGBColorSpace vertex colors.
+pub fn DRACOLoader.parse(
+    mut l: DRACOLoader,
+    buffer: Vec<u8>,
+    onLoad: Option<fn(three.core.BufferGeometry)>
+) -> Result<three.core.BufferGeometry, str> {
+    let r = DRACOLoader.decodeDracoFile(mut l, buffer, .None, .None, three.constants.SRGBColorSpace)
+    if r is .Ok(g) {
+        if onLoad is .Some(cb) { cb(g.clone()) }
+    }
+    return r
+}
+
+/// `load( url, onLoad, host )`.
+pub fn DRACOLoader.load(
+    mut l: DRACOLoader,
+    url: str,
+    onLoad: Option<fn(three.core.BufferGeometry)>,
+    host: Option<fn(str) -> Option<Vec<u8>>>
+) -> Result<three.core.BufferGeometry, str> {
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(bytes) {
+            let r = DRACOLoader.parse(mut l, bytes, onLoad)
+            if r is .Ok(_) {
+                l.loader.manager.itemEnd(resolved)
+                return r
+            }
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .Err("THREE.DRACOLoader: load failed for ${resolved}")
+}
+
+/// `dispose()` — clears worker pool state (no workers exist).
+pub fn DRACOLoader.dispose(mut l: DRACOLoader) {
+    l.workerTaskLoads = Vec.new()
+    l.workerSourceURL = ""
+    l.decoderPending = false
+}
+
+/// `debug()` — returns the per-worker task loads (three.js logs them).
+pub fn DRACOLoader.debug(l: DRACOLoader) -> Vec<u64> {
+    return l.workerTaskLoads.clone()
+}

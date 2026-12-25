@@ -1,0 +1,594 @@
+/// Port of three/examples/jsm/loaders/KTX2Loader.js (three.js r189dev).
+/// Khronos KTX2 texture loader: loader state/API surface, KTX2 container reader
+/// (header + level index + DFD + KVD + level data), vkFormat -> three.js format/type
+/// maps, color-space derivation, transcoder-target selection (FORMAT_OPTIONS /
+/// getTranscoderFormat) and the raw (non-Basis) texture path.
+///
+/// Port notes:
+/// - Basis Universal transcoding runs in a Web Worker via the WASM `basis_transcoder`
+///   (BasisWorker, ~600 lines of the JS file). Blood has no WebAssembly/Worker/Blob/
+///   Promise, so the transcode step is a host hook:
+///     `transcode: Option<fn(Vec<u8>, KTX2Container, KTX2TaskConfig) -> Result<KTX2TranscodeResult, str>>`
+///   set with `setTranscoder(f)`. Without it, Basis (vkFormat UNDEFINED) buffers
+///   return `Err("THREE.KTX2Loader: Basis transcoding requires a transcoder hook ...")`.
+/// - Zstd supercompression (KHR_SUPERCOMPRESSION_ZSTD) needs `ZSTDDecoder` (WASM) — not
+///   ported; `createRawTexture` returns `Err` for it unless the caller pre-inflates.
+///   KHR_SUPERCOMPRESSION_NONE raw textures work fully.
+/// - Instead of returning `CompressedTexture`/`DataTexture`/`CompressedCubeTexture`
+///   objects, `parse` returns `KTX2TextureData` (mipmaps + width/height/depth + format,
+///   type, colorSpace, minFilter, magFilter, generateMipmaps, normalized,
+///   premultiplyAlpha, faceCount, layerCount) — the caller builds the texture.
+/// - `detectSupport(renderer)` becomes `detectSupport(KTX2SupportFeatures)` (the
+///   renderer feature query is replaced by the caller-provided booleans);
+///   `detectSupportAsync` is dropped with its deprecation warning text kept as
+///   `detect_support_async_warning()`.
+/// - `init()` sets `transcoderPending` (no files are fetched); `dispose()` resets the
+///   worker pool counters and `workerSourceURL`.
+namespace three.examples.loaders
+
+const KTX2_WASM_BIN_URL: str = "../libs/basis/basis_transcoder.wasm"
+const KTX2_WASM_JS_URL: str = "../libs/basis/basis_transcoder.js"
+const KTX2_VK_FORMAT_UNDEFINED: u32 = 0u32
+const KTX2_VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT: u32 = 1000066000u32
+const KTX2_KHR_DF_FLAG_ALPHA_PREMULTIPLIED: u32 = 2u32
+const KTX2_KHR_DF_PRIMARIES_BT709: u64 = 1u64
+const KTX2_KHR_DF_PRIMARIES_DISPLAYP3: u64 = 12u64
+const KTX2_KHR_DF_PRIMARIES_UNSPECIFIED: u64 = 2u64
+const KTX2_KHR_DF_TRANSFER_SRGB: u64 = 2u64
+const KTX2_KHR_SUPERCOMPRESSION_NONE: u64 = 0u64
+const KTX2_KHR_SUPERCOMPRESSION_ZSTD: u64 = 2u64
+
+pub const KTX2_BASIS_ETC1S: u64 = 0u64
+pub const KTX2_BASIS_UASTC: u64 = 1u64
+pub const KTX2_BASIS_UASTC_HDR: u64 = 2u64
+
+pub const KTX2_TC_ETC1: u64 = 0u64
+pub const KTX2_TC_ETC2: u64 = 1u64
+pub const KTX2_TC_BC1: u64 = 2u64
+pub const KTX2_TC_BC3: u64 = 3u64
+pub const KTX2_TC_BC4: u64 = 4u64
+pub const KTX2_TC_BC5: u64 = 5u64
+pub const KTX2_TC_BC7_M6_OPAQUE_ONLY: u64 = 6u64
+pub const KTX2_TC_BC7_M5: u64 = 7u64
+pub const KTX2_TC_PVRTC1_4_RGB: u64 = 8u64
+pub const KTX2_TC_PVRTC1_4_RGBA: u64 = 9u64
+pub const KTX2_TC_ASTC_4x4: u64 = 10u64
+pub const KTX2_TC_ATC_RGB: u64 = 11u64
+pub const KTX2_TC_ATC_RGBA_INTERPOLATED_ALPHA: u64 = 12u64
+pub const KTX2_TC_RGBA32: u64 = 13u64
+pub const KTX2_TC_RGB565: u64 = 14u64
+pub const KTX2_TC_BGR565: u64 = 15u64
+pub const KTX2_TC_RGBA4444: u64 = 16u64
+pub const KTX2_TC_BC6H: u64 = 22u64
+pub const KTX2_TC_RGB_HALF: u64 = 24u64
+pub const KTX2_TC_RGBA_HALF: u64 = 25u64
+
+pub struct KTX2SupportFeatures {
+    pub astcSupported: bool = false
+    pub astcHDRSupported: bool = false
+    pub etc1Supported: bool = false
+    pub etc2Supported: bool = false
+    pub dxtSupported: bool = false
+    pub bptcSupported: bool = false
+    pub pvrtcSupported: bool = false
+}
+
+pub struct KTX2DfdBlock {
+    pub colorModel: u64 = 0u64
+    pub colorPrimaries: u64 = 0u64
+    pub transferFunction: u64 = 0u64
+    pub flags: u64 = 0u64
+    pub texelBlockDimension: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    pub bytesPlane: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub samples: u64 = 0u64
+}
+
+pub struct KTX2Level {
+    pub byteOffset: u64 = 0u64
+    pub byteLength: u64 = 0u64
+    pub uncompressedByteLength: u64 = 0u64
+    pub levelData: Vec<u8> = Vec.new()
+}
+
+pub struct KTX2Container {
+    pub vkFormat: u32 = 0u32
+    pub typeSize: u64 = 1u64
+    pub pixelWidth: u64 = 0u64
+    pub pixelHeight: u64 = 0u64
+    pub pixelDepth: u64 = 0u64
+    pub layerCount: u64 = 0u64
+    pub faceCount: u64 = 1u64
+    pub levelCount: u64 = 0u64
+    pub supercompressionScheme: u64 = 0u64
+    pub dfdByteOffset: u64 = 0u64
+    pub dfdByteLength: u64 = 0u64
+    pub kvdByteOffset: u64 = 0u64
+    pub kvdByteLength: u64 = 0u64
+    pub sgdByteOffset: u64 = 0u64
+    pub sgdByteLength: u64 = 0u64
+    pub dataFormatDescriptor: Vec<KTX2DfdBlock> = Vec.new()
+    pub keyValue: std.Map<str, Vec<u8>> = std.Map.new()
+    pub levels: Vec<KTX2Level> = Vec.new()
+}
+
+pub struct KTX2TaskConfig {
+    pub transcode_target: u64 = 0u64
+}
+
+pub struct KTX2TranscodeMipmap {
+    pub data: Vec<u8> = Vec.new()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+}
+
+pub struct KTX2TranscodeFace {
+    pub mipmaps: Vec<KTX2TranscodeMipmap> = Vec.new()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub format: i64 = 0i64
+    pub type: i64 = 0i64
+}
+
+pub struct KTX2TranscodeResult {
+    pub faces: Vec<KTX2TranscodeFace> = Vec.new()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub format: i64 = 0i64
+    pub type: i64 = 0i64
+    pub dfdFlags: u64 = 0u64
+}
+
+pub struct KTX2Mipmap {
+    pub data: Vec<u8> = Vec.new()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub depth: u64 = 0u64
+}
+
+pub struct KTX2TextureData {
+    pub mipmaps: Vec<KTX2Mipmap> = Vec.new()
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub depth: u64 = 0u64
+    pub format: i64 = 0i64
+    pub type: i64 = 0i64
+    pub colorSpace: str = three.constants.NoColorSpace
+    pub minFilter: i64 = three.constants.LinearFilter
+    pub magFilter: i64 = three.constants.LinearFilter
+    pub generateMipmaps: bool = false
+    pub normalized: bool = false
+    pub premultiplyAlpha: bool = false
+    pub isDataTexture: bool = false
+    pub isCube: bool = false
+    pub isArray: bool = false
+    pub faceCount: u64 = 1u64
+    pub layerCount: u64 = 0u64
+    pub dfdFlags: u64 = 0u64
+}
+
+pub struct KTX2Loader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub isKTX2Loader: bool = true
+    pub transcoderPath: str = ""
+    pub transcoderBinary: Option<Vec<u8>> = .None
+    pub transcoderPending: bool = false
+    pub workerLimit: u64 = 4u64
+    pub workerSourceURL: str = ""
+    pub workerConfig: Option<KTX2SupportFeatures> = .None
+    pub lastTaskKey: str = ""
+    pub hasLastTask: bool = false
+    pub transcode: Option<fn(Vec<u8>, KTX2Container, KTX2TaskConfig) -> Result<KTX2TranscodeResult, str>> = .None
+}
+
+pub fn KTX2Loader.new(manager: three.loaders.LoadingManager) -> KTX2Loader {
+    return KTX2Loader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn KTX2Loader.default() -> KTX2Loader { return KTX2Loader {} }
+
+pub fn KTX2Loader.setPath(mut l: KTX2Loader, path: str) { l.loader.setPath(path) }
+pub fn KTX2Loader.setResourcePath(mut l: KTX2Loader, resourcePath: str) { l.loader.setResourcePath(resourcePath) }
+pub fn KTX2Loader.setCrossOrigin(mut l: KTX2Loader, value: str) { l.loader.setCrossOrigin(value) }
+pub fn KTX2Loader.setWithCredentials(mut l: KTX2Loader, value: bool) { l.loader.setWithCredentials(value) }
+pub fn KTX2Loader.setRequestHeader(mut l: KTX2Loader, value: std.Map<str, str>) { l.loader.setRequestHeader(value) }
+pub fn KTX2Loader.setPriority(mut l: KTX2Loader, value: str) { l.loader.setPriority(value) }
+pub fn KTX2Loader.setCache(mut l: KTX2Loader, value: str) { l.loader.setCache(value) }
+
+/// `setTranscoder( fn )` — attaches the host Basis transcode hook (Blood-only).
+pub fn KTX2Loader.setTranscoder(
+    mut l: KTX2Loader,
+    f: fn(Vec<u8>, KTX2Container, KTX2TaskConfig) -> Result<KTX2TranscodeResult, str>
+) {
+    l.transcode = .Some(f)
+}
+
+pub fn KTX2Loader.setTranscoderPath(mut l: KTX2Loader, path: str) {
+    l.transcoderPath = path.clone()
+}
+
+pub fn KTX2Loader.setWorkerLimit(mut l: KTX2Loader, worker_limit: u64) {
+    l.workerLimit = worker_limit
+}
+
+/// Deprecation text of `detectSupportAsync()`.
+pub fn KTX2Loader.detect_support_async_warning() -> str {
+    return "KTX2Loader: \"detectSupportAsync()\" has been deprecated. Use \"detectSupport()\" and \"await renderer.init();\" when creating the renderer."
+}
+
+/// `detectSupport( renderer )` — the caller passes the queried feature flags.
+pub fn KTX2Loader.detectSupport(mut l: KTX2Loader, features: KTX2SupportFeatures) {
+    l.workerConfig = .Some(features.clone())
+}
+
+/// `init()` — marks the transcoder pending (no JS/WASM files are fetched).
+pub fn KTX2Loader.init(mut l: KTX2Loader) {
+    l.transcoderPending = true
+}
+
+/// `dispose()`.
+pub fn KTX2Loader.dispose(mut l: KTX2Loader) {
+    l.workerSourceURL = ""
+    l.transcoderPending = false
+}
+
+// ---------------------------------------------------------------------------
+// ktx-parse: container reader
+// ---------------------------------------------------------------------------
+
+fn ktx2_read_u8(b: [u8], at: u64) -> u64 {
+    if at < b.len() { return b[at].to_u64() }
+    return 0u64
+}
+
+fn ktx2_read_u64(b: [u8], at: u64) -> u64 {
+    return read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+fn ktx2_read_bytes(b: [u8], start: u64, len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        if start + i < b.len() { v.push(b[start + i]) } else { v.push(0u8) }
+        i += 1u64
+    }
+    return v
+}
+
+/// `read( data: Uint8Array )` from ktx-parse.module.js -> KTX2Container.
+pub fn ktx2_read(data: [u8]) -> Result<KTX2Container, str> {
+    if data.len() < 80u64 {
+        return .Err("THREE.KTX2Loader: Invalid KTX2 file (too short).")
+    }
+    let ident: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0..12u64 {
+        if data[i] != ident[i] { return .Err("THREE.KTX2Loader: Invalid KTX2 identifier.") }
+    }
+    let c = KTX2Container {}
+    c.vkFormat = read_u32_le(data, 12u64)
+    c.typeSize = read_u32_le(data, 16u64).to_u64()
+    c.pixelWidth = read_u32_le(data, 20u64).to_u64()
+    c.pixelHeight = read_u32_le(data, 24u64).to_u64()
+    c.pixelDepth = read_u32_le(data, 28u64).to_u64()
+    c.layerCount = read_u32_le(data, 32u64).to_u64()
+    c.faceCount = read_u32_le(data, 36u64).to_u64()
+    c.levelCount = read_u32_le(data, 40u64).to_u64()
+    c.supercompressionScheme = read_u32_le(data, 44u64).to_u64()
+    c.dfdByteOffset = read_u32_le(data, 48u64).to_u64()
+    c.dfdByteLength = read_u32_le(data, 52u64).to_u64()
+    c.kvdByteOffset = read_u32_le(data, 56u64).to_u64()
+    c.kvdByteLength = read_u32_le(data, 60u64).to_u64()
+    c.sgdByteOffset = ktx2_read_u64(data, 64u64)
+    c.sgdByteLength = ktx2_read_u64(data, 72u64)
+    if c.faceCount == 0u64 { c.faceCount = 1u64 }
+    // Level index (levelCount == 0 means implicitly defined single level).
+    let mut_p: u64 = 80u64
+    let mut_levels: u64 = c.levelCount
+    if mut_levels == 0u64 { mut_levels = 1u64 }
+    let li: u64 = 0u64
+    while li < mut_levels {
+        let lv = KTX2Level {}
+        lv.byteOffset = ktx2_read_u64(data, mut_p)
+        lv.byteLength = ktx2_read_u64(data, mut_p + 8u64)
+        lv.uncompressedByteLength = ktx2_read_u64(data, mut_p + 16u64)
+        c.levels.push(lv)
+        mut_p += 24u64
+        li += 1u64
+    }
+    let dataStart = mut_p
+    // Level data slices
+    for i in 0..c.levels.len() {
+        let lv = c.levels[i].clone()
+        let start = dataStart + lv.byteOffset
+        let len = if lv.byteLength > 0u64 { lv.byteLength } else { lv.uncompressedByteLength }
+        c.levels[i] = KTX2Level {
+            byteOffset: lv.byteOffset,
+            byteLength: lv.byteLength,
+            uncompressedByteLength: lv.uncompressedByteLength,
+            levelData: ktx2_read_bytes(data, start, len),
+        }
+    }
+    // Data Format Descriptor (basic descriptor blocks)
+    if c.dfdByteOffset > 0u64 && c.dfdByteLength >= 8u64 {
+        let dfd = dataStart + c.dfdByteOffset
+        let total = read_u32_le(data, dfd).to_u64()
+        let end = dfd + (if total > 0u64 && total <= c.dfdByteLength { total } else { c.dfdByteLength })
+        let mut_dp = dfd + 4u64
+        while mut_dp + 8u64 <= end && mut_dp + 8u64 <= data.len() {
+            let block = KTX2DfdBlock {}
+            let desc_type = read_u32_le(data, mut_dp + 2u64) & 0xffffu32
+            let block_size = (read_u32_le(data, mut_dp + 4u64) & 0xffffu32).to_u64()
+            if desc_type == 0u32 && block_size >= 24u64 {
+                let base = mut_dp + 8u64
+                block.colorModel = ktx2_read_u8(data, base)
+                block.colorPrimaries = ktx2_read_u8(data, base + 1u64)
+                block.transferFunction = ktx2_read_u8(data, base + 2u64)
+                block.flags = ktx2_read_u8(data, base + 3u64)
+                for k in 0..4u64 { block.texelBlockDimension[k] = ktx2_read_u8(data, base + 4u64 + k) }
+                for k in 0..8u64 { block.bytesPlane[k] = ktx2_read_u8(data, base + 8u64 + k) }
+                if block_size >= 40u64 {
+                    let sample_count = (block_size - 24u64) / 16u64
+                    block.samples = sample_count
+                }
+                c.dataFormatDescriptor.push(block)
+            }
+            if block_size == 0u64 { break }
+            mut_dp += 4u64 + block_size
+        }
+    }
+    // Key/Value Data
+    if c.kvdByteOffset > 0u64 && c.kvdByteLength >= 4u64 {
+        let kvd = dataStart + c.kvdByteOffset
+        let kend = kvd + c.kvdByteLength
+        let mut_kp = kvd
+        while mut_kp + 4u64 <= kend && mut_kp + 4u64 <= data.len() {
+            let kv_len = read_u32_le(data, mut_kp).to_u64()
+            if kv_len == 0u64 || mut_kp + 4u64 + kv_len > kend { break }
+            let entry = ktx2_read_bytes(data, mut_kp + 4u64, kv_len)
+            // key: NUL-terminated UTF-8; value: remaining bytes
+            let mut_nul: u64 = kv_len
+            let k: u64 = 0u64
+            while k < kv_len {
+                if entry[k] == 0u8 { mut_nul = k; break }
+                k += 1u64
+            }
+            let key_bytes = ktx2_read_bytes(entry, 0u64, mut_nul)
+            let key = std.text.from_utf8(key_bytes) ?? ""
+            let val = ktx2_read_bytes(entry, mut_nul + 1u64, kv_len - mut_nul - 1u64)
+            c.keyValue.insert(key, val)
+            mut_kp += 4u64 + kv_len
+        }
+    }
+    return .Ok { value: c }
+}
+
+// ---------------------------------------------------------------------------
+// Format / type maps
+// ---------------------------------------------------------------------------
+
+/// `FORMAT_MAP[ vkFormat ]` -> three.js format constant (0 when absent, like undefined).
+pub fn ktx2_format_map(vk: u32) -> i64 {
+    let v = vk.to_u64()
+    if v == 109u64 || v == 97u64 || v == 91u64 || v == 43u64 || v == 37u64 { return three.constants.RGBAFormat } // R32G32B32A32_SFLOAT, R16G16B16A16_SFLOAT/UNORM, R8G8B8A8_SRGB/UNORM
+    if v == 103u64 || v == 83u64 || v == 22u64 || v == 16u64 { return three.constants.RGFormat } // R32G32_SFLOAT, R16G16_SFLOAT, R8G8_SRGB/UNORM
+    if v == 100u64 || v == 76u64 || v == 15u64 || v == 9u64 { return three.constants.RedFormat } // R32_SFLOAT, R16_SFLOAT, R8_SRGB/UNORM
+    if v == 123u64 || v == 122u64 { return three.constants.RGBFormat } // E5B9G9R9_UFLOAT_PACK32, B10G11R11_UFLOAT_PACK32
+    if v == 152u64 { return three.constants.RGBA_ETC2_EAC_Format } // ETC2_R8G8B8A8_SRGB_BLOCK
+    if v == 148u64 { return three.constants.RGB_ETC2_Format } // ETC2_R8G8B8_SRGB_BLOCK
+    if v == 153u64 { return three.constants.R11_EAC_Format } // EAC_R11_UNORM_BLOCK
+    if v == 154u64 { return three.constants.SIGNED_R11_EAC_Format } // EAC_R11_SNORM_BLOCK
+    if v == 155u64 { return three.constants.RG11_EAC_Format } // EAC_R11G11_UNORM_BLOCK
+    if v == 156u64 { return three.constants.SIGNED_RG11_EAC_Format } // EAC_R11G11_SNORM_BLOCK
+    if v == 157u64 || v == 158u64 || v == 1000066000u64 { return three.constants.RGBA_ASTC_4x4_Format }
+    if v == 1000066004u64 || v == 165u64 || v == 166u64 { return three.constants.RGBA_ASTC_6x6_Format }
+    if v == 133u64 || v == 134u64 { return three.constants.RGBA_S3TC_DXT1_Format } // BC1_RGBA_UNORM/SRGB
+    if v == 131u64 || v == 132u64 { return three.constants.RGB_S3TC_DXT1_Format } // BC1_RGB_UNORM/SRGB
+    if v == 137u64 || v == 138u64 { return three.constants.RGBA_S3TC_DXT5_Format } // BC3_UNORM/SRGB
+    if v == 139u64 { return three.constants.RED_RGTC1_Format } // BC4_UNORM
+    if v == 140u64 { return three.constants.SIGNED_RED_RGTC1_Format } // BC4_SNORM
+    if v == 141u64 { return three.constants.RED_GREEN_RGTC2_Format } // BC5_UNORM
+    if v == 142u64 { return three.constants.SIGNED_RED_GREEN_RGTC2_Format } // BC5_SNORM
+    if v == 145u64 || v == 146u64 { return three.constants.RGBA_BPTC_Format } // BC7_UNORM/SRGB
+    if v == 1000054001u64 || v == 1000054003u64 { return three.constants.RGBA_PVRTC_4BPPV1_Format } // PVRTC1 4bpp UNORM/SRGB
+    if v == 1000054000u64 || v == 1000054002u64 { return three.constants.RGBA_PVRTC_2BPPV1_Format } // PVRTC1 2bpp UNORM/SRGB
+    return 0i64
+}
+
+/// `TYPE_MAP[ vkFormat ]` -> three.js type constant (0 when absent).
+pub fn ktx2_type_map(vk: u32) -> i64 {
+    let v = vk.to_u64()
+    if v == 109u64 || v == 103u64 || v == 100u64 { return three.constants.FloatType }
+    if v == 97u64 || v == 83u64 || v == 76u64 || v == 1000066000u64 || v == 1000066004u64 { return three.constants.HalfFloatType }
+    if v == 91u64 { return three.constants.UnsignedShortType }
+    if v == 123u64 { return three.constants.UnsignedInt5999Type }
+    if v == 122u64 { return three.constants.UnsignedInt101111Type }
+    return three.constants.UnsignedByteType
+}
+
+fn ktx2_parse_color_space(container: KTX2Container) -> str {
+    if container.dataFormatDescriptor.len() == 0u64 { return three.constants.NoColorSpace }
+    let dfd = container.dataFormatDescriptor[0u64]
+    if dfd.colorPrimaries == KTX2_KHR_DF_PRIMARIES_BT709 {
+        return if dfd.transferFunction == KTX2_KHR_DF_TRANSFER_SRGB { three.constants.SRGBColorSpace } else { three.constants.LinearSRGBColorSpace }
+    } else if dfd.colorPrimaries == KTX2_KHR_DF_PRIMARIES_DISPLAYP3 {
+        return if dfd.transferFunction == KTX2_KHR_DF_TRANSFER_SRGB { "display-p3" } else { "display-p3-linear" }
+    }
+    return three.constants.NoColorSpace
+}
+
+fn ktx2_is_uncompressed_format(fmt: i64) -> bool {
+    return fmt == three.constants.RGBAFormat || fmt == three.constants.RGBFormat || fmt == three.constants.RGFormat || fmt == three.constants.RedFormat
+}
+
+fn ktx2_is_power_of_two(value: u64) -> bool {
+    if value <= 2u64 { return true }
+    return (value & (value - 1u64)) == 0u64 && value != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Raw (non-Basis) texture path
+// ---------------------------------------------------------------------------
+
+fn ktx2_create_raw_texture(container: KTX2Container) -> Result<KTX2TextureData, str> {
+    let vk = container.vkFormat
+    let fmt = ktx2_format_map(vk)
+    if fmt == 0i64 {
+        return .Err("THREE.KTX2Loader: Unsupported vkFormat: ${vk}")
+    }
+    let typ = ktx2_type_map(vk)
+    if typ == 0i64 {
+        // console.warn( 'THREE.KTX2Loader: Missing ".type" for vkFormat: ' + vkFormat );
+        typ = three.constants.UnsignedByteType
+    }
+    let mipmaps = Vec.new<KTX2Mipmap>()
+    let level_count = if container.levelCount == 0u64 { 1u64 } else { container.levelCount }
+    let levelIndex: u64 = 0u64
+    while levelIndex < container.levels.len() && levelIndex < level_count {
+        let levelWidth = if (container.pixelWidth >> levelIndex) > 1u64 { container.pixelWidth >> levelIndex } else { 1u64 }
+        let levelHeight = if (container.pixelHeight >> levelIndex) > 1u64 { container.pixelHeight >> levelIndex } else { 1u64 }
+        let mut_levelDepth: u64 = 0u64
+        if container.pixelDepth > 0u64 {
+            mut_levelDepth = if (container.pixelDepth >> levelIndex) > 1u64 { container.pixelDepth >> levelIndex } else { 1u64 }
+        }
+        let level = container.levels[levelIndex]
+        if container.supercompressionScheme == KTX2_KHR_SUPERCOMPRESSION_NONE {
+            mipmaps.push(KTX2Mipmap { data: level.levelData.clone(), width: levelWidth, height: levelHeight, depth: mut_levelDepth })
+        } else if container.supercompressionScheme == KTX2_KHR_SUPERCOMPRESSION_ZSTD {
+            return .Err("THREE.KTX2Loader: KTX2 Zstd supercompression requires the ZSTDDecoder WASM (not ported).")
+        } else {
+            return .Err("THREE.KTX2Loader: Unsupported supercompressionScheme.")
+        }
+        levelIndex += 1u64
+    }
+    let useMipmaps = container.levelCount == 0u64 || mipmaps.len() > 1u64
+    let tex = KTX2TextureData {}
+    tex.mipmaps = mipmaps.clone()
+    tex.width = container.pixelWidth
+    tex.height = container.pixelHeight
+    tex.depth = container.pixelDepth
+    tex.format = fmt
+    tex.type = typ
+    tex.colorSpace = ktx2_parse_color_space(container)
+    tex.faceCount = container.faceCount
+    tex.layerCount = container.layerCount
+    if ktx2_is_uncompressed_format(fmt) {
+        tex.isDataTexture = true
+        tex.minFilter = if useMipmaps { three.constants.NearestMipmapNearestFilter } else { three.constants.NearestFilter }
+        tex.magFilter = three.constants.NearestFilter
+        tex.generateMipmaps = container.levelCount == 0u64
+        tex.normalized = vk == 91u32 // VK_FORMAT_R16G16B16A16_UNORM
+    } else {
+        if container.pixelDepth > 0u64 { return .Err("THREE.KTX2Loader: Unsupported pixelDepth.") }
+        if container.faceCount == 6u64 { tex.isCube = true }
+        tex.minFilter = if useMipmaps { three.constants.LinearMipmapLinearFilter } else { three.constants.LinearFilter }
+        tex.magFilter = three.constants.LinearFilter
+    }
+    return .Ok { value: tex }
+}
+
+// ---------------------------------------------------------------------------
+// Loader parse path
+// ---------------------------------------------------------------------------
+
+/// `_createTextureFrom( transcodeResult, container )` -> KTX2TextureData.
+pub fn KTX2Loader.create_texture_from(l: KTX2Loader, result: KTX2TranscodeResult, container: KTX2Container) -> KTX2TextureData {
+    let tex = KTX2TextureData {}
+    let is_cube = container.faceCount == 6u64
+    let mut_mipmaps = Vec.new<KTX2Mipmap>()
+    if result.faces.len() > 0u64 {
+        let faces0 = result.faces[0u64]
+        for i in 0..faces0.mipmaps.len() {
+            let mm = faces0.mipmaps[i]
+            mut_mipmaps.push(KTX2Mipmap { data: mm.data.clone(), width: mm.width, height: mm.height, depth: 0u64 })
+        }
+    }
+    tex.mipmaps = mut_mipmaps.clone()
+    tex.width = result.width
+    tex.height = result.height
+    tex.format = result.format
+    tex.type = result.type
+    tex.isCube = is_cube
+    tex.isArray = container.layerCount > 1u64
+    tex.faceCount = container.faceCount
+    tex.layerCount = container.layerCount
+    tex.dfdFlags = result.dfdFlags
+    tex.minFilter = if mut_mipmaps.len() == 1u64 { three.constants.LinearFilter } else { three.constants.LinearMipmapLinearFilter }
+    tex.magFilter = three.constants.LinearFilter
+    tex.generateMipmaps = false
+    tex.colorSpace = ktx2_parse_color_space(container)
+    tex.premultiplyAlpha = (result.dfdFlags & KTX2_KHR_DF_FLAG_ALPHA_PREMULTIPLIED.to_u64()) != 0u64
+    return tex
+}
+
+fn ktx2_no_transcoder(buffer: Vec<u8>, container: KTX2Container, cfg: KTX2TaskConfig) -> Result<KTX2TranscodeResult, str> {
+    return .Err("THREE.KTX2Loader: Basis transcoding requires a transcoder hook (call KTX2Loader.setTranscoder).")
+}
+
+/// `parse( buffer, onLoad )` -> KTX2TextureData.
+pub fn KTX2Loader.parse(
+    mut l: KTX2Loader,
+    buffer: Vec<u8>,
+    onLoad: Option<fn(KTX2TextureData)>
+) -> Result<KTX2TextureData, str> {
+    if l.workerConfig is .None {
+        return .Err("THREE.KTX2Loader: Missing initialization with `.detectSupport( renderer )`.")
+    }
+    let cRes = ktx2_read(buffer)
+    let mut_container = KTX2Container {}
+    match cRes {
+        .Ok(v) => { mut_container = v }
+        .Err(e) => {
+            let msg: str = ""
+            msg.push(e)
+            return .Err(msg)
+        }
+    }
+    let container = mut_container
+    let is_basis_hdr = container.vkFormat == KTX2_VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT && container.dataFormatDescriptor.len() > 0u64 && container.dataFormatDescriptor[0u64].colorModel == 0xA7u64
+    let cfg = l.workerConfig ?? KTX2SupportFeatures {}
+    let needs_transcoder = container.vkFormat == KTX2_VK_FORMAT_UNDEFINED || (is_basis_hdr && !cfg.astcHDRSupported)
+    let mut_tex: Result<KTX2TextureData, str> = .Err("")
+    if !needs_transcoder {
+        mut_tex = ktx2_create_raw_texture(container)
+    } else {
+        KTX2Loader.init(mut l)
+        let dec = l.transcode ?? ktx2_no_transcoder
+        let taskCfg = KTX2TaskConfig {}
+        let r = dec(buffer, container, taskCfg)
+        match r {
+            .Ok(tr) => { mut_tex = .Ok { value: KTX2Loader.create_texture_from(l, tr, container) } }
+            .Err(e) => { mut_tex = .Err(e.clone()) }
+        }
+    }
+    if mut_tex is .Ok(t) {
+        if onLoad is .Some(cb) { cb(t.clone()) }
+    }
+    return mut_tex
+}
+
+/// `load( url, onLoad, host )`.
+pub fn KTX2Loader.load(
+    mut l: KTX2Loader,
+    url: str,
+    onLoad: Option<fn(KTX2TextureData)>,
+    host: Option<fn(str) -> Option<Vec<u8>>>
+) -> Result<KTX2TextureData, str> {
+    if l.workerConfig is .None {
+        return .Err("THREE.KTX2Loader: Missing initialization with `.detectSupport( renderer )`.")
+    }
+    let joined = "${l.loader.path}$url"
+    let resolved = l.loader.manager.resolveURL(joined)
+    l.loader.manager.itemStart(resolved)
+    if host is .Some(h) {
+        let got = h(resolved)
+        if got is .Some(bytes) {
+            let r = KTX2Loader.parse(mut l, bytes, onLoad)
+            if r is .Ok(_) {
+                l.loader.manager.itemEnd(resolved)
+                return r
+            }
+        }
+    }
+    l.loader.manager.itemError(resolved)
+    l.loader.manager.itemEnd(resolved)
+    return .Err("THREE.KTX2Loader: load failed for ${resolved}")
+}
