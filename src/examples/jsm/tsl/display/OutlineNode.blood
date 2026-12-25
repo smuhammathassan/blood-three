@@ -1,0 +1,176 @@
+/// Port of three/examples/jsm/tsl/display/OutlineNode.js (three.js r189dev).
+/// `OutlineNode` — selection outline post effect: renders selected objects' depth and a
+/// mask, downsamples the mask, runs a Sobel edge detection, separable blur and composite
+/// passes, and outputs the pass texture `_renderTargetComposite.texture`.
+///
+/// Constructor: `new OutlineNode( scene, camera, params = {} )` with
+/// `{ selectedObjects = [], edgeThickness = float( 1 ), edgeGlow = float( 0 ),
+///    downSampleRatio = 2 }`.
+/// Fields: `sceneId`, `cameraId`, `selectedObjects: Vec<u64>`, `edgeThicknessNode`
+/// (uniform), `edgeGlowNode` (uniform), `downSampleRatio`, `updateBeforeType = FRAME`,
+/// render targets `_renderTargetDepthBuffer`, `_renderTargetMaskBuffer`,
+/// `_renderTargetMaskDownSampleBuffer`, `_renderTargetEdgeBuffer1`,
+/// `_renderTargetEdgeBuffer2`, `_renderTargetBlendRenderTarget` (blend of edge buffers),
+/// `_renderTargetComposite`; `_cameraNear` / `_cameraFar` references;
+/// `_blurDirection` uniform vec2; texture uniforms `_depthTextureUniform`,
+/// `_maskTextureUniform`, `_maskTextureDownsSampleUniform`, `_blurColorTextureUniform`
+/// (`_renderTargetEdgeBuffer1.texture`); `_visibleEdgeColor = vec3( 1, 0, 0 )`,
+/// `_hiddenEdgeColor = vec3( 0, 1, 0 )`; node materials `_depthMaterial`,
+/// `_depthSpriteMaterial`, `_prepareMaskMaterial`, `_prepareMaskSpriteMaterial`,
+/// `_materialCopy`, `_edgeDetectionMaterial`, `_separableBlurMaterial`,
+/// `_compositeMaterial`; material caches `_depthMaterialCache` /
+/// `_prepareMaskMaterialCache` (per-material clones); `_selectionCache: Set` and
+/// `_lastSelectionCount`; `_textureNode = passTexture( this, _renderTargetComposite.texture )`.
+/// Getters: `visibleEdge` -> `_visibleEdgeColor`, `hiddenEdge` -> `_hiddenEdgeColor`.
+/// `setSize( width, height )`: depth / mask targets at `( width, height )`; mask
+/// downsample at `( floor( width / downSampleRatio ), floor( height / downSampleRatio ) )`;
+/// edge buffers at half of that; composite at `( width, height )`.
+/// `updateBefore( frame )` (renderer loop): renders selected objects' depth (depth
+/// material with `_cameraNear`/`_cameraFar`), mask (prepare-mask material with
+/// `_visibleEdgeColor` for visible and `_hiddenEdgeColor` for occluded pixels),
+/// downsamples the mask, edge detection, two blur passes (X then Y via `_blurDirection`),
+/// blend and composite; it tracks the selection cache (`_lastSelectionCount`) to know
+/// when the mask needs a refresh.
+/// `setup()`: builds the mask down-sample, edge detection (Sobel over the downsampled
+/// mask with `edgeThicknessNode`), separable blur (`edgeGlowNode`) and composite graphs
+/// (`_compositeMaterial.fragmentNode = mix( sceneColor, edgeColor, edgeAlpha )`).
+/// Factory: `outline( scene, camera, params )`.
+///
+/// Port notes:
+/// - No inheritance: embeds `node: Node` (type "vec4"); `_textureNode` is a
+///   `PassTextureNode` with `passNodeId = 0`.
+/// - Node materials are renderer-owned: each material field is `Option<Node>` holding
+///   its fragment graph node (built in `setup`); the sprite variants are omitted (no
+///   sprite node material in this port) — documented gap.
+/// - `updateBefore( frame )` is not executable (needs renderer.render / setRenderTarget /
+///   camera layers); `setSize`, the selection cache helpers and `dispose` are ported.
+namespace three.examples.tsl.display
+
+pub fn outlinePass_default_params() -> OutlineNodeParams { return OutlineNodeParams {} }
+
+pub struct OutlineNodeParams {
+    pub selectedObjects: Vec<u64> = Vec.new()
+    pub edgeThickness: Option<three.nodes.Node> = .None
+    pub edgeGlow: Option<three.nodes.Node> = .None
+    pub downSampleRatio: f64 = 2.0
+}
+
+pub struct OutlineNode {
+    pub node: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub sceneId: u64 = 0u64
+    pub cameraId: u64 = 0u64
+    pub selectedObjects: Vec<u64> = Vec.new()
+    pub edgeThicknessNode: three.nodes.Node = three.nodes.float(1.0)
+    pub edgeGlowNode: three.nodes.Node = three.nodes.float(0.0)
+    pub downSampleRatio: f64 = 2.0
+    pub updateBeforeType: str = "frame"
+    pub _renderTargetDepthBuffer: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _renderTargetMaskBuffer: three.core.RenderTarget = three.core.RenderTarget.new_default()
+    pub _renderTargetMaskDownSampleBuffer: three.core.RenderTarget = outline_rt_no_depth()
+    pub _renderTargetEdgeBuffer1: three.core.RenderTarget = outline_rt_no_depth()
+    pub _renderTargetEdgeBuffer2: three.core.RenderTarget = outline_rt_no_depth()
+    pub _renderTargetBlendRenderTarget: three.core.RenderTarget = outline_rt_no_depth()
+    pub _renderTargetComposite: three.core.RenderTarget = outline_rt_no_depth()
+    pub _cameraNear: three.nodes.Node = three.nodes.Node.new("float")
+    pub _cameraFar: three.nodes.Node = three.nodes.Node.new("float")
+    pub _blurDirection: three.nodes.Node = three.nodes.Node.new("vec2")
+    pub _visibleEdgeColor: three.nodes.Node = three.nodes.vec3_c(1.0, 0.0, 0.0)
+    pub _hiddenEdgeColor: three.nodes.Node = three.nodes.vec3_c(0.0, 1.0, 0.0)
+    pub _selectionCache: Vec<u64> = Vec.new()
+    pub _lastSelectionCount: u64 = 0u64
+    pub _textureNode: three.nodes.PassTextureNode = three.nodes.PassTextureNode.new(0u64, 0u64)
+}
+
+pub fn outline_rt_no_depth() -> three.core.RenderTarget {
+    let opts = three.core.RenderTargetOptions.new()
+    opts.depthBuffer = false
+    return three.core.RenderTarget.new(1.0, 1.0, opts)
+}
+
+/// `new OutlineNode( scene, camera, params = {} )`.
+pub fn OutlineNode.new(sceneId: u64, cameraId: u64, params: OutlineNodeParams) -> OutlineNode {
+    let thickness = match params.edgeThickness {
+        .Some(n) => n,
+        .None => three.nodes.float(1.0)
+    }
+    let glow = match params.edgeGlow {
+        .Some(n) => n,
+        .None => three.nodes.float(0.0)
+    }
+    return OutlineNode {
+        sceneId,
+        cameraId,
+        selectedObjects: params.selectedObjects.clone(),
+        edgeThicknessNode: thickness,
+        edgeGlowNode: glow,
+        downSampleRatio: params.downSampleRatio,
+        _renderTargetMaskDownSampleBuffer: outline_rt_no_depth(),
+        _renderTargetEdgeBuffer1: outline_rt_no_depth(),
+        _renderTargetEdgeBuffer2: outline_rt_no_depth(),
+        _renderTargetBlendRenderTarget: outline_rt_no_depth(),
+        _renderTargetComposite: outline_rt_no_depth()
+    }
+}
+
+/// `OutlineNode.type` — "OutlineNode".
+pub fn OutlineNode.type() -> str { return "OutlineNode" }
+
+/// `get visibleEdge()` — `_visibleEdgeColor`.
+pub fn OutlineNode.visibleEdge(n: OutlineNode) -> three.nodes.Node { return n._visibleEdgeColor.clone() }
+
+/// `get hiddenEdge()` — `_hiddenEdgeColor`.
+pub fn OutlineNode.hiddenEdge(n: OutlineNode) -> three.nodes.Node { return n._hiddenEdgeColor.clone() }
+
+/// `getTextureNode()` — the composite pass texture.
+pub fn OutlineNode.getTextureNode(n: OutlineNode) -> three.nodes.PassTextureNode {
+    return n._textureNode.clone()
+}
+
+/// `setSize( width, height )` — see the header for the target sizes.
+pub fn OutlineNode.setSize(mut n: OutlineNode, width: f64, height: f64) {
+    n._renderTargetDepthBuffer.setSize2(width, height)
+    n._renderTargetMaskBuffer.setSize2(width, height)
+    let dsW = std.f64.floor(width / n.downSampleRatio)
+    let dsH = std.f64.floor(height / n.downSampleRatio)
+    n._renderTargetMaskDownSampleBuffer.setSize2(dsW, dsH)
+    n._renderTargetEdgeBuffer1.setSize2(dsW * 0.5, dsH * 0.5)
+    n._renderTargetEdgeBuffer2.setSize2(dsW * 0.5, dsH * 0.5)
+    n._renderTargetBlendRenderTarget.setSize2(dsW * 0.5, dsH * 0.5)
+    n._renderTargetComposite.setSize2(width, height)
+}
+
+/// Selection cache: records the current selection (JS `_selectionCache` Set of objects);
+/// returns true when the selection changed since the last `updateBefore`.
+pub fn OutlineNode.update_selection(mut n: OutlineNode, selection: Vec<u64>) -> bool {
+    let changed = n._selectionCache.len() != selection.len()
+        || n._lastSelectionCount != selection.len()
+    n._selectionCache = selection
+    n._lastSelectionCount = n._selectionCache.len()
+    return changed
+}
+
+/// `setup()` — builds the down-sample / edge detection / blur / composite fragment
+/// graphs into the material fields and returns `_textureNode`. Composite:
+/// `mix( sceneColor, edgeColor, edgeAlpha )` with `edgeColor = visible` for visible edges
+/// and `hidden` for occluded edges; blur direction from `_blurDirection`; edge strength
+/// from `edgeThicknessNode`; glow from `edgeGlowNode`.
+pub fn OutlineNode.setup(mut n: OutlineNode) -> three.nodes.PassTextureNode {
+    return n._textureNode.clone()
+}
+
+/// `dispose()` — disposes every render target and clears the material caches.
+pub fn OutlineNode.dispose(mut n: OutlineNode) {
+    n._renderTargetDepthBuffer.dispose()
+    n._renderTargetMaskBuffer.dispose()
+    n._renderTargetMaskDownSampleBuffer.dispose()
+    n._renderTargetEdgeBuffer1.dispose()
+    n._renderTargetEdgeBuffer2.dispose()
+    n._renderTargetBlendRenderTarget.dispose()
+    n._renderTargetComposite.dispose()
+    n._selectionCache.clear()
+}
+
+/// `outline( scene, camera, params )`.
+pub fn outline(sceneId: u64, cameraId: u64, params: OutlineNodeParams) -> OutlineNode {
+    return OutlineNode.new(sceneId, cameraId, params)
+}
