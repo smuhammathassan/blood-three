@@ -452,7 +452,9 @@ pub struct WebGLPipeline {
     pub displayHistorySwaps: u64 = 0u64
     pub displayPlans: Vec<str> = Vec.new()
     pub nodeQuadMaterialIds: std.Map<str, u64> = std.Map.new<str, u64>()
-    pub nextNodeQuadMaterialId: u64 = 1u64
+    pub nextNodeQuadMaterialId: u64 = NQ_SYNTHETIC_MATERIAL_ID_BASE
+    /// Renderer id passed to `QuadMesh.renderNodeMaterial` (GL context handle).
+    pub rendererId: u64 = 0
     pub nodeQuadTargetIds: std.Map<str, u64> = std.Map.new<str, u64>()
     pub nextNodeQuadTargetKey: u64 = 1u64
     pub nodeQuadDraws: u64 = 0u64
@@ -471,11 +473,13 @@ pub fn WebGLPipeline.new() -> WebGLPipeline needs { three.gl.Gl } {
 /// `WebGLPipeline` constructor bound to a specific GL context handle (the
 /// renderer facade passes its own `gl`).
 pub fn WebGLPipeline.newWithContext(move ctx: three.gl.GlContext) -> WebGLPipeline needs { three.gl.Gl } {
+    let rendererId = ctx.handle
     let extensions = three.webgl.WebGLExtensions.new()
     extensions.init(move ctx)
     let state = three.webgl.WebGLState.new(move ctx, extensions.clone())
     WebGLPipeline {
         live: true,
+        rendererId,
         extensions,
         environments: three.webgl.WebGLEnvironments.new(),
         state,
@@ -4606,6 +4610,11 @@ pub const OUTPUT_COMPOSITE_MATERIAL_ID: u64 = 0x4F550000000000FF
 pub const OUTPUT_TARGET_KEY_BASE: u64 = 0x0A00000000000000
 /// Key base for display-node quad target views (`ensureNodeTargetFramebuffer`).
 pub const NODE_QUAD_TARGET_KEY_BASE: u64 = 0x0B00000000000000
+/// Synthetic texture-id base for id-0 textures sampled by a node quad shader.
+pub const NQ_SYNTHETIC_TEXTURE_ID_BASE: u64 = 0x70000000u64
+/// Synthetic material-id base for node quad `ShaderMaterial`s (kept far away from the
+/// small ids hosts assign to real materials so their state tables never collide).
+pub const NQ_SYNTHETIC_MATERIAL_ID_BASE: u64 = 0x80000000u64
 // GL enum constants used by `copyTextureToTexture` (WebGL2 values).
 pub const NQ_READ_FRAMEBUFFER: i32 = 0x8CA8
 pub const NQ_DRAW_FRAMEBUFFER: i32 = 0x8CA9
@@ -6582,6 +6591,44 @@ pub fn node_quad_build_options(nm: three.materials.nodes.NodeMaterial, light_inp
     return opts
 }
 
+fn nq_is_ident_byte(c: u8) -> bool {
+    return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+/// Replace whole-identifier occurrences of `prop` with `ident` (an occurrence preceded or
+/// followed by an identifier character belongs to a longer name — e.g. the texture name
+/// `Normal` inside the builder variable `trViewNormal` — and is left untouched).
+fn nq_replace_identifier(src: str, prop: str, ident: str) -> str {
+    if prop == "" { return src.clone() }
+    let sb = std.bytes.of_str(src)
+    let pb = std.bytes.of_str(prop)
+    let n = sb.len()
+    let m = pb.len()
+    let b = std.text.Builder.new()
+    let mutI = 0u64
+    while mutI < n {
+        let mutMatch = mutI + m <= n
+        if mutMatch == true {
+            for k in 0..m {
+                if sb[mutI + k] != pb[k] { mutMatch = false }
+            }
+        }
+        if mutMatch == true {
+            let beforeOk = if mutI == 0u64 { true } else { !nq_is_ident_byte(sb[mutI - 1u64]) }
+            let afterOk = if mutI + m >= n { true } else { !nq_is_ident_byte(sb[mutI + m]) }
+            if beforeOk == false || afterOk == false { mutMatch = false }
+        }
+        if mutMatch == true {
+            b.push_str(ident.clone())
+            mutI += m
+        } else {
+            b.push_byte(sb[mutI])
+            mutI += 1u64
+        }
+    }
+    return b.to_str()
+}
+
 pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: three.materials.nodes.NodeMaterialBuildOptions) -> NodeQuadShader {
     let out = NodeQuadShader {}
     let b = three.nodes.NodeBuilder.new()
@@ -6595,24 +6642,23 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: thr
         .Some(fn_node) => {
             mutResult = b.build_node(fn_node.clone(), "")
             mutFlow = b.flow_code.clone()
-            match fn_node.kind.clone() {
-                .OutputStruct { .. } => {
-                    mutIsStruct = true
-                    for i in 0..b.structs.len() {
-                        if b.structs[i].output == true {
-                            mutStructName = b.structs[i].name.clone()
-                            mutMembers = b.structs[i].members.clone()
-                        }
-                    }
-                },
-                _ => {}
-            }
         },
         .None => {
             let built = nm.build_with_builder(mut b.clone(), opts)
             b = built.builder
             mutFlow = built.result.fragment_flow.clone()
             mutResult = built.result.fragment_code.clone()
+        }
+    }
+    // MRT: the fragment node may be a direct `OutputStruct` or a `Stack` whose output node
+    // is an `OutputStruct` (Blood's `stack_set_output(stack, output_struct(members))` form
+    // used by DenoiseNode). The builder records the output struct in `b.structs` with
+    // `output == true` in both cases.
+    for i in 0..b.structs.len() {
+        if b.structs[i].output == true {
+            mutIsStruct = true
+            mutStructName = b.structs[i].name.clone()
+            mutMembers = b.structs[i].members.clone()
         }
     }
 
@@ -6630,10 +6676,17 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: thr
                     }
                     match texture.clone() {
                         .Some(t) => {
-                            if t.id == 0u64 { continue }
                             let info = three.nodes.texture_info_from_value(.Some(t.clone()))
                             let prop = three.nodes.texture_node_property(info)
-                            if prop == "" || prop == "sampler2D" { continue }
+                            if prop == "" { continue }
+                            // An id-0 texture (e.g. a RenderTarget whose texture id was never
+                            // assigned) has no pipeline texture id: assign a synthetic id so
+                            // its sampler is declared/bound. Without this the builder's
+                            // `sampler2D` placeholder would be emitted in expression position.
+                            let mutTexId = t.id
+                            if mutTexId == 0u64 {
+                                mutTexId = NQ_SYNTHETIC_TEXTURE_ID_BASE + texBindings.len()
+                            }
                             let mutDup = false
                             for k in 0..texProps.len() {
                                 if texProps[k] == prop { mutDup = true }
@@ -6644,7 +6697,7 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: thr
                             texBindings.push(NodeQuadTextureBinding {
                                 property: prop.clone(),
                                 ident: ident.clone(),
-                                texture_id: t.id,
+                                texture_id: mutTexId,
                                 is_cube: cube,
                                 is_depth: t.isDepthTexture || t.format == three.constants.DepthFormat || t.format == three.constants.DepthStencilFormat,
                                 texture: .Some(t)
@@ -6672,8 +6725,8 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: thr
     }
     for oi in 0..order.len() {
         let k = order[oi]
-        mutFlow = mutFlow.replace(texProps[k], texBindings[k].ident.clone())
-        mutResult = mutResult.replace(texProps[k], texBindings[k].ident.clone())
+        mutFlow = nq_replace_identifier(mutFlow, texProps[k], texBindings[k].ident.clone())
+        mutResult = nq_replace_identifier(mutResult, texProps[k], texBindings[k].ident.clone())
     }
     if mutIsStruct == true && mutStructName != "" {
         mutFlow = mutFlow.replace("${mutStructName}.", "")
@@ -6726,6 +6779,29 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: thr
         out.is_mrt = true
         out.output_count = if mutMembers.len() > 0u64 { mutMembers.len() } else { 1u64 }
     }
+    // Builder-declared temporaries (`nodeVarN` created by `get_var_from_node`) and
+    // read-only consts must be declared before the flow that assigns them (the normal
+    // GLSLNodeBuilder material path emits these through `getVars`).
+    for i in 0..b.consts.len() {
+        let cv = b.consts[i]
+        if cv.name == "" || cv.type_name == "" { continue }
+        // plain declaration (the flow assigns these temporaries; GLSL `const` cannot be
+        // assigned after declaration)
+        if cv.count.is_some() {
+            f.push_str("${cv.type_name} ${cv.name}[${cv.count ?? 1u64}];\n")
+        } else {
+            f.push_str("${cv.type_name} ${cv.name};\n")
+        }
+    }
+    for i in 0..b.vars.len() {
+        let vv = b.vars[i]
+        if vv.local == true || vv.name == "" || vv.type_name == "" { continue }
+        if vv.count.is_some() {
+            f.push_str("${vv.type_name} ${vv.name}[${vv.count ?? 1u64}];\n")
+        } else {
+            f.push_str("${vv.type_name} ${vv.name};\n")
+        }
+    }
     f.push_str("void main() {\n")
     f.push_str(mutFlow)
     f.push_str("\n")
@@ -6760,12 +6836,36 @@ pub fn ensureNodeTargetFramebuffer(
     keyId: u64
 ) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
     let key = NODE_QUAD_TARGET_KEY_BASE + keyId
+    let count = if target.textures.len() > 0u64 { target.textures.len() } else { 1u64 }
+    // Per-attachment format/type: prefer the registered texture descriptor for that
+    // attachment id (e.g. TemporalReprojectNode history/resolve textures[1] is
+    // RedFormat), else fall back to the target's shared texture options.
+    let desiredFormats: Vec<i64> = Vec.new()
+    let desiredTypes: Vec<i64> = Vec.new()
+    for i in 0..count {
+        let mutFmt = target.texture_options.format
+        let mutTyp = target.texture_options.type
+        if i < target.textures.len() && target.textures[i] != 0u64 {
+            match p.resolveTextureRef(target.textures[i]) {
+                .Some(tr) => { mutFmt = tr.texture.format; mutTyp = tr.texture.type },
+                .None => {}
+            }
+        }
+        desiredFormats.push(mutFmt)
+        desiredTypes.push(mutTyp)
+    }
     let mutNeedSetup = true
     match p.renderTargetViewIndex(key) {
         .Some(i) => {
             let v = p.renderTargetViews[i]
-            if v.width == target.width && v.height == target.height && v.textures.len() == target.textures.len() && three.webgl.WebGLTextures.hasRenderTarget(p.textures, key) {
-                mutNeedSetup = false
+            if v.width == target.width && v.height == target.height && v.textures.len() == count && v.samples == target.samples && three.webgl.WebGLTextures.hasRenderTarget(p.textures, key) {
+                let mutFormatsOk = true
+                for k in 0..count {
+                    if k >= v.textures.len() || v.textures[k].texture.format != desiredFormats[k] || v.textures[k].texture.type != desiredTypes[k] {
+                        mutFormatsOk = false
+                    }
+                }
+                if mutFormatsOk { mutNeedSetup = false }
             }
         },
         .None => {}
@@ -6778,23 +6878,41 @@ pub fn ensureNodeTargetFramebuffer(
         view.depth = 1.0
         view.depthBuffer = target.depthBuffer
         view.stencilBuffer = target.stencilBuffer
-        view.samples = 0u64
-        let count = if target.textures.len() > 0u64 { target.textures.len() } else { 1u64 }
+        view.samples = target.samples
         for i in 0..count {
             let tid = if i < target.textures.len() { target.textures[i] } else { 0u64 }
-            let tex = three.textures.Texture.default()
-            tex.id = if tid != 0u64 { tid } else { key * 16u64 + 1u64 + i }
-            tex.name = "nodeQuadTarget"
-            tex.format = target.texture_options.format
-            tex.type = target.texture_options.type
-            tex.minFilter = target.texture_options.minFilter
-            tex.magFilter = target.texture_options.magFilter
-            tex.generateMipmaps = false
-            tex.flipY = false
-            tex.source.width = target.width
-            tex.source.height = target.height
-            tex.isRenderTargetTexture = true
-            view.textures.push(three.webgl.TextureRef.from_texture(move tex))
+            let mutTex = three.textures.Texture.default()
+            if tid != 0u64 {
+                // reuse the registered descriptor (keeps its name/format/type/filters);
+                // same id so sampling the attachment reads what the FBO rendered into.
+                match p.resolveTextureRef(tid) {
+                    .Some(tr) => {
+                        mutTex = tr.texture.clone()
+                        mutTex.id = tid
+                    },
+                    .None => {
+                        mutTex.id = tid
+                        mutTex.name = "nodeQuadTarget"
+                        mutTex.minFilter = target.texture_options.minFilter
+                        mutTex.magFilter = target.texture_options.magFilter
+                    }
+                }
+            } else {
+                // synthetic attachment: unique id in the node-quad target id range
+                mutTex.id = key * 16u64 + 1u64 + i
+                mutTex.name = "nodeQuadTarget"
+                mutTex.minFilter = target.texture_options.minFilter
+                mutTex.magFilter = target.texture_options.magFilter
+            }
+            if mutTex.name == "" { mutTex.name = "nodeQuadTarget" }
+            mutTex.format = desiredFormats[i]
+            mutTex.type = desiredTypes[i]
+            mutTex.generateMipmaps = false
+            mutTex.flipY = false
+            mutTex.source.width = target.width
+            mutTex.source.height = target.height
+            mutTex.isRenderTargetTexture = true
+            view.textures.push(three.webgl.TextureRef.from_texture(move mutTex))
         }
         match target.depth_texture_id {
             .Some(dtid) => {
@@ -6842,7 +6960,14 @@ pub fn WebGLRenderer.renderNodeMaterialQuad(
     let mutHash: f64 = 2166136261.0
     mutHash = pl_hash_str_f64(mutHash, qs.vertex_shader)
     mutHash = pl_hash_str_f64(mutHash, qs.fragment_shader)
-    let key = "${mutHash.to_u64()}"
+    // cache key: shader source hash + defines + target MRT layout (attachment count /
+    // formats / output count) so a different target layout never reuses a stale id
+    let mutKey = std.text.Builder.new()
+    mutKey.push_str("${mutHash.to_u64()}:d0:mr${qs.is_mrt}:oc${qs.output_count}:tc${target.textures.len()}:tf${target.texture_options.format}:tt${target.texture_options.type}")
+    for i in 0..target.textures.len() {
+        mutKey.push_str(":${target.textures[i]}")
+    }
+    let key = mutKey.to_str()
     let mutMid = 0u64
     match p.nodeQuadMaterialIds.lookup(key) {
         .Some(m) => { mutMid = m },
@@ -6870,7 +6995,12 @@ pub fn WebGLRenderer.renderNodeMaterialQuad(
         let tb = qs.textures[i].clone()
         if tb.texture_id != 0u64 && p.hasTextureRef(tb.texture_id) == false {
             match tb.texture {
-                .Some(t) => { p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(t))) },
+                .Some(t) => {
+                    // id-0 textures were given a synthetic binding id at shader build time
+                    let copy = copyTextureOwned(t)
+                    copy.id = tb.texture_id
+                    p.registerTextureRef(three.webgl.TextureRef.from_texture(copy))
+                },
                 .None => {}
             }
         }
@@ -6939,13 +7069,13 @@ fn ensureCopyTextureHandle(mut p: WebGLPipeline, move ctx: three.gl.GlContext, t
     return props.webglTexture
 }
 
-/// `copyTextureToTexture( srcTextureId, dstTextureId, srcRegion, dstPosition, level )`
+/// `copyTextureToTexture( srcTextureId, dstTextureId, srcRegion, dstPosition, srcLevel, dstLevel )`
 /// — port of three.js `WebGLRenderer.copyTextureToTexture` for the recording GL
 /// pipeline: render-target / depth textures are copied GPU-side with
-/// `copyTexSubImage2D` (level 0, same-level copy) or `blitFramebuffer` (level != 0 or
-/// depth textures) through the renderer's scratch `_srcFramebuffer` /
+/// `copyTexSubImage2D` (srcLevel 0, destination at `dstLevel`) or `blitFramebuffer`
+/// (srcLevel != 0 or depth textures) through the renderer's scratch `_srcFramebuffer` /
 /// `_dstFramebuffer`. `srcRegion` is `Vector4( minX, minY, maxX, maxY )` (None = whole
-/// source texture at `level`); `dstPosition` is `Vector2( x, y )` (None = 0,0).
+/// source texture at `srcLevel`); `dstPosition` is `Vector2( x, y )` (None = 0,0).
 pub fn WebGLRenderer.copyTextureToTexture(
     mut r: WebGLRenderer,
     mut p: WebGLPipeline,
@@ -6953,7 +7083,8 @@ pub fn WebGLRenderer.copyTextureToTexture(
     dstTextureId: u64,
     srcRegion: Option<three.math.Vector4>,
     dstPosition: Option<three.math.Vector2>,
-    level: u64
+    srcLevel: u64,
+    dstLevel: u64
 ) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
     if srcTextureId == 0u64 || dstTextureId == 0u64 || srcTextureId == dstTextureId {
         p.warnings.push("WebGLRenderer.copyTextureToTexture: invalid source / destination texture")
@@ -6984,7 +7115,7 @@ pub fn WebGLRenderer.copyTextureToTexture(
             mutHeight = rect.w - rect.y
         },
         .None => {
-            let scale = std.f64.pow(2.0, -level.to_f64())
+            let scale = std.f64.pow(2.0, -srcLevel.to_f64())
             mutWidth = std.f64.floor(mutSrcTex.source.width * scale)
             mutHeight = std.f64.floor(mutSrcTex.source.height * scale)
         }
@@ -7007,7 +7138,7 @@ pub fn WebGLRenderer.copyTextureToTexture(
     // uploaded properties -> GPU framebuffer copy; otherwise texSubImage2D /
     // compressedTexSubImage2D from the image data).
     let srcProps = p.textures.getTextureProperties(srcTextureId)
-    let isCpuCopy = level == 0u64 && isDepth == false && mutSrcTex.isRenderTargetTexture == false && srcProps.hasWebglTexture == false
+    let isCpuCopy = srcLevel == 0u64 && isDepth == false && mutSrcTex.isRenderTargetTexture == false && srcProps.hasWebglTexture == false
     if isCpuCopy == true {
         let glFormat = three.webgl.WebGLUtils.convert(r.gl, mutDstTex.format, three.constants.NoColorSpace).to_i32()
         let glType = three.webgl.WebGLUtils.convert(r.gl, mutDstTex.type, three.constants.NoColorSpace).to_i32()
@@ -7021,26 +7152,28 @@ pub fn WebGLRenderer.copyTextureToTexture(
         let mutUploaded = false
         if mutSrcTex.isCompressedTexture == true {
             if mutSrcTex.mipmaps.len() > 0u64 {
-                let mip = mutSrcTex.mipmaps[0u64].clone()
+                let mutMipIndex = dstLevel
+                if mutMipIndex >= mutSrcTex.mipmaps.len() { mutMipIndex = 0u64 }
+                let mip = mutSrcTex.mipmaps[mutMipIndex].clone()
                 let mw = mip.width.to_i32()
                 let mh = mip.height.to_i32()
                 let data = mip.data.clone()
-                three.gl.Gl.compressedTexSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, mw, mh, glFormat, data, 0i64, data.len().to_i64())
+                three.gl.Gl.compressedTexSubImage2D(move r.gl, NQ_TEXTURE_2D, dstLevel.to_i32(), dstX, dstY, mw, mh, glFormat, data, 0i64, data.len().to_i64())
                 mutUploaded = true
             }
         } else if mutSrcTex.source.isDataTexture == true {
             let data = mutSrcTex.source.data.clone()
-            three.gl.Gl.texSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, w, h, glFormat, glType, data)
+            three.gl.Gl.texSubImage2D(move r.gl, NQ_TEXTURE_2D, dstLevel.to_i32(), dstX, dstY, w, h, glFormat, glType, data)
             mutUploaded = true
         } else {
             // non-data image textures: no DOM image object in Blood; upload the source bytes
             let data = mutSrcTex.source.data.clone()
-            three.gl.Gl.texSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, w, h, glFormat, glType, data)
+            three.gl.Gl.texSubImage2D(move r.gl, NQ_TEXTURE_2D, dstLevel.to_i32(), dstX, dstY, w, h, glFormat, glType, data)
             mutUploaded = true
         }
         mutSt.unbindTexture(r.gl)
         p.state = mutSt
-        if mutUploaded == true && mutDstTex.generateMipmaps == true && mutDstTex.mipmapsAutoUpdate == true {
+        if mutUploaded == true && dstLevel == 0u64 && mutDstTex.generateMipmaps == true && mutDstTex.mipmapsAutoUpdate == true {
             three.gl.Gl.generateMipmap(mutGl, NQ_TEXTURE_2D)
         }
         p.textureCopies += 1u64
@@ -7054,22 +7187,22 @@ pub fn WebGLRenderer.copyTextureToTexture(
     mutSt.bindFramebuffer(move r.gl, NQ_READ_FRAMEBUFFER, r._srcFramebuffer)
     mutSt.bindFramebuffer(move r.gl, NQ_DRAW_FRAMEBUFFER, r._dstFramebuffer)
     if isDepth == true {
-        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_READ_FRAMEBUFFER, NQ_DEPTH_ATTACHMENT, NQ_TEXTURE_2D, srcHandle, level.to_i32())
-        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_DRAW_FRAMEBUFFER, NQ_DEPTH_ATTACHMENT, NQ_TEXTURE_2D, dstHandle, 0i32)
+        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_READ_FRAMEBUFFER, NQ_DEPTH_ATTACHMENT, NQ_TEXTURE_2D, srcHandle, srcLevel.to_i32())
+        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_DRAW_FRAMEBUFFER, NQ_DEPTH_ATTACHMENT, NQ_TEXTURE_2D, dstHandle, dstLevel.to_i32())
         three.gl.Gl.blitFramebuffer(move r.gl, minX, minY, minX + w, minY + h, dstX, dstY, dstX + w, dstY + h, NQ_DEPTH_BUFFER_BIT, NQ_NEAREST)
     } else {
-        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_READ_FRAMEBUFFER, NQ_COLOR_ATTACHMENT0, NQ_TEXTURE_2D, srcHandle, level.to_i32())
-        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_DRAW_FRAMEBUFFER, NQ_COLOR_ATTACHMENT0, NQ_TEXTURE_2D, dstHandle, 0i32)
-        if level != 0u64 {
+        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_READ_FRAMEBUFFER, NQ_COLOR_ATTACHMENT0, NQ_TEXTURE_2D, srcHandle, srcLevel.to_i32())
+        three.gl.Gl.framebufferTexture2D(move r.gl, NQ_DRAW_FRAMEBUFFER, NQ_COLOR_ATTACHMENT0, NQ_TEXTURE_2D, dstHandle, dstLevel.to_i32())
+        if srcLevel != 0u64 {
             three.gl.Gl.blitFramebuffer(move r.gl, minX, minY, minX + w, minY + h, dstX, dstY, dstX + w, dstY + h, NQ_COLOR_BUFFER_BIT, NQ_NEAREST)
         } else {
-            three.gl.Gl.copyTexSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, minX, minY, w, h)
+            three.gl.Gl.copyTexSubImage2D(move r.gl, NQ_TEXTURE_2D, dstLevel.to_i32(), dstX, dstY, minX, minY, w, h)
         }
     }
     mutSt.bindFramebuffer(move r.gl, NQ_READ_FRAMEBUFFER, 0u64)
     mutSt.bindFramebuffer(move r.gl, NQ_DRAW_FRAMEBUFFER, 0u64)
     p.state = mutSt
-    if level == 0u64 && mutDstTex.generateMipmaps == true {
+    if dstLevel == 0u64 && mutDstTex.generateMipmaps == true {
         three.gl.Gl.generateMipmap(mutGl, NQ_TEXTURE_2D)
     }
     p.textureCopies += 1u64
@@ -7085,10 +7218,11 @@ pub fn WebGLPipeline.copyTextureToTexture(
     dstTextureId: u64,
     srcRegion: Option<three.math.Vector4>,
     dstPosition: Option<three.math.Vector2>,
-    level: u64
+    srcLevel: u64,
+    dstLevel: u64
 ) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
     let r = WebGLRenderer.new_default()
-    return r.copyTextureToTexture(mut p, srcTextureId, dstTextureId, srcRegion, dstPosition, level)
+    return r.copyTextureToTexture(mut p, srcTextureId, dstTextureId, srcRegion, dstPosition, srcLevel, dstLevel)
 }
 
 /// Register a `TemporalReprojectNode` with the pipeline's node frame (its
@@ -7104,6 +7238,35 @@ pub fn WebGLPipeline.registerTemporalReprojectNode(mut p: WebGLPipeline, move no
     node.node.update_before_type = mutType.clone()
     let _ = p.nodeFrame.add_display_node(mutId, mutType.clone())
     p.displayNodeKinds.insert(mutId, "TemporalReproject")
+    // Register descriptors for the node's internal render-target textures so the quad
+    // target framebuffer uses the per-attachment formats (textures[1] = RedFormat for
+    // history/resolve frame weight) and the copies resolve depth / colour types.
+    let trTargets: Vec<three.core.RenderTarget> = Vec.new()
+    trTargets.push(node._historyRenderTarget.clone())
+    trTargets.push(node._resolveRenderTarget.clone())
+    for ti in 0..trTargets.len() {
+        let rt = trTargets[ti]
+        for k in 0..rt.textures.len() {
+            let tid = rt.textures[k]
+            if tid == 0u64 || p.hasTextureRef(tid) { continue }
+            let fmt = if k == 1u64 { three.constants.RedFormat } else { three.constants.RGBAFormat }
+            let name = if k == 1u64 { "Temporal Reproject / Frame Weight" } else { "Temporal Reproject / Target" }
+            let t = three.examples.tsl.display.tr_rt_texture(tid, name, rt.width, rt.height, fmt)
+            p.registerTextureRef(three.webgl.TextureRef.from_texture(t))
+        }
+    }
+    let prevDepthTex = node._previousDepthTexture.clone()
+    if prevDepthTex.id != 0u64 && !p.hasTextureRef(prevDepthTex.id) {
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(prevDepthTex))
+    }
+    match node._previousNormalTexture.clone() {
+        .Some(nt) => {
+            if nt.id != 0u64 && !p.hasTextureRef(nt.id) {
+                p.registerTextureRef(three.webgl.TextureRef.from_texture(nt))
+            }
+        },
+        .None => {}
+    }
     p.temporalNodes.push(node)
     return mutId
 }
