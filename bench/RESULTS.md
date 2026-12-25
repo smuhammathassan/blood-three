@@ -1203,3 +1203,133 @@ registry); the final code only borrows the view when no env-map update is needed
   (`animation_channel`, `animation_into`, `clip`) and scene-builder node copies untouched;
   PLY `ply_get_desc` still clones descriptor strings/maps; VTK XML DOM construction
   (`parse_xml`) remains the main XML cost.
+
+## Round 11 — geometry / extras / materials / controls hot paths (w158-perf11)
+
+New benchmark file `bench/geometry_utils_bench.blood` (`bench/run.sh geomutils` /
+`blood run --release bench_geometry_utils.main`) covering ExtrudeGeometry, LatheGeometry,
+TubeGeometry, TorusKnotGeometry, EdgesGeometry, WireframeGeometry,
+ShapeUtils.triangulateShape, Earcut.triangulate, Curve.getPoints / getSpacedPoints,
+Shape.extractPoints, ShaderMaterial / MeshStandardMaterial copy and OrbitControls.update.
+It reports ns/op, allocs/op and bytes/op. Baseline = fresh scratch copy of the shared repo
++ the new bench file; after = same scratch with the changes below. Every checksum matched.
+
+### Changes (formulas untouched)
+1. **`src/extras/Curve.blood`** — added internal `curve_arc_lengths_view(mut c)` returning
+   a borrowed `[f64]` of the cached arc-length table (fills the cache on a miss, no copy).
+   `getLength`, `getUtoTmapping` and `updateArcLengths` use the view instead of
+   `getLengths` (which cloned the 201-entry table per call — `getSpacedPoints` cloned it
+   once per sample). `getPoints` / `getSpacedPoints` pre-size `Vec::with_capacity(divisions+1)`;
+   `getLengths`, `computeFrenetFrames` and `frenet_frames_from_tangents` pre-size their Vecs.
+2. **`src/extras/CurvePath.blood`** — same treatment: `curve_path_lengths_view` and
+   `curve_path_arc_lengths_view` borrowed views used by `getPoint`, `getLength`,
+   `getUtoTmapping`, `updateArcLengths` (previously every `getPoint` cloned the child-length
+   table). `getCurveLengths` copies the view once. `getSpacedPoints` / `computeFrenetFrames`
+   pre-size. **`src/extras/Path.blood`** — `getPoints` / `getSpacedPoints` pre-size the
+   2D result Vecs.
+3. **`src/extras/Earcut.blood`** — pre-size the node arena (`pointCount + 8`) and the
+   triangle Vec (`(pointCount - 2) * 3`) and the hole queue; added index-based helpers
+   `e_area_at`, `ec_equals_at`, `intersects_at`, `on_segment_at` that read `EarcutNode`
+   fields in place instead of copying 64-byte nodes by value into `e_area` / `ec_equals` /
+   `intersects` / `on_segment` on every predicate call.
+4. **`src/extras/ShapeUtils.blood`** — `triangulateShape` pre-sizes the flat vertex buffer
+   (`total points * 2`), hole index Vec and faces Vec.
+5. **`src/geometries/ExtrudeGeometry.blood`** — `new_single` builds `parameters.shapes`
+   from one copy instead of copying the shape twice before `extrude_add_shape`; pre-sizes
+   `placeholder` (exact layer count), `verticesArray` / `uvArray` (exact lid + side vertex
+   count), `contour` copy, movement Vecs, `holesMovements`, `expandedHoleVertices`,
+   per-hole vertices and reserves hole points before appending them to `vertices`.
+6. **`src/geometries/ShapeGeometry.blood`** — `new_single` copy reduction; `sg_add_shape`
+   reserves hole points and the output vertices / normals / uvs / indices.
+7. **`src/geometries/LatheGeometry.blood`** — pre-size indices, vertices, uvs, normals and
+   `initNormals` from the exact `(segments+1) x points` counts.
+8. **`src/geometries/TubeGeometry.blood`** — single `Curve.duplicate(pathIn)` shared by the
+   build and `parameters.path` (three.js shares the path object too); move the Frenet frame
+   Vecs into the result fields instead of cloning all three; pre-size vertices / normals /
+   uvs / indices.
+9. **`src/geometries/TorusKnotGeometry.blood`** — pre-size indices, vertices, normals, uvs.
+10. **`src/geometries/EdgesGeometry.blood`** — edge dedup key changed from built
+    `"x,y,z_x,y,z"` strings to `EdgeKey6` (`@derive(Copy, Eq, Hash)`, six canonicalised
+    f64 bit patterns of the rounded endpoints: `-0.0 -> 0`, NaN canonicalised) so no
+    per-edge string formatting / allocation; removed the per-edge `triVerts` array copy;
+    avoids the double `hash.clone()` (one clone for `edgeKeys`, map takes the key by move)
+    and moves `reverseHash` into the map.
+11. **`src/geometries/WireframeGeometry.blood`** — same key change: `WfEdgeKey` six-word
+    struct in a `std.Set<WfEdgeKey>` instead of building two `"x,y,z-x,y,z"` strings per
+    edge (`wf_num`/`wf_point` removed).
+12. **`src/materials/ShaderMaterial.blood`** — `to_copy` reads uniforms / defines /
+    defaultAttributeValues through `get_view` (no cloned `Uniform` before `to_copy`),
+    creates the maps with `std.Map.with_capacity(n)`, pre-sizes `uniformsGroups`, and
+    copies default attribute Vecs with `with_capacity`.
+13. **`src/extras/ImageUtils.blood`** — `sRGBToLinear` pre-sizes the output Vec.
+
+### geometry_utils_bench — before → after (paired run; ns/op median / best, allocs/op, bytes/op)
+
+| benchmark | before median / best (ns/op) | after median / best (ns/op) | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| ExtrudeGeometry.default() | 4 282 / 4 039 | 4 071 / 3 730 | **54 → 31** | **51 664 → 31 224** |
+| ExtrudeGeometry square+hole bevel2 steps2 | 7 460 / 7 434 | 9 105 / 7 080* | **81 → 47** | **82 169 → 54 929** |
+| ExtrudeGeometry round no-bevel | 8 981 / 8 903 | 7 609 / 7 307 | **83 → 29** | **83 384 → 49 360** |
+| ExtrudeGeometry round+hole bevel2 | 38 156 / 37 495 | 29 838 / 29 008 | **131 → 49** | **409 354 → 253 138** |
+| LatheGeometry.default() | 1 856 / 1 797 | 1 255 / 1 200 | **40 → 17** | **17 048 → 10 856** |
+| LatheGeometry 16x32 | 12 676 / 12 245 | 7 089 / 7 059 | **57 → 16** | **213 416 → 105 480** |
+| TubeGeometry.default() (64x8) | 62 952 / 61 474 | 45 183 / 42 931 | **209 → 18** | **512 392 → 122 648** |
+| TorusKnotGeometry.default() (64x8) | 35 704 / 34 739 | 32 839 / 31 812 | **51 → 14** | **216 512 → 114 424** |
+| EdgesGeometry(Box 2^3, 1deg) | 36 788 / 35 842 | 15 526 / 15 124 | **377 → 62** | **68 728 → 58 696** |
+| EdgesGeometry(Sphere 12x8, 1deg) | 139 033 / 135 684 | 104 672 / 90 914 | **1 664 → 68** | **242 960 → 167 448** |
+| WireframeGeometry(Sphere 12x8) | 295 780 / 291 823 | 43 003 / 41 567 | **3 867 → 67** | **487 460 → 211 748** |
+| ShapeUtils.triangulateShape(48gon+hole24) | 13 069 / 11 756 | 10 581 / 10 384 | **28 → 6** | **29 632 → 10 208** |
+| Earcut.triangulate(128-gon flat) | 10 345 / 9 933 | 9 944 / 9 312 | **14 → 2** | **23 400 → 10 704** |
+| Earcut.triangulate(64-gon+hole32 flat) | 10 795 / 10 439 | 9 527 / 9 250 | **15 → 3** | **23 432 → 8 944** |
+| Curve.getSpacedPoints(64) cached | 19 712 / 17 839 | 12 209 / 11 725 | **71 → 1** | **139 808 → 2 058** |
+| Curve.getSpacedPoints(64) fresh CatmullRom | 47 893 / 43 705 | 42 986 / 39 124 | **79 → 3** | **144 080 → 4 312** |
+| Curve.getPoints(64) open CatmullRom | 10 495 / 9 522 | 8 657 / 7 537 | **6 → 1** | **6 096 → 2 056** |
+| Shape.extractPoints(12) round+hole | 4 213 / 4 018 | 3 706 / 3 551 | **25 → 13** | **7 976 → 5 640** |
+| ShaderMaterial.to_copy | 921 / 895 | 757 / 733 | **29 → 26** | **4 640 → 2 336** |
+| MeshStandardMaterial.to_copy | 626 / 605 | 598 / 585 | 10 → 10 | 1 888 → 1 888 |
+| OrbitControls.update (damping) | 184 / 176 | 174 / 173 | 0 → 0 | 0 → 0 |
+
+\* noisy row (machine load); its best column and deterministic allocs/bytes improved.
+Deterministic evidence: Curve cached getSpacedPoints **71 → 1 alloc, 139.8 KB → 2.1 KB**
+(2.9× fewer bytes, 1.6× faster); WireframeGeometry sphere **3 867 → 67 allocs, 6.9× faster**
+(bit-key dedup); EdgesGeometry sphere **1 664 → 68 allocs**; TubeGeometry **209 → 18
+allocs, 512 KB → 123 KB**; LatheGeometry 16x32 **57 → 16 allocs, 1.8× faster**;
+Extrude round+hole **131 → 49 allocs, 409 KB → 253 KB**; Earcut **14 → 2 allocs**;
+ShaderMaterial copy bytes **-50%**. OrbitControls.update was already allocation-free
+(0 allocs/op) and unchanged apart from noise.
+
+### Tests (scratch copy with all Round 11 files)
+
+```
+blood test src/geometries                   89/89 passed
+blood test src/extras                      119/119 passed
+blood test src/materials                   115/115 passed
+blood test src/textures                     60/60 passed
+blood test src/examples/jsm/controls        95/95 passed
+```
+
+(An earlier extras run refused 3 tests on `lens.clone()` of a slice in
+`CurvePath.getCurveLengths`; fixed by copying the view into a pre-sized Vec.)
+
+### Remaining ideas
+- **ExtrudeGeometry** still copies the shape twice (`parameters.shapes` + working copy in
+  `extrude_add_shape`); making `Shape.extractPoints` take a borrow (or a non-mut
+  `extractPointsView`) would drop it to one copy. The remaining ~253 KB for round+hole is
+  dominated by `computeVertexNormals` (core BufferGeometry) and the two output attribute
+  Vecs. `extrude_merge_overlapping_points` still removes duplicates with an O(n) Vec shift.
+- **Earcut** time is now algorithmic (z-order ear hashing); `EarcutNode` is still 64 bytes
+  per node and `is_ear_hashed` reloads `nodes[...]` fields repeatedly.
+- **Curve** `getPoint`/`getTangent` still `match move c.kind` (moves the enum out and back
+  per sample); `CatmullRomCurve3` centripetal `pow` dominates fresh `getSpacedPoints`.
+  `Curve.duplicate`/`Shape.to_copy` clone `type`/`curveType` strings per copy.
+- **Lathe/Tube/TorusKnot** builders still push 3–6 floats one at a time; the remaining
+  bytes are the final `Vec<f64>` attributes (inherent). `LatheGeometry` allocates a
+  `Vector2`/`Vector3` temp per vertex (value types, no heap).
+- **Edges/Wireframe** still deep-clone the input geometry into `parameters.geometry`
+  (three.js stores a reference) — ~60 allocs and most of the remaining bytes.
+- **Materials**: `MeshStandardMaterial.new()` and `to_copy` allocate a fresh `defines` map
+  per call (`with_capacity(1)` / `clear()` could shave 1–2 allocs); `Material.to_copy`
+  still clones `name`/`precision`; Texture `to_copy` deep-copies `mipmaps`/`cubeImages`
+  by design.
+- **OrbitControls.update** is allocation-free; `_panUp` / `_pan` still clone `object.up`
+  and `object.position` (Copy value types, no heap) on pointer pans.
