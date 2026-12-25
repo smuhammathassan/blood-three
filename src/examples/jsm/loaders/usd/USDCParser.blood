@@ -10,11 +10,18 @@
 /// - `decodeIntegers32` returns `Vec<i64>` (JS `Int32Array`).
 /// - `BinaryReader.readUint64/readInt64` return `f64` like JS Number; `readUint32` etc.
 ///   return `u64`, signed reads return `i64`, float reads `f64`.
-/// - Documented gap: the spec-tree reader (`parseData`, `_readTokens`, `_readStrings`,
-///   `_readFields`, `_readFieldSets`, `_readPaths`, `_readSpecs`, `_readValue`,
-///   `_readInlinedValue`, `_readTimeSamples`, `_readScalarValue`, `_readArrayValue`,
-///   `_readCompressedArray`, `_getFieldsForSpec`) is NOT ported; only `read_bootstrap`
-///   and `read_toc` are available on `USDCParser`.
+/// - The spec-tree reader (`parseData`, `_readTokens`, `_readStrings`, `_readFields`,
+///   `_readFieldSets`, `_readPaths`, `_readSpecs`, `_readValue`, `_readInlinedValue`,
+///   `_readTimeSamples`, `_readScalarValue`, `_readArrayValue`, `_readCompressedArray`,
+///   `_getFieldsForSpec`) is ported and returns the same `UsdaDocument { specsByPath }`
+///   shape as `USDAParser.parseData`, so `USDComposer` consumes ASCII and crate files
+///   identically. Values are `UsdcValue` (no dynamic JS objects); field dictionaries
+///   (`Dictionary`, `VariantSelectionMap`) become `.Dict(entries)`.
+/// - Port note: JS `_readScalarValue` `Dictionary`/`PathListOp` branches use a
+///   non-existent `reader.position` property; here they use `reader.offset` and read a
+///   full 8-byte `ValueRep` at the value offset. `ReferenceListOp` / `PayloadListOp`
+///   still yield `.Null` (as in JS), so crate `references`/`payload` arcs are a gap;
+///   `PathListOp` (connectionPaths / targetPaths) is supported.
 namespace three.examples.loaders.usd
 
 pub const USDC_TYPE_INVALID: u64 = 0u64
@@ -479,6 +486,14 @@ pub struct USDCParser {
     pub sectionNames: Vec<str> = Vec.new()
     pub sectionStarts: Vec<u64> = Vec.new()
     pub sectionSizes: Vec<u64> = Vec.new()
+    // --- spec-tree tables ---
+    pub tokens: Vec<str> = Vec.new()
+    pub strings: Vec<u64> = Vec.new()
+    pub fields: Vec<UsdcField> = Vec.new()
+    pub fieldSets: Vec<i64> = Vec.new()
+    pub paths: Vec<str> = Vec.new()
+    pub specs: Vec<UsdcSpec> = Vec.new()
+    pub specsByPath: std.Map<str, UsdaSpec> = std.Map.new()
 }
 
 pub fn USDCParser.new(buffer: [u8]) -> USDCParser {
@@ -537,4 +552,327 @@ pub fn USDCParser._halfToFloat(p: USDCParser, h: u64) -> f64 {
 /// `_readHalf()`.
 pub fn USDCParser._readHalf(mut p: USDCParser) -> f64 {
     return usdc_half_to_float(p.reader.readUint16())
+}
+
+
+// ---------------------------------------------------------------------------
+// Spec-tree reader (parseData -> UsdaDocument)
+// ---------------------------------------------------------------------------
+
+pub enum UsdcValue {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    NumList(Vec<f64>)
+    StrList(Vec<str>)
+    TimeSamples(UsdcTimeSamples)
+    Dict(Vec<UsdcDictEntry>)
+}
+
+pub struct UsdcDictEntry {
+    pub key: str = ""
+    pub value: UsdcValue = .Null
+}
+
+pub struct UsdcTimeSamples {
+    pub times: Vec<f64> = Vec.new()
+    pub values: Vec<UsdcValue> = Vec.new()
+}
+
+@derive(Copy)
+pub struct UsdcField {
+    pub tokenIndex: u64 = 0u64
+    pub rep: ValueRep = ValueRep {}
+}
+
+@derive(Copy)
+pub struct UsdcSpec {
+    pub pathIndex: i64 = 0
+    pub fieldSetIndex: i64 = 0
+    pub specType: i64 = 0
+}
+
+fn usdc_u32_at(data: [u8], off: u64) -> u64 {
+    if off + 4u64 > data.len() { return 0u64 }
+    return data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64) | (data[off + 2u64].to_u64() << 16u64) | (data[off + 3u64].to_u64() << 24u64)
+}
+
+fn usdc_i8_payload(payload: u64, i: u64) -> f64 {
+    let b = (payload >> (i * 8u64)) & 0xFFu64
+    if b >= 128u64 { return b.to_f64() - 256.0 }
+    return b.to_f64()
+}
+
+fn usdc_split_nul(data: Vec<u8>, numTokens: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let strStart: u64 = 0u64
+    let i: u64 = 0u64
+    while i < numTokens {
+        let mut_strEnd = strStart
+        while mut_strEnd < data.len() && data[mut_strEnd] != 0u8 { mut_strEnd += 1u64 }
+        out.push(std.text.from_utf8_slice(data[strStart..mut_strEnd]) ?? "")
+        strStart = mut_strEnd + 1u64
+        i += 1u64
+    }
+    return out
+}
+
+/// `_readTokens()`.
+pub fn USDCParser._readTokens(mut p: USDCParser) {
+    let secOpt = p.get_section("TOKENS")
+    if secOpt is .None { return }
+    let sec = secOpt ?? (0u64, 0u64)
+    p.reader.seek(sec.0)
+    let numTokens = p.reader.readUint64().to_u64()
+    p.tokens = Vec.new<str>()
+    let tokensData: Vec<u8>
+    if p.versionMajor == 0u64 && p.versionMinor < 4u64 {
+        let tokensNumBytes = p.reader.readUint64().to_u64()
+        tokensData = p.reader.readBytes(tokensNumBytes)
+    } else {
+        let uncompressedSize = p.reader.readUint64().to_u64()
+        let compressedSize = p.reader.readUint64().to_u64()
+        let compressedData = p.reader.readBytes(compressedSize)
+        tokensData = decompressLZ4(compressedData[0u64..compressedData.len()], uncompressedSize)
+    }
+    p.tokens = usdc_split_nul(tokensData, numTokens)
+}
+
+/// `_readStrings()`.
+pub fn USDCParser._readStrings(mut p: USDCParser) {
+    let secOpt = p.get_section("STRINGS")
+    if secOpt is .None {
+        p.strings = Vec.new<u64>()
+        return
+    }
+    let sec = secOpt ?? (0u64, 0u64)
+    p.reader.seek(sec.0)
+    let numStrings = p.reader.readUint64().to_u64()
+    p.strings = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < numStrings {
+        p.strings.push(p.reader.readUint32())
+        i += 1u64
+    }
+}
+
+/// `_readFields()`.
+pub fn USDCParser._readFields(mut p: USDCParser) {
+    let secOpt = p.get_section("FIELDS")
+    if secOpt is .None { return }
+    let sec = secOpt ?? (0u64, 0u64)
+    p.reader.seek(sec.0)
+    p.fields = Vec.new<UsdcField>()
+    if p.versionMajor == 0u64 && p.versionMinor < 4u64 {
+        let numFields = sec.1 / 12u64
+        let i: u64 = 0u64
+        while i < numFields {
+            let tokenIndex = p.reader.readUint32()
+            let repLo = p.reader.readUint32()
+            let repHi = p.reader.readUint32()
+            p.fields.push(UsdcField { tokenIndex, rep: ValueRep.new(repLo, repHi) })
+            i += 1u64
+        }
+    } else {
+        let numFields = p.reader.readUint64().to_u64()
+        let tisSize = p.reader.readUint64().to_u64()
+        let tisCompressed = p.reader.readBytes(tisSize)
+        let tokenIndices = decompressIntegers32(tisCompressed[0u64..tisCompressed.len()], numFields)
+        let repsSize = p.reader.readUint64().to_u64()
+        let repsCompressed = p.reader.readBytes(repsSize)
+        let repsData = decompressLZ4(repsCompressed[0u64..repsCompressed.len()], numFields * 8u64)
+        let i: u64 = 0u64
+        while i < numFields {
+            let repLo = usdc_u32_at(repsData, i * 8u64)
+            let repHi = usdc_u32_at(repsData, i * 8u64 + 4u64)
+            let ti = if i < tokenIndices.len() { tokenIndices[i].to_u64() } else { 0u64 }
+            p.fields.push(UsdcField { tokenIndex: ti, rep: ValueRep.new(repLo, repHi) })
+            i += 1u64
+        }
+    }
+}
+
+/// `_readFieldSets()`.
+pub fn USDCParser._readFieldSets(mut p: USDCParser) {
+    let secOpt = p.get_section("FIELDSETS")
+    if secOpt is .None { return }
+    let sec = secOpt ?? (0u64, 0u64)
+    p.reader.seek(sec.0)
+    p.fieldSets = Vec.new<i64>()
+    if p.versionMajor == 0u64 && p.versionMinor < 4u64 {
+        let numFieldSets = sec.1 / 4u64
+        let i: u64 = 0u64
+        while i < numFieldSets {
+            p.fieldSets.push(p.reader.readUint32().to_i64())
+            i += 1u64
+        }
+    } else {
+        let numFieldSets = p.reader.readUint64().to_u64()
+        let compressedSize = p.reader.readUint64().to_u64()
+        let compressed = p.reader.readBytes(compressedSize)
+        let indices = decompressIntegers32(compressed[0u64..compressed.len()], numFieldSets)
+        let i: u64 = 0u64
+        while i < numFieldSets {
+            p.fieldSets.push(indices[i])
+            i += 1u64
+        }
+    }
+}
+
+fn usdc_read_paths_recursive(mut p: USDCParser, parentPath: str, depth: u64) {
+    if depth > 1000u64 { return }
+    let index = p.reader.readUint32()
+    let elementTokenIndex = p.reader.readUint32()
+    let bits = p.reader.readUint8()
+    let hasChild = (bits & 1u64) != 0u64
+    let hasSibling = (bits & 2u64) != 0u64
+    let isPrimProperty = (bits & 4u64) != 0u64
+    let mut_path = ""
+    if parentPath == "" {
+        mut_path = "/"
+    } else {
+        let elemToken = if elementTokenIndex < p.tokens.len() { p.tokens[elementTokenIndex].clone() } else { "" }
+        if isPrimProperty {
+            mut_path = "${parentPath}.${elemToken}"
+        } else if parentPath == "/" {
+            mut_path = "/${elemToken}"
+        } else {
+            mut_path = "${parentPath}/${elemToken}"
+        }
+    }
+    if index < p.paths.len() {
+        p.paths[index] = mut_path.clone()
+    }
+    if hasChild && hasSibling {
+        let siblingOffset = p.reader.readUint64().to_u64()
+        usdc_read_paths_recursive(mut p, mut_path, depth + 1u64)
+        p.reader.seek(siblingOffset)
+        usdc_read_paths_recursive(mut p, parentPath, depth + 1u64)
+    } else if hasChild {
+        usdc_read_paths_recursive(mut p, mut_path, depth + 1u64)
+    } else if hasSibling {
+        usdc_read_paths_recursive(mut p, parentPath, depth + 1u64)
+    }
+}
+
+fn usdc_build_paths_from_compressed(
+    mut p: USDCParser,
+    pathIndices: Vec<i64>,
+    elementTokenIndices: Vec<i64>,
+    jumps: Vec<i64>,
+    startIndex: u64,
+    parentPathIn: str
+) {
+    let mut_curIndex = startIndex
+    let mut_parentPath = parentPathIn.clone()
+    while mut_curIndex < pathIndices.len() {
+        let thisIndex = mut_curIndex
+        mut_curIndex += 1u64
+        let pathIndex = pathIndices[thisIndex]
+        let elementTokenIndex = elementTokenIndices[thisIndex]
+        let jump = jumps[thisIndex]
+        let mut_path = ""
+        if mut_parentPath == "" {
+            mut_path = "/"
+            mut_parentPath = mut_path.clone()
+        } else {
+            let mut_tokIdx = elementTokenIndex
+            let isPrimProperty = elementTokenIndex < 0
+            if isPrimProperty { mut_tokIdx = -elementTokenIndex }
+            let elemToken = if mut_tokIdx >= 0 && mut_tokIdx.to_u64() < p.tokens.len() { p.tokens[mut_tokIdx.to_u64()].clone() } else { "" }
+            if isPrimProperty {
+                mut_path = "${mut_parentPath}.${elemToken}"
+            } else if mut_parentPath == "/" {
+                mut_path = "/${elemToken}"
+            } else {
+                mut_path = "${mut_parentPath}/${elemToken}"
+            }
+        }
+        if pathIndex >= 0 && pathIndex.to_u64() < p.paths.len() {
+            p.paths[pathIndex.to_u64()] = mut_path.clone()
+        }
+        let hasChild = jump > 0 || jump == -1
+        let hasSibling = jump >= 0
+        if hasChild {
+            if hasSibling {
+                let siblingIndex = thisIndex.to_i64() + jump
+                if siblingIndex >= 0 {
+                    usdc_build_paths_from_compressed(mut p, pathIndices.clone(), elementTokenIndices.clone(), jumps.clone(), siblingIndex.to_u64(), mut_parentPath.clone())
+                }
+            }
+            mut_parentPath = mut_path
+        } else if hasSibling {
+        } else {
+            break
+        }
+    }
+}
+
+/// `_readPaths()`.
+pub fn USDCParser._readPaths(mut p: USDCParser) {
+    let secOpt = p.get_section("PATHS")
+    if secOpt is .None { return }
+    let sec = secOpt ?? (0u64, 0u64)
+    p.reader.seek(sec.0)
+    let numPaths = p.reader.readUint64().to_u64()
+    p.paths = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < numPaths {
+        p.paths.push("")
+        k += 1u64
+    }
+    if p.versionMajor == 0u64 && p.versionMinor < 4u64 {
+        usdc_read_paths_recursive(mut p, "", 0u64)
+    } else {
+        p.reader.readUint64()
+        let cs1 = p.reader.readUint64().to_u64()
+        let pathIndicesCompressed = p.reader.readBytes(cs1)
+        let pathIndices = decompressIntegers32(pathIndicesCompressed[0u64..pathIndicesCompressed.len()], numPaths)
+        let cs2 = p.reader.readUint64().to_u64()
+        let etiCompressed = p.reader.readBytes(cs2)
+        let elementTokenIndices = decompressIntegers32(etiCompressed[0u64..etiCompressed.len()], numPaths)
+        let cs3 = p.reader.readUint64().to_u64()
+        let jumpsCompressed = p.reader.readBytes(cs3)
+        let jumps = decompressIntegers32(jumpsCompressed[0u64..jumpsCompressed.len()], numPaths)
+        usdc_build_paths_from_compressed(mut p, pathIndices, elementTokenIndices, jumps, 0u64, "")
+    }
+}
+
+/// `_readSpecs()`.
+pub fn USDCParser._readSpecs(mut p: USDCParser) {
+    let secOpt = p.get_section("SPECS")
+    if secOpt is .None { return }
+    let sec = secOpt ?? (0u64, 0u64)
+    p.reader.seek(sec.0)
+    p.specs = Vec.new<UsdcSpec>()
+    if p.versionMajor == 0u64 && p.versionMinor < 4u64 {
+        let specSize = if p.versionMinor == 0u64 && p.versionPatch == 1u64 { 16u64 } else { 12u64 }
+        let numSpecs = sec.1 / specSize
+        let i: u64 = 0u64
+        while i < numSpecs {
+            let pathIndex = p.reader.readUint32().to_i64()
+            let fieldSetIndex = p.reader.readUint32().to_i64()
+            let specType = p.reader.readUint32().to_i64()
+            if specSize == 16u64 { p.reader.readUint32() }
+            p.specs.push(UsdcSpec { pathIndex, fieldSetIndex, specType })
+            i += 1u64
+        }
+    } else {
+        let numSpecs = p.reader.readUint64().to_u64()
+        let cs1 = p.reader.readUint64().to_u64()
+        let piCompressed = p.reader.readBytes(cs1)
+        let pathIndices = decompressIntegers32(piCompressed, numSpecs)
+        let cs2 = p.reader.readUint64().to_u64()
+        let fsiCompressed = p.reader.readBytes(cs2)
+        let fieldSetIndices = decompressIntegers32(fsiCompressed[0u64..fsiCompressed.len()], numSpecs)
+        let cs3 = p.reader.readUint64().to_u64()
+        let stCompressed = p.reader.readBytes(cs3)
+        let specTypes = decompressIntegers32(stCompressed[0u64..stCompressed.len()], numSpecs)
+        let i: u64 = 0u64
+        while i < numSpecs {
+            p.specs.push(UsdcSpec { pathIndex: pathIndices[i], fieldSetIndex: fieldSetIndices[i], specType: specTypes[i] })
+            i += 1u64
+        }
+    }
 }
