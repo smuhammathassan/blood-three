@@ -65,6 +65,29 @@ measurable yet (GL is a recording stub).
     (`|z + 0.2|` = 2.98e-9 vs 1e-9 tol for z = depth+bevelThickness = 1.2) and
     `LatheGeometry_tests.blood:56` (normal −0.7071067811865476 vs f32
     −0.70710677, tol 1e-9).
+  - **Status (w199): helpers + InterleavedBuffer + unwrapUVs landed.**
+    - `src/helpers/*` (Arrow, Axes, Box3, Box, Camera, DirectionalLight, Grid,
+      HemisphereLight, Plane, PolarGrid, Skeleton, SpotLight) build position/color with
+      `Float32BufferAttribute.new_default` (f64 accumulation, one f32 rounding at
+      construction, like three.js). PointLightHelper already used OctahedronGeometry.
+    - `InterleavedBuffer.array` is `Vec<f32>` (Float32Array): `new(Vec<f64>, stride)`
+      rounds to f32, `new_f32(Vec<f32>, stride)` is conversion-free; `set`/`fromArray`
+      narrow, `toArray` widens, `arrayBytes()` emits native LE f32 bytes for
+      `WebGLAttributes.updateInterleaved`. `InterleavedBufferAttribute` getters widen
+      f32→f64, setters narrow, `array()` returns `[f32]`. `InstancedInterleavedBuffer`
+      gained `new_f32`/`new_f32_default`.
+    - `BufferGeometryUtils.interleaveAttributes` builds an f32 buffer and
+      `deinterleaveAttribute` returns an F32 attribute (three.js Float32Array);
+      `LineSegmentsGeometry`/`LineSegments2` store instance buffers as f32
+      (`lines_to_f32`); `BufferGeometryLoader` reads interleaved f32.
+    - `unwrapUVs`: the new output attribute is `Float32BufferAttribute`; remapped
+      attributes keep their source kind with an F32 fast path.
+    - Tests needing f32-rounded expectations (not edited): helpers 6
+      (AxesHelper:20, CameraHelper:44/64/89, GridHelper:27, PolarGridHelper:29) and
+      `BufferGeometryUtils_tests` interleave/deinterleave exact-0.1/0.2/0.4 f64 asserts
+      (lines 80, 87, 382, 383). All other suites pass (core 118, geometries 90,
+      objects 103, webgl 244, common 170, webgpu 242, utils 101/103, lines 36,
+      exporters 56, modifiers 22).
 
 ## Phase B — real headless GL backend (`gl_egl.c`)
 - `src/renderers/gl/gl_stub.c` only records calls. Add an EGL surfaceless +
