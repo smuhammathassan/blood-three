@@ -2,6 +2,35 @@
 // Returns zeros; the real implementations are the JS/Wasm glue (docs/renderer-webgl.md).
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
+
+// ---- recording facility for tests (all symbols match the gl_* ffi pattern) ----
+// Event kinds: 1 bindFramebuffer, 2 bindTexture, 3 clear, 4 viewport,
+// 5 drawArrays, 6 drawElements, 7 drawArraysInstanced, 8 drawElementsInstanced,
+// 9 framebufferTexture2D, 10 drawBuffers, 11 useProgram, 12 clearDepth.
+typedef struct { int32_t kind; int32_t a, b, c; int64_t d; uint64_t obj; } GlRecEvent;
+#define GL_REC_MAX 8192
+static GlRecEvent gl_rec_events[GL_REC_MAX];
+static int32_t gl_rec_len = 0;
+static uint64_t gl_rec_next_fbo = 1;
+static uint64_t gl_rec_next_rbo = 1;
+static uint64_t gl_rec_next_tex = 1;
+static int32_t gl_rec_armed = 0;
+
+static void gl_rec_push(int32_t kind, int32_t a, int32_t b, int32_t c, int64_t d, uint64_t obj) {
+    if (gl_rec_len < GL_REC_MAX) {
+        GlRecEvent* e = &gl_rec_events[gl_rec_len++];
+        e->kind = kind; e->a = a; e->b = b; e->c = c; e->d = d; e->obj = obj;
+    }
+}
+void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; }
+int32_t gl_rec_count(void) { return gl_rec_len; }
+int32_t gl_rec_kind(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].kind : 0; }
+int32_t gl_rec_a(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].a : 0; }
+int32_t gl_rec_b(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].b : 0; }
+int32_t gl_rec_c(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].c : 0; }
+int64_t gl_rec_d(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].d : 0; }
+uint64_t gl_rec_obj(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].obj : 0; }
 
 typedef struct _GlContext { uint64_t handle; } GlContext;
 typedef struct { int32_t range_min, range_max, precision; } PrecisionFormat;
@@ -16,22 +45,22 @@ void gl_flush(GlContext ctx) {}
 void gl_activeTexture(GlContext ctx, int32_t texture) {}
 void gl_bindBuffer(GlContext ctx, int32_t target, uint64_t buffer) {}
 void gl_bindBufferBase(GlContext ctx, int32_t target, int32_t index, uint64_t buffer) {}
-void gl_bindFramebuffer(GlContext ctx, int32_t target, uint64_t framebuffer) {}
+void gl_bindFramebuffer(GlContext ctx, int32_t target, uint64_t framebuffer) { (void)ctx; gl_rec_push(1, target, 0, 0, 0, framebuffer); }
 void gl_bindRenderbuffer(GlContext ctx, int32_t target, uint64_t renderbuffer) {}
-void gl_bindTexture(GlContext ctx, int32_t target, uint64_t texture) {}
+void gl_bindTexture(GlContext ctx, int32_t target, uint64_t texture) { (void)ctx; gl_rec_push(2, target, 0, 0, 0, texture); }
 void gl_bindVertexArray(GlContext ctx, uint64_t array) {}
 void gl_blendColor(GlContext ctx, double red, double green, double blue, double alpha) {}
 void gl_blendEquation(GlContext ctx, int32_t mode) {}
 void gl_blendEquationSeparate(GlContext ctx, int32_t mode_rgb, int32_t mode_alpha) {}
 void gl_blendFunc(GlContext ctx, int32_t sfactor, int32_t dfactor) {}
 void gl_blendFuncSeparate(GlContext ctx, int32_t sfactor_rgb, int32_t dfactor_rgb, int32_t sfactor_alpha, int32_t dfactor_alpha) {}
-void gl_clear(GlContext ctx, int32_t mask) {}
+void gl_clear(GlContext ctx, int32_t mask) { (void)ctx; gl_rec_push(3, mask, 0, 0, 0, 0); }
 void gl_clearBufferfv(GlContext ctx, int32_t buffer, int32_t drawbuffer, float* values, size_t values_len) {}
 void gl_clearBufferiv(GlContext ctx, int32_t buffer, int32_t drawbuffer, int32_t* values, size_t values_len) {}
 void gl_clearBufferuiv(GlContext ctx, int32_t buffer, int32_t drawbuffer, uint32_t* values, size_t values_len) {}
 void gl_clearBufferfi(GlContext ctx, int32_t buffer, int32_t drawbuffer, double depth, int32_t stencil) {}
 void gl_clearColor(GlContext ctx, double red, double green, double blue, double alpha) {}
-void gl_clearDepth(GlContext ctx, double depth) {}
+void gl_clearDepth(GlContext ctx, double depth) { (void)ctx; gl_rec_push(12, 0, 0, 0, (int64_t)(depth * 1000000.0), 0); }
 void gl_clearStencil(GlContext ctx, int32_t s) {}
 void gl_colorMask(GlContext ctx, int32_t red, int32_t green, int32_t blue, int32_t alpha) {}
 void gl_cullFace(GlContext ctx, int32_t mode) {}
@@ -47,7 +76,7 @@ void gl_scissor(GlContext ctx, int32_t x, int32_t y, int32_t width, int32_t heig
 void gl_stencilFunc(GlContext ctx, int32_t func, int32_t ref, int32_t mask) {}
 void gl_stencilMask(GlContext ctx, int32_t mask) {}
 void gl_stencilOp(GlContext ctx, int32_t fail, int32_t zfail, int32_t zpass) {}
-void gl_viewport(GlContext ctx, int32_t x, int32_t y, int32_t width, int32_t height) {}
+void gl_viewport(GlContext ctx, int32_t x, int32_t y, int32_t width, int32_t height) { (void)ctx; gl_rec_push(4, x, y, width, (int64_t)height, 0); }
 void gl_bufferData(GlContext ctx, int32_t target, uint8_t* data, size_t data_len, int32_t usage) {}
 void gl_bufferDataSize(GlContext ctx, int32_t target, int64_t size, int32_t usage) {}
 void gl_bufferSubData(GlContext ctx, int32_t target, int64_t dst_byte_offset, uint8_t* src_data, size_t src_data_len) {}
@@ -74,7 +103,7 @@ int32_t gl_getUniformBlockIndex(GlContext ctx, uint64_t program, uint8_t* name, 
 void gl_linkProgram(GlContext ctx, uint64_t program) {}
 void gl_shaderSource(GlContext ctx, uint64_t shader, uint8_t* source, size_t source_len) {}
 void gl_uniformBlockBinding(GlContext ctx, uint64_t program, int32_t block_index, int32_t block_binding) {}
-void gl_useProgram(GlContext ctx, uint64_t program) {}
+void gl_useProgram(GlContext ctx, uint64_t program) { (void)ctx; gl_rec_push(11, 0, 0, 0, 0, program); }
 void gl_uniform1f(GlContext ctx, uint64_t location, double x) {}
 void gl_uniform1fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
 void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {}
@@ -120,21 +149,21 @@ void gl_compressedTexImage2D(GlContext ctx, int32_t target, int32_t level, int32
 void gl_compressedTexImage3D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t depth, int32_t border, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
 void gl_compressedTexSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
 void gl_compressedTexSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t zoffset, int32_t width, int32_t height, int32_t depth, int32_t format, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
-uint64_t gl_createFramebuffer(GlContext ctx) { return 0; }
-uint64_t gl_createRenderbuffer(GlContext ctx) { return 0; }
-uint64_t gl_createTexture(GlContext ctx) { return 0; }
+uint64_t gl_createFramebuffer(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0x4000ull + (gl_rec_next_fbo++)) : 0ull; }
+uint64_t gl_createRenderbuffer(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0x8000ull + (gl_rec_next_rbo++)) : 0ull; }
+uint64_t gl_createTexture(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0xC000ull + (gl_rec_next_tex++)) : 0ull; }
 void gl_deleteFramebuffer(GlContext ctx, uint64_t framebuffer) {}
 void gl_deleteRenderbuffer(GlContext ctx, uint64_t renderbuffer) {}
 void gl_deleteTexture(GlContext ctx, uint64_t texture) {}
 void gl_framebufferRenderbuffer(GlContext ctx, int32_t target, int32_t attachment, int32_t renderbuffer_target, uint64_t renderbuffer) {}
-void gl_framebufferTexture2D(GlContext ctx, int32_t target, int32_t attachment, int32_t textarget, uint64_t texture, int32_t level) {}
+void gl_framebufferTexture2D(GlContext ctx, int32_t target, int32_t attachment, int32_t textarget, uint64_t texture, int32_t level) { (void)ctx; gl_rec_push(9, attachment, textarget, level, 0, texture); }
 void gl_framebufferTextureLayer(GlContext ctx, int32_t target, int32_t attachment, uint64_t texture, int32_t level, int32_t layer) {}
 void gl_readBuffer(GlContext ctx, int32_t src) {}
 void gl_renderbufferStorage(GlContext ctx, int32_t target, int32_t internalformat, int32_t width, int32_t height) {}
 void gl_renderbufferStorageMultisample(GlContext ctx, int32_t target, int32_t samples, int32_t internalformat, int32_t width, int32_t height) {}
 void gl_blitFramebuffer(GlContext ctx, int32_t src_x0, int32_t src_y0, int32_t src_x1, int32_t src_y1, int32_t dst_x0, int32_t dst_y0, int32_t dst_x1, int32_t dst_y1, int32_t mask, int32_t filter) {}
 void gl_invalidateFramebuffer(GlContext ctx, int32_t target, int32_t* attachments, size_t attachments_len) {}
-void gl_drawBuffers(GlContext ctx, int32_t* buffers, size_t buffers_len) {}
+void gl_drawBuffers(GlContext ctx, int32_t* buffers, size_t buffers_len) { (void)ctx; gl_rec_push(10, (int32_t)buffers_len, 0, 0, 0, (buffers_len > 0 && buffers) ? (uint64_t)buffers[0] : 0); }
 uint64_t gl_createBuffer(GlContext ctx) { return 0; }
 uint64_t gl_createVertexArray(GlContext ctx) { return 0; }
 void gl_deleteBuffer(GlContext ctx, uint64_t buffer) {}
@@ -148,10 +177,10 @@ void gl_vertexAttrib4fv(GlContext ctx, int32_t index, float* value, size_t value
 void gl_vertexAttribDivisor(GlContext ctx, int32_t index, int32_t divisor) {}
 void gl_vertexAttribIPointer(GlContext ctx, int32_t index, int32_t size, int32_t kind, int32_t stride, int64_t offset) {}
 void gl_vertexAttribPointer(GlContext ctx, int32_t index, int32_t size, int32_t kind, int32_t normalized, int32_t stride, int64_t offset) {}
-void gl_drawArrays(GlContext ctx, int32_t mode, int32_t first, int32_t count) {}
-void gl_drawArraysInstanced(GlContext ctx, int32_t mode, int32_t first, int32_t count, int32_t instance_count) {}
-void gl_drawElements(GlContext ctx, int32_t mode, int32_t count, int32_t kind, int64_t offset) {}
-void gl_drawElementsInstanced(GlContext ctx, int32_t mode, int32_t count, int32_t kind, int64_t offset, int32_t instance_count) {}
+void gl_drawArrays(GlContext ctx, int32_t mode, int32_t first, int32_t count) { (void)ctx; gl_rec_push(5, mode, first, count, 0, 0); }
+void gl_drawArraysInstanced(GlContext ctx, int32_t mode, int32_t first, int32_t count, int32_t instance_count) { (void)ctx; gl_rec_push(7, mode, first, count, (int64_t)instance_count, 0); }
+void gl_drawElements(GlContext ctx, int32_t mode, int32_t count, int32_t kind, int64_t offset) { (void)ctx; gl_rec_push(6, mode, count, kind, offset, 0); }
+void gl_drawElementsInstanced(GlContext ctx, int32_t mode, int32_t count, int32_t kind, int64_t offset, int32_t instance_count) { (void)ctx; gl_rec_push(8, mode, count, kind, offset, (uint64_t)instance_count); }
 uint64_t gl_createQuery(GlContext ctx) { return 0; }
 void gl_deleteQuery(GlContext ctx, uint64_t query) {}
 void gl_beginQuery(GlContext ctx, int32_t target, uint64_t query) {}

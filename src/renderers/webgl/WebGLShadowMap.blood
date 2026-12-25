@@ -4,17 +4,22 @@
 /// the VSM blur pass, plus the depth-material selection rules.
 ///
 /// Port notes:
-/// - No GL: render targets are `ShadowMapTarget` CPU descriptors (size, format, type,
-///   filters and depth-texture settings), `renderer.state` is the `ShadowGlState` stub
-///   (records blending / clear / depth test / scissor / viewport / setRenderTarget /
-///   clear / renderBufferDirect calls), and the per-light shadow is the flat
-///   `ShadowLightState` (built by `ShadowLightState.fromDirectional/fromSpot/fromPoint`).
+/// - No GL in this file: render targets are `ShadowMapTarget` descriptors (size,
+///   format, type, filters, depth-texture settings) plus synthetic three.js ids
+///   (`renderTargetId` / `colorTextureId` / `depthTextureId` / `mapTextureId`,
+///   reserved under `SHADOW_ID_BASE`) and GL handles filled in by the pipeline's
+///   `ensureShadowTargetGpu` (`WebGLTextures.setupRenderTarget`). `renderer.state`
+///   is the `ShadowGlState` stub (records blending / clear / depth test / scissor /
+///   viewport / setRenderTarget / clear / renderBufferDirect calls), and the
+///   per-light shadow is the flat `ShadowLightState` (built by
+///   `ShadowLightState.fromDirectional/fromSpot/fromPoint`).
 /// - `render(lights, scene, camera)` becomes `render(mut map, mut lights, state,
-///   reversedDepth, typeChangedMaterialCallback: bool)`: the scene traversal for
-///   `typeChanged` (setting `needsUpdate` on every material) is reported as
-///   `typeChanged` in the result, and `renderObject` is not walked (it needs the full
-///   renderer); the per-face render work is reported in `ShadowFaceResult` and the
-///   object filter condition is exported as `shadowObjectVisible`.
+///   reversedDepth, cameraLayersMask: u32)`: the scene traversal for `typeChanged`
+///   (setting `needsUpdate` on every material) is reported as `typeChanged` in the
+///   result; the per-face shadow-camera matrices (including `cameraProjectionMatrix`
+///   / `cameraIsOrthographic` for the GPU depth pass) are reported in
+///   `ShadowFaceResult` and the object filter condition is exported as
+///   `shadowObjectVisible`. The GPU depth draws are issued by the pipeline.
 /// - `shadow.updateMatrices(light, camera)` is performed for directional lights with
 ///   `three.lights.DirectionalLightShadow`, for spot lights with
 ///   `three.lights.SpotLightShadow` (angle / distance / focus / aspect from the state),
@@ -26,7 +31,14 @@
 /// - Warnings are collected in `result.warnings` (strings matching three.js `warn`).
 namespace three.webgl
 
-/// CPU descriptor of a shadow render target (WebGLRenderTarget / WebGLCubeRenderTarget).
+/// Base of the synthetic ids reserved for shadow render targets / textures
+/// (renderTargetId, colorTextureId, depthTextureId, mapPass ids) so they never
+/// collide with user-assigned ids.
+pub const SHADOW_ID_BASE: u64 = 0x5348000000000000
+
+/// Descriptor of a shadow render target (WebGLRenderTarget / WebGLCubeRenderTarget)
+/// plus the GPU handles filled in by the pipeline when it allocates the target
+/// through `WebGLTextures.setupRenderTarget`.
 @derive(Copy)
 pub struct ShadowMapTarget {
     pub width: f64 = 1.0
@@ -46,6 +58,25 @@ pub struct ShadowMapTarget {
     pub depthMinFilter: i64 = three.constants.NearestFilter
     pub depthMagFilter: i64 = three.constants.NearestFilter
     pub depthIsCube: bool = false
+    // GPU allocation state (filled by WebGLRenderer.ensureShadowTargetGpu).
+    /// Key of the target in `WebGLTextures` / `p.renderTargetViews`.
+    pub renderTargetId: u64 = 0
+    /// three.js texture ids of `map.texture` / `map.depthTexture`.
+    pub colorTextureId: u64 = 0
+    pub depthTextureId: u64 = 0
+    /// Texture id sampled by the main pass (`RGFormat` -> color, else depth).
+    pub mapTextureId: u64 = 0
+    /// GL handles (framebuffer[0][0] / color texture / depth texture).
+    pub framebuffer: u64 = 0
+    pub glTexture: u64 = 0
+    pub glDepthTexture: u64 = 0
+    pub allocated: bool = false
+    /// VSM blur target (`shadow.mapPass`) ids + handles.
+    pub mapPassRenderTargetId: u64 = 0
+    pub mapPassTextureId: u64 = 0
+    pub mapPassFramebuffer: u64 = 0
+    pub mapPassGlTexture: u64 = 0
+    pub mapPassAllocated: bool = false
 }
 
 /// `setSize(width, height)` on a shadow render target.
@@ -255,6 +286,9 @@ pub struct ShadowFaceResult {
     pub cameraFar: f64 = 0.0
     pub layersMask: u32 = 1
     pub reversedDepth: bool = false
+    /// `projectionMatrix` of the shadow camera used for this face (depth pass).
+    pub cameraProjectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
+    pub cameraIsOrthographic: bool = true
 }
 
 /// Per-light shadow pass description.
@@ -302,6 +336,8 @@ pub struct WebGLShadowMap {
     /// VSM_SAMPLES define of the VSM material (starts at 8).
     pub vsmSamples: f64 = 8.0
     pub vsmMaterialNeedsUpdate: bool = false
+    /// Monotonic counter for synthetic shadow target ids (`SHADOW_ID_BASE + n * 16`).
+    pub nextShadowTargetId: u64 = 1
 }
 
 /// `new WebGLShadowMap(renderer, objects, capabilities)`: `maxTextureSize` is
@@ -632,6 +668,14 @@ pub fn WebGLShadowMap.render(
                 continue
             }
             let t = createShadowMapTarget(shadow.kind, map.type, shadowMapSize.x, shadowMapSize.y, reversedDepth)
+            let idBase = SHADOW_ID_BASE + map.nextShadowTargetId * 16u64
+            map.nextShadowTargetId += 1u64
+            t.renderTargetId = idBase
+            t.colorTextureId = idBase + 1u64
+            t.depthTextureId = idBase + 2u64
+            t.mapPassRenderTargetId = idBase + 3u64
+            t.mapPassTextureId = idBase + 4u64
+            t.mapTextureId = if map.type == three.constants.VSMShadowMap { t.colorTextureId } else { t.depthTextureId }
             shadow.map = .Some(t)
             lr.mapCreated = true
             // shadow.camera.updateProjectionMatrix()
@@ -697,12 +741,21 @@ pub fn WebGLShadowMap.render(
                 shadow.frustum = frustum
                 fr.cameraFar = far
                 fr.cameraMatrixWorldInverse = cam2.matrixWorldInverse
+                fr.cameraProjectionMatrix = cam2.projectionMatrix
+                fr.cameraIsOrthographic = false
                 fr.frustum = frustum
             } else {
                 let cam3 = shadow.camera.clone()
                 fr.cameraMatrixWorldInverse = three.lights.ShadowCamera.matrixWorldInverse(cam3)
                 fr.frustum = shadow.frustum
                 fr.cameraFar = if cam3.isOrthographic { cam3.orthographic.far } else { cam3.perspective.far }
+                if cam3.isOrthographic {
+                    fr.cameraProjectionMatrix = cam3.orthographic.projectionMatrix
+                    fr.cameraIsOrthographic = true
+                } else {
+                    fr.cameraProjectionMatrix = cam3.perspective.projectionMatrix
+                    fr.cameraIsOrthographic = false
+                }
             }
 
             if m.isCube {
@@ -740,6 +793,13 @@ pub fn WebGLShadowMap.render(
                 mp.height = shadowMapSize.y
                 mp.format = three.constants.RGFormat
                 mp.type = three.constants.HalfFloatType
+                mp.minFilter = three.constants.LinearFilter
+                mp.magFilter = three.constants.LinearFilter
+                mp.generateMipmaps = false
+                mp.hasDepthTexture = false
+                mp.renderTargetId = mapNow.mapPassRenderTargetId
+                mp.colorTextureId = mapNow.mapPassTextureId
+                mp.mapTextureId = mapNow.mapPassTextureId
                 shadow.mapPass = .Some(mp)
             } else {
                 let mp = passTarget ?? ShadowMapTarget {}
