@@ -97,7 +97,12 @@ pub fn AttributeRef.none() -> AttributeRef {
     AttributeRef {}
 }
 
-pub fn AttributeRef.from(attribute: three.core.BufferAttribute) -> AttributeRef {
+pub fn AttributeRef.from(attribute: view three.core.BufferAttribute) -> AttributeRef {
+    AttributeRef.fromView(attribute)
+}
+
+/// Borrowed-view constructor (`AttributeRef.from` without copying the attribute).
+pub fn AttributeRef.fromView(attribute: view three.core.BufferAttribute) -> AttributeRef {
     AttributeRef {
         present: true
         itemSize: attribute.itemSize
@@ -107,6 +112,21 @@ pub fn AttributeRef.from(attribute: three.core.BufferAttribute) -> AttributeRef 
         version: attribute.version
         dataLen: three.core.AttributeArray.len(attribute.array)
         fingerprint: attributeFingerprint(attribute)
+    }
+}
+
+/// Memoized constructor: `fp` is the attribute's fingerprint from the
+/// `WebGLAttributes` memo (already includes layout fields).
+pub fn AttributeRef.fromViewFp(attribute: view three.core.BufferAttribute, fp: u64) -> AttributeRef {
+    AttributeRef {
+        present: true
+        itemSize: attribute.itemSize
+        normalized: attribute.normalized
+        gpuType: attribute.gpuType
+        count: attribute.count
+        version: attribute.version
+        dataLen: three.core.AttributeArray.len(attribute.array)
+        fingerprint: fp
     }
 }
 
@@ -123,7 +143,10 @@ pub struct BindingState {
     pub vao: u64 = 0
     pub geometryId: Option<u64> = .None
     pub programId: Option<u64> = .None
+    pub objectId: u64 = 0
     pub wireframe: bool = false
+    /// Canonical string cache key for this state (empty until registered).
+    pub stateKey: str = ""
     pub newAttributes: Vec<i32> = Vec.new()
     pub enabledAttributes: Vec<i32> = Vec.new()
     pub attributeDivisors: Vec<i32> = Vec.new()
@@ -156,15 +179,15 @@ pub fn bindingStateKey(geometryId: u64, objectId: u64, programId: u64, wireframe
 
 /// Binding state key for a geometry value (falls back to a content key when the
 /// geometry has no explicit id).
-pub fn geometryBindingStateKey(geometry: three.core.BufferGeometry, objectId: u64, programId: u64, wireframe: bool) -> str {
+pub fn geometryBindingStateKey(geometry: view three.core.BufferGeometry, objectId: u64, programId: u64, wireframe: bool) -> str {
     let wf = if wireframe { 1u64 } else { 0u64 }
     return "${geometryCacheKey(geometry)}/${objectId}/${programId}/${wf}"
 }
 
 /// Resolves the geometry (or instanceMatrix / instanceColor) attribute snapshot.
 pub fn resolveAttributeRef(object: BindingObject, geometry: three.core.BufferGeometry, name: str) -> AttributeRef {
-    match geometry.attributes.lookup(name) {
-        .Some(a) => return AttributeRef.from(a)
+    match geometry.attributes.get_view(name) {
+        .Some(a) => return AttributeRef.fromView(a)
         .None => {}
     }
     if name == "instanceMatrix" {
@@ -182,6 +205,38 @@ pub fn resolveAttributeRef(object: BindingObject, geometry: three.core.BufferGeo
     AttributeRef.none()
 }
 
+/// `resolveAttributeRef` with the fingerprint memo: geometry attributes reuse the
+/// cached fingerprint when version/layout are unchanged; object attributes use the
+/// object-keyed memo.
+pub fn resolveAttributeRefCached(mut attributes: WebGLAttributes, object: BindingObject, geometry: three.core.BufferGeometry, name: str) -> AttributeRef {
+    match geometry.attributes.get_view(name) {
+        .Some(a) => {
+            let fp = attributes.fingerprintFor(geometry.id, name, false, false, a)
+            return AttributeRef.fromViewFp(a, fp)
+        }
+        .None => {}
+    }
+    if name == "instanceMatrix" {
+        match object.instanceMatrix {
+            .Some(a) => {
+                let fp = attributes.fingerprintFor(object.id, name, false, true, a)
+                return AttributeRef.fromViewFp(a, fp)
+            }
+            .None => {}
+        }
+    }
+    if name == "instanceColor" {
+        match object.instanceColor {
+            .Some(a) => {
+                let fp = attributes.fingerprintFor(object.id, name, false, true, a)
+                return AttributeRef.fromViewFp(a, fp)
+            }
+            .None => {}
+        }
+    }
+    AttributeRef.none()
+}
+
 /// `WebGLBindingStates(gl, attributes)`.
 pub struct WebGLBindingStates {
     pub maxVertexAttributes: u64 = 0
@@ -191,6 +246,12 @@ pub struct WebGLBindingStates {
     pub currentState: BindingState = BindingState.new(0)
     pub forceUpdate: bool = false
     pub maxInstanceCounts: std.Map<u64, u64> = std.Map.new()
+    /// Numeric-indexed state store for explicit-id geometries: geometry.id ->
+    /// states keyed by (objectId, programId, wireframe). The hot switch path moves
+    /// states in/out of this store with `std.mem.take` (no BindingState clone, no
+    /// key string build); `states` stays the canonical string-keyed view for
+    /// API/tests and is synced whenever a state is created or updated.
+    pub numericStates: std.Map<u64, Vec<BindingState>> = std.Map.new()
     pub lastError: str = ""
     /// Numeric parts of `currentKey` for explicit-id geometries (fast path: no
     /// key string is built when the (geometry, object, program, wireframe) tuple
@@ -266,54 +327,199 @@ pub fn WebGLBindingStates.setupBorrowed(
         mutNeedsSwitch = false
     }
     if mutNeedsSwitch {
-        let key = geometryBindingStateKey(geometry, objectId, program.id, wireframe)
-        let needsSwitch = s.currentKey != key || (key != DEFAULT_BINDING_KEY && !s.states.contains(key))
-        if needsSwitch {
-            if s.currentKey != DEFAULT_BINDING_KEY && s.currentKey != "" {
-                // move the live state back into the map (no BindingState clone)
-                let old = std.mem.take(mut s.currentState)
-                s.states.insert(s.currentKey.clone(), move old)
-            }
-            let cached: Option<BindingState> = match s.states.get_view(key) {
-                .Some(st) => .Some(st.to_owned())
-                .None => .None
-            }
-            let loaded = match cached {
-                .Some(st) => st
-                .None => {
-                    let vao = three.gl.Gl.createVertexArray(move ctx)
-                    let st = BindingState.newWithVao(s.maxVertexAttributes, vao)
-                    st.geometryId = .Some(geometry.id)
-                    st.programId = .Some(program.id)
-                    st.wireframe = wireframe
-                    s.states.insert(key.clone(), st.clone())
-                    st
-                }
-            }
-            s.currentState = move loaded
-            s.currentKey = key.clone()
-            s.curGeometryId = geometry.id
-            s.curObjectId = objectId
-            s.curProgramId = program.id
-            s.curWireframe = wireframe
-            three.gl.Gl.bindVertexArray(move ctx, s.currentState.vao)
+        if geometry.id != 0u64 {
+            s.switchNumeric(move ctx, objectId, wireframe, program, geometry)
+        } else {
+            s.switchString(move ctx, objectId, wireframe, program, geometry)
         }
     }
-    let updateBuffers = s.needsUpdateInfo(object, geometry, program, hasIndex, indexVersion)
+    let updateBuffers = s.needsUpdateInfoCached(object, geometry, program, hasIndex, indexVersion, mut attributes)
     if updateBuffers {
-        s.saveCacheInfo(object, geometry, program, hasIndex, indexVersion)
-        s.states.insert(s.currentKey.clone(), s.currentState.clone())
+        s.saveCacheInfoCached(object, geometry, program, hasIndex, indexVersion, mut attributes)
+        s.syncCurrentState()
     }
     if updateBuffers || s.forceUpdate {
         s.forceUpdate = false
-        s.setupVertexAttributes(move ctx, attributes, object, program, geometry)
-        s.states.insert(s.currentKey.clone(), s.currentState.clone())
+        s.setupVertexAttributesCached(move ctx, mut attributes, object, program, geometry)
+        s.syncCurrentState()
         if hasIndex {
-            match attributes.get(geometryIndexKey(geometry)) {
+            let idxKey = geometryIndexKeyCached(mut attributes, geometry)
+            match attributes.get(idxKey) {
                 .Some(d) => three.gl.Gl.bindBuffer(move ctx, BindingGL.ELEMENT_ARRAY_BUFFER, d.buffer)
                 .None => {}
             }
         }
+    }
+}
+
+/// Slot of the numeric state for `(objectId, programId, wireframe)` in a list.
+priv fn numericSlot(states: [BindingState], objectId: u64, programId: u64, wireframe: bool) -> Option<u64> {
+    for i in 0..states.len() {
+        if states[i].objectId == objectId && states[i].wireframe == wireframe {
+            match states[i].programId {
+                .Some(p) => { if p == programId { return .Some(i) } }
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Moves the live `currentState` back into its cache slot (numeric store for
+/// explicit-id geometries, string `states` map otherwise) without cloning.
+priv fn WebGLBindingStates.stashCurrentState(mut s: WebGLBindingStates) {
+    if s.currentKey == DEFAULT_BINDING_KEY || s.currentKey == "" {
+        return
+    }
+    if s.curGeometryId != 0u64 {
+        let old = std.mem.take(mut s.currentState)
+        old.objectId = s.curObjectId
+        old.stateKey = s.currentKey.clone()
+        match s.numericStates.remove(s.curGeometryId) {
+            .Some(list) => {
+                match numericSlot(list.view_of(), s.curObjectId, s.curProgramId, s.curWireframe) {
+                    .Some(slot) => { list[slot] = move old }
+                    .None => { list.push(move old) }
+                }
+                s.numericStates.insert(s.curGeometryId, move list)
+            }
+            .None => {
+                let list = Vec.new<BindingState>()
+                list.push(move old)
+                s.numericStates.insert(s.curGeometryId, move list)
+            }
+        }
+        return
+    }
+    let old = std.mem.take(mut s.currentState)
+    s.states.insert(s.currentKey.clone(), move old)
+}
+
+/// Writes the live `currentState` back to both cache views (string `states` map
+/// and the numeric store for explicit-id geometries). Cold: only on state
+/// creation / attribute changes.
+priv fn WebGLBindingStates.syncCurrentState(mut s: WebGLBindingStates) {
+    s.states.insert(s.currentKey.clone(), s.currentState.clone())
+    if s.curGeometryId != 0u64 {
+        let copy = s.currentState.clone()
+        match s.numericStates.remove(s.curGeometryId) {
+            .Some(list) => {
+                match numericSlot(list.view_of(), s.curObjectId, s.curProgramId, s.curWireframe) {
+                    .Some(slot) => { list[slot] = move copy }
+                    .None => { list.push(move copy) }
+                }
+                s.numericStates.insert(s.curGeometryId, move list)
+            }
+            .None => {
+                let list = Vec.new<BindingState>()
+                list.push(move copy)
+                s.numericStates.insert(s.curGeometryId, move list)
+            }
+        }
+    }
+}
+
+/// Numeric fast-path switch for explicit-id geometries: no key string is built,
+/// no BindingState is cloned (states are moved between the store and
+/// `currentState`).
+priv fn WebGLBindingStates.switchNumeric(
+    mut s: WebGLBindingStates,
+    move ctx: three.gl.GlContext,
+    objectId: u64,
+    wireframe: bool,
+    program: view BindingProgram,
+    geometry: view three.core.BufferGeometry
+) needs { three.gl.Gl } {
+    let gi = geometry.id
+    s.stashCurrentState()
+    let mutFound = false
+    let mutLoaded = BindingState {}
+    match s.numericStates.remove(gi) {
+        .Some(list) => {
+            match numericSlot(list.view_of(), objectId, program.id, wireframe) {
+                .Some(slot) => {
+                    mutLoaded = list.swap_remove(slot) ?? BindingState {}
+                    mutFound = true
+                }
+                .None => {}
+            }
+            s.numericStates.insert(gi, move list)
+        }
+        .None => {}
+    }
+    if mutFound {
+        s.currentState = move mutLoaded
+        s.currentKey = s.currentState.stateKey.clone()
+    } else {
+        let vao = three.gl.Gl.createVertexArray(move ctx)
+        let st = BindingState.newWithVao(s.maxVertexAttributes, vao)
+        st.geometryId = .Some(gi)
+        st.programId = .Some(program.id)
+        st.objectId = objectId
+        st.wireframe = wireframe
+        let key = geometryBindingStateKey(geometry, objectId, program.id, wireframe)
+        st.stateKey = key.clone()
+        s.currentState = move st
+        s.currentKey = key.clone()
+        s.states.insert(key.clone(), s.currentState.clone())
+        let copy = s.currentState.clone()
+        match s.numericStates.remove(gi) {
+            .Some(list) => {
+                list.push(move copy)
+                s.numericStates.insert(gi, move list)
+            }
+            .None => {
+                let list = Vec.new<BindingState>()
+                list.push(move copy)
+                s.numericStates.insert(gi, move list)
+            }
+        }
+    }
+    s.curGeometryId = gi
+    s.curObjectId = objectId
+    s.curProgramId = program.id
+    s.curWireframe = wireframe
+    three.gl.Gl.bindVertexArray(move ctx, s.currentState.vao)
+}
+
+/// String-keyed switch for geometries without an explicit id (content key path).
+priv fn WebGLBindingStates.switchString(
+    mut s: WebGLBindingStates,
+    move ctx: three.gl.GlContext,
+    objectId: u64,
+    wireframe: bool,
+    program: view BindingProgram,
+    geometry: view three.core.BufferGeometry
+) needs { three.gl.Gl } {
+    let key = geometryBindingStateKey(geometry, objectId, program.id, wireframe)
+    let needsSwitch = s.currentKey != key || (key != DEFAULT_BINDING_KEY && !s.states.contains(key))
+    if needsSwitch {
+        s.stashCurrentState()
+        let cached: Option<BindingState> = match s.states.get_view(key) {
+            .Some(st) => .Some(st.to_owned())
+            .None => .None
+        }
+        let loaded = match cached {
+            .Some(st) => st
+            .None => {
+                let vao = three.gl.Gl.createVertexArray(move ctx)
+                let st = BindingState.newWithVao(s.maxVertexAttributes, vao)
+                st.geometryId = .Some(geometry.id)
+                st.programId = .Some(program.id)
+                st.objectId = objectId
+                st.wireframe = wireframe
+                st.stateKey = key.clone()
+                s.states.insert(key.clone(), st.clone())
+                st
+            }
+        }
+        s.currentState = move loaded
+        s.currentKey = key.clone()
+        s.curGeometryId = geometry.id
+        s.curObjectId = objectId
+        s.curProgramId = program.id
+        s.curWireframe = wireframe
+        three.gl.Gl.bindVertexArray(move ctx, s.currentState.vao)
     }
 }
 
@@ -355,6 +561,65 @@ priv fn WebGLBindingStates.needsUpdateInfo(s: WebGLBindingStates, object: Bindin
         if s.currentState.hasIndex { return true }
     }
     false
+}
+
+/// `needsUpdateInfo` using the fingerprint memo (hot draw path).
+priv fn WebGLBindingStates.needsUpdateInfoCached(s: WebGLBindingStates, object: BindingObject, geometry: three.core.BufferGeometry, program: BindingProgram, hasIndex: bool, indexVersion: u64, mut attributes: WebGLAttributes) -> bool {
+    let attributesNum = 0u64
+    let keys = program.attributes.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let programAttribute = match program.attributes.lookup(name) {
+            .Some(a) => a
+            .None => continue
+        }
+        if programAttribute.location >= 0 {
+            let geometryAttribute = resolveAttributeRefCached(mut attributes, object, geometry, name)
+            let cachedAttribute = match s.currentState.attributes.lookup(name) {
+                .Some(c) => c
+                .None => return true
+            }
+            if !cachedAttribute.equals(geometryAttribute) {
+                return true
+            }
+            attributesNum += 1u64
+        }
+    }
+    if s.currentState.attributesNum != attributesNum {
+        return true
+    }
+    if hasIndex {
+        if !s.currentState.hasIndex { return true }
+        if s.currentState.indexVersion != indexVersion { return true }
+    } else {
+        if s.currentState.hasIndex { return true }
+    }
+    false
+}
+
+/// `saveCacheInfo` using the fingerprint memo.
+priv fn WebGLBindingStates.saveCacheInfoCached(mut s: WebGLBindingStates, object: BindingObject, geometry: three.core.BufferGeometry, program: BindingProgram, hasIndex: bool, indexVersion: u64, mut attributes: WebGLAttributes) {
+    let cache = std.Map.new<str, AttributeRef>()
+    let attributesNum = 0u64
+    let entries = program.attributes.entries()
+    for i in 0..entries.len() {
+        let name = entries[i].0
+        let programAttribute = entries[i].1
+        if programAttribute.location >= 0 {
+            let attribute = resolveAttributeRefCached(mut attributes, object, geometry, name)
+            cache.insert(name.clone(), attribute)
+            attributesNum += 1u64
+        }
+    }
+    s.currentState.attributes = cache
+    s.currentState.attributesNum = attributesNum
+    if hasIndex {
+        s.currentState.hasIndex = true
+        s.currentState.indexVersion = indexVersion
+    } else {
+        s.currentState.hasIndex = false
+        s.currentState.indexVersion = 0u64
+    }
 }
 
 /// JS `saveCache(object, geometry, program, index)` (pure).
@@ -503,6 +768,73 @@ pub fn WebGLBindingStates.setupVertexAttributes(
     s.disableUnusedAttributes(move ctx)
 }
 
+/// `setupVertexAttributes` using the fingerprint memo for attribute keys.
+priv fn WebGLBindingStates.setupVertexAttributesCached(
+    mut s: WebGLBindingStates,
+    move ctx: three.gl.GlContext,
+    mut attributes: WebGLAttributes,
+    object: BindingObject,
+    program: BindingProgram,
+    geometry: three.core.BufferGeometry
+) needs { three.gl.Gl } {
+    s.initAttributes()
+    let entries = program.attributes.entries()
+    for e in 0..entries.len() {
+        let name = entries[e].0
+        let programAttribute = entries[e].1
+        if programAttribute.location < 0 {
+            continue
+        }
+        let geometryAttribute = resolveAttributeRefCached(mut attributes, object, geometry, name)
+        if !geometryAttribute.present {
+            continue
+        }
+        let fromGeometry = geometry.attributes.contains(name)
+        let key = if fromGeometry { geometryAttributeKeyCached(mut attributes, geometry, name) } else { objectAttributeKey(object.id, name) }
+        let data = match attributes.get(key) {
+            .Some(d) => d
+            .None => continue
+        }
+        let size = geometryAttribute.itemSize
+        let normalized = geometryAttribute.normalized
+        let type_ = data.type_
+        let bpe = data.bytesPerElement
+        let integer = type_ == BindingGL.INT || type_ == BindingGL.UNSIGNED_INT || geometryAttribute.gpuType == three.constants.IntType
+        let locationSize = programAttribute.locationSize
+        let instanced = object.instanced.lookup(name)
+        match instanced {
+            .Some(meshPerAttribute) => {
+                for i in 0..locationSize {
+                    s.enableAttributeAndDivisor(move ctx, (programAttribute.location + i.to_i64()).to_i32(), meshPerAttribute)
+                }
+                if !object.isInstancedMesh && !s.maxInstanceCounts.contains(geometry.id) {
+                    s.maxInstanceCounts.insert(geometry.id, meshPerAttribute * geometryAttribute.count)
+                }
+            }
+            .None => {
+                for i in 0..locationSize {
+                    s.enableAttribute(move ctx, (programAttribute.location + i.to_i64()).to_i32())
+                }
+            }
+        }
+        three.gl.Gl.bindBuffer(move ctx, BindingGL.ARRAY_BUFFER, data.buffer)
+        let partSize = size / locationSize
+        for i in 0..locationSize {
+            s.vertexAttribPointer(
+                move ctx,
+                (programAttribute.location + i.to_i64()).to_i32(),
+                partSize.to_i32(),
+                type_,
+                normalized,
+                (size * bpe).to_i32(),
+                (partSize * i * bpe).to_i64(),
+                integer
+            )
+        }
+    }
+    s.disableUnusedAttributes(move ctx)
+}
+
 /// JS `dispose()`: resets and deletes every cached VAO.
 pub fn WebGLBindingStates.dispose(mut s: WebGLBindingStates, move ctx: three.gl.GlContext) needs { three.gl.Gl } {
     s.reset(move ctx)
@@ -512,6 +844,7 @@ pub fn WebGLBindingStates.dispose(mut s: WebGLBindingStates, move ctx: three.gl.
         three.gl.Gl.deleteVertexArray(move ctx, st.vao)
     }
     s.states.clear()
+    s.numericStates.clear()
 }
 
 /// JS `releaseStatesOfGeometry(geometry)`.
@@ -530,6 +863,7 @@ pub fn WebGLBindingStates.releaseStatesOfGeometry(mut s: WebGLBindingStates, mov
             }
         }
     }
+    let _ = s.numericStates.remove(geometryId)
 }
 
 /// JS `releaseStatesOfProgram(program)`.
@@ -549,6 +883,39 @@ pub fn WebGLBindingStates.releaseStatesOfProgram(mut s: WebGLBindingStates, move
                     s.currentState = s.defaultState.clone()
                 }
             }
+        }
+    }
+    s.pruneNumericStates(true, programId, 0u64)
+}
+
+/// Drops numeric-store entries matching `programId` (`byProgram`) or
+/// `wantedObjectId` after the string `states` loop deleted their VAOs.
+priv fn WebGLBindingStates.pruneNumericStates(mut s: WebGLBindingStates, byProgram: bool, programId: u64, wantedObjectId: u64) {
+    let gkeys = s.numericStates.keys()
+    for i in 0..gkeys.len() {
+        let gid = gkeys[i]
+        match s.numericStates.remove(gid) {
+            .Some(list) => {
+                let kept = Vec.new<BindingState>()
+                for j in 0..list.len() {
+                    let mutDrop = false
+                    if byProgram {
+                        match list[j].programId {
+                            .Some(pid) => { if pid == programId { mutDrop = true } }
+                            .None => {}
+                        }
+                    } else {
+                        if list[j].objectId == wantedObjectId { mutDrop = true }
+                    }
+                    if !mutDrop {
+                        kept.push(list[j].clone())
+                    }
+                }
+                if kept.len() > 0u64 {
+                    s.numericStates.insert(gid, move kept)
+                }
+            }
+            .None => {}
         }
     }
 }
@@ -573,6 +940,7 @@ pub fn WebGLBindingStates.releaseStatesOfObject(mut s: WebGLBindingStates, move 
             }
         }
     }
+    s.pruneNumericStates(false, 0u64, wantedObjectId)
 }
 
 /// JS `reset()`: resets the default state, forces a full attribute update and
