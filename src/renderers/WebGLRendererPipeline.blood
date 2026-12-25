@@ -405,6 +405,16 @@ pub struct WebGLPipeline {
     pub backgroundBlurDraws: u64 = 0
     pub backgroundBlurFramebufferBinds: u64 = 0
     pub backgroundBlurPasses: u64 = 0
+    /// Non-blurred equirectangular background cube cache (`environments.cubeMaps` /
+    /// `WebGLCubeRenderTarget.fromEquirectangularTexture` on the pipeline).
+    pub backgroundCubeEntries: std.Map<u64, three.webgl.BackgroundCubeEntry> = std.Map.new()
+    pub backgroundCubeTargets: std.Map<u64, three.extras.PMREMCubeTarget> = std.Map.new()
+    pub backgroundCubeMaterialId: u64 = 0
+    pub backgroundCubeGenerations: u64 = 0
+    pub backgroundCubeReuses: u64 = 0
+    pub backgroundCubeDraws: u64 = 0
+    pub backgroundCubeFramebufferBinds: u64 = 0
+    pub backgroundCubePasses: u64 = 0
     pub outputPasses: Vec<three.webgl.OutputPass> = Vec.new()
     pub outputPassesRun: u64 = 0
     pub outputQuadDraws: u64 = 0
@@ -4007,6 +4017,264 @@ pub fn ensurePmremTarget(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Equirectangular background -> cube render target
+// (WebGLEnvironments.getCube -> WebGLCubeRenderTarget.fromEquirectangularTexture)
+// ---------------------------------------------------------------------------
+
+/// `CubemapFromEquirect` vertex shader (WebGLCubeRenderTarget.fromEquirectangularTexture).
+pub const CUBEMAP_FROM_EQUIRECT_VERTEX: str = r#"varying vec3 vWorldDirection;
+
+vec3 transformDirection( in vec3 dir, in mat4 matrix ) {
+
+	return normalize( ( matrix * vec4( dir, 0.0 ) ).xyz );
+
+}
+
+void main() {
+
+	vWorldDirection = transformDirection( position, modelMatrix );
+
+	#include <begin_vertex>
+	#include <project_vertex>
+
+}
+"#
+
+/// `CubemapFromEquirect` fragment shader: equirectangular UV lookup per cube direction.
+pub const CUBEMAP_FROM_EQUIRECT_FRAGMENT: str = r#"
+// CubemapFromEquirect
+uniform sampler2D tEquirect;
+
+varying vec3 vWorldDirection;
+
+#include <common>
+
+void main() {
+
+	vec3 direction = normalize( vWorldDirection );
+
+	vec2 sampleUV = equirectUv( direction );
+
+	gl_FragColor = texture2D( tEquirect, sampleUV );
+
+}
+"#
+
+/// Allocate the cube render target for `fromEquirectangularTexture(texture)`:
+/// size = `texture.image.height`, texture type / colorSpace / filters / generateMipmaps
+/// copied from the source texture, mapping mapped to cube reflection / refraction.
+pub fn createEquirectCubeTargetGpu(
+    mut p: WebGLPipeline,
+    size: f64,
+    texture: three.textures.Texture
+) -> three.extras.PMREMCubeTarget needs { three.webgl.TexGl } {
+    let rtId = three.extras.pmremAllocId(mut p, three.extras.PMREM_ID_KIND_TARGET)
+    let texId = three.extras.pmremAllocId(mut p, three.extras.PMREM_ID_KIND_TARGET)
+    let tex = three.extras.pmremMakeCubeTexture(texId, "CubemapFromEquirect", size, 0u64, false)
+    // WebGLCubeRenderTarget.fromEquirectangularTexture copies these from the source.
+    tex.type = texture.type
+    tex.colorSpace = texture.colorSpace.clone()
+    tex.generateMipmaps = texture.generateMipmaps
+    tex.mipmapsAutoUpdate = texture.generateMipmaps
+    tex.minFilter = texture.minFilter
+    tex.magFilter = texture.magFilter
+    // mapTextureMapping(cubemap, texture.mapping)
+    tex.mapping = if texture.mapping == three.constants.EquirectangularRefractionMapping {
+        three.constants.CubeRefractionMapping
+    } else {
+        three.constants.CubeReflectionMapping
+    }
+    let view = three.webgl.TextureRenderTarget {}
+    view.id = rtId
+    view.width = size
+    view.height = size
+    view.depth = 1.0
+    view.isCube = true
+    view.depthBuffer = false
+    view.stencilBuffer = false
+    view.samples = 0u64
+    view.textures.push(three.webgl.TextureRef.from_texture(tex.clone()))
+    p.registerRenderTargetView(view.clone())
+    let textures = p.textures
+    textures.setupRenderTarget(view)
+    p.textures = textures
+    let mutGl = 0u64
+    match p.textures.properties.lookup(texId) {
+        .Some(tp) => { mutGl = tp.webglTexture }
+        .None => {}
+    }
+    return three.extras.PMREMCubeTarget {
+        renderTargetId: rtId,
+        textureId: texId,
+        width: size,
+        maxLod: 0u64,
+        mipCount: 0u64,
+        glTexture: mutGl,
+        depthBuffer: false,
+        allocated: true,
+        isPMREM: false,
+        texture: tex
+    }
+}
+
+/// Build the `CubemapFromEquirect` shader material (`BackSide`, `NoBlending`).
+pub fn ensureEquirectCubeMaterial(mut p: WebGLPipeline) -> u64 {
+    if p.backgroundCubeMaterialId != 0u64 { return p.backgroundCubeMaterialId }
+    let id = three.extras.pmremAllocId(mut p, three.extras.PMREM_ID_KIND_MATERIAL) + 10u64
+    let defines = std.Map.new<str, str>()
+    let uniforms = std.Map.new<str, three.core.Uniform>()
+    uniforms.insert("tEquirect", pl_uniform_tex("tEquirect", 0u64))
+    let sm = makePipelineShaderMaterial(
+        id, "CubemapFromEquirect", CUBEMAP_FROM_EQUIRECT_VERTEX, CUBEMAP_FROM_EQUIRECT_FRAGMENT,
+        defines, uniforms, three.constants.BackSide, true, true, false
+    )
+    p.upsertShaderMaterial(move sm)
+    p.backgroundCubeMaterialId = id
+    return id
+}
+
+/// Render the `CubemapFromEquirect` material into all six faces of `target`
+/// (`CubeCamera(1, 10, this).update(renderer, mesh)` on the pipeline render path).
+pub fn drawEquirectCubePassGpu(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    target: three.extras.PMREMCubeTarget,
+    materialId: u64
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let geo = ensureBackgroundCubeGeometry()
+    let scene = three.scenes.Scene.new_default()
+    scene.object.id = FULLSCREEN_OBJECT_ID + 40u64
+    let cam = three.cameras.Camera.new()
+    cam.object.id = FULLSCREEN_OBJECT_ID + 41u64
+    cam.projectionMatrix.identity()
+    cam.matrixWorldInverse.identity()
+    let obj = three.core.Object3D.new_default()
+    obj.id = FULLSCREEN_OBJECT_ID + 42u64
+    obj.frustumCulled = false
+    let material = match p.materialIndex(materialId) {
+        .Some(i) => copyMaterial(p.materialsById[i])
+        .None => three.materials.Material.new()
+    }
+    let face: u64 = 0u64
+    while face < 6u64 {
+        let fb = three.webgl.WebGLTextures.getFramebuffer(p.textures, target.renderTargetId, face, 0u64)
+        p.backgroundCubeFramebufferBinds += 1u64
+        r.drawFullscreenQuad(mut p, geo.clone(), material.clone(), cam.clone(), scene.clone(), obj.clone(), fb, target.width, target.width)
+        p.backgroundCubeDraws += 1u64
+        face += 1u64
+    }
+    p.backgroundCubePasses += 1u64
+}
+
+/// `WebGLEnvironments.getCube(background)` -> `WebGLCubeRenderTarget(size=image.height)
+/// .fromEquirectangularTexture(renderer, texture)`. Generates a cube render target from
+/// an equirectangular background texture, caches it per source texture id and
+/// regenerates when the texture version, mapping or `backgroundRotation` changes (the
+/// target is reused when its size still matches). Returns `None` when the texture is
+/// not an equirect map, its image is not ready, or a cube map was pre-registered in
+/// `environments.cubeMaps` (the caller then resolves it through `environments.getCube`).
+pub fn ensureBackgroundCubeTarget(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    texture: three.textures.Texture,
+    rotationX: f64,
+    rotationY: f64,
+    rotationZ: f64
+) -> Option<three.extras.PMREMCubeTarget> needs { three.gl.Gl, three.webgl.TexGl } {
+    let src = copyTextureOwned(texture)
+    if !three.webgl.isEquirectangularMapping(src.mapping) { return .None }
+
+    let mutHasEntry = false
+    let mutEntry = three.webgl.BackgroundCubeEntry {}
+    match p.backgroundCubeEntries.lookup(src.id) {
+        .Some(e) => { mutHasEntry = true; mutEntry = e }
+        .None => {}
+    }
+    if !mutHasEntry {
+        // manually registered cube cache (environments.registerCube) wins
+        if p.environments.cubeMaps.contains(src.id) { return .None }
+    } else {
+        let fresh = mutEntry.textureId == src.id &&
+            mutEntry.version == src.version &&
+            mutEntry.mapping == src.mapping &&
+            mutEntry.rotationX == rotationX &&
+            mutEntry.rotationY == rotationY &&
+            mutEntry.rotationZ == rotationZ
+        if fresh {
+            match p.backgroundCubeTargets.lookup(mutEntry.targetTextureId) {
+                .Some(t) => {
+                    p.backgroundCubeReuses += 1u64
+                    return .Some(three.extras.pmremCopyCubeTarget(t))
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // image not yet ready: three.js returns null and retries next frame
+    if src.source.height <= 0.0 { return .None }
+    let size = src.source.height
+
+    // reuse the existing target when its size still matches the source height
+    let mutReuse: Option<three.extras.PMREMCubeTarget> = .None
+    if mutHasEntry && mutEntry.textureId == src.id {
+        match p.backgroundCubeTargets.lookup(mutEntry.targetTextureId) {
+            .Some(t) => {
+                if t.width == size && t.allocated {
+                    mutReuse = .Some(three.extras.pmremCopyCubeTarget(t))
+                }
+            }
+            .None => {}
+        }
+    }
+    let mutTarget = match mutReuse {
+        .Some(t) => t
+        .None => createEquirectCubeTargetGpu(mut p, size, copyTextureOwned(src))
+    }
+    // Keep the target texture properties in sync with the source texture.
+    let mapped = if src.mapping == three.constants.EquirectangularRefractionMapping {
+        three.constants.CubeRefractionMapping
+    } else {
+        three.constants.CubeReflectionMapping
+    }
+    mutTarget.texture.type = src.type
+    mutTarget.texture.colorSpace = src.colorSpace.clone()
+    mutTarget.texture.generateMipmaps = src.generateMipmaps
+    mutTarget.texture.mipmapsAutoUpdate = src.generateMipmaps
+    mutTarget.texture.minFilter = src.minFilter
+    mutTarget.texture.magFilter = src.magFilter
+    mutTarget.texture.mapping = mapped
+
+    let materialId = ensureEquirectCubeMaterial(mut p)
+    // Register the source texture (minFilter temporarily LinearFilter to avoid blurred poles).
+    let srcCopy = copyTextureOwned(src)
+    if srcCopy.minFilter == three.constants.LinearMipmapLinearFilter {
+        srcCopy.minFilter = three.constants.LinearFilter
+    }
+    p.registerTextureRef(three.webgl.TextureRef.from_texture(srcCopy))
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("tEquirect", pl_uniform_tex("tEquirect", src.id))
+    three.extras.pmremUpdateMaterialUniforms(mut p, materialId, u)
+
+    drawEquirectCubePassGpu(mut r, mut p, mutTarget, materialId)
+
+    p.backgroundCubeTargets.insert(mutTarget.textureId, three.extras.pmremCopyCubeTarget(mutTarget))
+    p.backgroundCubeEntries.insert(src.id, three.webgl.BackgroundCubeEntry {
+        textureId: src.id,
+        version: src.version,
+        mapping: src.mapping,
+        rotationX: rotationX,
+        rotationY: rotationY,
+        rotationZ: rotationZ,
+        targetTextureId: mutTarget.textureId,
+        targetRenderTargetId: mutTarget.renderTargetId
+    })
+    p.environments.registerCube(src.id, mutTarget.textureId)
+    p.backgroundCubeGenerations += 1u64
+    return .Some(mutTarget)
+}
+
 /// three.js `WebGLBackground.getBlurred(scene)`: generate (or reuse) the blurred cube
 /// environment map for `scene.backgroundBlurriness > 0` through BackgroundBlurGenerator.
 /// The cache entry is keyed by the source texture id and invalidated when the source
@@ -4407,6 +4675,7 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
     let mutResolvedId = 0u64
     let mutHasTexture = false
     let mutBlurred = false
+    let mutGeneratedCube = false
     match scene.backgroundTexture.clone() {
         .Some(t) => {
             mutHasTexture = true
@@ -4428,6 +4697,25 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
                         // image not ready: three.js returns null -> no background draw
                         mutResolvedId = 0u64
                         mutBlurred = true
+                    }
+                }
+            } else if three.webgl.isEquirectangularMapping(bgOwned.mapping) && t.isPMREMTexture == false {
+                // three.js environments.get(background) -> getCube -> CreateCube:
+                // WebGLCubeRenderTarget.fromEquirectangularTexture renders the equirect
+                // texture into six cube faces and the box background binds that cube.
+                match ensureBackgroundCubeTarget(
+                    mut r, mut p, copyTextureOwned(bgOwned),
+                    scene.backgroundRotation.x, scene.backgroundRotation.y, scene.backgroundRotation.z
+                ) {
+                    .Some(cubeTarget) => {
+                        mutResolvedId = cubeTarget.textureId
+                        mutGeneratedCube = true
+                        params.background = three.webgl.BackgroundInput.Texture(backgroundTextureInfoOf(copyTextureOwned(cubeTarget.texture)))
+                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(cubeTarget.texture)))
+                    }
+                    .None => {
+                        // pre-registered cube cache, or image not ready -> environments plan
+                        mutResolvedId = resolveBackgroundTextureId(p, copyTextureOwned(bgOwned), scene.backgroundBlurriness)
                     }
                 }
             } else {
@@ -4506,7 +4794,7 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
     for i in 0..envMapSources.len() {
         let _ = ensurePmremTarget(mut r, mut p, copyTextureOwned(envMapSources[i]))
     }
-    if mutHasTexture && mutResolvedId != 0u64 && !mutBlurred {
+    if mutHasTexture && mutResolvedId != 0u64 && !mutBlurred && !mutGeneratedCube {
         match scene.backgroundTexture.clone() {
             .Some(bt) => {
                 if bt.id != mutResolvedId {
