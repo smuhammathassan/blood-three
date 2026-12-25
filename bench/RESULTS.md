@@ -2908,3 +2908,188 @@ cheaper shaders, not Blood work.
   `docs/renderer-webgl.md` (Phase B: Round 23 measurements + VPS guidance),
   `docs/PORT_DEBT.md` (Phase B/E notes).
 - No `src/` files touched. `render_cpu_bench.blood` untouched and still passing.
+
+## Round 24 — VPS batch rendering (orbit bench + frame sharding) (w201-vps)
+
+Phase E offline-video path: an animated **camera orbit** around the Round 23
+300-mesh scene, rendered frame by frame through the real EGL/llvmpipe backend
+(`WebGLRenderer.render` + `readRenderTargetPixels`), one binary PPM per frame,
+plus the Linux VPS batch helper (`tools/render_vps.sh`) and runbook
+(`docs/VPS.md`). No `src/` change in this round (bench + tools + docs only).
+
+New: `bench/render_orbit_bench.blood` (entry `bench_render_orbit.main`,
+`bench/run.sh renderorbit`), `tools/render_vps.sh`, `docs/VPS.md`;
+`bench/run.sh` adds `renderorbit`, `bench/package.blood` adds the `.Fs`
+capability (the bench creates `BENCH_ORBIT_DIR` with `std.sys.Fs.make_dir_all`).
+
+Machine: same 8 GB Apple Silicon, 8 cores, macOS 26 arm64, Mesa 26.3.3
+Homebrew (`/opt/homebrew/lib/libEGL.dylib`, llvmpipe LLVM 23.1.8 128-bit, GLES
+3.2). **Load average 5.8–6.2 from other agents during the runs**; timings are
+ranges over processes, the deterministic outputs (checksums, PPM MD5s) are not
+affected.
+
+### Bench shape
+
+- Scene: identical to `render_cpu_frame_bench` — 300 Mesh (12 groups x 25; Box
+  1x1x1 + Sphere 0.6 8x6), materials 5/10 Standard (pool 24, 8 with map), 2/10
+  Physical (clearcoat, map), 2/10 Lambert, 1/10 Basic; two 32x32 RGBA
+  DataTextures; 5 lights (ambient, key directional with a 512x512 PCF shadow
+  when shadows are on, fill directional, 2 point). 371 draw calls / 16 488
+  triangles (shadows on), 295 / 13 196 (shadows off).
+- Animation: frame with **absolute** index `i` places the camera at
+  `angle = 2π·(i mod PERIOD)/PERIOD` (PERIOD default 120 = 5 s at 24 fps),
+  `pos = (21·sin a, 4.5 + 1.2·sin 2a, 21·cos a)`, `lookAt(0,0,0)`,
+  `PerspectiveCamera(50, w/h, 0.1..200)`. Pixels depend only on `i` and the
+  env — never on process/order — so frame sharding is exact.
+- Per frame: `render()` + `readRenderTargetPixels` timed (readback forces
+  llvmpipe to finish), `pixels_lit` / checksum, then
+  `<BENCH_ORBIT_DIR>/three_orbit_<iiii>.ppm` (`flip_y`, P6).
+- Env: `BENCH_ORBIT_W`/`_H` (640x360), `_SHADOWS` (1), `_PERIOD` (120),
+  `_START` (0), `_END` (24; `_FRAMES` alias), `_STEP` (1), `_DIR` (`.`).
+  Default run: 24 frames, 640x360, shadows on. `THREE_GL_STUB=1` / no EGL:
+  front-end only (`mode=stub(front-end only)`, no PPMs), exit 0.
+- Output: per frame `frame=0000 angle_rad=… ms=… render_ms=… readback_ms=…
+  pixels_lit=… checksum=… ppm_written=1`; `summary: mode=real frames=24
+  first_ms=… steady_median_ms=… best_ms=… mean_ms=… total_ms=…
+  pixels_lit_min=… pixels_lit_max=… combined_checksum=… calls=… triangles=…
+  ppm_written=24 ppm_failed=0`; `info: … wall_ms(incl. checksum+PPM write)`.
+
+### Baseline — 24 frames, 640x360, LP_NUM_THREADS=8, warm shader cache
+
+Binary run directly (`build/render_orbit`, built with
+`blood build --release bench_render_orbit.main -o build/render_orbit`, 2.4 MB,
+62 s build on the loaded box); RSS from `/usr/bin/time -l`.
+
+| config | first frame | steady median | mean/frame | total 24 frames | RSS max | combined checksum | PPM set MD5 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| shadows on, run b1 | 179.5 ms | 16.95 ms | 24.5 ms | 588 ms | 141.6 MB | 8064790271667627 | `29a0f88c…` |
+| shadows on, run b2 | 66.7 ms | 15.43 ms | 18.7 ms | 450 ms | 146.7 MB | 8064790271667627 | `29a0f88c…` |
+| shadows on, run b3 | 72.2 ms | 16.05 ms | 19.7 ms | 473 ms | 147.3 MB | 8064790271667627 | `29a0f88c…` |
+| shadows on, quiet `blood run` process | 52.9 ms | 11.25 ms | 12.8 ms | 307 ms | — | 8064790271667627 | `29a0f88c…` |
+| shadows off (T8) | 48.0 ms | 7.82 ms | 9.9 ms | 239 ms | 104.1 MB | 2193485463057759 | `d1c1bd80…` |
+| shadows off, quiet `blood run` process | 37.8 ms | 4.94 ms | 6.3 ms | 151 ms | — | 2193485463057759 | `d1c1bd80…` |
+| 320x180, shadows on | 57.0 ms | 10.09 ms | 12.1 ms | 291 ms | — | 3209203048543976 | frame0 `7b4c61da…` |
+| stub front-end (`THREE_GL_STUB=1`) | 10.5 ms | 5.18 ms | 5.6 ms | 134 ms | 16.4 MB | — (no PPMs) | — |
+
+- `pixels_lit` 46 628–54 550 of 230 400 over the orbit (20.2–23.7 %): the
+  camera sweeps a quarter turn in 24 frames; coverage peaks at frame 0021.
+- `frame 0000` (angle 0) is pixel-identical to the Round 23 static-camera
+  frame: md5 `487f75075ba40a5ce756aba85c7bf0ee` shadows on, `fbba8993…`
+  shadows off, `pixels_lit=47892`, checksum `68266204` — same render path,
+  same camera.
+- 320x180 is only ~20–25 % cheaper than 640x360 with shadows on (10.1 vs
+  11.3–16 ms steady median) → **per-draw bound** at this size (300–371 draw
+  calls), not fill bound.
+- RSS: **141.6–147.3 MB** shadows on, **104.1 MB** shadows off, **16.4 MB**
+  stub (includes `blood run` only when run through it; these are the bench
+  binary alone).
+
+### Thread scaling (`LP_NUM_THREADS=1/2/4/8`, 24 frames, 640x360, shadows on)
+
+| | T1 | T2 | T4 | T8 | T1→T8 |
+|---|---:|---:|---:|---:|---:|
+| steady median | 25.49 ms | 17.81 ms | 13.40 ms | 11.25 ms | 2.27x |
+| mean/frame | 28.90 ms | 19.84 ms | 15.49 ms | 12.81 ms | 2.26x |
+| total 24 frames | 693.5 ms | 476.3 ms | 371.8 ms | 307.4 ms | 2.26x |
+
+All four give the identical `combined_checksum=8064790271667627` and the same
+24 PPM MD5s (`29a0f88c…`). Same shape as Round 23: 2 workers capture ~1.5x,
+4 workers ~1.9x, 8 workers ~2.3x; the serial front-end caps it. 2–4 threads on
+a small VPS is the right setting; cap at 8.
+
+### Shader cache warmup (orbit bench, shadows on, 640x360, 24 frames)
+
+| process / env | first frame | mean/frame | total 24 frames |
+|---|---:|---:|---:|
+| fresh `MESA_SHADER_CACHE_DIR`, run 1 | 785.9 ms | 53.8 ms | 1 291 ms |
+| same dir, run 2 (warm) | 112.6 ms | 21.3 ms | 510 ms |
+| default warm cache (runs b2/b3, `blood run`) | 53–72 ms | 12.8–19.7 ms | 307–473 ms |
+| `MESA_SHADER_CACHE_DISABLE=1` | 850.1 ms | 61.3 ms | 1 471 ms |
+
+Cache dir written: 412 KB (orbit bench, 640x360 shadow-on program set; Round 23
+saw 2.3 MB for the sweep with 256x256 + 640x360 and both shadow kinds). All
+four produce identical PPMs (`29a0f88c…`). Cold JIT is ~0.7–0.8 s once per
+process; warm first frame is 50–110 ms of link/upload/FBO setup.
+
+### Frame sharding (exactness) + VPS helper
+
+`tools/render_vps.sh` (bash, `bash -n` clean, macOS + Linux) builds
+`build/render_orbit` with `blood build --release bench_render_orbit.main -o
+build/render_orbit` when missing/stale (or uses `--bin`), exports
+`THREE_GL_BACKEND=egl GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=$(nproc)
+MESA_SHADER_CACHE_DIR=$HOME/.cache/mesa_shader_cache`, maps
+`--out/--frames/--start/--end/--step/--shard I/K/--width/--height/--shadows/
+--period/--threads/--stub/--encode/--ffmpeg` (and `FRAME_START/FRAME_END/
+FRAME_STEP/OUT_DIR` env) to the bench env, checks that every expected PPM
+exists, and optionally encodes with ffmpeg.
+
+- **Shard = sequential, byte for byte**: `--shard 0/2` (frames 0,2,…,22) and
+  `--shard 1/2` (frames 1,3,…,23) in separate processes vs the full 24-frame
+  run: every frame's PPM MD5 matches (`0000 487f7507…`, `0001 cad8c83b…`,
+  `0002 b13073b2…`, `0003 26f2e0e8…`, `0010 2f405397…`, `0011 b1630399…`,
+  `0012 45923dfb…`, `0022 763dd183…`, `0023 5ac96267…`). The two shards also
+  match `--start 0 --end 24 --step 2` (`combined_checksum=3772285699777315`,
+  12 frames, 180.7 ms).
+- `FRAME_START=4 FRAME_END=10 FRAME_STEP=3` with `--bin` → frames 0004, 0007
+  only; `--stub --frames 2` → stub lines, no files, exit 0; `--start 24
+  --frames 24` → "empty frame range", exit 0; unwritable dir → bench prints
+  `error: 1 PPM frame(s) could not be written` and `ppm_failed=1`.
+- `--encode` (ffmpeg 8 present locally): 24 frames 640x360 → `o_vpsEnc.mp4`
+  140 404 B, h264 yuv420p 24 fps, 24 frames (verified with ffprobe); the same
+  run's PPMs give `combined_checksum=8064790271667627` and md5 set
+  `29a0f88c…`.
+- `bench/run.sh renderorbit` (BENCH_ORBIT_FRAMES=3) → 3 PPMs, exit 0.
+- `render_vps.sh` env note: on macOS the default Mesa cache dir is not
+  `$HOME/.cache/mesa_shader_cache` (the script creates it explicitly and the
+  first run there is cold: 727 ms first frame, then 53–72 ms warm).
+
+### PPM samples (640x360, shadows on, orbit)
+
+| frame | md5 | pixels_lit | checksum |
+|---|---|---|---:|
+| 0000 | `487f75075ba40a5ce756aba85c7bf0ee` | 47 892 | 68266204 |
+| 0001 | `cad8c83bae0b4c2a2b2512ff0b28f613` | 47 510 | 68373724 |
+| 0006 | `4fe90824d6a6b648fc41cad3180ac1bc` | 46 633 | 69018555 |
+| 0012 | `45923dfbf99790fb5241e5064560dfa4` | 49 856 | 69805122 |
+| 0023 | `5ac9626703d638aa571d315ad8a95d21` | 53 664 | 68763785 |
+
+Size 691 215 B each (15 B `P6\n640 360\n255\n` header + 640·360·3), background
+pixel `13,18,26`. Shadows-off frame 0000 `fbba89939b184ffed588e6b6248e8d5e`
+(691 215 B); 320x180 frame 0000 `7b4c61daa1f1a878dd268d89601bd461`
+(172 815 B).
+
+### Docs
+
+`docs/VPS.md`: Contabo-class Ubuntu 22.04/24.04 runbook — apt packages
+(`libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri libgles2 ffmpeg`), prebuilt vs
+on-VPS Blood build, the helper's flags and env table, frame sharding across K
+instances + rsync + ffmpeg, expected performance (Round 23 + Round 24 tables),
+memory/disk sizing, honest limits (llvmpipe fill-rate at 1080p ~9x pixels,
+no MSAA, one context, per-draw bound at small sizes, PPM only, shader cache
+warmup), troubleshooting (backend string, `THREE_GL_STUB=1`, EGL errors,
+`MESA_SHADER_CACHE_DISABLE`).
+
+### Tests / verification
+
+- `blood test src/renderers/gl/GlEgl_tests.blood` → 6/6 passed (real EGL
+  auto-selected).
+- `bench_render_cpu.main` real: frame1 16.8 ms, steady median 0.617 ms,
+  readback 1.017 ms, `pixels_lit=8464/65536`, checksum 55224318, PPM 196 623 B
+  (matches Round 23); `THREE_GL_STUB=1`: skipped, exit 0.
+- `bench_render_orbit.main`: real (24 frames, 640x360, shadows on/off, 320x180,
+  T1/2/4/8, cold/warm/no cache, sharded, step 2, single frame, nested output
+  dir) and stub — all exit 0; determinism verified as above.
+- `tools/render_vps.sh`: `bash -n` ok; `--help`, `--frames 24`, `--shard 0/2`,
+  `--shard 1/2`, `--stub`, `--bin`, `--ffmpeg`, `--encode`, env
+  `FRAME_START/END/STEP`, empty range, build-on-missing (62 s), frame-file
+  check — all verified locally on macOS with Mesa.
+- Not verified: an actual Linux VPS (same `dlopen` EGL/GLES path; the runbook
+  covers install + diagnostics). No full-package checks; no `src/` edits.
+
+### Files changed
+
+- `bench/render_orbit_bench.blood` (new), `bench/run.sh` (adds `renderorbit`),
+  `bench/package.blood` (adds `.Fs`), `tools/render_vps.sh` (new, executable),
+  `docs/VPS.md` (new), `bench/RESULTS.md` (this section),
+  `docs/PORT_DEBT.md` (Phase E status), `docs/renderer-webgl.md` (one-line
+  pointer to `docs/VPS.md`).

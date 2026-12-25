@@ -2,7 +2,7 @@
 # Run the Blood benchmark suite in release mode.
 #
 #   bench/run.sh                 # all benchmarks
-#   bench/run.sh math geometry   # selected ones (math | geometry | raycast | alloc | scene | animation | render | nodes)
+#   bench/run.sh math geometry   # selected ones (math | geometry | raycast | alloc | scene | animation | render | nodes | ... | cpuframe | renderorbit)
 #
 # The bench files live in the `three_bench` workspace package (bench/package.blood)
 # and are run by entry symbol: `blood run --release <namespace>.main`.
@@ -12,7 +12,7 @@ set -eu
 export PATH="$HOME/.blood/bin:$PATH"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe cpuframe}
+targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe cpuframe renderorbit}
 for t in $targets; do
   case "$t" in
     math) entry=bench_math.main ;;
@@ -30,6 +30,7 @@ for t in $targets; do
     rendercpu) entry=bench_render_cpu.main ;;
     fullframe) entry=bench_fullframe.main ;;
     cpuframe) entry=bench_render_cpu_frame.main ;;
+    renderorbit) entry=bench_render_orbit.main ;;
     *) entry="$t" ;;
   esac
   echo "--- $t ($entry) ---"

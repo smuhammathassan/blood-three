@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# render_vps.sh — VPS batch rendering helper for the three.js Blood port (Phase E).
+#
+# Renders the `bench_render_orbit` animation (300-mesh PBR scene, orbiting camera)
+# frame by frame through the REAL EGL/llvmpipe backend and writes one binary PPM
+# per frame: <out>/three_orbit_<iiii>.ppm. Work can be split across K machines
+# by absolute frame index (frames are pure functions of their index, so shards
+# produce byte-identical PPMs to a single sequential run).
+#
+# Quick start (Linux VPS or macOS with Mesa, run from anywhere):
+#   tools/render_vps.sh --out frames --frames 120                 # all 120 frames
+#   tools/render_vps.sh --out frames --frames 120 --encode        # + frames.mp4
+#   tools/render_vps.sh --out shard1 --frames 120 --shard 0/4     # VPS 0 of 4
+#   tools/render_vps.sh --out shard2 --frames 120 --shard 1/4     # VPS 1 of 4
+#   tools/render_vps.sh --out frames --frames 120 --shadows 0 --width 320 --height 180
+#   tools/render_vps.sh --bin ./build/render_orbit --out frames   # prebuilt binary, no build
+#   tools/render_vps.sh --stub --frames 2                         # front-end smoke test, exit 0
+#
+# Environment equivalents (flags win):
+#   FRAME_START (0) FRAME_END (120) FRAME_STEP (1)  absolute frame range [START, END) stride STEP
+#   OUT_DIR / BENCH_ORBIT_DIR (./frames)            output directory for the PPM frames
+#   BENCH_ORBIT_W (640) BENCH_ORBIT_H (360)         render size
+#   BENCH_ORBIT_SHADOWS (1)                         1 = 512x512 PCF shadow pass, 0 = off
+#   BENCH_ORBIT_PERIOD (120)                        frames per full camera orbit
+#   LP_NUM_THREADS ($(nproc))                       llvmpipe worker threads (cap 8: 2-4 capture most of it)
+#   MESA_SHADER_CACHE_DIR ($HOME/.cache/mesa_shader_cache)  keep ON: warm cache cuts frame1 10-15x
+#   THREE_GL_BACKEND (egl)                          egl | stub | auto
+#   RENDER_ORBIT_BIN (build/render_orbit)           prebuilt binary path (used when present / --bin)
+#   FPS (24)                                        frame rate for --encode
+#   BLOOD_BIN / BLOOD (blood)                       Blood compiler used for the build
+#
+# See docs/VPS.md for the full Ubuntu runbook (apt packages, frame sharding across
+# instances, ffmpeg encode, memory sizing, troubleshooting).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+
+die() { echo "render_vps: error: $*" >&2; exit 2; }
+note() { echo "render_vps: $*"; }
+
+# ---- defaults (env first, flags override) ----
+START=${FRAME_START:-0}
+END=${FRAME_END:-}
+STEP=${FRAME_STEP:-1}
+OUT=${OUT_DIR:-${BENCH_ORBIT_DIR:-frames}}
+WIDTH=${BENCH_ORBIT_W:-640}
+HEIGHT=${BENCH_ORBIT_H:-360}
+SHADOWS=${BENCH_ORBIT_SHADOWS:-1}
+PERIOD=${BENCH_ORBIT_PERIOD:-120}
+STUB=0
+ENCODE=0
+FPS=${FPS:-24}
+REBUILD=0
+SHARD=""
+BIN_ARG=""
+BIN=${RENDER_ORBIT_BIN:-$ROOT/build/render_orbit}
+THREADS=${LP_NUM_THREADS:-}
+if [ -z "$THREADS" ]; then
+  if command -v nproc >/dev/null 2>&1; then THREADS=$(nproc); else THREADS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4); fi
+fi
+CACHE_DIR=${MESA_SHADER_CACHE_DIR:-$HOME/.cache/mesa_shader_cache}
+BACKEND=${THREE_GL_BACKEND:-egl}
+
+usage() {
+  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+
+Flags:
+  --out DIR            output directory for three_orbit_<iiii>.ppm (default: frames)
+  --frames N           total frames of the animation (= END when --end is not given; default 120)
+  --start N            first absolute frame index (FRAME_START, default 0)
+  --end N              exclusive end frame index (FRAME_END)
+  --step N             frame stride (FRAME_STEP, default 1)
+  --shard I/K          convenience: frame index i with i % K == I  (sets start=I, step=K)
+  --period N           frames per full orbit (BENCH_ORBIT_PERIOD, default 120)
+  --width W            render width (default 640)
+  --height H           render height (default 360)
+  --shadows 0|1        shadow pass on/off (default 1)
+  --threads N          LP_NUM_THREADS (default nproc; cap at 8)
+  --bin PATH           use this prebuilt binary instead of building
+  --rebuild            force a rebuild of the bench binary
+  --stub               force the recording stub (front-end only, no PPMs, exit 0)
+  --encode             after rendering, encode <out>/three_orbit_*.ppm to <out>.mp4 via ffmpeg
+  --ffmpeg             print the ffmpeg command that would be used and exit
+  -h, --help           this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) OUT=${2:?--out needs a directory}; shift 2 ;;
+    --frames) END=${2:?--frames needs a number}; shift 2 ;;
+    --start) START=${2:?--start needs a number}; shift 2 ;;
+    --end) END=${2:?--end needs a number}; shift 2 ;;
+    --step) STEP=${2:?--step needs a number}; shift 2 ;;
+    --shard) SHARD=${2:?--shard needs I/K}; shift 2 ;;
+    --period) PERIOD=${2:?--period needs a number}; shift 2 ;;
+    --width) WIDTH=${2:?--width needs a number}; shift 2 ;;
+    --height) HEIGHT=${2:?--height needs a number}; shift 2 ;;
+    --shadows) SHADOWS=${2:?--shadows needs 0|1}; shift 2 ;;
+    --threads) THREADS=${2:?--threads needs a number}; shift 2 ;;
+    --bin) BIN_ARG=${2:?--bin needs a path}; shift 2 ;;
+    --rebuild) REBUILD=1; shift ;;
+    --stub) STUB=1; shift ;;
+    --encode) ENCODE=1; shift ;;
+    --ffmpeg) ENCODE=print; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument '$1' (try --help)" ;;
+  esac
+done
+
+# ---- sharding ----
+if [ -n "$SHARD" ]; then
+  case "$SHARD" in
+    */*) I=${SHARD%%/*}; K=${SHARD##*/} ;;
+    *) die "--shard expects I/K (e.g. 0/4)" ;;
+  esac
+  case "$I$K" in *[!0-9]*|"") die "--shard I/K must be non-negative integers" ;; esac
+  [ "$K" -ge 1 ] || die "--shard K must be >= 1"
+  [ "$I" -lt "$K" ] || die "--shard I must be < K"
+  START=$I
+  STEP=$K
+fi
+case "$START$STEP$WIDTH$HEIGHT$PERIOD$SHADOWS" in *[!0-9]*) die "numeric option expected a non-negative integer" ;; esac
+[ -n "$END" ] || END=120
+case "$END" in *[!0-9]*) die "--frames/--end must be a non-negative integer" ;; esac
+[ "$STEP" -ge 1 ] || STEP=1
+[ "$WIDTH" -ge 16 ] && [ "$HEIGHT" -ge 16 ] || die "render size must be at least 16x16"
+if [ "$START" -ge "$END" ]; then
+  note "empty frame range [$START, $END): nothing to render (shard past the end?)"
+  exit 0
+fi
+
+# ---- platform + environment ----
+OS=$(uname -s 2>/dev/null || echo unknown)
+if [ -z "$BIN_ARG" ] && [ -f "$ROOT/build/render_orbit" ]; then
+  BIN="$ROOT/build/render_orbit"
+fi
+if [ -n "$BIN_ARG" ]; then BIN=$BIN_ARG; fi
+case "$BIN" in /*) ;; *) BIN="$ROOT/$BIN" ;; esac
+
+export THREE_GL_BACKEND="$BACKEND"
+export GALLIUM_DRIVER=${GALLIUM_DRIVER:-llvmpipe}
+export LP_NUM_THREADS="$THREADS"
+export MESA_SHADER_CACHE_DIR="$CACHE_DIR"
+if [ "$STUB" = 1 ]; then export THREE_GL_STUB=1; else unset THREE_GL_STUB 2>/dev/null || true; fi
+# bench inputs
+export BENCH_ORBIT_START="$START"
+export BENCH_ORBIT_END="$END"
+export BENCH_ORBIT_STEP="$STEP"
+export BENCH_ORBIT_W="$WIDTH"
+export BENCH_ORBIT_H="$HEIGHT"
+export BENCH_ORBIT_SHADOWS="$SHADOWS"
+export BENCH_ORBIT_PERIOD="$PERIOD"
+export BENCH_ORBIT_DIR="$OUT"
+
+mkdir -p "$OUT"
+CACHE_PARENT=$(dirname "$CACHE_DIR")
+mkdir -p "$CACHE_PARENT" 2>/dev/null || true
+
+# ---- binary: build with blood if needed, else use the prebuilt one ----
+SRC="$ROOT/bench/render_orbit_bench.blood"
+need_build=0
+if [ ! -x "$BIN" ]; then
+  need_build=1
+elif [ "$REBUILD" = 1 ]; then
+  need_build=1
+elif [ -f "$SRC" ] && [ "$SRC" -nt "$BIN" ]; then
+  need_build=1
+fi
+BLOOD=${BLOOD:-blood}
+if [ "$need_build" = 1 ]; then
+  if ! command -v "$BLOOD" >/dev/null 2>&1; then
+    export PATH="$HOME/.blood/bin:$PATH"
+  fi
+  if ! command -v "$BLOOD" >/dev/null 2>&1; then
+    die "no prebuilt binary at $BIN and the Blood compiler ('blood') is not on PATH. Either install Blood (see docs/VPS.md) or copy a prebuilt release binary to build/render_orbit and pass --bin."
+  fi
+  [ -f "$SRC" ] || die "bench source not found: $SRC (run this script from a checkout of the repo)"
+  mkdir -p "$(dirname "$BIN")"
+  note "building $BIN (blood build --release bench_render_orbit.main) ..."
+  t_build0=$(date +%s 2>/dev/null || echo 0)
+  "$BLOOD" build --release bench_render_orbit.main -o "$BIN"
+  t_build1=$(date +%s 2>/dev/null || echo 0)
+  note "build done in $((t_build1 - t_build0)) s"
+fi
+[ -x "$BIN" ] || die "binary not executable: $BIN"
+
+# ---- Mesa notes (platform detection; the backend dlopens libEGL itself) ----
+if [ "$STUB" != 1 ]; then
+  if [ "$OS" = "Linux" ]; then
+    if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libEGL\.so\.1'; then
+      note "warning: libEGL.so.1 not found in the dynamic linker cache; install libegl1 libgl1 libgl1-mesa-dri libgles2 (apt) or the run will fall back to the stub"
+    fi
+  elif [ "$OS" = "Darwin" ]; then
+    if [ ! -e /opt/homebrew/lib/libEGL.dylib ] && [ ! -e /usr/local/lib/libEGL.dylib ]; then
+      note "warning: no Homebrew Mesa libEGL.dylib found (/opt/homebrew/lib or /usr/local/lib); install mesa or the run will fall back to the stub"
+    fi
+  fi
+fi
+
+# ---- run ----
+NFRAMES=$(( (END - START + STEP - 1) / STEP ))
+note "render: bin=$BIN out=$OUT frames=[$START,$END) step=$STEP ($NFRAMES frames) size=${WIDTH}x${HEIGHT} shadows=$SHADOWS period=$PERIOD"
+note "env: THREE_GL_BACKEND=$THREE_GL_BACKEND GALLIUM_DRIVER=$GALLIUM_DRIVER LP_NUM_THREADS=$LP_NUM_THREADS MESA_SHADER_CACHE_DIR=$MESA_SHADER_CACHE_DIR${THREE_GL_STUB:+ THREE_GL_STUB=$THREE_GL_STUB} os=$OS"
+
+T0=$(date +%s 2>/dev/null || echo 0)
+T0NS=""
+if command -v perl >/dev/null 2>&1; then
+  T0NS=$(perl -MTime::HiRes=time -e 'printf "%.0f", time()*1000')
+fi
+
+RC=0
+"$BIN" || RC=$?
+T1=$(date +%s 2>/dev/null || echo 0)
+if [ -n "$T0NS" ] && command -v perl >/dev/null 2>&1; then
+  T1NS=$(perl -MTime::HiRes=time -e 'printf "%.0f", time()*1000')
+  note "wall: $((T1NS - T0NS)) ms total (process incl. setup + first-frame shader JIT + PPM writes)"
+fi
+[ "$RC" -eq 0 ] || die "render binary exited with status $RC"
+
+if [ "$STUB" = 1 ]; then
+  note "stub mode: front-end only, no PPM frames written; exiting 0"
+  exit 0
+fi
+
+# ---- verify outputs ----
+MISSING=0
+i=$START
+COUNT=0
+while [ "$i" -lt "$END" ]; do
+  f=$(printf "%s/three_orbit_%04d.ppm" "$OUT" "$i")
+  if [ ! -s "$f" ]; then
+    echo "render_vps: missing frame file: $f" >&2
+    MISSING=$((MISSING + 1))
+  else
+    COUNT=$((COUNT + 1))
+  fi
+  i=$((i + STEP))
+done
+[ "$MISSING" -eq 0 ] || die "$MISSING frame file(s) missing in $OUT"
+BYTES=$((WIDTH * HEIGHT * 3))
+note "frames ok: $COUNT PPM files in $OUT (each $((BYTES + 15)) bytes expected for ${WIDTH}x${HEIGHT})"
+
+# ---- optional ffmpeg encode ----
+FFMPEG_CMD="ffmpeg -y -framerate $FPS -pattern_type glob -i '$OUT/three_orbit_*.ppm' -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart '$OUT.mp4'"
+if [ "$ENCODE" = "print" ]; then
+  echo "$FFMPEG_CMD"
+  exit 0
+fi
+if [ "$ENCODE" = 1 ]; then
+  if [ "$START" != 0 ] || [ "$STEP" != 1 ]; then
+    note "warning: encoding a shard/partial range ($START..$END step $STEP); copy all shard PPMs into one directory first for a complete video"
+  fi
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    note "ffmpeg not found; encode later with:"
+    echo "  $FFMPEG_CMD"
+    exit 0
+  fi
+  note "encoding: $FFMPEG_CMD"
+  # shellcheck disable=SC2086
+  ffmpeg -y -hide_banner -loglevel error -framerate "$FPS" -pattern_type glob -i "$OUT/three_orbit_*.ppm" \
+    -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart "$OUT.mp4"
+  note "encoded: $OUT.mp4"
+fi

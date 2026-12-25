@@ -945,6 +945,15 @@ blood run --release bench_render_cpu_frame.main   # real EGL, or THREE_GL_STUB=1
   MSAA; llvmpipe rasterization lands in the first readback; 640x360 with shadows is
   14 ms on this box, so a full-screen 1080p PBR scene would be ~9x the pixels —
   budget ~100 ms+/frame there and shard frames across processes for offline video.
+- **Batch/video runner (Round 24):** `bench/render_orbit_bench.blood`
+  (`bench/run.sh renderorbit`) renders an orbiting-camera animation of the same
+  300-mesh scene frame by frame to `three_orbit_<iiii>.ppm`; frames depend only
+  on their absolute index, so shards across processes/VPS instances are
+  byte-identical to a sequential run. `tools/render_vps.sh` builds/runs it with
+  the env above, shards via `--shard I/K` / `FRAME_START|END|STEP`, and can
+  encode with ffmpeg. Full Ubuntu VPS runbook: **`docs/VPS.md`** (install,
+  env table, Round 23/24 performance, sharding, memory sizing, limits,
+  troubleshooting).
 
 ### Limitations / known gaps
 

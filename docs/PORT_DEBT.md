@@ -147,6 +147,24 @@ measurable yet (GL is a recording stub).
   overlap / frame sharding across processes for offline video, not Blood threads.
   Expected throughput (8-core Apple Silicon, 300 meshes): 640x360 ~160 fps
   no-shadow / ~70 fps with a 512x512 PCF shadow; 256x256 ~190 / ~90 fps.
+- **Status (Round 24, w201-vps)**: VPS batch-rendering path done — the shippable
+  form of "frame-range sharding across VPS instances for offline video".
+  `bench/render_orbit_bench.blood` (`bench/run.sh renderorbit`) renders an
+  orbiting-camera animation of the 300-mesh scene through real EGL/llvmpipe
+  (render + readback per frame) and writes one PPM per frame; frames are a pure
+  function of their absolute index, so shards are byte-identical to a
+  sequential run (verified `--shard 0/2` + `1/2` vs full: same per-frame MD5s).
+  24 frames at 640x360 shadows on: 450–588 ms total (mean 18.7–24.5 ms/frame)
+  under load, quiet process 307 ms (12.8 ms/frame); shadows off 151–239 ms
+  (6.3–9.9 ms/frame); 320x180 only ~20–25 % cheaper (per-draw bound);
+  LP_NUM_THREADS 1→8 = 693/476/372/307 ms (2.3x); first frame 53–72 ms warm
+  cache, 786 ms cold, 850 ms cache disabled; RSS 142–147 MB shadows on /
+  104 MB off / 16 MB stub. `tools/render_vps.sh` (bash, build-once, sharding,
+  ffmpeg encode) and `docs/VPS.md` (Ubuntu 22.04/24.04 runbook: apt packages,
+  env table, sharding, performance, sizing, limits, troubleshooting) added.
+  Linux VPS itself not exercised (macOS + Homebrew Mesa verified); Blood
+  threads / pipeline overlap with llvmpipe remain open (Round 23 profile says
+  single-thread front-end wins first, then process-level sharding).
 
 ## Phase F — compiler runtime flags (free experiment)
 - `blood build --release --lto=thin|full --pgo=generate=DIR|use=FILE` exist; benches
