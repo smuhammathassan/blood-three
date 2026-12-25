@@ -75,8 +75,15 @@ measurable yet (GL is a recording stub).
   llvmpipe tuning work (`LP_NUM_THREADS`, shader warm cache, frame sharding).
 - **Status:** implemented in `src/renderers/gl/gl_backend.c` (dlopen EGL
   surfaceless + GLES3/GL3.3, stub fallback, `GlEgl` helpers, `bench_render_cpu`);
-  see `docs/renderer-webgl.md` "Phase B — native headless GL backend". Verified
-  for compile + stub fallback on macOS; EGL/llvmpipe path needs the Linux VPS run.
+  see `docs/renderer-webgl.md` "Phase B — native headless GL backend".
+  **Verified end-to-end on macOS with Homebrew Mesa 26.3.3** (llvmpipe, GLES 3.2,
+  LLVM 23.1.8): 64 boxes → 256×256 RT, frame1 8.6–11.1 ms, steady ~0.6 ms,
+  readback ~0.45 ms, 8464 lit pixels, checksum 55224318, PPM 196 623 B, bench
+  RSS ~109 MB, LP_NUM_THREADS 1/4/8 identical output. Fixed DSA `glCreate*` →
+  `glGen*`/`glDelete*` (GLES3 lacks DSA). GlEgl_tests 6/6 (real FBO clear +
+  readback), webgl 244/244, WebGLRenderer 16/16, FramePath 5/5, QuadPass 24/24;
+  stub fallback re-verified. Remaining: Linux VPS run + desktop GL 3.3 fallback
+  pass not exercised; shader warm cache / frame sharding still open.
 
 ## Phase C — handles/ids + boxed NodeKind (remove value-copy storms)
 - `Node` is a ~768 B value struct with a giant inlined `NodeKind`; graph

@@ -745,7 +745,10 @@ reports why EGL was not used (`libEGL not found`, `eglInitialize failed (...)`,
 
 - **Objects/handles**: GL names (shaders, programs, buffers, textures, FBOs,
   RBOs, VAOs, queries) are 32-bit; they are passed through zero-extended to
-  `u64` (`0` stays null).
+  `u64` (`0` stays null). `gl_create*` / `gl_delete*` use `glGen*` / `glDelete*`:
+  the DSA `glCreateBuffer`/`glCreateFramebuffer`/... entry points exist only in
+  desktop GL 4.5 and are not exported by Mesa's GLES/GL3.3 libs (they returned
+  `0`, which silently broke every FBO/texture/buffer on the first real run).
 - **Uniform locations**: a real GL location can be `0`, which Blood reserves for
   `null`. `gl_getUniformLocation` returns `loc + 1` (0 when GL returns `-1`) and
   the `gl_uniform*` / `gl_uniformMatrix*` wrappers subtract 1 again.
@@ -794,6 +797,43 @@ reports why EGL was not used (`libEGL not found`, `eglInitialize failed (...)`,
   `write_ppm(path, w, h, pixels, flip_y)` writes a binary PPM (`P6`) from RGBA8
   pixels (pure writer, works on any backend; `flip_y != 0` turns GL's bottom-up
   rows into PPM's top-down order).
+
+### Running on macOS (Apple Silicon, Homebrew Mesa 26.3.3)
+
+```sh
+brew install mesa            # 26.3.3 bottle; pulls llvm (1.7 GB), z3, molten-vk; ~1.8 GB installed
+export PATH="$HOME/.blood/bin:$PATH"
+export THREE_GL_BACKEND=egl GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=8
+blood run --release bench_render_cpu.main
+blood test src/renderers/gl/GlEgl_tests.blood
+```
+
+Mesa installs `libEGL.dylib`, `libGLESv2.dylib`, `libGL.dylib` into
+`/opt/homebrew/lib/` (symlinks into `Cellar/mesa/26.3.3/lib/`), which are
+already in the backend's `dlopen` candidate list (`/opt/homebrew/lib/...` and
+`/usr/local/lib/...`), so no env path is needed. `EGL_PLATFORM_SURFACELESS_MESA`
++ `EGL_KHR_surfaceless_context` work on macOS; the context comes up as GLES 3.2
+(`libGLESv2`), desktop GL 3.3 core is the fallback pass. `LP_NUM_THREADS` is
+read by llvmpipe directly.
+
+Measured on this Mac (8 GB Apple Silicon, macOS 26 / arm64, Mesa 26.3.3,
+llvmpipe LLVM 23.1.8 128-bit, 2026-12-26), `bench_render_cpu` 64 boxes →
+256×256 RGBA8 RT:
+
+| metric | value |
+|---|---|
+| backend string | `egl:gles3:llvmpipe (LLVM 23.1.8, 128 bits) \| OpenGL ES 3.2 Mesa 26.3.3 \| Mesa` |
+| frame1_ms (JIT + uploads + draw) | 8.6 – 11.1 ms (first-ever run after a rebuild 109 ms) |
+| steady median / best | 0.60 – 0.63 ms / 0.59 – 0.60 ms |
+| readback_ms (256×256 RGBA) | 0.42 – 0.53 ms |
+| pixels_lit / checksum | 8464 / 65536, checksum 55224318 (identical across runs & thread counts) |
+| PPM | `three_render_cpu.ppm`, 196 623 B (`P6\n256 256\n255\n` + 196 608 B RGB), MD5 `69ff7b4bcc2781ee08ddc08d09e000e9` |
+| bench RSS (max) | ~109 MB (`/usr/bin/time -l`; the ~410 MB figure includes the `blood` compiler) |
+| LP_NUM_THREADS 1 / 4 / 8 | frame1 13.9 / 10.3 / 10.3 ms, steady 0.70 / 0.67 / 0.72 ms (scene too small to scale; readback varies) |
+
+The PPM shows the 8×8 grid of boxes in their material colours on the
+`(0.1, 0.2, 0.3)` background (`0x1a334d`, 57 072 background pixels). The image
+is deterministic (same checksum for 1/4/8 threads and repeated runs).
 
 ### Running on Linux (VPS / PC) with Mesa llvmpipe
 
@@ -846,8 +886,23 @@ JIT and is the number the shader warm-cache work should target.
 - Shader JIT startup cost on llvmpipe is large and per-process (no Mesa shader
   cache is configured; `MESA_SHADER_CACHE_*` / `LP_NUM_THREADS` tuning is left
   to the caller).
-- Verified on macOS (no Mesa): `gl_backend.c` compiles clean with
-  `-Wall -Wextra`, `GlEgl.backend_available() == 0`, reason `libEGL not found`,
-  stub recording identical, all renderer tests green, bench exits 0 with
-  "stub backend unavailable". The EGL/llvmpipe path itself has not been executed
-  on this machine and needs the Linux run above for end-to-end verification.
+- **Verification status (2026-12-26, macOS + Homebrew Mesa 26.3.3):**
+  end-to-end EGL/llvmpipe render verified — see the measured table above.
+  `GlEgl_tests.blood` 6/6 (FBO clear + readback really runs on EGL), full
+  `src/renderers/webgl` suite 244/244 with EGL auto-selected, `WebGLRenderer_tests`
+  16/16, `WebGLRendererFramePath_tests` 5/5, `WebGLRendererQuadPass_tests` 24/24.
+  Stub fallback still verified: with `THREE_GL_STUB=1` or no Mesa
+  (`backend_available() == 0`, reason `libEGL not found`) the bench exits 0 with
+  "stub backend unavailable" and the same tests pass.
+- First real run bug fixed: the generated wrappers called desktop-GL-4.5 DSA
+  `glCreateFramebuffer`/`glCreateTexture`/`glCreateBuffer`/... which Mesa's
+  `libGLESv2.dylib` does not export (dlsym and `eglGetProcAddress` both NULL),
+  so every create returned 0 and the render came back all zeros. Those wrappers
+  (and the matching `glDelete*`) are now hand-written in `gl_egl_special.c` on
+  `glGen*`/`glDelete*`; the generator (`SPECIAL` / `SPECIAL_GL`) was updated and
+  the `.inc` files regenerated.
+- One test assumption fixed: `WebGLRenderer: default construction` asserts stub
+  zero handles and did not force the stub; it now calls `GlEglR.backend_force(1)`
+  at the start so it passes both with and without Mesa.
+- Not yet exercised: desktop GL 3.3 core fallback pass (GLES3 always succeeds
+  first on Mesa), and Linux VPS (same code path; runbook above unchanged).
