@@ -2742,3 +2742,169 @@ per-frame copies (items 1–5) before sharding across threads.
 - `bench/fullframe_bench.blood` (new), `bench/run.sh` (adds `fullframe`),
   `bench/RESULTS.md` (this section), `docs/PORT_DEBT.md` (Phase E/F status).
 - No `src/` files touched.
+
+## Round 23 — real CPU rendering (EGL/llvmpipe) full-frame characterization (w196-cpuframe)
+
+First full-frame characterization of the port through the **real** EGL/llvmpipe backend
+(`src/renderers/gl/gl_backend.c`, Mesa 26.3.3 from Homebrew), i.e. the VPS target path.
+New bench: `bench/render_cpu_frame_bench.blood` (entry `bench_render_cpu_frame.main`,
+`bench/run.sh cpuframe`); `bench/render_cpu_bench.blood` (64 boxes) is unchanged and
+still passes. No `src/` change in this round (bench + docs only).
+
+Machine: 8 GB Apple Silicon, 8 cores (`hw.ncpu = 8`), macOS 26 arm64, Mesa 26.3.3
+(`libEGL`/`libGLESv2` from `/opt/homebrew/lib`), llvmpipe LLVM 23.1.8 128-bit, GLES 3.2.
+The machine was shared during the run (load average 4.4–7.0 from other agents), so every
+number is a **min/median over several process runs** and the quiet-run value is quoted as
+the headline; treat ±30 % as noise, the deterministic outputs (checksums, PPMs) are not
+affected.
+
+### Scene (same shape as `fullframe_bench`, 300 meshes so 640x360 + shadows stays fast)
+
+12 groups (6 columns x 2 rows) x 25 meshes = **300 Mesh** (5x5 grid per group, spacing
+0.92, scale 0.86): Box 1x1x1 + Sphere 0.6 (8x6 segs), shared geometry templates; materials
+5/10 `MeshStandardMaterial` (pool 24, 8 with `map`), 2/10 `MeshPhysicalMaterial` (pool 12,
+clearcoat 0.4, `map`), 2/10 `MeshLambertMaterial` (pool 12), 1/10 `MeshBasicMaterial`
+(pool 12); two 32x32 RGBA **DataTexture** (sRGB, mipmapped, RepeatWrapping); **5 lights**
+(ambient 0.6, key directional 2.2 casting a 512x512 PCF shadow when shadows are on, fill
+directional 0.8, 2 point lights); 100 meshes `castShadow`, 150 `receiveShadow`;
+`PerspectiveCamera(50, w/h, 0.1..200)` at (0, 4.5, 21) looking at the origin (aspect
+follows the render target: 1.0 at 256x256, 16:9 at 640x360), frustum culling on. The
+meshes cover 32 % (256x256) / 21 % (640x360) of the frame (`pixels_lit`), i.e. a real but
+not worst-case raster load. Setup (both envs) ~5 ms.
+
+4 configs, each: frame 1 (shader JIT / uploads / FBO), then 8 steady frames timed around
+`render()` only, then 3 "sync" frames timed as `render()` + `readRenderTargetPixels` (+ an
+immediate second readback = pure copy). `frame_total = sync_render + sync_readback` is the
+honest per-frame cost: **llvmpipe defers most rasterization to the first readback**
+(`steady` render() alone is 3–10 ms, `sync_readback` 2–4 ms, while a second readback is
+0.03 ms). `projectObject + sortRenderList` alone is 0.44–0.52 ms. Front-end = the same
+bench binary run with `THREE_GL_STUB=1` (recording stub: identical Blood code, no
+rasterization).
+
+### Baseline — real EGL/llvmpipe vs stub front-end (LP_NUM_THREADS default = 8)
+
+| # | config | calls / tris | frame1 (warm cache) | steady render() med | sync render | readback (raster flush) | pure readback | **frame_total** (quiet run; range) | stub front-end (steady) | raster + driver (share) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 256x256 shadows off | 284 / 12 656 | 38.8 ms | 3.05 ms | 3.17 | 2.00 | 0.036 | **5.17 ms** (5.17–10.04) | 1.06 ms | 4.11 ms (80 %) |
+| 2 | 256x256 shadows on | 360 / 15 948 | 55.1 ms | 8.45 ms | 9.17 | 2.10 | 0.021 | **11.28 ms** (11.28–23.26) | 4.35 ms | 6.93 ms (61 %) |
+| 3 | 640x360 shadows off | 300 / 13 392 | 3.50 ms | 3.15 ms | 3.92 | 2.36 | 0.031 | **6.27 ms** (6.27–10.24) | 1.39 ms | 4.88 ms (78 %) |
+| 4 | 640x360 shadows on | 376 / 16 684 | 8.84 ms | 10.38 ms | 11.06 | 2.98 | 0.049 | **14.04 ms** (14.04–18.25) | 4.76 ms | 9.28 ms (66 %) |
+
+| # | pixels_lit | checksum | PPM (size, md5) |
+|---|---|---|---|
+| 1 | 21 205 / 65 536 (32.4 %) | 21762754 | `three_cpuframe_256x256_sh0.ppm` 196 623 B, `5dd9120901fc7f38b39cfdd0996c6037` |
+| 2 | 21 205 / 65 536 (32.4 %) | 21612629 | `three_cpuframe_256x256_sh1.ppm` 196 623 B, `ce72b2122d21b3e61014311f15d63bd0` |
+| 3 | 47 892 / 230 400 (20.8 %) | 68563815 | `three_cpuframe_640x360_sh0.ppm` 691 215 B, `fbba89939b184ffed588e6b6248e8d5e` |
+| 4 | 47 892 / 230 400 (20.8 %) | 68266204 | `three_cpuframe_640x360_sh1.ppm` 691 215 B, `487f75075ba40a5ce756aba85c7bf0ee` |
+
+- Background pixel is `13,18,26` in all configs (clear of scene background 0.05/0.07/0.1).
+- Checksums and PPM MD5s are **identical across every run and every LP_NUM_THREADS
+  value** (1/2/4/8): deterministic. Shadows-on checksums differ from shadows-off (real
+  shadowing: the shadowed region is visibly darker in the PPM).
+- RSS (`/usr/bin/time -l`, bench binary only): **197 MB max real EGL** vs 24 MB stub
+  (Mesa + LLVM JIT + llvmpipe workers). Peak well under 1 GB.
+- `frame1` is the first frame of each shadows group in a process **with the default warm
+  Mesa shader cache** (`~/.cache/mesa_shader_cache`): 39 ms (no-shadow program set) and
+  55 ms (shadow program set, adds depth-material + shadow-enabled main programs); the
+  next config of the same group is 3.5–8.8 ms (new RT only).
+- Front-end vs raster share: with no shadows the front-end is ~20–22 % of the frame and
+  llvmpipe ~78–80 %; with the 512x512 shadow pass the front-end doubles (1.1→4.4 ms at
+  256x256, 1.4→4.8 ms at 640x360) so its share rises to 34–39 %, and the shadow pass
+  itself adds ~2.3–3.4 ms of raster. `projectObject+sort` is only ~0.5 ms (7–10 % of the
+  front-end); the rest is per-draw submission, uniform packing and the shadow pass.
+- The 640x360 frame is only ~1.1–1.3x the 256x256 frame: at 21–32 % coverage the frame is
+  dominated by per-draw cost and fixed raster setup, not pixel fill. Higher coverage (a
+  full-screen PBR mesh) would move the ratio toward fill-rate.
+
+### Thread scaling (`LP_NUM_THREADS=1,2,4,8`; 3 runs each, T8 = 6 runs; min / median)
+
+| config | T1 | T2 | T4 | T8 | T1→T8 (min) |
+|---|---|---|---|---|---|
+| 256x256 shadows off | 8.75 / 10.13 ms | 8.25 / 11.06 | 6.06 / 6.09 | 5.67 / 9.58 | 1.54x (raster-only 7.7→4.6 ms, 1.67x) |
+| 256x256 shadows on | 16.48 / 22.06 | 13.91 / 20.42 | 11.22 / 14.10 | 12.18 / 18.60 | 1.35x (raster-only 12.1→7.8 ms, 1.55x) |
+| 640x360 shadows off | 12.94 / 23.45 | 9.26 / 13.09 | 9.10 / 10.18 | 7.21 / 8.94 | 1.79x (raster-only 11.6→5.8 ms, 1.98x) |
+| 640x360 shadows on | 23.05 / 25.44 | 17.68 / 27.76 | 16.25 / 16.45 | 15.41 / 19.81 | 1.50x (raster-only 18.3→10.7 ms, 1.72x) |
+
+(frame_total min/median; "raster-only" = frame_total − stub front-end.) `LP_NUM_THREADS`
+does take effect (the readback wait drops from 6–16 ms at T1 to 2–5 ms at T8), but at this
+frame size 8 workers give only **~1.5–2x** over 1 worker: the serial front-end (1.1–4.8 ms)
+caps the gain and llvmpipe's per-frame binning/setup + worker wake-up are not free. 2–4
+threads already capture most of it; on a small VPS (2–4 vCPU) `LP_NUM_THREADS=$(nproc)` is
+the right setting.
+
+### Shader warm cache / startup (`frame1_ms` per process)
+
+| process / env | 256x256 off | 256x256 on | 640x360 off | 640x360 on |
+|---|---:|---:|---:|---:|
+| fresh `MESA_SHADER_CACHE_DIR`, run 1 | 588 ms | 951 ms | 7.0 ms | 11.1 ms |
+| fresh dir, run 2 (cache warm) | 40.1 ms | 88.2 ms | 8.2 ms | 11.7 ms |
+| `MESA_SHADER_CACHE_DISABLE=1`, run 1 / run 2 | 519 / 407 ms | 839 / 723 ms | 6.1 / 3.0 ms | 10.5 / 10.4 ms |
+| default cache `~/.cache/mesa_shader_cache` (warm) | 36–42 ms | 49–59 ms | 3.5–5.7 ms | 8.8–16 ms |
+
+- Mesa's disk shader cache is **on by default** and caches llvmpipe's compiled shaders:
+  cold JIT of the whole program set costs ~0.6 s (no-shadow) + ~0.95 s (shadow) in frame 1
+  of a process; a second process with the same cache pays only 40 ms / 88 ms (**10–15x
+  less**). The cache dir for this scene is 2.3 MB. What remains in the warm frame1
+  (36–60 ms) is program link, buffer/texture upload and FBO creation, not JIT.
+- For the VPS: keep the default cache enabled (do not set `MESA_SHADER_CACHE_DISABLE=1`),
+  point `MESA_SHADER_CACHE_DIR` at a persistent path if `$HOME` is not persistent across
+  deploys, and let the first frame after a deploy (or a shader change) absorb the ~0.5–1 s
+  JIT. `GALLIUM_DRIVER=llvmpipe` is the only driver to use (no GPU); `LP_NUM_THREADS=$(nproc)`
+  (cap 8). The backend exports `GALLIUM_DRIVER` from `THREE_GL_DRIVER` when set.
+
+### `blood profile` — where the CPU time goes now
+
+**Real EGL run** (`blood profile --release --sample bench_render_cpu_frame.main`, 4 519
+samples): 84.2 % `__psynch_cvwait` (llvmpipe worker threads idle-waiting between frames),
+11.7 % `???` (llvmpipe/LLVM inside the dlopen'd Mesa dylibs — no symbols), 0.7 %
+`_platform_memmove`, 0.4 % mutex wait, 0.3 % `_tlv_get_addr`. The Blood side is ~1–2 % of
+wall samples: in the real backend **llvmpipe (and its worker-thread wait) dominates the
+sampler and is opaque**; the Blood front-end share has to be measured with the stub
+(above) and by subtraction.
+
+**Stub front-end profile of the same 300-mesh bench** (`THREE_GL_STUB=1
+BENCH_CPU_REPEAT=12 blood profile --release --sample --no-checksum`, 2 740 samples,
+40.8 M allocs over 3.69 s → regime = ALLOCATOR_BOUND):
+
+| # | function | self % | incl % | main callers |
+|---:|---|---:|---:|---|
+| 1 | `_tlv_get_addr` | 15.6 | 15.6 | `buf_grow_val` 32 %, `buf_free_bytes` 14 %, `buf_copy_val_aligned` 11 %, `__blood_schedule_drop` 10 % |
+| 2 | `_platform_memmove` | 9.8 | 9.8 | `buf_copy_val_aligned` 44 %, `xzm_realloc` 26 %, `findObjectById` 14 %, `objectIntersectsFrustumRegistered` 4 %, `upsertMaterialParams` 3 % |
+| 3 | `_xzm_free` | 5.3 | 7.3 | `rt_host_free` 86 % |
+| 4 | `uploadLightUniforms` | 4.6 | **65.1** | self-recursive (per-draw light uniform payload rebuild: `UniformInput` arrays, `directionalLights[i]` strings, grows, drops) |
+| 5 | `std.rt.buf_free_bytes` | 3.2 | 16.0 | `drop<UniformInput>` 47 % |
+| 6 | `_platform_memset` | 2.7 | 2.7 | `_xzm_free` 64 %, `findObjectById` 15 % |
+| 7 | `_xzm_xzone_malloc_tiny` / `_malloc_zone_malloc` / `_xzm_xzone_malloc` | 2.5 / 1.5 / 1.4 | — | `rt_host_alloc_aligned` |
+| 8 | `drop<Buf_UniformInput>` / `drop<UniformInput>` / `dispose<Buf_UniformInput>` | 2.4 / 2.2 / 1.1 | 33.1 / 19.1 / 25.2 | all under `uploadLightUniforms` |
+| 9 | `buf_grow_val` | 2.4 | 7.4 | `uploadLightUniforms` 89 % |
+| 10 | `drop<Buf_Str>` / `drop<Buf_u32>` / `drop<Str>` / `drop<Buf_i64>` / `drop<Buf_u64>` | 2.1 / 1.9 / 1.8 / 1.6 / 1.6 | — | `drop<UniformInput>` 80–100 % |
+| 11 | `findObjectById` (memmove + memset) | ~2 | — | `renderObjects` / `shadowRenderObject` value copies |
+
+So the front-end is still **allocation/copy-bound**, and on this scene the single biggest
+lever is the per-draw light-uniform payload rebuild (`uploadLightUniforms` incl. 65 % of
+front-end CPU; every `drop<…>`/`buf_grow_val`/`_tlv_get_addr` line above is mostly its
+children), then `findObjectById`/Object3D value copies and `objectIntersectsFrustumRegistered`
+(geometry copies). Since the front-end is 20–39 % of a real frame, removing it would take
+the 640x360 no-shadow frame from 6.3 → ~5.2 ms and the shadow frame from 14.0 → ~9.5 ms;
+the bigger absolute win stays llvmpipe raster (4.1–9.3 ms), which needs fewer pixels /
+cheaper shaders, not Blood work.
+
+### VPS guidance (short form; details in docs/renderer-webgl.md Phase B)
+
+- `THREE_GL_BACKEND=egl GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=$(nproc)` (cap 8).
+- Keep Mesa's shader cache on (`MESA_SHADER_CACHE_DIR` persistent); first frame after a
+  deploy costs ~0.5–1 s JIT, later processes ~40–90 ms.
+- Expected throughput on an 8-core Apple Silicon box for this 300-mesh, 4-material-family
+  PBR scene: **640x360 ≈ 160 fps without shadows (6.3 ms), ≈ 70 fps with a 512x512 PCF
+  shadow (14.0 ms); 256x256 ≈ 190 fps / 90 fps**. Simple scenes (64 Basic boxes, 256x256)
+  are 0.57 ms steady. A Linux VPS with fewer/slower cores will be slower (raster scales
+  ~1.5–2x from 1→8 threads here; front-end is single-threaded).
+- Memory: ~200 MB RSS for this scene incl. Mesa/LLVM; llvmpipe JIT is per process.
+
+### Files changed
+- `bench/render_cpu_frame_bench.blood` (new; entry `bench_render_cpu_frame.main`),
+  `bench/run.sh` (adds `cpuframe`), `bench/package.blood` (adds `.Env` capability for the
+  env echo / `BENCH_CPU_REPEAT`), `bench/RESULTS.md` (this section),
+  `docs/renderer-webgl.md` (Phase B: Round 23 measurements + VPS guidance),
+  `docs/PORT_DEBT.md` (Phase B/E notes).
+- No `src/` files touched. `render_cpu_bench.blood` untouched and still passing.

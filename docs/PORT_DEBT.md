@@ -83,7 +83,21 @@ measurable yet (GL is a recording stub).
   `glGen*`/`glDelete*` (GLES3 lacks DSA). GlEgl_tests 6/6 (real FBO clear +
   readback), webgl 244/244, WebGLRenderer 16/16, FramePath 5/5, QuadPass 24/24;
   stub fallback re-verified. Remaining: Linux VPS run + desktop GL 3.3 fallback
-  pass not exercised; shader warm cache / frame sharding still open.
+  pass not exercised; frame sharding still open.
+  **Round 23 (w196-cpuframe): real full-frame characterization on EGL/llvmpipe**
+  (`bench/render_cpu_frame_bench.blood`, 300 meshes / 4 material families / 5
+  lights / 2 DataTextures, 256x256 + 640x360, shadows off/on; see RESULTS.md
+  Round 23): frame_total 5.17 / 11.28 / 6.27 / 14.04 ms, RSS 197 MB, checksums
+  and PPMs deterministic across LP_NUM_THREADS 1/2/4/8. Front-end (stub) is
+  1.06–4.76 ms/frame (20–39 %); llvmpipe raster + driver is 4.1–9.3 ms (61–80 %).
+  Threads 1→8: ~1.5–2x (2–4 workers capture most of it). Shader warm cache:
+  Mesa's default disk cache cuts first-frame JIT from ~0.6–0.95 s to 40–90 ms
+  (10–15x); cache dir 2.3 MB. `blood profile` on real EGL shows 84 % worker
+  cvwait + 12 % unsymbolized Mesa/LLVM; stub front-end profile: 
+  `uploadLightUniforms` 65 % incl., `_tlv_get_addr` 15.6 %, memmove 9.8 %,
+  `findObjectById` copies. Remaining: Linux VPS run, desktop GL 3.3 fallback,
+  frame sharding; bench authors must keep `r.pipeline` inside the renderer for
+  `setRenderTarget`/`render` on the real backend.
 
 ## Phase C — handles/ids + boxed NodeKind (remove value-copy storms)
 - `Node` is a ~768 B value struct with a giant inlined `NodeKind`; graph
@@ -123,6 +137,16 @@ measurable yet (GL is a recording stub).
   `attributeFingerprint` byte hashing per geometry switch (self 11%), (5) shadow
   pass (14 ms of a 20 ms shadow frame). Threading candidates after those: shadow
   pass and uniform packing only.
+- **Status (Round 23, w196-cpuframe)**: real-EGL measurements set the ceiling for
+  threading: on the 300-mesh scene the serial front-end is 1.06–4.76 ms/frame
+  (20–39 % of the frame) and llvmpipe raster 4.1–9.3 ms; LP_NUM_THREADS 1→8 gives
+  only ~1.5–2x on frame_total (front-end serial + per-frame binning), 2–4 workers
+  capture most of it. So the pay-off order is: (1) front-end single-thread wins
+  (`uploadLightUniforms` is now 65 % incl. of the front-end; `findObjectById`
+  copies), (2) llvmpipe threads = nproc (2–4 on a small VPS), (3) pipeline
+  overlap / frame sharding across processes for offline video, not Blood threads.
+  Expected throughput (8-core Apple Silicon, 300 meshes): 640x360 ~160 fps
+  no-shadow / ~70 fps with a 512x512 PCF shadow; 256x256 ~190 / ~90 fps.
 
 ## Phase F — compiler runtime flags (free experiment)
 - `blood build --release --lto=thin|full --pgo=generate=DIR|use=FILE` exist; benches

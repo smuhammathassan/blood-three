@@ -1,0 +1,484 @@
+/// Real CPU rendering full-frame characterization (Round 23): one realistic
+/// scene rendered through the normal `WebGLRenderer.render` path into offscreen
+/// `WebGLRenderTarget`s, either on the real EGL/llvmpipe backend (Mesa) or —
+/// with `THREE_GL_STUB=1` / no EGL — on the recording stub, which measures the
+/// pure front-end CPU cost of the exact same frames (no rasterization).
+///
+/// Scene (same shape as `bench/fullframe_bench.blood`, scaled to 300 meshes so
+/// a full 640x360 frame with shadows stays in the seconds range on llvmpipe):
+/// 12 groups (6 columns x 2 rows) x 25 meshes = 300 Mesh objects (Box 1x1x1 +
+/// Sphere 0.6 8x6, shared geometry templates, 0.86 scale, ~0.9 world spacing),
+/// mixed MeshStandardMaterial (5/10) / MeshPhysicalMaterial (2/10) /
+/// MeshLambertMaterial (2/10) / MeshBasicMaterial (1/10) from pools of
+/// 24/12/12/12 materials, two 32x32 RGBA DataTextures used as `map`; 5 lights
+/// (ambient, 2 directional, 2 point), the key directional casts a 512x512 shadow
+/// when shadows are on; 100 meshes castShadow, 150 receiveShadow;
+/// PerspectiveCamera(50, w/h, 0.1..200) at (0, 4.5, 21) looking at the origin
+/// (the aspect follows the render target: 1.0 at 256x256, 16:9 at 640x360),
+/// frustum culling on. The meshes cover roughly a quarter to a third of the frame
+/// (pixels_lit in the output), so the raster load is real but not a worst case.
+///
+/// Configs (each: frame 1 = shader JIT/uploads/draw; FRAMES steady frames timed
+/// around render(); then SYNC_FRAMES frames timed as render() + readback so the
+/// rasterization is forced to completion; readback gives pixels_lit/checksum
+/// and a binary PPM `three_cpuframe_<w>x<h>_sh<0|1>.ppm`):
+///   A. 256x256  shadows off      C. 640x360  shadows off
+///   B. 256x256  shadows on       D. 640x360  shadows on
+/// Also times projectObject + sortRenderList alone (no GL) per config.
+///
+/// Run from the repo root (release):
+///   bench/run.sh cpuframe
+///   blood run --release bench_render_cpu_frame.main
+///   THREE_GL_STUB=1 blood run --release bench_render_cpu_frame.main   # front-end only
+/// Thread scaling: LP_NUM_THREADS=1|2|4|8 (read by Mesa llvmpipe).
+/// BENCH_CPU_REPEAT=N repeats the 4-config sweep N times in one process
+/// (profiling aid; only repeat 1 has the cold frame1 numbers).
+/// Shader cache: MESA_SHADER_CACHE_DISABLE=1 to disable, MESA_SHADER_CACHE_DIR
+/// to point at a fresh directory (default ~/.cache/mesa_shader_cache).
+namespace bench_render_cpu_frame
+
+const N_GROUPS: u64 = 12u64
+const PER_GROUP: u64 = 25u64
+const N_MESHES: u64 = 300u64
+const FRAMES: u64 = 8u64
+const SYNC_FRAMES: u64 = 3u64
+const CFG_COUNT: u64 = 4u64
+const RT_ID: u64 = 9001u64
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn fmt(x: f64) -> str { std.text.fmt_f64_fixed(x, 3) }
+
+fn median(mut v: Vec<f64>) -> f64 {
+    let n = v.len()
+    if n == 0u64 { return 0.0 }
+    let i: u64 = 1u64
+    while i < n {
+        let key = v[i]
+        let j = i
+        while j > 0u64 && v[j - 1u64] > key {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = key
+        i += 1u64
+    }
+    v[n / 2u64]
+}
+
+fn read_env(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "(unset)"
+    }
+}
+
+fn cfg_w(i: u64) -> u64 { if i < 2u64 { 256u64 } else { 640u64 } }
+fn cfg_h(i: u64) -> u64 { if i < 2u64 { 256u64 } else { 360u64 } }
+fn cfg_shadow(i: u64) -> bool { i % 2u64 == 1u64 }
+
+struct Env {
+    r: three.renderers.WebGLRenderer = three.renderers.WebGLRenderer {}
+    p: three.renderers.WebGLPipeline = three.renderers.WebGLPipeline {}
+    scene: three.scenes.Scene = three.scenes.Scene {}
+    cam: three.cameras.Camera = three.cameras.Camera.new()
+}
+
+fn make_texture(id: u64, seed: u64) -> three.textures.Texture {
+    let data = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < 32u64 * 32u64 * 4u64 {
+        data.push(((i * 7u64 + seed * 13u64) & 255u64).to_u8())
+        i += 1u64
+    }
+    let dt = three.textures.DataTexture.new(
+        data, 32.0, 32.0,
+        three.constants.RGBAFormat, three.constants.UnsignedByteType,
+        three.constants.UVMapping,
+        three.constants.RepeatWrapping, three.constants.RepeatWrapping,
+        three.constants.LinearFilter, three.constants.LinearMipmapLinearFilter,
+        4.0, three.constants.SRGBColorSpace
+    )
+    let t = dt.texture.clone()
+    t.id = id
+    t
+}
+
+fn build_env(shadows: bool) -> Env needs { three.gl.Gl, three.webgl.TexGl } {
+    let env = Env {}
+    let r = env.r
+    r.setSize(640.0, 360.0, false)
+    let p = r.pipeline
+
+    // --- material pools (shared across meshes like a real scene) ---
+    let tex0 = make_texture(5001u64, 1u64)
+    let tex1 = make_texture(5002u64, 3u64)
+    let stdPool = Vec.new<three.materials.MeshStandardMaterial>()
+    let k0: u64 = 0u64
+    while k0 < 24u64 {
+        let m = three.materials.MeshStandardMaterial.new()
+        m.material.id = 3000u64 + k0
+        let f = k0.to_f64()
+        m.color = three.math.Color.new(0.2 + (f * 0.37).fract() * 0.7, 0.2 + (f * 0.71).fract() * 0.7, 0.2 + (f * 0.13).fract() * 0.7)
+        m.roughness = 0.25 + (f * 0.19).fract() * 0.7
+        m.metalness = (f * 0.11).fract() * 0.9
+        m.emissive = three.math.Color.new(0.02, 0.01, 0.03)
+        m.emissiveIntensity = 0.5
+        if k0 < 8u64 { m.map = .Some(tex0.clone()) }
+        stdPool.push(move m)
+        k0 += 1u64
+    }
+    let physPool = Vec.new<three.materials.MeshPhysicalMaterial>()
+    let k1: u64 = 0u64
+    while k1 < 12u64 {
+        let m = three.materials.MeshPhysicalMaterial.new()
+        m.standard.material.id = 3100u64 + k1
+        let f = k1.to_f64()
+        m.standard.color = three.math.Color.new(0.3 + (f * 0.29).fract() * 0.6, 0.3 + (f * 0.53).fract() * 0.6, 0.3 + (f * 0.17).fract() * 0.6)
+        m.standard.roughness = 0.15 + (f * 0.23).fract() * 0.5
+        m.standard.metalness = 0.4
+        m.standard.map = .Some(tex1.clone())
+        m.clearcoat = 0.4
+        m.clearcoatRoughness = 0.2
+        m.ior = 1.45
+        physPool.push(move m)
+        k1 += 1u64
+    }
+    let lamPool = Vec.new<three.materials.MeshLambertMaterial>()
+    let k2: u64 = 0u64
+    while k2 < 12u64 {
+        let m = three.materials.MeshLambertMaterial.new()
+        m.material.id = 3200u64 + k2
+        let f = k2.to_f64()
+        m.color = three.math.Color.new(0.2 + (f * 0.41).fract() * 0.7, 0.2 + (f * 0.61).fract() * 0.7, 0.2 + (f * 0.23).fract() * 0.7)
+        lamPool.push(move m)
+        k2 += 1u64
+    }
+    let basicPool = Vec.new<three.materials.MeshBasicMaterial>()
+    let k3: u64 = 0u64
+    while k3 < 12u64 {
+        let m = three.materials.MeshBasicMaterial.new()
+        m.material.id = 3300u64 + k3
+        let f = k3.to_f64()
+        m.color = three.math.Color.new(0.2 + (f * 0.31).fract() * 0.7, 0.2 + (f * 0.57).fract() * 0.7, 0.2 + (f * 0.43).fract() * 0.7)
+        basicPool.push(move m)
+        k3 += 1u64
+    }
+
+    // --- two shared geometry templates ---
+    let box = three.geometries.BoxGeometry.new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    box.geometry.id = 2001u64
+    let sphere = three.geometries.SphereGeometry.new(0.6, 8.0, 6.0, 0.0, 6.283185307179586, 0.0, 3.141592653589793)
+    sphere.geometry.id = 2002u64
+
+    // --- scene: 12 groups (6 columns x 2 rows), 5x5 meshes each ---
+    let scene = env.scene
+    scene.object.id = 1u64
+    scene.background = .Some(three.math.Color.new(0.05, 0.07, 0.1))
+    let g: u64 = 0u64
+    while g < N_GROUPS {
+        let grp = three.core.Object3D.new_default()
+        grp.id = 100u64 + g
+        grp.type = "Group"
+        let col = (g % 6u64).to_f64()
+        let row = ((g / 6u64) % 2u64).to_f64()
+        grp.position.set((col - 2.5) * 4.0, (row - 0.5) * 3.6, -((g % 3u64).to_f64()) * 4.0)
+        grp.rotation.set(0.0, g.to_f64() * 0.1, 0.05, "XYZ")
+        three.core.syncQuaternionFromEuler(mut grp)
+        grp.updateMatrix()
+        let c: u64 = 0u64
+        while c < PER_GROUP {
+            let idx = g * PER_GROUP + c
+            let geo = if c % 2u64 == 0u64 { box.geometry.clone() } else { sphere.geometry.clone() }
+            let kind = idx % 10u64
+            let mat = if kind < 5u64 {
+                stdPool[(idx / 10u64) % 24u64].material.clone()
+            } else if kind < 7u64 {
+                physPool[(idx / 10u64) % 12u64].standard.material.clone()
+            } else if kind < 9u64 {
+                lamPool[(idx / 10u64) % 12u64].material.clone()
+            } else {
+                basicPool[(idx / 10u64) % 12u64].material.clone()
+            }
+            let mesh = three.objects.Mesh.new(geo, mat)
+            mesh.object.id = 1000u64 + idx
+            let cc = (c % 5u64).to_f64()
+            let cr = (c / 5u64).to_f64()
+            mesh.object.position.set((cc - 2.0) * 0.92, (cr - 2.0) * 0.92, ((idx % 5u64).to_f64()) * 0.5 - 1.0)
+            mesh.object.scale.set(0.86, 0.86, 0.86)
+            mesh.object.rotation.set(0.1, idx.to_f64() * 0.03, 0.2, "XYZ")
+            three.core.syncQuaternionFromEuler(mut mesh.object)
+            mesh.object.updateMatrix()
+            mesh.object.castShadow = idx % 3u64 == 0u64
+            mesh.object.receiveShadow = idx % 2u64 == 0u64
+            if kind < 5u64 {
+                p.registerMeshStandard(mesh, stdPool[(idx / 10u64) % 24u64])
+            } else if kind < 7u64 {
+                p.registerMeshPhysical(mesh, physPool[(idx / 10u64) % 12u64])
+            } else if kind < 9u64 {
+                p.registerMeshLambert(mesh, lamPool[(idx / 10u64) % 12u64])
+            } else {
+                p.registerMeshBasic(mesh, basicPool[(idx / 10u64) % 12u64])
+            }
+            grp.add(mesh.object.clone())
+            c += 1u64
+        }
+        scene.object.add(move grp)
+        g += 1u64
+    }
+
+    // --- lights: ambient + 2 directional (key casts the shadow) + 2 point ---
+    p.registerLight(50u64, three.webgl.LightInput.ambient(three.math.Color.new(0.25, 0.3, 0.4), 0.6), false, 0.0)
+    let amb = three.core.Object3D.new_default()
+    amb.id = 50u64
+    amb.type = "AmbientLight"
+    scene.object.add(amb)
+
+    let key = three.lights.DirectionalLight.new(three.math.Color.new(1.0, 0.95, 0.85), 2.2)
+    key.light.object.position.set(6.0, 12.0, 8.0)
+    key.light.object.updateMatrix()
+    key.light.object.updateMatrixWorld(true)
+    let keyMw = key.light.object.matrixWorld.clone()
+    if shadows {
+        p.shadowMap.enabled = true
+        p.registerShadowLight(51u64, three.webgl.ShadowLightState.fromDirectional(key))
+    }
+    let keyShadow = three.webgl.ShadowInput {}
+    let keyLi = three.webgl.LightInput.directional(51u64, three.math.Color.new(1.0, 0.95, 0.85), 2.2, keyMw, three.math.Matrix4.IDENTITY, shadows, if shadows { .Some(keyShadow) } else { .None })
+    p.registerLight(51u64, keyLi, false, 0.0)
+    let keyNode = three.core.Object3D.new_default()
+    keyNode.id = 51u64
+    keyNode.type = "DirectionalLight"
+    keyNode.castShadow = shadows
+    scene.object.add(keyNode)
+
+    let fillMw = three.math.Matrix4.IDENTITY.clone()
+    fillMw.makeTranslation(-5.0, 4.0, -6.0)
+    p.registerLight(52u64, three.webgl.LightInput.directional(52u64, three.math.Color.new(0.35, 0.45, 0.8), 0.8, fillMw, three.math.Matrix4.IDENTITY, false, .None), false, 0.0)
+    let fillNode = three.core.Object3D.new_default()
+    fillNode.id = 52u64
+    fillNode.type = "DirectionalLight"
+    scene.object.add(fillNode)
+
+    let p1Mw = three.math.Matrix4.IDENTITY.clone()
+    p1Mw.makeTranslation(4.0, 2.5, 5.0)
+    p.registerLight(53u64, three.webgl.LightInput.point(53u64, three.math.Color.new(1.0, 0.5, 0.3), 30.0, 0.0, 2.0, p1Mw, false, .None), false, 0.0)
+    let p1Node = three.core.Object3D.new_default()
+    p1Node.id = 53u64
+    p1Node.type = "PointLight"
+    scene.object.add(p1Node)
+
+    let p2Mw = three.math.Matrix4.IDENTITY.clone()
+    p2Mw.makeTranslation(-4.0, 3.0, 2.0)
+    p.registerLight(54u64, three.webgl.LightInput.point(54u64, three.math.Color.new(0.3, 0.6, 1.0), 20.0, 0.0, 2.0, p2Mw, false, .None), false, 0.0)
+    let p2Node = three.core.Object3D.new_default()
+    p2Node.id = 54u64
+    p2Node.type = "PointLight"
+    scene.object.add(p2Node)
+
+    // --- camera ---
+    let pc = three.cameras.PerspectiveCamera.new(50.0, 1.3333333333333333, 0.1, 200.0)
+    let cam = env.cam
+    cam.object.id = 2u64
+    cam.projectionMatrix.to_copy(pc.projectionMatrix)
+    cam.projectionMatrixInverse.to_copy(pc.projectionMatrixInverse)
+    cam.object.position.set(0.0, 4.5, 21.0)
+    cam.object.lookAt(0.0, 0.0, 0.0)
+    cam.object.updateMatrix()
+    cam.updateMatrixWorld(true)
+
+    r.pipeline = p
+    env.r = r
+    env.p = env.r.pipeline
+    env.r.pipeline = three.renderers.WebGLPipeline {}
+    env.scene = scene
+    env.cam = cam
+    env
+}
+
+/// Time `n` reps of projectObject + sortRenderList alone (no GL calls).
+fn time_project_sort(mut env: Env, n: u64) -> f64 needs { three.gl.Gl, three.webgl.TexGl } {
+    let v = Vec.new<f64>()
+    let li = env.p.renderLists.get(env.scene.object.id, 0u64)
+    let k: u64 = 0u64
+    while k < n {
+        env.p.renderLists.items[li].opaque.clear()
+        env.p.renderLists.items[li].transparent.clear()
+        env.p.renderLists.items[li].transmissive.clear()
+        let t0 = std.perf.now_ns()
+        env.r.projectObject(mut env.p, env.scene.object.clone(), env.cam.clone(), 0u64, true)
+        env.r.sortRenderList(mut env.p)
+        v.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+        k += 1u64
+    }
+    median(mut v)
+}
+
+fn run_config(mut env: Env, i: u64, real: bool) needs { three.gl.Gl, three.gl.GlEgl, three.webgl.TexGl, std.sys.Stdio } {
+    let w = cfg_w(i)
+    let h = cfg_h(i)
+    let sh = cfg_shadow(i)
+    let label = "${w.to_i64()}x${h.to_i64()} shadows=${if sh { "on" } else { "off" }}"
+    // keep the pipeline inside the renderer for the whole config (the normal
+    // usage: setSize / setRenderTarget / render all see the same pipeline)
+    env.r.pipeline = env.p
+    let rt = three.renderers.WebGLRenderTarget.new(w.to_f64(), h.to_f64(), three.core.RenderTargetOptions.new())
+    rt.id = RT_ID + i
+    env.r.setSize(w.to_f64(), h.to_f64(), false)
+    env.r.setRenderTarget(.Some(rt.clone()), 0u64, 0u64)
+    let pc = three.cameras.PerspectiveCamera.new(50.0, w.to_f64() / h.to_f64(), 0.1, 200.0)
+    env.cam.projectionMatrix.to_copy(pc.projectionMatrix)
+    env.cam.projectionMatrixInverse.to_copy(pc.projectionMatrixInverse)
+
+    // frame 1: shader JIT (first config of each shadows kind) + uploads + draw
+    let t0 = std.perf.now_ns()
+    env.r.render(mut env.scene, mut env.cam)
+    let firstMs = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+
+    // steady frames: render() only
+    let times = Vec.new<f64>()
+    let k: u64 = 0u64
+    while k < FRAMES {
+        let f0 = std.perf.now_ns()
+        env.r.render(mut env.scene, mut env.cam)
+        times.push((std.perf.now_ns() - f0).to_f64() / 1000000.0)
+        k += 1u64
+    }
+    let steadyMed = median(mut times)
+    let steadyBest = times[0]
+    let j: u64 = 1u64
+    while j < times.len() {
+        if times[j] < steadyBest { steadyBest = times[j] }
+        j += 1u64
+    }
+    let calls = env.r.info.render.calls
+    let tris = env.r.info.render.triangles
+
+    if !real {
+        env.p = env.r.pipeline
+        env.r.pipeline = three.renderers.WebGLPipeline {}
+        let projSort = time_project_sort(mut env, 5u64)
+        write_line("cfg=${i + 1u64} [${label}] mode=stub(front-end only) frame1_ms=${fmt(firstMs)} steady_median_ms=${fmt(steadyMed)} steady_best_ms=${fmt(steadyBest)} project_sort_ms=${fmt(projSort)} calls=${calls} triangles=${fmt(tris)}\n")
+        return
+    }
+
+    // sync frames: render() timed; readback #1 timed (forces llvmpipe raster
+    // completion); readback #2 immediately after (pure readback/copy cost)
+    let n = w * h * 4u64
+    let px = Vec.new<u8>()
+    let z: u64 = 0u64
+    while z < n { px.push(0u8); z += 1u64 }
+    let rTimes = Vec.new<f64>()
+    let bTimes = Vec.new<f64>()
+    let cTimes = Vec.new<f64>()
+    let s: u64 = 0u64
+    while s < SYNC_FRAMES {
+        let f0 = std.perf.now_ns()
+        env.r.render(mut env.scene, mut env.cam)
+        let f1 = std.perf.now_ns()
+        let ok = env.r.readRenderTargetPixels(rt, 0.0, 0.0, w.to_f64(), h.to_f64(), mut px, .None, 0u64)
+        let f2 = std.perf.now_ns()
+        let ok2 = env.r.readRenderTargetPixels(rt, 0.0, 0.0, w.to_f64(), h.to_f64(), mut px, .None, 0u64)
+        let f3 = std.perf.now_ns()
+        if !ok || !ok2 {
+            env.p = env.r.pipeline
+            env.r.pipeline = three.renderers.WebGLPipeline {}
+            write_line("error: readRenderTargetPixels failed\n")
+            return
+        }
+        rTimes.push((f1 - f0).to_f64() / 1000000.0)
+        bTimes.push((f2 - f1).to_f64() / 1000000.0)
+        cTimes.push((f3 - f2).to_f64() / 1000000.0)
+        s += 1u64
+    }
+    let syncRender = median(mut rTimes)
+    let syncRead = median(mut bTimes)
+    let pureRead = median(mut cTimes)
+    let syncTotal = syncRender + syncRead
+
+    // stats: background = bottom-left pixel; lit = differs from background
+    let br = px[0].to_u64()
+    let bg = px[1].to_u64()
+    let bb = px[2].to_u64()
+    let sum: u64 = 0u64
+    let lit: u64 = 0u64
+    let np = w * h
+    let q: u64 = 0u64
+    while q < np {
+        let o = q * 4u64
+        let r8 = px[o].to_u64()
+        let g8 = px[o + 1u64].to_u64()
+        let b8 = px[o + 2u64].to_u64()
+        sum += r8 + g8 * 3u64 + b8 * 7u64
+        if r8 != br || g8 != bg || b8 != bb { lit += 1u64 }
+        q += 1u64
+    }
+    let nameBytes = std.bytes.Bytes.new()
+    nameBytes.push_str("three_cpuframe_")
+    nameBytes.push_u64(w)
+    nameBytes.push_str("x")
+    nameBytes.push_u64(h)
+    nameBytes.push_str(if sh { "_sh1.ppm" } else { "_sh0.ppm" })
+    let wrote = three.gl.GlEgl.write_ppm(nameBytes, w.to_i32(), h.to_i32(), px, 1i32)
+
+    // front-end list build (pure CPU, no GL) — after the GL frames so the
+    // move dance below cannot disturb the renders above
+    env.p = env.r.pipeline
+    env.r.pipeline = three.renderers.WebGLPipeline {}
+    let projSort = time_project_sort(mut env, 5u64)
+
+    write_line("cfg=${i + 1u64} [${label}] mode=real frame1_ms=${fmt(firstMs)} steady_median_ms=${fmt(steadyMed)} steady_best_ms=${fmt(steadyBest)} sync_render_ms=${fmt(syncRender)} sync_readback_ms=${fmt(syncRead)} pure_readback_ms=${fmt(pureRead)} frame_total_ms=${fmt(syncTotal)} project_sort_ms=${fmt(projSort)} pixels_lit=${lit}/${np} checksum=${sum} bg=${br},${bg},${bb} calls=${calls} triangles=${fmt(tris)} ppm_written=${wrote}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    write_line("== three.js Blood port: render_cpu_frame_bench (Round 23; ${N_MESHES} meshes, ${N_GROUPS} groups, 5 lights, 2 32x32 DataTextures; real EGL/llvmpipe or stub front-end) ==\n")
+    provide { three.gl.Gl, three.gl.GlEgl, three.webgl.TexGl.Live } {
+        let nameBuf = [0u8; 256]
+        let reasonBuf = [0u8; 192]
+        let nameLen = three.gl.GlEgl.backend_name(mut nameBuf).to_u64()
+        let reasonLen = three.gl.GlEgl.backend_reason(mut reasonBuf).to_u64()
+        let nameStr = std.text.from_utf8_slice(nameBuf[0..nameLen]) ?? ""
+        let reasonStr = std.text.from_utf8_slice(reasonBuf[0..reasonLen]) ?? ""
+        let avail = three.gl.GlEgl.backend_available()
+        let real = avail != 0i32
+        write_line("backend: ${nameStr}\n")
+        if !real {
+            write_line("stub backend unavailable: ${reasonStr} (recording stub active -> front-end CPU times only, no rasterization)\n")
+        }
+        write_line("env: LP_NUM_THREADS=${read_env("LP_NUM_THREADS")} GALLIUM_DRIVER=${read_env("GALLIUM_DRIVER")} MESA_SHADER_CACHE_DISABLE=${read_env("MESA_SHADER_CACHE_DISABLE")} MESA_SHADER_CACHE_DIR=${read_env("MESA_SHADER_CACHE_DIR")} THREE_GL_BACKEND=${read_env("THREE_GL_BACKEND")}\n")
+        let t0 = std.perf.now_ns()
+        let e0 = build_env(false)
+        let e1 = build_env(true)
+        let setupMs = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        write_line("scene: meshes=${N_MESHES} groups=${N_GROUPS} lights=5 (ambient, 2 directional, 2 point) textures=2 (32x32 DataTexture) castShadow=100 receiveShadow=150 shadowMap=512x512; setup_ms(both envs)=${fmt(setupMs)}; frames=${FRAMES} steady + ${SYNC_FRAMES} sync; FRAMES per config\n")
+        // BENCH_CPU_REPEAT=N repeats the 4-config sweep N times in one process
+        // (profiling aid: `BENCH_CPU_REPEAT=10 blood profile --release --sample ...`;
+        // only repeat 1 has the cold frame1 numbers).
+        let repeat = std.text.parse_u64(read_env("BENCH_CPU_REPEAT")) ?? 1u64
+        let rep: u64 = 0u64
+        while rep < repeat {
+            let i: u64 = 0u64
+            while i < CFG_COUNT {
+                if cfg_shadow(i) {
+                    run_config(mut e1, i, real)
+                } else {
+                    run_config(mut e0, i, real)
+                }
+                i += 1u64
+            }
+            rep += 1u64
+        }
+        if real {
+            write_line("info: frame_total_ms = sync_render_ms + sync_readback_ms (render() then readRenderTargetPixels, so llvmpipe rasterization is forced to completion); pure_readback_ms = a second readback right after (copy only); steady_* = render() alone; project_sort_ms = projectObject+sortRenderList alone; PPMs: three_cpuframe_<w>x<h>_sh<0|1>.ppm\n")
+        } else {
+            write_line("info: stub front-end numbers (no rasterization); run without THREE_GL_STUB on a Mesa/EGL host for the real frame\n")
+        }
+    }
+    0u8
+}

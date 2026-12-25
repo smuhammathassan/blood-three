@@ -713,6 +713,7 @@ translation unit that implements every `gl_*` symbol with a runtime switch:
 | `src/renderers/gl/GlEgl_tests.blood` | dispatch / fallback / readback tests |
 | `tools/gen_gl_egl_backend.py` | regenerates the four generated files from `gl_stub.c` |
 | `bench/render_cpu_bench.blood` | `bench_render_cpu.main`: renders 64 boxes into a 256x256 `WebGLRenderTarget`, reads back, writes PPM |
+| `bench/render_cpu_frame_bench.blood` | `bench_render_cpu_frame.main` (`bench/run.sh cpuframe`): Round 23 full-frame characterization — 300 meshes / 4 material families / 5 lights / 2 DataTextures at 256x256 and 640x360, shadows off/on, real EGL or stub front-end (`THREE_GL_STUB=1`), PPM per config |
 
 After changing `gl_stub.c` (or the Gl service) run
 `python3 tools/gen_gl_egl_backend.py` and re-check the generated wrappers.
@@ -871,6 +872,80 @@ ms, lit-pixel count and a pixel checksum. A non-zero `pixels_lit` and checksum
 confirm real rasterization; `frame1_ms` is dominated by llvmpipe's GLSL→LLVM
 JIT and is the number the shader warm-cache work should target.
 
+### Real CPU rendering characterization — full frame (Round 23, Mesa 26.3.3 llvmpipe)
+
+`bench/render_cpu_frame_bench.blood` (`bench/run.sh cpuframe`) renders a realistic
+full-frame scene through the normal `WebGLRenderer.render` path: **300 meshes**
+(12 groups x 25; Box 1x1x1 + Sphere 0.6 8x6, scale 0.86), materials 5/10 Standard
+(pool 24, 8 with `map`), 2/10 Physical (clearcoat, `map`), 2/10 Lambert, 1/10 Basic,
+two 32x32 RGBA DataTextures, 5 lights (ambient, key directional with a 512x512 PCF
+shadow, fill directional, 2 point), `PerspectiveCamera(50, w/h)` at (0, 4.5, 21),
+frustum culling on. Coverage 32 % at 256x256 / 21 % at 640x360. Configs: 256x256 and
+640x360, shadows off / on. Per config: frame 1 (JIT + uploads), 8 steady frames timed
+around `render()`, 3 sync frames timed as `render()` + `readRenderTargetPixels`, plus
+`projectObject + sortRenderList` alone; the same binary with `THREE_GL_STUB=1` gives
+the front-end (no rasterization). Measured on the 8-core Apple Silicon box, 8 GB,
+load average 4.4–7.0 during runs (min/median of 4–6 processes; ±30 % noise):
+
+| config | calls / tris | frame1 warm | steady render() | readback (raster flush) | pure readback | **frame_total** | stub front-end | raster + driver |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 256x256 shadows off | 284 / 12 656 | 38.8 ms | 3.05 ms | 2.00 | 0.036 | **5.17 ms** (5.2–10.0) | 1.06 ms | 4.11 ms (80 %) |
+| 256x256 shadows on | 360 / 15 948 | 55.1 ms | 8.45 ms | 2.10 | 0.021 | **11.28 ms** (11.3–23.3) | 4.35 ms | 6.93 ms (61 %) |
+| 640x360 shadows off | 300 / 13 392 | 3.50 ms | 3.15 ms | 2.36 | 0.031 | **6.27 ms** (6.3–10.2) | 1.39 ms | 4.88 ms (78 %) |
+| 640x360 shadows on | 376 / 16 684 | 8.84 ms | 10.38 ms | 2.98 | 0.049 | **14.04 ms** (14.0–18.3) | 4.76 ms | 9.28 ms (66 %) |
+
+- Deterministic: checksums `21762754 / 21612629 / 68563815 / 68266204`, PPM MD5s
+  `5dd91209…` (256 sh0), `ce72b212…` (256 sh1), `fbba8993…` (640 sh0), `487f7507…`
+  (640 sh1), identical for LP_NUM_THREADS 1/2/4/8 and across runs; background pixel
+  `13,18,26`; pixels_lit 21 205/65 536 and 47 892/230 400. PPMs 196 623 B / 691 215 B.
+- RSS: **197 MB max** real EGL vs 24 MB stub (`/usr/bin/time -l`, bench only).
+- Front-end = stub steady (1.06–4.76 ms); `projectObject+sort` is 0.44–0.52 ms; the
+  rest of the front-end is per-draw submission, uniform packing and the shadow pass.
+  Raster + driver = frame_total − front-end: **78–80 % of the frame without shadows,
+  61–66 % with the shadow pass** (the shadow pass also doubles the front-end).
+- Thread scaling (`LP_NUM_THREADS` 1/2/4/8, frame_total min): 256 off 8.75/8.25/6.06/
+  5.67 ms, 256 on 16.48/13.91/11.22/12.18, 640 off 12.94/9.26/9.10/7.21, 640 on
+  23.05/17.68/16.25/15.41 → **~1.5–2x from 1 to 8 workers** (raster-only 1.6–2.0x);
+  the serial front-end caps it and 2–4 threads already capture most of the gain.
+- Shader warm cache (`frame1_ms`): fresh `MESA_SHADER_CACHE_DIR` run 1 = 588 ms
+  (no-shadow set) / 951 ms (shadow set), run 2 = 40 / 88 ms (10–15x); with
+  `MESA_SHADER_CACHE_DISABLE=1` every process pays 407–519 / 723–839 ms; default
+  warm cache `~/.cache/mesa_shader_cache` = 36–42 / 49–59 ms. Cache dir 2.3 MB.
+  Remaining warm frame1 is program link + buffer/texture upload + FBO creation.
+- `blood profile --release --sample` on the real-EGL bench: 84.2 % `__psynch_cvwait`
+  (llvmpipe worker threads idle-waiting), 11.7 % unsymbolized Mesa/LLVM, ~1–2 % Blood
+  → llvmpipe dominates wall samples and is opaque to the sampler. Stub front-end
+  profile (`THREE_GL_STUB=1 BENCH_CPU_REPEAT=12 … --sample`, 2 740 samples,
+  ALLOCATOR_BOUND): `_tlv_get_addr` 15.6 %, `_platform_memmove` 9.8 %,
+  `_xzm_free` 5.3 % self, **`uploadLightUniforms` 4.6 % self / 65.1 % incl.** (the
+  per-draw light-uniform payload rebuild; most `drop<…>` / `buf_grow_val` / `tlv`
+  samples are its children), `buf_free_bytes` 3.2 %/16.0 %, `findObjectById` value
+  copies (~14 % of memmove). Same #1 hotspot as Round 22's 1200-mesh profile, now
+  larger in share on a smaller scene.
+
+**VPS guidance**
+
+```sh
+export THREE_GL_BACKEND=egl GALLIUM_DRIVER=llvmpipe
+export LP_NUM_THREADS=$(nproc)          # cap at 8; 2–4 already capture most of the gain
+# keep Mesa's shader cache ON (default ~/.cache/mesa_shader_cache); point it at a
+# persistent dir if $HOME is not persistent between deploys:
+# export MESA_SHADER_CACHE_DIR=/var/cache/mesa_shader_cache
+blood run --release bench_render_cpu_frame.main   # real EGL, or THREE_GL_STUB=1 for front-end
+```
+
+- Expected throughput for this 300-mesh PBR scene on 8 cores: **640x360 ≈ 160 fps
+  without shadows / ≈ 70 fps with a 512x512 PCF shadow; 256x256 ≈ 190 / 90 fps**;
+  64 Basic boxes at 256x256 = 0.57 ms steady (>1000 fps). A VPS with fewer or slower
+  cores will be proportionally slower (front-end is single-threaded; raster scales
+  1.5–2x with threads).
+- First frame after a deploy / shader change: ~0.5–1 s (llvmpipe JIT); warm-cache
+  processes: 40–90 ms first frame. Memory ~200 MB RSS incl. Mesa/LLVM.
+- Honest limits: 21–32 % frame coverage (per-draw cost dominates, not fill); no
+  MSAA; llvmpipe rasterization lands in the first readback; 640x360 with shadows is
+  14 ms on this box, so a full-screen 1080p PBR scene would be ~9x the pixels —
+  budget ~100 ms+/frame there and shard frames across processes for offline video.
+
 ### Limitations / known gaps
 
 - No MSAA: llvmpipe's multisample support is not used (`samples > 0` render
@@ -883,9 +958,15 @@ JIT and is the number the shader warm-cache work should target.
 - Single-threaded use only: one implicit context, no per-`GlContext` handle
   mapping (the `ctx` argument is ignored), no locking around the stub tables or
   the GL state; `three_gl_shutdown` tears the context down (also via `atexit`).
-- Shader JIT startup cost on llvmpipe is large and per-process (no Mesa shader
-  cache is configured; `MESA_SHADER_CACHE_*` / `LP_NUM_THREADS` tuning is left
-  to the caller).
+- Shader JIT startup cost on llvmpipe is large per process: cold first frame is
+  ~0.6 s (no-shadow program set) + ~0.95 s (shadow set) for the 300-mesh bench.
+  Mesa's disk cache is on by default (`~/.cache/mesa_shader_cache`, 2.3 MB for that
+  scene) and cuts the next process's first frame to ~40 / ~90 ms; `LP_NUM_THREADS`
+  and `MESA_SHADER_CACHE_*` tuning is left to the caller (see the Round 23 section).
+- llvmpipe defers most rasterization to the first readback: `render()` alone
+  measures 3–10 ms for the 300-mesh bench while the following `glReadPixels` waits
+  2–4 ms; a second readback is 0.03 ms. Time frames as `render()` + readback.
+- No frame sharding / multi-context: one implicit context, serial GL submit.
 - **Verification status (2026-12-26, macOS + Homebrew Mesa 26.3.3):**
   end-to-end EGL/llvmpipe render verified — see the measured table above.
   `GlEgl_tests.blood` 6/6 (FBO clear + readback really runs on EGL), full
@@ -904,5 +985,14 @@ JIT and is the number the shader warm-cache work should target.
 - One test assumption fixed: `WebGLRenderer: default construction` asserts stub
   zero handles and did not force the stub; it now calls `GlEglR.backend_force(1)`
   at the start so it passes both with and without Mesa.
+- **Round 23 (w196-cpuframe):** full-frame real-EGL characterization done — see the
+  next section. `bench_render_cpu_frame.main` real + `THREE_GL_STUB=1` both exit 0,
+  `GlEgl_tests.blood` 6/6 both modes, `bench_render_cpu.main` real (frame1 12.1 ms,
+  steady 0.57 ms, checksum 55224318) and stub (skipped, exit 0). Real-backend
+  shadow-on rendering verified for the first time (was untested in w193):
+  pixels_lit 21 205 / 47 892, deterministic PPMs. Note for bench authors: keep
+  `r.pipeline` inside the renderer for `setSize`/`setRenderTarget`/`render` (the
+  `fullframe_bench` move-the-pipeline dance around `setRenderTarget` leaves the RT
+  bound to a throwaway pipeline on the real backend and reads back zeros).
 - Not yet exercised: desktop GL 3.3 core fallback pass (GLES3 always succeeds
   first on Mesa), and Linux VPS (same code path; runbook above unchanged).

@@ -12,7 +12,7 @@ set -eu
 export PATH="$HOME/.blood/bin:$PATH"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe}
+targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe cpuframe}
 for t in $targets; do
   case "$t" in
     math) entry=bench_math.main ;;
@@ -29,6 +29,7 @@ for t in $targets; do
     exporters) entry=bench_exporters.main ;;
     rendercpu) entry=bench_render_cpu.main ;;
     fullframe) entry=bench_fullframe.main ;;
+    cpuframe) entry=bench_render_cpu_frame.main ;;
     *) entry="$t" ;;
   esac
   echo "--- $t ($entry) ---"
