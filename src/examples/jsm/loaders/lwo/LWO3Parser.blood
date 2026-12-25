@@ -47,6 +47,34 @@
 ///   (`lwo3_read_surface_float`, `lwo3_read_surface_color`, `lwo3_read_wrap`,
 ///   `lwo3_read_smoothing`) on a plain byte slice + offset, so they can be reused by the
 ///   LWO reader.
+///
+/// Full LWO3 state machine (below): `parse_lwo3(buffer)` walks the LWO3 FORM tree with
+/// `LWO3ParserState`, mirroring `LWO3Parser.parseBlock()` + the `IFFParser` FORM/chunk
+/// handlers it calls:
+/// - forms: skipped forms (`ISEQ`..`VMLB`), transparent forms (`META`/`NODS`/`NDTA`/
+///   `ADAT`/`AOVS`/`BLOK`/`IBGC`/`IOPC`/`IIMG`/`TXTR`), texture-node attributes
+///   (`IFAL`/`ISCL`/`IPOS`/`IROT`/`IBMP`/`IUTD`/`IVTD`), `CLIP` (top-level clip with
+///   `index`, or the in-node `FORM` variant setting `fileName`), `STIL`, `XREF`,
+///   `IMST`, `SURF` (`parseSurfaceForm`), `VALU` (`double`/`int`/`vparam`/`vparam3`),
+///   `NTAG` (`parseSubNode`), `ATTR`/`SATR`, `NCON`, `SSHA`, `SSHD`, `ENTR`, `IMAP`,
+///   `TAMP`, `TMAP`, `CNTR`, `SIZE`, `ROTA`, `ENVL` (ignored).
+/// - chunks: `OTAG`, `LAYR`, `PNTS` (x negated), `VMAP`/`VMAD` (`TXUV` UV maps and
+///   discontinuous UVs; `MORF`/`SPOT` skipped), `POLS` (n-gons, point/line type
+///   detection), `TAGS`, `PTAG` (`SURF` -> `layer.surface_index[poly] = tag index`),
+///   `DESC`/`TEXT`/`CMNT`/`NCOM`/`NAME`/`WRAP`/`IMAG`/`OREF`/`ROID`/`SSHN`/`AOVN`/
+///   `NSTA`/`NRNM`/`NNME`/`INME`/`IINN`/`IINM`/`IONM`/`FNAM`/`CHAN`/`SMAN`/`COLR`/
+///   `LUMI`/`SPEC`/`DIFF`/`REFL`/`GLOS`/`TRAN`/`BUMP`/`SIDE`/`RIMG`/`RIND`/`TIMG`/
+///   `IMAP`/`IUVI`/`IUTL`/`IVTL`, the int32 block list (stored as node `intParams`),
+///   the skip list, and unknown chunks (skipped).
+/// - Output: `LWO3Tree { format, layers: Vec<LWOLayer>, surfaces: Vec<LWO3Surface>,
+///   tags, objectTags, textures, discontinuousUVs, description, comment, ... }`. A
+///   surface is the JS `tree.materials[name]` object: `attributes` (non-node surface
+///   attributes), `nodes` (the node graph, keyed by `refName` in JS; a Vec here),
+///   `connections` (NCON), `surfaceShaderName`, `surfaceCustomAOVName`, plus a mirror
+///   of `COLR`/`DIFF` into `color`/`diffuse`/`has_color`.
+/// - Port note: the JS dynamic `currentForm` object becomes a frame stack
+///   (`curKind`/`curSurface`/`curNode`/`curEntry`/`curClip`), and `getUint64` follows
+///   `LWOReader.getUint64` (high word first) rather than the JS reader's low-word-first.
 namespace three.examples.loaders.lwo
 
 pub const LWO3_BLOCK_UNKNOWN: u64 = 0u64
@@ -216,4 +244,961 @@ pub fn lwo3_read_smoothing(b: [u8], offset: u64) -> bool {
 /// LWO3 `SIDE`: big-endian uint16.
 pub fn lwo3_read_side(b: [u8], offset: u64) -> u64 {
     return lwo3_u16_be(b, offset)
+}
+
+// ---------------------------------------------------------------------------
+// LWO3 state machine: chunk/form stream -> LWO3Tree (layers + surface node graph)
+// ---------------------------------------------------------------------------
+
+pub struct LWO3IntParam {
+    pub id: str = ""
+    pub value: i64 = 0i64
+}
+
+pub struct LWO3NodeAttr {
+    pub name: str = ""
+    pub value: f64 = 0.0
+    pub hasValue: bool = false
+    pub value3: [f64; 3] = [0.0, 0.0, 0.0]
+    pub hasValue3: bool = false
+    pub intValue: i64 = 0i64
+    pub isInt: bool = false
+}
+
+pub struct LWO3Map {
+    pub amplitude: f64 = 0.0
+    pub center: [f64; 3] = [0.0, 0.0, 0.0]
+    pub scale: [f64; 3] = [1.0, 1.0, 1.0]
+    pub rotation: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+pub struct LWO3Node {
+    /// NNME chunk string (JS `refName`, the key in `currentSurface.nodes`).
+    pub refName: str = ""
+    pub realName: str = ""
+    /// Node type name (`NNME`; JS also stores it as `refName`).
+    pub typeName: str = ""
+    /// `NTAG` sub-node name (`node.name`).
+    pub name: str = ""
+    pub nodeName: Vec<str> = Vec.new()
+    pub inputNodeName: Vec<str> = Vec.new()
+    pub inputName: Vec<str> = Vec.new()
+    pub inputOutputName: Vec<str> = Vec.new()
+    pub fileName: str = ""
+    pub UVChannel: str = ""
+    pub widthWrappingMode: u32 = 0u32
+    pub heightWrappingMode: u32 = 0u32
+    pub textureChannel: str = ""
+    pub disabled: bool = false
+    pub attributes: Vec<LWO3NodeAttr> = Vec.new()
+    pub intParams: Vec<LWO3IntParam> = Vec.new()
+    pub maps: Vec<LWO3Map> = Vec.new()
+    // texture node attributes (ISCL/IPOS/IROT/IFAL/IBMP/IUTD/IVTD/IMST)
+    pub scale: [f64; 3] = [1.0, 1.0, 1.0]
+    pub position: [f64; 3] = [0.0, 0.0, 0.0]
+    pub rotation: [f64; 3] = [0.0, 0.0, 0.0]
+    pub falloff: [f64; 3] = [0.0, 0.0, 0.0]
+    pub amplitude: f64 = 0.0
+    pub uTiles: f64 = 1.0
+    pub vTiles: f64 = 1.0
+    pub mipMapLevel: f64 = 0.0
+}
+
+pub struct LWO3Connection {
+    /// `INME` (connection name)
+    pub name: str = ""
+    /// `IINN` (input node name)
+    pub inputNode: str = ""
+    /// `IINM` (input name)
+    pub input: str = ""
+    /// `IONM` (input/output name)
+    pub output: str = ""
+}
+
+pub struct LWO3Surface {
+    pub name: str = ""
+    pub source: str = ""
+    pub inputName: str = ""
+    pub surfaceShaderName: str = ""
+    pub surfaceCustomAOVName: str = ""
+    /// Non-node surface attributes (SMAN/COLR/LUMI/SPEC/DIFF/REFL/GLOS/TRAN/BUMP/SIDE/RIMG/RIND/TIMG/IMAP).
+    pub attributes: Vec<LWO3NodeAttr> = Vec.new()
+    pub nodes: Vec<LWO3Node> = Vec.new()
+    pub connections: Vec<LWO3Connection> = Vec.new()
+    /// Mirror of the `COLR` / `DIFF` surface attributes.
+    pub color: [f64; 3] = [0.5, 0.5, 0.5]
+    pub diffuse: f64 = 1.0
+    pub has_color: bool = false
+}
+
+pub struct LWO3Clip {
+    pub index: u32 = 0u32
+    pub fileName: str = ""
+    pub referenceIndex: u32 = 0u32
+    pub referenceRefName: str = ""
+}
+
+pub struct LWO3ObjectTag {
+    pub id: str = ""
+    pub tagString: str = ""
+}
+
+pub struct LWO3DiscontinuousUV {
+    pub layer: u64 = 0u64
+    pub name: str = ""
+    pub uvIndices: Vec<u32> = Vec.new()
+    pub polyIndices: Vec<u32> = Vec.new()
+    pub uvs: Vec<f64> = Vec.new()
+}
+
+pub struct LWO3Tree {
+    pub format: str = ""
+    pub layers: Vec<three.examples.loaders.LWOLayer> = Vec.new()
+    pub surfaces: Vec<LWO3Surface> = Vec.new()
+    pub tags: Vec<str> = Vec.new()
+    pub objectTags: Vec<LWO3ObjectTag> = Vec.new()
+    pub textures: Vec<LWO3Clip> = Vec.new()
+    pub discontinuousUVs: Vec<LWO3DiscontinuousUV> = Vec.new()
+    pub description: str = ""
+    pub comment: str = ""
+    pub channelName: str = ""
+    pub wrapW: u64 = 0u64
+    pub wrapH: u64 = 0u64
+    pub imageIndex: u32 = 0u32
+    pub referenceObject: str = ""
+    pub referenceObjectID: u32 = 0u32
+    pub realName: str = ""
+    pub refName: str = ""
+    pub disabled: u16 = 0u16
+    pub textureChannel: str = ""
+    pub currentPoints: Vec<f64> = Vec.new()
+}
+
+@derive(Copy)
+enum LWO3FormKind { Top, Surface, Node, Connections, Attributes, Entry, Map, Clip }
+
+@derive(Copy)
+struct LWO3FormFrame {
+    pub kind: LWO3FormKind = .Top
+    pub surface: i64 = -1i64
+    pub node: i64 = -1i64
+    pub entry: i64 = -1i64
+    pub clip: i64 = -1i64
+}
+
+pub struct LWO3ParserState {
+    pub reader: three.examples.loaders.LWOReader = three.examples.loaders.LWOReader {}
+    pub tree: LWO3Tree = LWO3Tree {}
+    pub curKind: LWO3FormKind = .Top
+    pub curSurface: i64 = -1i64
+    pub curNode: i64 = -1i64
+    pub curEntry: i64 = -1i64
+    pub curClip: i64 = -1i64
+    pub curLayer: i64 = -1i64
+    pub stack: Vec<LWO3FormFrame> = Vec.new()
+}
+
+// --- helpers ---------------------------------------------------------------
+
+fn lwo3_string_offset(s: str) -> u64 {
+    let n = s.len() + 1u64
+    if n % 2u64 == 1u64 { return n + 1u64 }
+    return n
+}
+
+fn lwo3_is_skipped_form(type: str) -> bool {
+    let ids = [
+        "ISEQ", "ANIM", "STCC", "VPVL", "VPRM", "NROT", "WRPW", "WRPH", "FUNC", "FALL", "OPAC",
+        "GRAD", "ENVS", "VMOP", "VMBG", "OMAX", "STEX", "CKBG", "CKEY", "VMLA", "VMLB"
+    ]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == type { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn lwo3_is_transparent_form(type: str) -> bool {
+    let ids = ["META", "NNDS", "NODS", "NDTA", "ADAT", "AOVS", "BLOK", "IBGC", "IOPC", "IIMG", "TXTR"]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == type { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn lwo3_push_frame(mut st: LWO3ParserState) {
+    st.stack.push(LWO3FormFrame { kind: st.curKind, surface: st.curSurface, node: st.curNode, entry: st.curEntry, clip: st.curClip })
+}
+
+fn lwo3_pop_frame(mut st: LWO3ParserState) {
+    if st.stack.len() == 0u64 { return }
+    let f = st.stack[st.stack.len() - 1u64]
+    st.curKind = f.kind
+    st.curSurface = f.surface
+    st.curNode = f.node
+    st.curEntry = f.entry
+    st.curClip = f.clip
+    st.stack.pop()
+}
+
+fn lwo3_has_node(st: LWO3ParserState) -> bool {
+    if st.curNode < 0i64 || st.curSurface < 0i64 { return false }
+    let s = st.curSurface.to_u64()
+    let ni = st.curNode.to_u64()
+    if s >= st.tree.surfaces.len() { return false }
+    return ni < st.tree.surfaces[s].nodes.len()
+}
+
+fn lwo3_push_attr(mut st: LWO3ParserState, name: str) -> i64 {
+    let attr = LWO3NodeAttr { name: name.clone() }
+    if st.curSurface < 0i64 { return -1i64 }
+    let s = st.curSurface.to_u64()
+    if s >= st.tree.surfaces.len() { return -1i64 }
+    if st.curNode >= 0i64 {
+        let ni = st.curNode.to_u64()
+        if ni < st.tree.surfaces[s].nodes.len() {
+            st.tree.surfaces[s].nodes[ni].attributes.push(attr)
+            return (st.tree.surfaces[s].nodes[ni].attributes.len() - 1u64).to_i64()
+        }
+        return -1i64
+    }
+    st.tree.surfaces[s].attributes.push(attr)
+    return (st.tree.surfaces[s].attributes.len() - 1u64).to_i64()
+}
+
+fn lwo3_set_entry_value(mut st: LWO3ParserState, value: f64, isInt: bool, iv: i64) {
+    if st.curEntry < 0i64 || st.curSurface < 0i64 { return }
+    let s = st.curSurface.to_u64()
+    let ei = st.curEntry.to_u64()
+    if s >= st.tree.surfaces.len() { return }
+    if st.curNode >= 0i64 {
+        let ni = st.curNode.to_u64()
+        if ni < st.tree.surfaces[s].nodes.len() && ei < st.tree.surfaces[s].nodes[ni].attributes.len() {
+            st.tree.surfaces[s].nodes[ni].attributes[ei].value = value
+            st.tree.surfaces[s].nodes[ni].attributes[ei].hasValue = true
+            st.tree.surfaces[s].nodes[ni].attributes[ei].isInt = isInt
+            st.tree.surfaces[s].nodes[ni].attributes[ei].intValue = iv
+        }
+    } else if ei < st.tree.surfaces[s].attributes.len() {
+        st.tree.surfaces[s].attributes[ei].value = value
+        st.tree.surfaces[s].attributes[ei].hasValue = true
+        st.tree.surfaces[s].attributes[ei].isInt = isInt
+        st.tree.surfaces[s].attributes[ei].intValue = iv
+    }
+}
+
+fn lwo3_set_entry_value3(mut st: LWO3ParserState, x: f64, y: f64, z: f64) {
+    if st.curEntry < 0i64 || st.curSurface < 0i64 { return }
+    let s = st.curSurface.to_u64()
+    let ei = st.curEntry.to_u64()
+    if s >= st.tree.surfaces.len() { return }
+    if st.curNode >= 0i64 {
+        let ni = st.curNode.to_u64()
+        if ni < st.tree.surfaces[s].nodes.len() && ei < st.tree.surfaces[s].nodes[ni].attributes.len() {
+            st.tree.surfaces[s].nodes[ni].attributes[ei].value3 = [x, y, z]
+            st.tree.surfaces[s].nodes[ni].attributes[ei].hasValue3 = true
+        }
+    } else if ei < st.tree.surfaces[s].attributes.len() {
+        st.tree.surfaces[s].attributes[ei].value3 = [x, y, z]
+        st.tree.surfaces[s].attributes[ei].hasValue3 = true
+    }
+}
+
+fn lwo3_surface_attr_slot(mut st: LWO3ParserState, name: str) -> i64 {
+    if st.curSurface < 0i64 { return -1i64 }
+    let s = st.curSurface.to_u64()
+    if s >= st.tree.surfaces.len() { return -1i64 }
+    let mut_i: u64 = 0u64
+    while mut_i < st.tree.surfaces[s].attributes.len() {
+        if st.tree.surfaces[s].attributes[mut_i].name == name { return mut_i.to_i64() }
+        mut_i += 1u64
+    }
+    st.tree.surfaces[s].attributes.push(LWO3NodeAttr { name: name.clone() })
+    return (st.tree.surfaces[s].attributes.len() - 1u64).to_i64()
+}
+
+fn lwo3_surface_attr(mut st: LWO3ParserState, name: str, value: f64, isInt: bool, iv: i64) {
+    let idx = lwo3_surface_attr_slot(mut st, name)
+    if idx < 0i64 { return }
+    let s = st.curSurface.to_u64()
+    let ai = idx.to_u64()
+    st.tree.surfaces[s].attributes[ai].value = value
+    st.tree.surfaces[s].attributes[ai].hasValue = true
+    st.tree.surfaces[s].attributes[ai].isInt = isInt
+    st.tree.surfaces[s].attributes[ai].intValue = iv
+}
+
+fn lwo3_surface_attr3(mut st: LWO3ParserState, name: str, x: f64, y: f64, z: f64) {
+    let idx = lwo3_surface_attr_slot(mut st, name)
+    if idx < 0i64 { return }
+    let s = st.curSurface.to_u64()
+    let ai = idx.to_u64()
+    st.tree.surfaces[s].attributes[ai].value3 = [x, y, z]
+    st.tree.surfaces[s].attributes[ai].hasValue3 = true
+}
+
+fn lwo3_parse_form_body(mut st: LWO3ParserState, formEnd: u64) {
+    let mut_guard: u64 = 0u64
+    while st.reader.offset + 8u64 <= formEnd && !st.reader.endOfFile() && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        let before = st.reader.offset
+        lwo3_parse_block(mut st)
+        if st.reader.offset <= before { break }
+    }
+    if st.reader.offset < formEnd { st.reader.setOffset(formEnd) }
+}
+
+fn lwo3_parse_value_form(mut st: LWO3ParserState) {
+    st.reader.skip(8u64)
+    let valueType = st.reader.getString()
+    if valueType == "double" {
+        let v = st.reader.getUint64().to_f64()
+        lwo3_set_entry_value(mut st, v, false, 0i64)
+    } else if valueType == "int" {
+        let v = st.reader.getUint32()
+        lwo3_set_entry_value(mut st, v.to_f64(), true, v.to_i64())
+    } else if valueType == "vparam" {
+        st.reader.skip(24u64)
+        let v = st.reader.getFloat64()
+        lwo3_set_entry_value(mut st, v, false, 0i64)
+    } else if valueType == "vparam3" {
+        st.reader.skip(24u64)
+        let x = st.reader.getFloat64()
+        let y = st.reader.getFloat64()
+        let z = st.reader.getFloat64()
+        lwo3_set_entry_value3(mut st, x, y, z)
+    }
+}
+
+fn lwo3_parse_texture_node_attr(mut st: LWO3ParserState, type: str) {
+    st.reader.skip(28u64)
+    st.reader.skip(20u64)
+    if type == "ISCL" || type == "IPOS" || type == "IROT" || type == "IFAL" {
+        let v = st.reader.getFloat32Array(3u64)
+        if lwo3_has_node(st) {
+            let s = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            if type == "ISCL" { st.tree.surfaces[s].nodes[ni].scale = [v[0u64], v[1u64], v[2u64]] }
+            else if type == "IPOS" { st.tree.surfaces[s].nodes[ni].position = [v[0u64], v[1u64], v[2u64]] }
+            else if type == "IROT" { st.tree.surfaces[s].nodes[ni].rotation = [v[0u64], v[1u64], v[2u64]] }
+            else { st.tree.surfaces[s].nodes[ni].falloff = [v[0u64], v[1u64], v[2u64]] }
+        }
+    } else if type == "IBMP" || type == "IUTD" || type == "IVTD" {
+        let v = st.reader.getFloat32()
+        if lwo3_has_node(st) {
+            let s = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            if type == "IBMP" { st.tree.surfaces[s].nodes[ni].amplitude = v }
+            else if type == "IUTD" { st.tree.surfaces[s].nodes[ni].uTiles = v }
+            else { st.tree.surfaces[s].nodes[ni].vTiles = v }
+        }
+    }
+    st.reader.skip(2u64)
+}
+
+fn lwo3_parse_clip_form(mut st: LWO3ParserState, length: u64, formEnd: u64) {
+    let tag = st.reader.getIDTag()
+    if tag == "FORM" {
+        // inside a surface node: skip 16, then fileName
+        st.reader.skip(16u64)
+        let fname = st.reader.getString()
+        if lwo3_has_node(st) {
+            let s = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[s].nodes[ni].fileName = fname.clone()
+        }
+        st.reader.setOffset(formEnd)
+        return
+    }
+    // top-level clip
+    st.reader.setOffset(st.reader.offset - 4u64)
+    st.reader.skip(8u64)
+    let index = st.reader.getUint32()
+    st.tree.textures.push(LWO3Clip { index: index })
+    lwo3_push_frame(mut st)
+    st.curKind = .Clip
+    st.curClip = (st.tree.textures.len() - 1u64).to_i64()
+    lwo3_parse_form_body(mut st, formEnd)
+    lwo3_pop_frame(mut st)
+}
+
+fn lwo3_parse_surface_form(mut st: LWO3ParserState, formEnd: u64) {
+    st.reader.skip(8u64)
+    let name = st.reader.getString()
+    let source = st.reader.getString()
+    st.tree.surfaces.push(LWO3Surface { name: name.clone(), inputName: name.clone(), source: source.clone() })
+    lwo3_push_frame(mut st)
+    st.curKind = .Surface
+    st.curSurface = (st.tree.surfaces.len() - 1u64).to_i64()
+    st.curNode = -1i64
+    st.curEntry = -1i64
+    lwo3_parse_form_body(mut st, formEnd)
+    lwo3_pop_frame(mut st)
+}
+
+fn lwo3_parse_sub_node(mut st: LWO3ParserState, formEnd: u64) {
+    st.reader.skip(8u64)
+    let name = st.reader.getString()
+    if st.curSurface < 0i64 {
+        st.reader.setOffset(formEnd)
+        return
+    }
+    let s = st.curSurface.to_u64()
+    if s >= st.tree.surfaces.len() {
+        st.reader.setOffset(formEnd)
+        return
+    }
+    st.tree.surfaces[s].nodes.push(LWO3Node { name: name.clone() })
+    lwo3_push_frame(mut st)
+    st.curKind = .Node
+    st.curNode = (st.tree.surfaces[s].nodes.len() - 1u64).to_i64()
+    st.curEntry = -1i64
+    lwo3_parse_form_body(mut st, formEnd)
+    lwo3_pop_frame(mut st)
+}
+
+fn lwo3_parse_entry_form(mut st: LWO3ParserState, formEnd: u64) {
+    st.reader.skip(8u64)
+    let name = st.reader.getString()
+    let idx = lwo3_push_attr(mut st, name)
+    lwo3_push_frame(mut st)
+    st.curKind = .Entry
+    st.curEntry = idx
+    lwo3_parse_form_body(mut st, formEnd)
+    lwo3_pop_frame(mut st)
+}
+
+fn lwo3_parse_image_map(mut st: LWO3ParserState, formEnd: u64) {
+    st.reader.skip(10u64)
+    let mut_idx: i64 = -1i64
+    if lwo3_has_node(st) {
+        let s = st.curSurface.to_u64()
+        let ni = st.curNode.to_u64()
+        st.tree.surfaces[s].nodes[ni].maps.push(LWO3Map {})
+        mut_idx = (st.tree.surfaces[s].nodes[ni].maps.len() - 1u64).to_i64()
+    }
+    lwo3_push_frame(mut st)
+    st.curKind = .Map
+    st.curEntry = mut_idx
+    lwo3_parse_form_body(mut st, formEnd)
+    lwo3_pop_frame(mut st)
+}
+
+fn lwo3_parse_xval(mut st: LWO3ParserState, length: u64) {
+    // parseXVAL: skip 8, read float32, optional envelope follows (skipped by caller)
+    let dataEnd = st.reader.offset + length
+    st.reader.skip(8u64)
+    let v = st.reader.getFloat32()
+    if st.curKind == .Map && st.curEntry >= 0i64 && lwo3_has_node(st) {
+        let s = st.curSurface.to_u64()
+        let ni = st.curNode.to_u64()
+        let mi = st.curEntry.to_u64()
+        if mi < st.tree.surfaces[s].nodes[ni].maps.len() {
+            st.tree.surfaces[s].nodes[ni].maps[mi].amplitude = v
+        }
+    } else if lwo3_has_node(st) {
+        let s = st.curSurface.to_u64()
+        let ni = st.curNode.to_u64()
+        st.tree.surfaces[s].nodes[ni].amplitude = v
+    }
+    if st.reader.offset < dataEnd { st.reader.setOffset(dataEnd) }
+}
+
+fn lwo3_parse_xval3(mut st: LWO3ParserState, which: str, length: u64) {
+    let dataEnd = st.reader.offset + length
+    st.reader.skip(8u64)
+    let x = st.reader.getFloat32()
+    let y = st.reader.getFloat32()
+    let z = st.reader.getFloat32()
+    if st.curKind == .Map && st.curEntry >= 0i64 && lwo3_has_node(st) {
+        let s = st.curSurface.to_u64()
+        let ni = st.curNode.to_u64()
+        let mi = st.curEntry.to_u64()
+        if mi < st.tree.surfaces[s].nodes[ni].maps.len() {
+            if which == "center" { st.tree.surfaces[s].nodes[ni].maps[mi].center = [x, y, z] }
+            else if which == "scale" { st.tree.surfaces[s].nodes[ni].maps[mi].scale = [x, y, z] }
+            else if which == "rotation" { st.tree.surfaces[s].nodes[ni].maps[mi].rotation = [x, y, z] }
+        }
+    }
+    if st.reader.offset < dataEnd { st.reader.setOffset(dataEnd) }
+}
+
+fn lwo3_parse_form(mut st: LWO3ParserState, length: u64) {
+    let type = st.reader.getIDTag()
+    let formEnd = st.reader.offset + length - 4u64
+    if lwo3_is_skipped_form(type) {
+        st.reader.skip(length - 4u64)
+        return
+    }
+    if lwo3_is_transparent_form(type) {
+        lwo3_parse_form_body(mut st, formEnd)
+        return
+    }
+    if type == "IFAL" || type == "ISCL" || type == "IPOS" || type == "IROT" || type == "IBMP" || type == "IUTD" || type == "IVTD" {
+        lwo3_parse_texture_node_attr(mut st, type)
+        if st.reader.offset < formEnd { st.reader.setOffset(formEnd) }
+        return
+    }
+    if type == "ENVL" {
+        st.reader.skip(length - 4u64)
+        return
+    }
+    if type == "CLIP" {
+        lwo3_parse_clip_form(mut st, length, formEnd)
+        return
+    }
+    if type == "STIL" {
+        // parseImage: skip 8, fileName
+        st.reader.skip(8u64)
+        let fname = st.reader.getString()
+        if st.curKind == .Clip && st.curClip >= 0i64 {
+            let ci = st.curClip.to_u64()
+            if ci < st.tree.textures.len() { st.tree.textures[ci].fileName = fname.clone() }
+        }
+        if st.reader.offset < formEnd { st.reader.setOffset(formEnd) }
+        return
+    }
+    if type == "XREF" {
+        st.reader.skip(8u64)
+        let idx = st.reader.getUint32()
+        let ref = st.reader.getString()
+        if st.curKind == .Clip && st.curClip >= 0i64 {
+            let ci = st.curClip.to_u64()
+            if ci < st.tree.textures.len() {
+                st.tree.textures[ci].referenceIndex = idx
+                st.tree.textures[ci].referenceRefName = ref.clone()
+            }
+        }
+        if st.reader.offset < formEnd { st.reader.setOffset(formEnd) }
+        return
+    }
+    if type == "IMST" {
+        st.reader.skip(8u64)
+        let v = st.reader.getFloat32()
+        if lwo3_has_node(st) {
+            let s = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[s].nodes[ni].mipMapLevel = v
+        }
+        if st.reader.offset < formEnd { st.reader.setOffset(formEnd) }
+        return
+    }
+    if type == "SURF" {
+        lwo3_parse_surface_form(mut st, formEnd)
+        return
+    }
+    if type == "VALU" {
+        lwo3_parse_value_form(mut st)
+        if st.reader.offset < formEnd { st.reader.setOffset(formEnd) }
+        return
+    }
+    if type == "NTAG" {
+        lwo3_parse_sub_node(mut st, formEnd)
+        return
+    }
+    if type == "ATTR" || type == "SATR" || type == "SSHA" || type == "SSHD" {
+        lwo3_push_frame(mut st)
+        st.curKind = .Attributes
+        st.curEntry = -1i64
+        if type == "SSHA" || type == "SSHD" { st.curNode = -1i64 }
+        lwo3_parse_form_body(mut st, formEnd)
+        lwo3_pop_frame(mut st)
+        return
+    }
+    if type == "NCON" {
+        lwo3_push_frame(mut st)
+        st.curKind = .Connections
+        st.curEntry = -1i64
+        lwo3_parse_form_body(mut st, formEnd)
+        lwo3_pop_frame(mut st)
+        return
+    }
+    if type == "ENTR" {
+        lwo3_parse_entry_form(mut st, formEnd)
+        return
+    }
+    if type == "IMAP" {
+        lwo3_parse_image_map(mut st, formEnd)
+        return
+    }
+    if type == "TAMP" {
+        lwo3_parse_xval(mut st, length)
+        return
+    }
+    if type == "TMAP" {
+        lwo3_push_frame(mut st)
+        st.curKind = .Map
+        st.curEntry = -1i64
+        lwo3_parse_form_body(mut st, formEnd)
+        lwo3_pop_frame(mut st)
+        return
+    }
+    if type == "CNTR" {
+        lwo3_parse_xval3(mut st, "center", length)
+        return
+    }
+    if type == "SIZE" {
+        lwo3_parse_xval3(mut st, "scale", length)
+        return
+    }
+    if type == "ROTA" {
+        lwo3_parse_xval3(mut st, "rotation", length)
+        return
+    }
+    // unknown form: skip its payload
+    st.reader.skip(length - 4u64)
+}
+
+/// One LWO3 block (`LWO3Parser.parseBlock` + the `IFFParser` handlers it dispatches to).
+pub fn lwo3_parse_block(mut st: LWO3ParserState) {
+    let blockID = st.reader.getIDTag()
+    let length = st.reader.getUint32().to_u64()
+    if blockID == "FORM" {
+        lwo3_parse_form(mut st, length)
+        return
+    }
+    let dataEnd = st.reader.offset + length
+    if lwo3_is_skipped(blockID) {
+        st.reader.skip(length)
+    } else if lwo3_is_int32_block(blockID) {
+        if length == 4u64 {
+            let v = st.reader.getInt32()
+            if lwo3_has_node(st) {
+                let s = st.curSurface.to_u64()
+                let ni = st.curNode.to_u64()
+                st.tree.surfaces[s].nodes[ni].intParams.push(LWO3IntParam { id: blockID.clone(), value: v.to_i64() })
+            }
+        } else {
+            st.reader.skip(length)
+        }
+    } else if blockID == "OTAG" {
+        let id = st.reader.getIDTag()
+        let ts = st.reader.getString()
+        st.tree.objectTags.push(LWO3ObjectTag { id: id.clone(), tagString: ts.clone() })
+    } else if blockID == "LAYR" {
+        let number = st.reader.getUint16().to_u64()
+        let flags = st.reader.getUint16().to_u64()
+        let pv = st.reader.getFloat32Array(3u64)
+        let layer = three.examples.loaders.LWOLayer {
+            number: number,
+            flags: flags,
+            pivot: [-pv[0u64], pv[1u64], pv[2u64]],
+            name: st.reader.getString()
+        }
+        let parsedLength = 16u64 + lwo3_string_offset(layer.name.clone())
+        if parsedLength < length && st.reader.offset + 2u64 <= dataEnd {
+            layer.parent = st.reader.getUint16().to_i64()
+        } else {
+            layer.parent = -1i64
+        }
+        st.tree.layers.push(layer)
+        st.curLayer = (st.tree.layers.len() - 1u64).to_i64()
+    } else if blockID == "PNTS" {
+        let pts = Vec.with_capacity<f64>((length / 4u64) * 3u64)
+        let mut_i: u64 = 0u64
+        while mut_i + 12u64 <= length {
+            let x = st.reader.getFloat32()
+            let y = st.reader.getFloat32()
+            let z = st.reader.getFloat32()
+            pts.push(-x)
+            pts.push(y)
+            pts.push(z)
+            mut_i += 12u64
+        }
+        st.tree.currentPoints = pts.clone()
+    } else if blockID == "VMAP" || blockID == "VMAD" {
+        let discontinuous = blockID == "VMAD"
+        let finalOffset = dataEnd
+        let channelName = st.reader.getString()
+        if st.reader.offset >= finalOffset {
+            // texture-node reference to a UV channel name
+            if lwo3_has_node(st) {
+                let s = st.curSurface.to_u64()
+                let ni = st.curNode.to_u64()
+                st.tree.surfaces[s].nodes[ni].UVChannel = channelName.clone()
+            }
+        } else {
+            st.reader.setOffset(st.reader.offset - lwo3_string_offset(channelName.clone()))
+            let vtype = st.reader.getIDTag()
+            let _dim = st.reader.getUint16()
+            let name = st.reader.getString()
+            if vtype == "TXUV" && st.curLayer >= 0i64 {
+                let li = st.curLayer.to_u64()
+                let uvIndices = Vec.new<u32>()
+                let polyIndices = Vec.new<u32>()
+                let uvs = Vec.new<f64>()
+                let mut_guard: u64 = 0u64
+                while st.reader.offset < finalOffset && mut_guard < 1000000u64 {
+                    mut_guard += 1u64
+                    uvIndices.push(st.reader.getVariableLengthIndex())
+                    if discontinuous { polyIndices.push(st.reader.getVariableLengthIndex()) }
+                    uvs.push(st.reader.getFloat32())
+                    uvs.push(st.reader.getFloat32())
+                }
+                if discontinuous {
+                    st.tree.discontinuousUVs.push(LWO3DiscontinuousUV {
+                        layer: li,
+                        name: name.clone(),
+                        uvIndices: uvIndices.clone(),
+                        polyIndices: polyIndices.clone(),
+                        uvs: uvs.clone()
+                    })
+                } else if li < st.tree.layers.len() {
+                    st.tree.layers[li].uvs.push(three.examples.loaders.LWOUVMap { name: name.clone(), uvIndices: uvIndices.clone(), uvs: uvs.clone() })
+                }
+            }
+            // MORF/SPOT/APSL/NORM/WGHT/... are skipped by the dataEnd clamp below
+        }
+    } else if blockID == "POLS" {
+        if st.curLayer >= 0i64 && st.curLayer.to_u64() < st.tree.layers.len() {
+            let li = st.curLayer.to_u64()
+            let ptype = st.reader.getIDTag()
+            let dims = Vec.new<u64>()
+            let polys = Vec.new<Vec<u64>>()
+            let mut_guard: u64 = 0u64
+            while st.reader.offset < dataEnd && mut_guard < 1000000u64 {
+                mut_guard += 1u64
+                let nv = (st.reader.getUint16() & 1023u16).to_u64()
+                let poly = Vec.with_capacity<u64>(nv)
+                let j: u64 = 0u64
+                while j < nv {
+                    poly.push(st.reader.getVariableLengthIndex().to_u64())
+                    j += 1u64
+                }
+                dims.push(nv)
+                polys.push(poly)
+            }
+            let mut_geomType = if ptype == "CURV" { "lines".clone() } else { "face".clone() }
+            if dims.len() > 0u64 {
+                if dims[0u64] == 1u64 { mut_geomType = "points".clone() }
+                else if dims[0u64] == 2u64 { mut_geomType = "lines".clone() }
+            }
+            st.tree.layers[li].polygon_type = mut_geomType.clone()
+            st.tree.layers[li].points = st.tree.currentPoints.clone()
+            st.tree.layers[li].polygons = polys.clone()
+        }
+    } else if blockID == "TAGS" {
+        let mut_guard: u64 = 0u64
+        while st.reader.offset < dataEnd && mut_guard < 100000u64 {
+            mut_guard += 1u64
+            let before = st.reader.offset
+            let s = st.reader.getString()
+            st.tree.tags.push(s.clone())
+            if st.reader.offset <= before { break }
+        }
+    } else if blockID == "PTAG" {
+        let ptype = st.reader.getIDTag()
+        if ptype == "SURF" && st.curLayer >= 0i64 && st.curLayer.to_u64() < st.tree.layers.len() {
+            let li = st.curLayer.to_u64()
+            let mut_guard: u64 = 0u64
+            while st.reader.offset < dataEnd && mut_guard < 1000000u64 {
+                mut_guard += 1u64
+                let polyIndex = st.reader.getVariableLengthIndex().to_u64()
+                let matIndex = st.reader.getUint16().to_u64()
+                while st.tree.layers[li].surface_index.len() <= polyIndex {
+                    st.tree.layers[li].surface_index.push(-1i64)
+                }
+                st.tree.layers[li].surface_index[polyIndex] = matIndex.to_i64()
+            }
+        }
+    } else if blockID == "DESC" {
+        st.tree.description = st.reader.getString()
+    } else if blockID == "TEXT" || blockID == "CMNT" || blockID == "NCOM" {
+        st.tree.comment = st.reader.getString()
+    } else if blockID == "NAME" {
+        st.tree.channelName = st.reader.getString()
+    } else if blockID == "WRAP" {
+        st.tree.wrapW = st.reader.getUint16().to_u64()
+        st.tree.wrapH = st.reader.getUint16().to_u64()
+    } else if blockID == "IMAG" {
+        st.tree.imageIndex = st.reader.getVariableLengthIndex()
+    } else if blockID == "OREF" {
+        st.tree.referenceObject = st.reader.getString()
+    } else if blockID == "ROID" {
+        st.tree.referenceObjectID = st.reader.getUint32()
+    } else if blockID == "SSHN" {
+        let s = st.reader.getString()
+        if st.curSurface >= 0i64 && st.curSurface.to_u64() < st.tree.surfaces.len() {
+            st.tree.surfaces[st.curSurface.to_u64()].surfaceShaderName = s.clone()
+        }
+    } else if blockID == "AOVN" {
+        let s = st.reader.getString()
+        if st.curSurface >= 0i64 && st.curSurface.to_u64() < st.tree.surfaces.len() {
+            st.tree.surfaces[st.curSurface.to_u64()].surfaceCustomAOVName = s.clone()
+        }
+    } else if blockID == "NSTA" {
+        let v = st.reader.getUint16()
+        st.tree.disabled = v
+        if lwo3_has_node(st) {
+            let s = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[s].nodes[ni].disabled = v != 0u16
+        }
+    } else if blockID == "NRNM" {
+        let s = st.reader.getString()
+        st.tree.realName = s.clone()
+        if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[sn].nodes[ni].realName = s.clone()
+        }
+    } else if blockID == "NNME" {
+        let s = st.reader.getString()
+        st.tree.refName = s.clone()
+        if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[sn].nodes[ni].refName = s.clone()
+            st.tree.surfaces[sn].nodes[ni].typeName = s.clone()
+        }
+    } else if blockID == "INME" || blockID == "IINN" || blockID == "IINM" || blockID == "IONM" {
+        let s = st.reader.getString()
+        if st.curKind == .Connections {
+            if st.curSurface >= 0i64 && st.curSurface.to_u64() < st.tree.surfaces.len() {
+                let sn = st.curSurface.to_u64()
+                if st.tree.surfaces[sn].connections.len() == 0u64 {
+                    st.tree.surfaces[sn].connections.push(LWO3Connection {})
+                }
+                let ci = st.tree.surfaces[sn].connections.len() - 1u64
+                if blockID == "INME" { st.tree.surfaces[sn].connections[ci].name = s.clone() }
+                else if blockID == "IINN" { st.tree.surfaces[sn].connections[ci].inputNode = s.clone() }
+                else if blockID == "IINM" { st.tree.surfaces[sn].connections[ci].input = s.clone() }
+                else { st.tree.surfaces[sn].connections[ci].output = s.clone() }
+            }
+        } else if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            if blockID == "INME" { st.tree.surfaces[sn].nodes[ni].nodeName.push(s.clone()) }
+            else if blockID == "IINN" { st.tree.surfaces[sn].nodes[ni].inputNodeName.push(s.clone()) }
+            else if blockID == "IINM" { st.tree.surfaces[sn].nodes[ni].inputName.push(s.clone()) }
+            else { st.tree.surfaces[sn].nodes[ni].inputOutputName.push(s.clone()) }
+        }
+    } else if blockID == "FNAM" {
+        let s = st.reader.getString()
+        if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[sn].nodes[ni].fileName = s.clone()
+        }
+    } else if blockID == "CHAN" {
+        if length == 4u64 {
+            let s = st.reader.getIDTag()
+            st.tree.textureChannel = s.clone()
+            if lwo3_has_node(st) {
+                let sn = st.curSurface.to_u64()
+                let ni = st.curNode.to_u64()
+                st.tree.surfaces[sn].nodes[ni].textureChannel = s.clone()
+            }
+        }
+    } else if blockID == "SMAN" {
+        let v = st.reader.getFloat32()
+        lwo3_surface_attr(mut st, "smooth", if v >= 0.0 { 1.0 } else { 0.0 }, false, 0i64)
+    } else if blockID == "COLR" {
+        let r = st.reader.getFloat32()
+        let g = st.reader.getFloat32()
+        let b = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr3(mut st, "Color", r, g, b)
+        if st.curSurface >= 0i64 && st.curSurface.to_u64() < st.tree.surfaces.len() {
+            let sn = st.curSurface.to_u64()
+            st.tree.surfaces[sn].color = [r, g, b]
+            st.tree.surfaces[sn].has_color = true
+        }
+    } else if blockID == "LUMI" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "Luminosity", v, false, 0i64)
+    } else if blockID == "SPEC" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "Specular", v, false, 0i64)
+    } else if blockID == "DIFF" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "Diffuse", v, false, 0i64)
+        if st.curSurface >= 0i64 && st.curSurface.to_u64() < st.tree.surfaces.len() {
+            st.tree.surfaces[st.curSurface.to_u64()].diffuse = v
+        }
+    } else if blockID == "REFL" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "Reflection", v, false, 0i64)
+    } else if blockID == "GLOS" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "Glossiness", v, false, 0i64)
+    } else if blockID == "TRAN" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "opacity", v, false, 0i64)
+    } else if blockID == "BUMP" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "bumpStrength", v, false, 0i64)
+    } else if blockID == "SIDE" {
+        let v = st.reader.getUint16()
+        lwo3_surface_attr(mut st, "side", v.to_f64(), true, v.to_i64())
+    } else if blockID == "RIMG" {
+        let v = st.reader.getVariableLengthIndex()
+        lwo3_surface_attr(mut st, "reflectionMap", v.to_f64(), true, v.to_i64())
+    } else if blockID == "RIND" {
+        let v = st.reader.getFloat32()
+        st.reader.skip(2u64)
+        lwo3_surface_attr(mut st, "refractiveIndex", v, false, 0i64)
+    } else if blockID == "TIMG" {
+        let v = st.reader.getVariableLengthIndex()
+        lwo3_surface_attr(mut st, "refractionMap", v.to_f64(), true, v.to_i64())
+    } else if blockID == "IMAP" {
+        let v = st.reader.getUint32()
+        lwo3_surface_attr(mut st, "imageMapIndex", v.to_f64(), true, v.to_i64())
+    } else if blockID == "IUVI" {
+        let s = st.reader.getString()
+        if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[sn].nodes[ni].UVChannel = s.clone()
+        }
+    } else if blockID == "IUTL" {
+        let v = st.reader.getUint32()
+        if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[sn].nodes[ni].widthWrappingMode = v
+        }
+    } else if blockID == "IVTL" {
+        let v = st.reader.getUint32()
+        if lwo3_has_node(st) {
+            let sn = st.curSurface.to_u64()
+            let ni = st.curNode.to_u64()
+            st.tree.surfaces[sn].nodes[ni].heightWrappingMode = v
+        }
+    }
+    // unknown chunks: skipped (parseUnknownCHUNK only logs/stores the string)
+    if st.reader.offset < dataEnd { st.reader.setOffset(dataEnd) }
+}
+
+/// `IFFParser.parse( buffer )` for an LWO3 file -> `LWO3Tree` (layers + surface node graph).
+pub fn parse_lwo3(buffer: [u8]) -> Result<LWO3Tree, str> {
+    let st = LWO3ParserState {}
+    st.reader = three.examples.loaders.LWOReader.new(buffer)
+    let top = st.reader.getIDTag()
+    if top != "FORM" { return .Err("LWOLoader: Top-level FORM missing.") }
+    let formLen = st.reader.getUint32().to_u64()
+    let typ = st.reader.getIDTag()
+    st.tree.format = typ.clone()
+    if typ != "LWO3" { return .Ok { value: st.tree.clone() } }
+    let mut_formEnd = 8u64 + formLen
+    if mut_formEnd > st.reader.byteLength() { mut_formEnd = st.reader.byteLength() }
+    let formEnd = mut_formEnd
+    let mut_guard: u64 = 0u64
+    while st.reader.offset + 8u64 <= formEnd && !st.reader.endOfFile() && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        let before = st.reader.offset
+        lwo3_parse_block(mut st)
+        if st.reader.offset <= before { break }
+    }
+    return .Ok { value: st.tree.clone() }
 }
