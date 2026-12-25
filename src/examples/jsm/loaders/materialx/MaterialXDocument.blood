@@ -1,0 +1,669 @@
+/// Port of three/examples/jsm/loaders/materialx/MaterialXDocument.js (three.js r189dev).
+/// MaterialX XML document model (`MaterialXNode` arena + `MaterialXDocument`) and the
+/// CPU material translation: XML -> node tree -> `MeshPhysicalMaterial` per
+/// `<surfacematerial>`.
+///
+/// Port notes / gaps:
+/// - three.js builds a TSL node graph (`MeshPhysicalNodeMaterial`, `MeshBasicNodeMaterial`,
+///   `texture()` nodes, `float/vec/color` nodes, node-def scoping, compile registry).
+///   Blood has no TSL node-graph layer for MaterialX, so this port keeps the document
+///   model (nodes, attributes, values, connections, nodedefs, implementations) and
+///   resolves CONSTANT input values (literals, `constant`/`input` nodes, simple
+///   connection chains) into `three.materials.MeshPhysicalMaterial` fields via
+///   `MaterialXSurfaceMappings.blood`. Non-constant procedural graphs (noise, math,
+///   hextile, transforms) are NOT evaluated: inputs fed by them fall back to their
+///   default values and the surface mapper logs `ignored-surface-input` where relevant.
+/// - Recursive JS nodes (`nodeXML`, `children`, `parent`) are an arena:
+///   `MaterialXDocument.nodes: Vec<MaterialXNode>` with `parent: Option<u64>` and
+///   `children: Vec<u64>` indices. `nodesXLib` maps nodePath -> index.
+/// - Textures: `image2d` / `tiledimage` / `UsdUVTexture` inputs resolve to a placeholder
+///   `three.textures.Texture` whose `name` is the resolved URI (no DOM image loader);
+///   the URI is recorded in `MaterialXDocument.texturePaths`.
+/// - `waitForResources()` / `pendingResources` are synchronous (no promises): all
+///   textures are placeholders, so `pendingResources` is empty and `waitForResources`
+///   is a no-op.
+/// - `compileImplementation` / `setImplementationMaterial` are replaced by
+///   `mx_resolve_implementation_shader` (follows `nodedef` -> implementation nodegraph
+///   -> output reference) without TSL scope caching.
+namespace three.examples.loaders.materialx
+
+pub struct MaterialXNode {
+    pub element: str = ""
+    pub nodePath: str = ""
+    pub name: str = ""
+    pub type: str = ""
+    pub value: str = ""
+    pub hasValue: bool = false
+    pub attributes: std.Map<str, str> = std.Map.new()
+    pub parent: Option<u64> = .None
+    pub children: Vec<u64> = Vec.new()
+}
+
+pub struct MaterialXDocument {
+    pub nodes: Vec<MaterialXNode> = Vec.new()
+    pub nodesXLib: std.Map<str, u64> = std.Map.new()
+    pub log: MaterialXLog = MaterialXLog.new()
+    pub path: str = ""
+    pub uvSpace: str = "bottom-left"
+    pub rootIndex: u64 = 0u64
+    pub implementationGraphs: std.Map<str, u64> = std.Map.new()
+    pub documentNodeDefs: three.loaders.JsonValue = .Null
+    pub texturePaths: Vec<str> = Vec.new()
+}
+
+pub fn MaterialXDocument.new() -> MaterialXDocument {
+    return MaterialXDocument {}
+}
+
+pub struct MxMaterialEntry {
+    pub name: str = ""
+    pub material: three.materials.MeshPhysicalMaterial = three.materials.MeshPhysicalMaterial.new()
+}
+
+pub struct MxParseResult {
+    pub materials: Vec<MxMaterialEntry> = Vec.new()
+    pub log: Vec<MaterialXLogEntry> = Vec.new()
+    pub errors: Vec<MaterialXLogEntry> = Vec.new()
+    pub warnings: Vec<MaterialXLogEntry> = Vec.new()
+}
+
+/// Resolved constant input value of a shader input.
+/// `kind`: "none" | "float" | "color" | "string" | "texture".
+pub struct MxInputValue {
+    pub present: bool = false
+    pub kind: str = "none"
+    pub nums: Vec<f64> = Vec.new()
+    pub s: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Node helpers
+// ---------------------------------------------------------------------------
+
+pub fn mx_attr(n: MaterialXNode, name: str) -> Option<str> {
+    return n.attributes.get_cloned(name)
+}
+
+pub fn mx_attr_or(n: MaterialXNode, name: str, fallback: str) -> str {
+    let o = n.attributes.get_cloned(name)
+    if o is .Some(v) { return v }
+    return fallback.clone()
+}
+
+pub fn mx_get_child_by_name(doc: MaterialXDocument, idx: u64, name: str) -> Option<u64> {
+    let kids = doc.nodes[idx].children.clone()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let ci = kids[i]
+        if doc.nodes[ci].name == name { return .Some(ci) }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn mx_get_children_by_element(doc: MaterialXDocument, idx: u64, element: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let kids = doc.nodes[idx].children.clone()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if doc.nodes[kids[i]].element == element { out.push(kids[i]) }
+        i += 1u64
+    }
+    return out
+}
+
+fn mx_get_node_graph(doc: MaterialXDocument, idx: u64) -> Option<u64> {
+    let mut_cur: Option<u64> = .Some(idx)
+    while mut_cur is .Some(c) {
+        if doc.nodes[c].element == "nodegraph" { return .Some(c) }
+        mut_cur = doc.nodes[c].parent
+    }
+    return .None
+}
+
+/// `referencePath` getter.
+pub fn mx_reference_path(doc: MaterialXDocument, idx: u64) -> Option<str> {
+    let n = doc.nodes[idx].clone()
+    let nodeGraph = n.attributes.get_cloned("nodegraph")
+    let output = n.attributes.get_cloned("output")
+    if nodeGraph is .Some(g) && output is .Some(o) {
+        return .Some("${g}/${o}")
+    }
+    let nodeName = n.attributes.get_cloned("nodename")
+    let interfaceName = n.attributes.get_cloned("interfacename")
+    if nodeName is .Some(nn) || interfaceName is .Some(_) {
+        let mut_scoped = ""
+        if nodeName is .Some(nn2) { mut_scoped = nn2 } else if interfaceName is .Some(inn) { mut_scoped = inn }
+        let graphOpt = mx_get_node_graph(doc, idx)
+        if graphOpt is .Some(gIdx) && mut_scoped != "" {
+            return .Some("${doc.nodes[gIdx].nodePath}/${mut_scoped}")
+        }
+        if nodeName is .Some(nn3) { return .Some(nn3) }
+    }
+    return .None
+}
+
+pub fn mx_get_materialx_node(doc: MaterialXDocument, path: str) -> Option<u64> {
+    return doc.nodesXLib.get_cloned(path)
+}
+
+/// `getReferencedNode()`.
+pub fn mx_get_referenced_node(doc: MaterialXDocument, idx: u64) -> Option<u64> {
+    let n = doc.nodes[idx].clone()
+    let nodeGraphOpt = n.attributes.get_cloned("nodegraph")
+    if nodeGraphOpt is .Some(graphName) {
+        let graphOpt = doc.nodesXLib.get_cloned(graphName)
+        if graphOpt is .None { return .None }
+        let graphIdx = graphOpt ?? 0u64
+        let outputOpt = n.attributes.get_cloned("output")
+        if outputOpt is .Some(o) {
+            return mx_get_child_by_name(doc, graphIdx, o)
+        }
+        let outs = mx_get_children_by_element(doc, graphIdx, "output")
+        if outs.len() > 0u64 { return .Some(outs[0u64]) }
+        return .None
+    }
+    let rpOpt = mx_reference_path(doc, idx)
+    if rpOpt is .Some(rp) { return doc.nodesXLib.get_cloned(rp) }
+    return .None
+}
+
+fn mx_vec_has_u64(v: Vec<u64>, x: u64) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == x { return true }
+        i += 1u64
+    }
+    return false
+}
+
+/// `resolveSurfaceShaderNode(nodeX)` without implementation graphs.
+fn mx_follow_references(doc: MaterialXDocument, idxOpt: Option<u64>) -> Option<u64> {
+    let mut_cur: Option<u64> = idxOpt
+    let visited = Vec.new<u64>()
+    let mut_depth: u64 = 0u64
+    while mut_cur is .Some(si) && mut_depth < 32u64 {
+        mut_depth += 1u64
+        let el = doc.nodes[si].element.clone()
+        if el != "input" && el != "output" { return .Some(si) }
+        if mx_vec_has_u64(visited, si) { return .None }
+        visited.push(si)
+        mut_cur = mx_get_referenced_node(doc, si)
+    }
+    if mut_cur is .Some(si2) {
+        let el2 = doc.nodes[si2].element.clone()
+        if el2 != "input" && el2 != "output" { return .Some(si2) }
+    }
+    return .None
+}
+
+/// `resolveImplementationShader(materialXNode, out)`: when the node resolves to a
+/// nodedef implemented by a `<nodegraph>` / `<implementation nodegraph=...>`, follow the
+/// graph output reference to the implementing shader node.
+pub fn mx_resolve_implementation_shader(doc: MaterialXDocument, idx: u64, out: str) -> Option<u64> {
+    let mut_shader = mx_follow_references(doc, .Some(idx))
+    if mut_shader is .None { return .None }
+    let mut_si = mut_shader ?? 0u64
+    let mut_depth: u64 = 0u64
+    while mut_depth < 8u64 {
+        mut_depth += 1u64
+        let nodedefAttr = doc.nodes[mut_si].attributes.get_cloned("nodedef")
+        if nodedefAttr is .None { return .Some(mut_si) }
+        let nd = nodedefAttr ?? ""
+        let graphOpt = doc.implementationGraphs.get_cloned(nd)
+        if graphOpt is .None { return .Some(mut_si) }
+        let graphIdx = graphOpt ?? 0u64
+        let mut_outIdx: Option<u64> = .None
+        let outs = mx_get_children_by_element(doc, graphIdx, "output")
+        if out != "" {
+            let mut_i: u64 = 0u64
+            while mut_i < outs.len() {
+                if doc.nodes[outs[mut_i]].name == out { mut_outIdx = .Some(outs[mut_i]); break }
+                mut_i += 1u64
+            }
+        }
+        if mut_outIdx is .None && outs.len() > 0u64 { mut_outIdx = .Some(outs[0u64]) }
+        if mut_outIdx is .None { return .Some(mut_si) }
+        let outIdx = mut_outIdx ?? 0u64
+        let refOpt = mx_get_referenced_node(doc, outIdx)
+        if refOpt is .None { return .Some(mut_si) }
+        let nextOpt = mx_follow_references(doc, refOpt)
+        if nextOpt is .None { return .Some(mut_si) }
+        mut_si = nextOpt ?? mut_si
+    }
+    return .Some(mut_si)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+fn mx_add_node(mut doc: MaterialXDocument, el: XmlElement, parentPath: str, parent: Option<u64>) -> u64 {
+    let nameOpt = el.attr("name")
+    let mut_name = ""
+    if nameOpt is .Some(nm) { mut_name = nm }
+    let mut_nodePath = ""
+    if parentPath != "" && mut_name != "" {
+        mut_nodePath = "${parentPath}/${mut_name}"
+    } else {
+        mut_nodePath = mut_name.clone()
+    }
+    let attrs = std.Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < el.attrs.len() {
+        attrs.insert(el.attrs[i].name.clone(), el.attrs[i].value.clone())
+        i += 1u64
+    }
+    let valueOpt = el.attr("value")
+    let mut_node = MaterialXNode {
+        element: el.name.clone(),
+        nodePath: mut_nodePath.clone(),
+        name: mut_name.clone(),
+        type: mx_map_or(attrs, "type", ""),
+        value: if valueOpt is .Some(v) { v } else { "" },
+        hasValue: valueOpt is .Some(_),
+        attributes: attrs,
+        parent,
+        children: Vec.new<u64>()
+    }
+    let idx = doc.nodes.len()
+    doc.nodes.push(move mut_node)
+    if mut_nodePath != "" {
+        doc.nodesXLib.insert(mut_nodePath.clone(), idx)
+    }
+    let childEls = el.child_elements()
+    let j: u64 = 0u64
+    while j < childEls.len() {
+        let childIdx = mx_add_node(mut doc, childEls[j], mut_nodePath.clone(), .Some(idx))
+        doc.nodes[idx].children.push(childIdx)
+        j += 1u64
+    }
+    return idx
+}
+
+fn mx_map_or(m: std.Map<str, str>, key: str, fallback: str) -> str {
+    let o = m.get_cloned(key)
+    if o is .Some(v) { return v }
+    return fallback.clone()
+}
+
+fn mx_index_implementations(mut doc: MaterialXDocument) {
+    let rootKids = doc.nodes[doc.rootIndex].children.clone()
+    let i: u64 = 0u64
+    while i < rootKids.len() {
+        let nodeIdx = rootKids[i]
+        i += 1u64
+        let nodedefOpt = doc.nodes[nodeIdx].attributes.get_cloned("nodedef")
+        if nodedefOpt is .None { continue }
+        let nodedefName = nodedefOpt ?? ""
+        let element = doc.nodes[nodeIdx].element.clone()
+        let mut_graphOpt: Option<u64> = .None
+        if element == "nodegraph" {
+            mut_graphOpt = .Some(nodeIdx)
+        } else if element == "implementation" {
+            let graphNameOpt = doc.nodes[nodeIdx].attributes.get_cloned("nodegraph")
+            if graphNameOpt is .Some(gn) { mut_graphOpt = doc.nodesXLib.get_cloned(gn) }
+        }
+        if mut_graphOpt is .Some(graphIdx) {
+            if doc.implementationGraphs.contains(nodedefName) == false {
+                doc.implementationGraphs.insert(nodedefName.clone(), graphIdx)
+            }
+        }
+    }
+}
+
+fn mx_build_document_node_defs(mut doc: MaterialXDocument) -> three.loaders.JsonValue {
+    let b = std.text.Builder.new()
+    b.push("{\"nodedefs\":{")
+    let entries = doc.nodesXLib.entries()
+    let mut_first = true
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nodeIdx = entries[i].1
+        i += 1u64
+        let n = doc.nodes[nodeIdx].clone()
+        if n.element != "nodedef" { continue }
+        let nodeAttr = mx_attr_or(n.clone(), "node", "")
+        if !mut_first { b.push(",") }
+        mut_first = false
+        b.push("\"")
+        b.push(mx_json_escape(n.name.clone()))
+        b.push("\":{\"node\":\"")
+        b.push(mx_json_escape(nodeAttr))
+        b.push("\",\"inputs\":{")
+        let kids = n.children.clone()
+        let mut_firstIn = true
+        let j: u64 = 0u64
+        while j < kids.len() {
+            let c = doc.nodes[kids[j]].clone()
+            if c.element == "input" {
+                if !mut_firstIn { b.push(",") }
+                mut_firstIn = false
+                b.push("\"")
+                b.push(mx_json_escape(c.name.clone()))
+                b.push("\":{\"type\":\"")
+                b.push(mx_json_escape(c.type.clone()))
+                b.push("\"")
+                if c.hasValue {
+                    b.push(",\"value\":\"")
+                    b.push(mx_json_escape(c.value.clone()))
+                    b.push("\"")
+                }
+                j += 1u64
+                continue
+            }
+            j += 1u64
+        }
+        b.push("},\"outputs\":{")
+        let mut_firstOut = true
+        let k: u64 = 0u64
+        while k < kids.len() {
+            let c = doc.nodes[kids[k]].clone()
+            if c.element == "output" {
+                if !mut_firstOut { b.push(",") }
+                mut_firstOut = false
+                b.push("\"")
+                b.push(mx_json_escape(c.name.clone()))
+                b.push("\":\"")
+                b.push(mx_json_escape(c.type.clone()))
+                b.push("\"")
+            }
+            k += 1u64
+        }
+        b.push("}}")
+    }
+    b.push("}}")
+    let json = three.loaders.parse_json(b.to_str()) ?? .Null
+    return json
+}
+
+fn mx_json_escape(s: str) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 {
+            b.push("\\\"")
+        } else if c == 92u8 {
+            b.push("\\\\")
+        } else if c == 10u8 {
+            b.push("\\n")
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    return b.to_str()
+}
+
+/// Parses XML text into the arena tree. `Err` mirrors DOMParser parse failures.
+pub fn mx_document_parse_xml(mut doc: MaterialXDocument, text: str) -> Result<(), str> {
+    let r = three.examples.loaders.parse_xml(text)
+    if r is .Err(e) { return .Err(e.clone()) }
+    let root = r.ok() ?? three.examples.loaders.XmlElement {}
+    doc.nodes = Vec.new<MaterialXNode>()
+    doc.nodesXLib = std.Map.new()
+    doc.rootIndex = mx_add_node(mut doc, root, "", .None)
+    mx_index_implementations(mut doc)
+    return .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Value parsing / resolution
+// ---------------------------------------------------------------------------
+
+/// `parseValueVector(value)`: split on comma / whitespace, parse floats.
+pub fn mx_parse_value_vector(value: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let mut_start: u64 = 0u64
+    let mut_i: u64 = 0u64
+    let n = value.len()
+    while mut_i <= n {
+        let mut_isSep = mut_i == n
+        if !mut_isSep {
+            let c = value.byte(mut_i)
+            mut_isSep = c == 44u8 || c == 124u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+        }
+        if mut_isSep {
+            if mut_i > mut_start {
+                let tok = std.text.trim(value[mut_start..mut_i].clone())
+                if tok != "" {
+                    let num = usda_parse_float(tok)
+                    if !std.f64.is_nan(num) { out.push(num) }
+                }
+            }
+            mut_start = mut_i + 1u64
+        }
+        mut_i += 1u64
+    }
+    return out
+}
+
+fn mx_lower(s: str) -> str {
+    return std.text.ascii_lower_str(s)
+}
+
+/// `createValueNode(type, value)` as a plain value: float/color/vector -> nums,
+/// boolean -> 0/1, string/filename -> s.
+pub fn mx_parse_value(typ: str, value: str) -> MxInputValue {
+    let trimmed = std.text.trim(value.clone())
+    if typ == "boolean" {
+        let lower = mx_lower(trimmed)
+        let mut_b = 0.0
+        if lower == "true" || lower == "1" { mut_b = 1.0 }
+        let nums = Vec.new<f64>()
+        nums.push(mut_b)
+        return MxInputValue { present: true, kind: "float", nums, s: "" }
+    }
+    if typ == "string" || typ == "filename" {
+        return MxInputValue { present: true, kind: "string", nums: Vec.new<f64>(), s: trimmed }
+    }
+    if typ == "integer" || typ == "float" {
+        let nums = mx_parse_value_vector(trimmed)
+        return MxInputValue { present: true, kind: "float", nums, s: "" }
+    }
+    if typ == "color3" || typ == "color4" || typ == "vector2" || typ == "vector3" || typ == "vector4" || typ == "color" {
+        let nums = mx_parse_value_vector(trimmed)
+        return MxInputValue { present: true, kind: "color", nums, s: "" }
+    }
+    let nums = mx_parse_value_vector(trimmed)
+    if nums.len() > 0u64 {
+        return MxInputValue { present: true, kind: "color", nums, s: "" }
+    }
+    return MxInputValue { present: true, kind: "float", nums: Vec.new<f64>(), s: "" }
+}
+
+fn mx_resolve_texture_uri(doc: MaterialXDocument, uri: str) -> str {
+    if uri == "" { return "" }
+    if usd_starts_with_slash(uri) { return uri.clone() }
+    if doc.path == "" { return uri.clone() }
+    let base = if std.text.ends_with(doc.path.clone(), "/") { doc.path.clone() } else { "${doc.path}/" }
+    return "${base}${uri}"
+}
+
+fn usd_starts_with_slash(s: str) -> bool {
+    return s.len() > 0u64 && s.byte(0u64) == 47u8
+}
+
+fn mx_texture_file(doc: MaterialXDocument, idx: u64) -> str {
+    let mut_file = mx_attr_or(doc.nodes[idx].clone(), "file", "")
+    if mut_file != "" { return mx_resolve_texture_uri(doc, mut_file) }
+    let names = ["file", "inputs:file", "filename", "inputs:filename"]
+    let k: u64 = 0u64
+    while k < names.len() {
+        let v = mx_get_input(doc, idx, names[k].clone())
+        if v.present && v.s != "" { return mx_resolve_texture_uri(doc, v.s) }
+        k += 1u64
+    }
+    return ""
+}
+
+fn mx_resolve_node_value(doc: MaterialXDocument, idx: u64, depth: u64) -> MxInputValue {
+    if depth > 16u64 { return MxInputValue {} }
+    let n = doc.nodes[idx].clone()
+    if n.hasValue {
+        return mx_parse_value(n.type.clone(), n.value.clone())
+    }
+    let refOpt = mx_get_referenced_node(doc, idx)
+    if refOpt is .Some(target) {
+        let t = doc.nodes[target].clone()
+        if t.element == "image2d" || t.element == "tiledimage" || t.element == "UsdUVTexture" || t.element == "image" {
+            let uri = mx_texture_file(doc, target)
+            return MxInputValue { present: true, kind: "texture", nums: Vec.new<f64>(), s: uri }
+        }
+        if t.hasValue {
+            return mx_parse_value(t.type.clone(), t.value.clone())
+        }
+        if t.element == "surfacematerial" {
+            return MxInputValue {}
+        }
+        let names = ["in", "value", "default", "fallback", "input", "inColor", "file"]
+        let k: u64 = 0u64
+        while k < names.len() {
+            let childOpt = mx_get_child_by_name(doc, target, names[k].clone())
+            if childOpt is .Some(ci) {
+                let v = mx_resolve_node_value(doc, ci, depth + 1u64)
+                if v.present { return v }
+            }
+            k += 1u64
+        }
+        if t.element == "constant" || t.element == "uniform" {
+            return mx_parse_value(t.type.clone(), t.value.clone())
+        }
+        return MxInputValue {}
+    }
+    return MxInputValue {}
+}
+
+/// Authored value of a shader input (child `<input name="...">`), following constant
+/// chains and textures. Absent when the input is not authored or not a constant.
+pub fn mx_get_input(doc: MaterialXDocument, shaderIdx: u64, inputName: str) -> MxInputValue {
+    let kids = doc.nodes[shaderIdx].children.clone()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let ci = kids[i]
+        i += 1u64
+        let c = doc.nodes[ci].clone()
+        if c.element == "input" && c.name == inputName {
+            if c.hasValue {
+                return mx_parse_value(c.type.clone(), c.value.clone())
+            }
+            return mx_resolve_node_value(doc, ci, 0u64)
+        }
+    }
+    return MxInputValue {}
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+/// `toNodeGraphMaterial()` (CPU approximation): the graph output's constant value.
+pub fn mx_nodegraph_to_material(doc: MaterialXDocument, idx: u64) -> three.materials.MeshPhysicalMaterial {
+    let material = three.materials.MeshPhysicalMaterial.new()
+    material.standard.material.name = doc.nodes[idx].name.clone()
+    material.standard.roughness = 1.0
+    let kids = doc.nodes[idx].children.clone()
+    let mut_outIdx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if doc.nodes[kids[i]].name == "out" { mut_outIdx = .Some(kids[i]); break }
+        i += 1u64
+    }
+    if mut_outIdx is .Some(oi) {
+        let v = mx_resolve_node_value(doc, oi, 0u64)
+        if v.kind == "color" && v.nums.len() >= 3u64 {
+            material.standard.color.setRGB(v.nums[0u64], v.nums[1u64], v.nums[2u64], .LinearSrgb)
+            material.standard.emissive.setRGB(v.nums[0u64], v.nums[1u64], v.nums[2u64], .LinearSrgb)
+        }
+    }
+    return material
+}
+
+/// `MaterialXNode.toSurfaceMaterial()` (CPU): resolves the `surfaceshader` input and
+/// maps the shader's constant inputs onto a `MeshPhysicalMaterial`.
+pub fn mx_node_to_material(doc: MaterialXDocument, idx: u64, mut log: MaterialXLog) -> three.materials.MeshPhysicalMaterial {
+    let mut_material = three.materials.MeshPhysicalMaterial.new()
+    mut_material.standard.material.name = doc.nodes[idx].name.clone()
+    let mut_shaderIdx: Option<u64> = .None
+    let kids = doc.nodes[idx].children.clone()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let ci = kids[i]
+        i += 1u64
+        let c = doc.nodes[ci].clone()
+        if c.name == "surfaceshader" {
+            let refOpt = mx_get_referenced_node(doc, ci)
+            mut_shaderIdx = mx_follow_references(doc, refOpt)
+            break
+        }
+    }
+    if mut_shaderIdx is .None {
+        log.add_node(MX_LOG_MISSING_REFERENCE, "Missing MaterialX reference \"surfaceshader\" from \"${doc.nodes[idx].name}\".", doc.nodes[idx].name.clone())
+        return mut_material
+    }
+    let shaderIdx = mut_shaderIdx ?? 0u64
+    let resolvedOpt = mx_resolve_implementation_shader(doc, shaderIdx, "")
+    let mut_si = resolvedOpt ?? shaderIdx
+    let category = doc.nodes[mut_si].element.clone()
+    let applied = mx_apply_surface_mapping(doc, mut_si, mut mut_material, mut log)
+    if !applied {
+        log.add_node(MX_LOG_UNSUPPORTED_NODE, "Unsupported MaterialX node category \"${category}\" on \"${doc.nodes[mut_si].name}\".", doc.nodes[mut_si].name.clone())
+    }
+    return mut_material
+}
+
+/// `rootNode.toMaterials(materialName)`.
+pub fn mx_to_materials(doc: MaterialXDocument, materialName: str, mut log: MaterialXLog) -> Vec<MxMaterialEntry> {
+    let out = Vec.new<MxMaterialEntry>()
+    let surfaceMaterials = mx_get_children_by_element(doc, doc.rootIndex, "surfacematerial")
+    let i: u64 = 0u64
+    while i < surfaceMaterials.len() {
+        let idx = surfaceMaterials[i]
+        i += 1u64
+        let nm = doc.nodes[idx].name.clone()
+        if materialName != "" && nm != materialName { continue }
+        let mat = mx_node_to_material(doc, idx, mut log)
+        out.push(MxMaterialEntry { name: nm, material: mat })
+    }
+    if materialName != "" && out.len() == 0u64 {
+        log.add(MX_LOG_MISSING_MATERIAL, "Could not find surfacematerial named \"${materialName}\".")
+    }
+    if out.len() == 0u64 {
+        let nodeGraphs = mx_get_children_by_element(doc, doc.rootIndex, "nodegraph")
+        let j: u64 = 0u64
+        while j < nodeGraphs.len() {
+            let idx = nodeGraphs[j]
+            j += 1u64
+            let nodedefOpt = doc.nodes[idx].attributes.get_cloned("nodedef")
+            if nodedefOpt is .Some(_) { continue }
+            let mat = mx_nodegraph_to_material(doc, idx)
+            out.push(MxMaterialEntry { name: doc.nodes[idx].name.clone(), material: mat })
+        }
+    }
+    return out
+}
+
+/// `MaterialXDocument.parse(text, materialName)` -> `{ materials, log, errors, warnings }`.
+pub fn mx_document_parse(mut doc: MaterialXDocument, text: str, materialName: str) -> MxParseResult {
+    let r = mx_document_parse_xml(mut doc, text)
+    if r is .Err(e) {
+        doc.log.add(MX_LOG_INVALID_VALUE, "Failed to parse MaterialX XML: ${e}")
+    }
+    doc.documentNodeDefs = mx_build_document_node_defs(mut doc)
+    let entries = mx_to_materials(doc, materialName, mut doc.log)
+    let errors = doc.log.errors()
+    let warnings = doc.log.warnings()
+    return MxParseResult {
+        materials: entries,
+        log: doc.log.entries.clone(),
+        errors,
+        warnings
+    }
+}
+
+/// `getDocumentNodeDefs()`.
+pub fn mx_get_document_node_defs(doc: MaterialXDocument) -> three.loaders.JsonValue {
+    if doc.documentNodeDefs.is_null() == false { return doc.documentNodeDefs }
+    return .Null
+}

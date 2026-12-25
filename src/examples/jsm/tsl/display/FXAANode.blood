@@ -128,14 +128,217 @@ pub fn fxaa_determine_edge(texSize: [f64; 2], l: FxaaNeighborhood) -> FxaaEdge {
     return FxaaEdge { isHorizontal, pixelStep: mut_pixelStep, oppositeLuminance: mut_opposite, gradient: mut_gradient }
 }
 
-/// `setup()` — returns the texture sample node (full ApplyFXAA loop graph is a documented
-/// gap; this is the `Sample( finalUv )` with `finalUv = uv`).
+priv fn fx_sample_lum(tex: three.nodes.TextureNode, uv_node: three.nodes.Node) -> three.nodes.Node {
+    return tex.sample(uv_node).node.rgb().dot(three.nodes.vec3_c(0.3, 0.59, 0.11))
+}
+
+priv fn fx_if(cond: three.nodes.Node, body: three.nodes.Node) -> three.nodes.Node {
+    let c = three.nodes.ConditionalNode.new(cond, body, .None)
+    return c.node
+}
+
+priv fn fx_ref(name: str, type_name: str) -> three.nodes.Node {
+    return three.nodes.expression_typed(name, type_name).node
+}
+
+/// `setup()` — builds the real TSL FXAA graph (SampleLuminanceNeighborhood,
+/// ShouldSkipPixel, DeterminePixelBlendFactor, DetermineEdge, DetermineEdgeBlendFactor,
+/// ApplyFXAA) and returns `Sample( finalUv )`:
+///   - the 9-tap luminance neighborhood samples, `highest` / `lowest` / `contrast`;
+///   - `If( !ShouldSkipPixel )`: pixel blend factor (smoothstep), edge orientation
+///     (`isHorizontal`, `pixelStep`, `oppositeLuminance`, `gradient` via `select`), the
+///     two edge-search `Loop( i = 1 .. 6 )` loops with `If( atEnd ) Break`, the edge guess
+///     `If( !atEnd ) += EDGE_GUESS`, shortest distance / delta sign / blend factor, and
+///     `finalUv += pixelStep * max( pixelBlend, edgeBlend )`;
+///   - `return textureNode.sample( finalUv )`.
+///
+/// Port notes: `EDGE_STEPS` is a constant `ArrayNode` (`array([1, 1.5, 2, 2, 2, 4])`
+/// indexed with `arrayElement( arr, i )`) because `UniformArrayNode` has no graph arm;
+/// JS `If( cond, () => ... )` / `Loop(...)` closures become `ConditionalNode` statements
+/// with a body stack and `NodeKind.Loop` with an `expression_typed( "i", "int" )` index;
+/// `If/Else` value mutations use `select()`; shared values are named vars referenced
+/// through `expression_typed`.
 pub fn FXAANode.setup(f: FXAANode, builder: three.nodes.NodeBuilder) -> three.nodes.Node {
-    let uvNode = match f.textureNode.uvNode {
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let tex = f.textureNode.bias(three.nodes.float(- 100.0))
+    let uv_node = match f.textureNode.uvNode {
         .Some(u) => u.clone(),
         .None => three.nodes.uv(0u64)
     }
-    let out = f.textureNode.bias(three.nodes.float(- 100.0)).sample(uvNode).node
+    let tex_size = f._invSize.clone()
+    let edge_step_count = three.nodes.float(6.0)
+    let edge_guess = three.nodes.float(8.0)
+    let steps_vals: Vec<three.nodes.Node> = Vec.new()
+    steps_vals.push(three.nodes.float(1.0))
+    steps_vals.push(three.nodes.float(1.5))
+    steps_vals.push(three.nodes.float(2.0))
+    steps_vals.push(three.nodes.float(2.0))
+    steps_vals.push(three.nodes.float(2.0))
+    steps_vals.push(three.nodes.float(4.0))
+    let edge_steps = three.nodes.array(steps_vals)
+    let contrast_threshold = three.nodes.float(0.0312)
+    let relative_threshold = three.nodes.float(0.063)
+    let subpixel_blending = three.nodes.float(1.0)
+
+    let stack = three.nodes.stack_node(.None)
+    // ---- SampleLuminanceNeighborhood ----
+    let offsets: [f64; 18] = [0.0, 0.0, 0.0, - 1.0, 1.0, 0.0, 0.0, 1.0, - 1.0, 0.0, 1.0, - 1.0, - 1.0, - 1.0, 1.0, 1.0, - 1.0, 1.0]
+    let names: [str; 9] = ["fxM", "fxN", "fxE", "fxS", "fxW", "fxNe", "fxNw", "fxSe", "fxSw"]
+    let lums: Vec<three.nodes.Node> = Vec.new()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let off = three.nodes.vec2_c(offsets[i * 2u64], offsets[i * 2u64 + 1u64])
+        let shifted = uv_node.add(tex_size.mul(off))
+        stack = three.nodes.stack_add_to_stack(stack, fx_sample_lum(tex, shifted).toVarName(names[i]), - 1i64)
+        lums.push(fx_ref(names[i], "float"))
+        i += 1u64
+    }
+    let m = lums[0]
+    let n = lums[1]
+    let e = lums[2]
+    let s = lums[3]
+    let w = lums[4]
+    let ne = lums[5]
+    let nw = lums[6]
+    let se = lums[7]
+    let sw = lums[8]
+    let highest = s.max(e).max(n).max(w).max(m)
+    stack = three.nodes.stack_add_to_stack(stack, highest.toVarName("fxHighest"), - 1i64)
+    let highest_ref = fx_ref("fxHighest", "float")
+    let lowest = s.min(e).min(n).min(w).min(m)
+    stack = three.nodes.stack_add_to_stack(stack, lowest.toVarName("fxLowest"), - 1i64)
+    let lowest_ref = fx_ref("fxLowest", "float")
+    stack = three.nodes.stack_add_to_stack(stack, highest_ref.sub(lowest_ref).toVarName("fxContrast"), - 1i64)
+    let contrast_ref = fx_ref("fxContrast", "float")
+    // finalUv = vec2( uv ).toVar()
+    let final_uv_init = three.nodes.vec2(uv_node.x(), uv_node.y())
+    stack = three.nodes.stack_add_to_stack(stack, final_uv_init.toVarName("fxFinalUv"), - 1i64)
+    let final_uv_ref = fx_ref("fxFinalUv", "vec2")
+
+    // ---- If( !ShouldSkipPixel ) ----
+    let skip_threshold = contrast_threshold.max(relative_threshold.mul(highest_ref))
+    let should_skip = contrast_ref.lessThan(skip_threshold)
+    let if_body = three.nodes.stack_node(.None)
+    // DeterminePixelBlendFactor
+    let f0 = three.nodes.float(2.0).mul(s.add(e).add(n).add(w))
+    let f1 = f0.add(se.add(sw).add(ne).add(nw))
+    let f2 = f1.mul(three.nodes.float(1.0 / 12.0))
+    let f3 = f2.sub(m).abs()
+    let f4 = f3.div(contrast_ref.max(three.nodes.float(0.0))).clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+    let blend_factor = f4.smoothstep(three.nodes.float(0.0), three.nodes.float(1.0))
+    let pixel_blend_node = blend_factor.mul(blend_factor).mul(subpixel_blending)
+    if_body = three.nodes.stack_add_to_stack(if_body, pixel_blend_node.toVarName("fxPixelBlend"), - 1i64)
+    let pixel_blend_ref = fx_ref("fxPixelBlend", "float")
+    // DetermineEdge
+    let horizontal = s.add(n).sub(m.mul(three.nodes.float(2.0))).abs().mul(three.nodes.float(2.0)).add(
+        se.add(ne).sub(e.mul(three.nodes.float(2.0))).abs().add(sw.add(nw).sub(w.mul(three.nodes.float(2.0))).abs())
+    )
+    let vertical = e.add(w).sub(m.mul(three.nodes.float(2.0))).abs().mul(three.nodes.float(2.0)).add(
+        se.add(sw).sub(s.mul(three.nodes.float(2.0))).abs().add(ne.add(nw).sub(n.mul(three.nodes.float(2.0))).abs())
+    )
+    let is_horizontal = horizontal.greaterThanEqual(vertical)
+    if_body = three.nodes.stack_add_to_stack(if_body, is_horizontal.toVarName("fxIsHorizontal"), - 1i64)
+    let is_h_ref = fx_ref("fxIsHorizontal", "bool")
+    let p_lum = is_h_ref.select(s, e)
+    let n_lum = is_h_ref.select(n, w)
+    let p_grad = p_lum.sub(m).abs()
+    let n_grad = n_lum.sub(m).abs()
+    let pixel_step0 = is_h_ref.select(tex_size.y(), tex_size.x())
+    let p_less = p_grad.lessThan(n_grad)
+    if_body = three.nodes.stack_add_to_stack(if_body, p_less.select(pixel_step0.negate(), pixel_step0).toVarName("fxPixelStep"), - 1i64)
+    let pixel_step_ref = fx_ref("fxPixelStep", "float")
+    if_body = three.nodes.stack_add_to_stack(if_body, p_less.select(n_lum, p_lum).toVarName("fxOppositeLum"), - 1i64)
+    let opposite_ref = fx_ref("fxOppositeLum", "float")
+    if_body = three.nodes.stack_add_to_stack(if_body, p_less.select(n_grad, p_grad).toVarName("fxGradient"), - 1i64)
+    let gradient_ref = fx_ref("fxGradient", "float")
+    // DetermineEdgeBlendFactor: uvEdge / edgeStep
+    let uv_edge_init = uv_node.add(is_h_ref.select(
+        three.nodes.vec2_c(0.0, 0.5).mul(pixel_step_ref),
+        three.nodes.vec2_c(0.5, 0.0).mul(pixel_step_ref)
+    ))
+    if_body = three.nodes.stack_add_to_stack(if_body, uv_edge_init.toVarName("fxUvEdge"), - 1i64)
+    let uv_edge_ref = fx_ref("fxUvEdge", "vec2")
+    let edge_step_node = is_h_ref.select(three.nodes.vec2(tex_size.x(), three.nodes.float(0.0)), three.nodes.vec2(three.nodes.float(0.0), tex_size.y()))
+    if_body = three.nodes.stack_add_to_stack(if_body, edge_step_node.toVarName("fxEdgeStep"), - 1i64)
+    let edge_step_ref = fx_ref("fxEdgeStep", "vec2")
+    let edge_lum = m.add(opposite_ref).mul(three.nodes.float(0.5))
+    let grad_threshold = gradient_ref.mul(three.nodes.float(0.25))
+    // p side
+    let puv_init = uv_edge_ref.add(edge_step_ref.mul(three.nodes.arrayElement(edge_steps, three.nodes.int(0i64)).node))
+    if_body = three.nodes.stack_add_to_stack(if_body, puv_init.toVarName("fxPuv"), - 1i64)
+    let puv_ref = fx_ref("fxPuv", "vec2")
+    let p_delta_init = fx_sample_lum(tex, puv_ref).sub(edge_lum)
+    if_body = three.nodes.stack_add_to_stack(if_body, p_delta_init.toVarName("fxPDelta"), - 1i64)
+    let p_delta_ref = fx_ref("fxPDelta", "float")
+    if_body = three.nodes.stack_add_to_stack(if_body, p_delta_ref.abs().greaterThanEqual(grad_threshold).toVarName("fxPAtEnd"), - 1i64)
+    let p_at_end_ref = fx_ref("fxPAtEnd", "bool")
+    // Loop i = 1 .. 6 : If( pAtEnd ) Break; puv += edgeStep * EDGE_STEPS[i]; ...
+    let p_loop_body = three.nodes.stack_node(.None)
+    let p_break_body = three.nodes.stack_node(.None)
+    p_break_body = three.nodes.stack_add_to_stack(p_break_body, three.nodes.Break(), - 1i64)
+    p_loop_body = three.nodes.stack_add_to_stack(p_loop_body, fx_if(p_at_end_ref, p_break_body), - 1i64)
+    let i_p = fx_ref("i", "int")
+    p_loop_body = three.nodes.stack_add_to_stack(p_loop_body, three.nodes.assign_node(puv_ref, puv_ref.add(edge_step_ref.mul(three.nodes.arrayElement(edge_steps, i_p).node))), - 1i64)
+    p_loop_body = three.nodes.stack_add_to_stack(p_loop_body, three.nodes.assign_node(p_delta_ref, fx_sample_lum(tex, puv_ref).sub(edge_lum)), - 1i64)
+    p_loop_body = three.nodes.stack_add_to_stack(p_loop_body, three.nodes.assign_node(p_at_end_ref, p_delta_ref.abs().greaterThanEqual(grad_threshold)), - 1i64)
+    let p_params: Vec<three.nodes.LoopParam> = Vec.new()
+    p_params.push(three.nodes.LoopParam { type: "int", start: "1", end: "int( 6.0 )", condition: "<" })
+    let p_loop = three.nodes.Node.with_kind(.Loop { params: p_params, body: .Some(p_loop_body) })
+    if_body = three.nodes.stack_add_to_stack(if_body, p_loop, - 1i64)
+    let p_guess_body = three.nodes.stack_node(.None)
+    p_guess_body = three.nodes.stack_add_to_stack(p_guess_body, three.nodes.assign_node(puv_ref, puv_ref.add(edge_step_ref.mul(edge_guess))), - 1i64)
+    if_body = three.nodes.stack_add_to_stack(if_body, fx_if(p_at_end_ref.not(), p_guess_body), - 1i64)
+    // n side
+    let nuv_init = uv_edge_ref.sub(edge_step_ref.mul(three.nodes.arrayElement(edge_steps, three.nodes.int(0i64)).node))
+    if_body = three.nodes.stack_add_to_stack(if_body, nuv_init.toVarName("fxNuv"), - 1i64)
+    let nuv_ref = fx_ref("fxNuv", "vec2")
+    let n_delta_init = fx_sample_lum(tex, nuv_ref).sub(edge_lum)
+    if_body = three.nodes.stack_add_to_stack(if_body, n_delta_init.toVarName("fxNDelta"), - 1i64)
+    let n_delta_ref = fx_ref("fxNDelta", "float")
+    if_body = three.nodes.stack_add_to_stack(if_body, n_delta_ref.abs().greaterThanEqual(grad_threshold).toVarName("fxNAtEnd"), - 1i64)
+    let n_at_end_ref = fx_ref("fxNAtEnd", "bool")
+    let n_loop_body = three.nodes.stack_node(.None)
+    let n_break_body = three.nodes.stack_node(.None)
+    n_break_body = three.nodes.stack_add_to_stack(n_break_body, three.nodes.Break(), - 1i64)
+    n_loop_body = three.nodes.stack_add_to_stack(n_loop_body, fx_if(n_at_end_ref, n_break_body), - 1i64)
+    let i_n = fx_ref("i", "int")
+    n_loop_body = three.nodes.stack_add_to_stack(n_loop_body, three.nodes.assign_node(nuv_ref, nuv_ref.sub(edge_step_ref.mul(three.nodes.arrayElement(edge_steps, i_n).node))), - 1i64)
+    n_loop_body = three.nodes.stack_add_to_stack(n_loop_body, three.nodes.assign_node(n_delta_ref, fx_sample_lum(tex, nuv_ref).sub(edge_lum)), - 1i64)
+    n_loop_body = three.nodes.stack_add_to_stack(n_loop_body, three.nodes.assign_node(n_at_end_ref, n_delta_ref.abs().greaterThanEqual(grad_threshold)), - 1i64)
+    let n_params: Vec<three.nodes.LoopParam> = Vec.new()
+    n_params.push(three.nodes.LoopParam { type: "int", start: "1", end: "int( 6.0 )", condition: "<" })
+    let n_loop = three.nodes.Node.with_kind(.Loop { params: n_params, body: .Some(n_loop_body) })
+    if_body = three.nodes.stack_add_to_stack(if_body, n_loop, - 1i64)
+    let n_guess_body = three.nodes.stack_node(.None)
+    n_guess_body = three.nodes.stack_add_to_stack(n_guess_body, three.nodes.assign_node(nuv_ref, nuv_ref.sub(edge_step_ref.mul(edge_guess))), - 1i64)
+    if_body = three.nodes.stack_add_to_stack(if_body, fx_if(n_at_end_ref.not(), n_guess_body), - 1i64)
+    // pDistance / nDistance
+    let p_distance = is_h_ref.select(puv_ref.x().sub(uv_node.x()), puv_ref.y().sub(uv_node.y()))
+    let n_distance = is_h_ref.select(uv_node.x().sub(nuv_ref.x()), uv_node.y().sub(nuv_ref.y()))
+    if_body = three.nodes.stack_add_to_stack(if_body, p_distance.toVarName("fxPDistance"), - 1i64)
+    let p_dist_ref = fx_ref("fxPDistance", "float")
+    if_body = three.nodes.stack_add_to_stack(if_body, n_distance.toVarName("fxNDistance"), - 1i64)
+    let n_dist_ref = fx_ref("fxNDistance", "float")
+    let p_le_n = p_dist_ref.lessThanEqual(n_dist_ref)
+    if_body = three.nodes.stack_add_to_stack(if_body, p_le_n.select(p_dist_ref, n_dist_ref).toVarName("fxShortestDistance"), - 1i64)
+    let shortest_ref = fx_ref("fxShortestDistance", "float")
+    if_body = three.nodes.stack_add_to_stack(if_body, p_le_n.select(p_delta_ref.greaterThanEqual(three.nodes.float(0.0)), n_delta_ref.greaterThanEqual(three.nodes.float(0.0))).toVarName("fxDeltaSign"), - 1i64)
+    let delta_sign_ref = fx_ref("fxDeltaSign", "bool")
+    let same_sign = delta_sign_ref.equal(m.sub(edge_lum).greaterThanEqual(three.nodes.float(0.0)))
+    let edge_blend_node = same_sign.select(three.nodes.float(0.0), three.nodes.float(0.5).sub(shortest_ref.div(p_dist_ref.add(n_dist_ref))))
+    if_body = three.nodes.stack_add_to_stack(if_body, edge_blend_node.toVarName("fxEdgeBlend"), - 1i64)
+    let edge_blend_ref = fx_ref("fxEdgeBlend", "float")
+    // finalUv += select( isHorizontal, vec2(0, pixelStep * finalBlend), vec2(pixelStep * finalBlend, 0) )
+    let final_blend = pixel_blend_ref.max(edge_blend_ref)
+    let final_shift = is_h_ref.select(
+        three.nodes.vec2(three.nodes.float(0.0), pixel_step_ref.mul(final_blend)),
+        three.nodes.vec2(pixel_step_ref.mul(final_blend), three.nodes.float(0.0))
+    )
+    if_body = three.nodes.stack_add_to_stack(if_body, three.nodes.assign_node(final_uv_ref, final_uv_ref.add(final_shift)), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, fx_if(should_skip.not(), if_body), - 1i64)
+    let sampled = tex.sample(final_uv_ref).node
+    let out = three.nodes.stack_set_output(stack, sampled)
     out.node_type = .Some("vec4")
     return out
 }

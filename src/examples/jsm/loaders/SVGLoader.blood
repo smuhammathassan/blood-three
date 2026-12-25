@@ -1,750 +1,2569 @@
 /// Port of three/examples/jsm/loaders/SVGLoader.js (three.js r189dev).
-/// SVG loader: SVG path-data parser, transform-list parser, style parser, basic shape
-/// elements -> path conversion, path normalization (absolute commands), and pure
-/// path math (length / bounding box) that replaces DOM `getTotalLength()` / `getBBox()`.
+/// SVG document -> `ShapePath`s (path data, styles, transforms, gradients) for
+/// `Shape` / `ExtrudeGeometry` / `ShapeGeometry`.
 ///
-/// Port notes (what is ported and what is not):
-/// - Ported: `SVGPathDataParser` command grammar (M/m L/l H/h V/v C/c S/s Q/q T/t A/a
-///   Z/z, implicit repetition, compact arc flags, exponent numbers) -> `Vec<SVGPathCommand>`;
-///   `parseTransform` (matrix/translate/scale/rotate/skewX/skewY, composed in order) ->
-///   Matrix4; `parseStyle` (style attribute + presentation attributes: fill, stroke,
-///   opacity, fill-opacity, stroke-opacity, stroke-width, stroke-linecap, stroke-linejoin,
-///   stroke-miterlimit, display, visibility); `pointsToPath`; element conversion for
-///   `path`, `rect` (incl. rx/ry), `circle`, `ellipse`, `line`, `polyline`, `polygon`;
-///   `path_to_absolute` (H/V/S/T -> L/C/Q, arcs kept with transformed endpoints);
-///   `apply_transform_to_path`; `path_length` (16-segment sampling per curve) and
-///   `path_bbox` (sampled) as the pure-math replacements for `getTotalLength()` /
-///   `getBBox()`.
-/// - XML: elements are read with `parse_xml` (XmlValue.blood) — no DOMParser.
-/// - Gaps: the three.js `createShapes` / `ShapePath` / `SVGShapes` tessellation (which
-///   depends on `Shape`/`ShapeUtils` arc/bezier subdivision and holes detection) is not
-///   ported; `parse()` returns `SVGDocument { paths: Vec<SVGPath> }` where each
-///   `SVGPath { commands, userData: SVGStyle, transform }` is ready for a tessellator.
-///   `<use>`, `<text>`, `<image>`, `<symbol>`, `<clipPath>`, CSS stylesheets (`<style>`),
-///   and entity-heavy SVG are not handled. Arc commands keep their `(rx, ry, xRot,
-///   largeArc, sweep, x, y)` arguments; under non-uniform transforms only the endpoints
-///   are transformed (documented approximation).
+/// Port notes / deviations:
+/// - three.js uses `DOMParser`; Blood has no DOM, so the SVG document is parsed with
+///   the minimal XML DOM in `XmlValue.blood` (`parse_xml`). `getElementById` for
+///   `<use>` is resolved through an id map built from the whole tree; the source
+///   node of each path (`userData.node`) is not stored, only its `id` (`node_id`).
+/// - CSS: `<style>` sheets are parsed by a small CSS rule parser (selectors `.class`,
+///   `#id`, `tag`, comma lists; declarations `prop: value`) instead of `node.sheet`.
+///   Inline `style="..."` attributes are parsed the same way. `@rules`, descendant
+///   selectors and specificity are not supported (gaps).
+/// - `parse(text) -> SvgData` never throws: malformed XML yields an empty result
+///   (`try_parse(text) -> Result<SvgData, str>` exposes the parser error). The JS
+///   `parseFloats` SyntaxError becomes "skip the offending character".
+/// - `SvgPath` mirrors `ShapePath` + `color` + `userData.style` / `transform` /
+///   `gradients`: `path` (ShapePath), `color`, `style` (SvgStyle with `Option<str>`
+///   fill/stroke), `transform: Matrix3`, `gradients`, `node_id`, and
+///   `strokeWidth` (the `pathStyle.strokeWidth` computed with the transform scale).
+///   `style.fillRule` is copied into `path.fillRule` for `ShapePath.toShapes()`.
+/// - Gradients: `SvgGradient` holds the parsed stops and geometry (`x1..y2` / `cx..fy`,
+///   `gradientTransform`, `gradientUnits`, `spreadMethod`). `buildGradientTexture`
+///   needs a 2D canvas and `CanvasTexture`; Blood has neither, so the canvas-free
+///   part (texture matrix, wrap mode, filter flags, local bbox) is returned by
+///   `SVGLoader.gradientTextureInfo(gradient, path, resolution) -> Option<SvgGradientInfo>`
+///   and `createFillMaterial` falls back to the path's solid color for gradient fills.
+///   `createStrokeMaterial` rejects gradient strokes like the JS code (warning only).
+/// - `pointsToStroke` / `pointsToStrokeWithBuffers` are ported in full (round/bevel/
+///   miter/miter-clip joins, butt/round/square caps, closed paths, duplicated-point
+///   removal, clockwise triangle fix). The JS closures become functions on a
+///   `SvgStrokeState` struct. Buffers are always present in Blood (no optional arrays);
+///   `vertexOffset` is an explicit argument of `pointsToStrokeWithBuffers`.
+/// - `getBBox` / `getTotalLength` (DOM geometry APIs) are not used by this loader
+///   revision; bounding boxes are computed from path math in
+///   `SVGLoader.computeLocalBBox` / `SVGLoader.pathBoundingBox` and path length via
+///   `Path.getLength` (`SVGLoader.pathLength`).
+/// - `createFillMaterial` / `createStrokeMaterial` return `Option<MeshBasicMaterial>`
+///   (JS `null` when the style has no fill/stroke).
 namespace three.examples.loaders
 
-pub struct SVGPathCommand {
-    pub type_: str = ""
-    pub args: Vec<f64> = Vec.new()
-}
+// ------------------------------------------------------------------ data types
 
-pub struct SVGStyle {
-    pub fill: str = "black"
+pub struct SvgStyle {
+    pub color: str = "#000"
+    pub fill: Option<str> = .Some("#000")
     pub fillOpacity: f64 = 1.0
-    pub fillRule: str = "nonzero"
-    pub stroke: str = "none"
+    pub fillRule: Option<str> = .None
+    pub opacity: f64 = 1.0
+    pub stroke: Option<str> = .None
     pub strokeOpacity: f64 = 1.0
     pub strokeWidth: f64 = 1.0
-    pub strokeLinecap: str = "butt"
-    pub strokeLinejoin: str = "miter"
-    pub strokeMiterlimit: f64 = 4.0
+    pub strokeLineJoin: str = "miter"
+    pub strokeLineCap: str = "butt"
+    pub strokeMiterLimit: f64 = 4.0
+    pub visibility: Option<str> = .None
+    pub display: Option<str> = .None
+}
+
+pub struct SvgGradientStop {
+    pub offset: f64 = 0.0
+    pub color: str = "#000"
     pub opacity: f64 = 1.0
-    pub display: bool = true
-    pub visibility: bool = true
 }
 
-pub struct SVGPath {
-    pub commands: Vec<SVGPathCommand> = Vec.new()
-    pub style: SVGStyle = SVGStyle {}
-    pub transform: three.math.Matrix4 = three.math.Matrix4.IDENTITY
-    pub id: str = ""
+pub struct SvgGradient {
+    pub type: str = "linearGradient"
+    pub gradientUnits: str = "objectBoundingBox"
+    pub spreadMethod: str = "pad"
+    pub has_gradientTransform: bool = false
+    pub gradientTransform: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    pub stops: Vec<SvgGradientStop> = Vec.new()
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub x2: f64 = 0.0
+    pub y2: f64 = 0.0
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub r: f64 = 0.0
+    pub fx: f64 = 0.0
+    pub fy: f64 = 0.0
 }
 
-pub struct SVGDocument {
-    pub paths: Vec<SVGPath> = Vec.new()
+pub struct SvgPath {
+    pub path: three.extras.ShapePath = three.extras.ShapePath.new()
+    pub color: three.math.Color = three.math.Color.white()
+    pub style: SvgStyle = SvgStyle {}
+    pub transform: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    pub gradients: std.Map<str, SvgGradient> = std.Map.new()
+    pub node_id: str = ""
+    pub strokeWidth: f64 = 1.0
+}
+
+pub struct SvgData {
+    pub paths: Vec<SvgPath> = Vec.new()
+    pub gradients: std.Map<str, SvgGradient> = std.Map.new()
+    pub root: XmlElement = XmlElement {}
+    pub ok: bool = true
+}
+
+pub struct SvgStrokeStyle {
+    pub strokeColor: str = "#000"
+    pub strokeWidth: f64 = 1.0
+    pub strokeLineJoin: str = "miter"
+    pub strokeLineCap: str = "butt"
+    pub strokeMiterLimit: f64 = 4.0
+}
+
+pub struct SvgGradientInfo {
+    pub type: str = ""
+    pub resolution: f64 = 256.0
+    pub texture_matrix: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    pub wrap: i64 = three.constants.ClampToEdgeWrapping
+    pub generate_mipmaps: bool = true
+    pub min_filter: i64 = three.constants.LinearMipmapLinearFilter
+    pub stops: Vec<SvgGradientStop> = Vec.new()
+}
+
+pub struct SvgLocalBBox {
+    pub minX: f64 = 0.0
+    pub minY: f64 = 0.0
     pub width: f64 = 0.0
     pub height: f64 = 0.0
-    pub viewBox: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    pub hasViewBox: bool = false
+}
+
+pub struct SvgEigen {
+    pub rt1: f64 = 0.0
+    pub rt2: f64 = 0.0
+    pub cs: f64 = 1.0
+    pub sn: f64 = 0.0
 }
 
 pub struct SVGLoader {
-    pub loader: three.loaders.Loader = three.loaders.Loader.default()
-    pub path: str = ""
+    pub defaultDPI: f64 = 90.0
+    pub defaultUnit: str = "px"
 }
 
-pub fn SVGLoader.new(manager: three.loaders.LoadingManager) -> SVGLoader {
-    return SVGLoader { loader: three.loaders.Loader.new(manager) }
+pub fn SVGLoader.new() -> SVGLoader {
+    return SVGLoader {}
 }
 
-pub fn SVGLoader.default() -> SVGLoader { return SVGLoader {} }
-
-pub fn SVGLoader.setPath(mut l: SVGLoader, path: str) { l.path = path.clone() }
-
-// ---------------------------------------------------------------------------
-// Path data parser
-// ---------------------------------------------------------------------------
-
-fn svg_is_cmd(c: u8) -> bool {
-    return c == 77u8 || c == 109u8 || c == 76u8 || c == 108u8 || c == 72u8 || c == 104u8 || c == 86u8 || c == 118u8 || c == 67u8 || c == 99u8 || c == 83u8 || c == 115u8 || c == 81u8 || c == 113u8 || c == 84u8 || c == 116u8 || c == 65u8 || c == 97u8 || c == 90u8 || c == 122u8
+pub fn SVGLoader.default() -> SVGLoader {
+    return SVGLoader {}
 }
 
-/// `SVGPathDataParser.parse( pathData )` -> command list.
-pub fn parse_path(pathData: str) -> Vec<SVGPathCommand> {
-    let out = Vec.new<SVGPathCommand>()
-    let n = pathData.len()
-    let mut_i: u64 = 0u64
-    let mut_cmd: u8 = 0u8
-    while mut_i < n {
-        let c = pathData.byte(mut_i)
-        if is_ws(c) || c == 44u8 { mut_i += 1u64; continue }
-        if svg_is_cmd(c) {
-            mut_cmd = c
-            mut_i += 1u64
-            if c == 90u8 || c == 122u8 {
-                let t: str = ""
-                t.push_byte(c)
-                out.push(SVGPathCommand { type_: t, args: Vec.new<f64>() })
-                mut_cmd = 0u8
+// ------------------------------------------------------------------ parser state
+
+struct SvgGradientEntry {
+    pub id: str = ""
+    pub type: str = "linearGradient"
+    pub attrs: std.Map<str, str> = std.Map.new()
+    pub has_stops: bool = false
+    pub stops: Vec<SvgGradientStop> = Vec.new()
+    pub href: str = ""
+}
+
+struct SvgParser {
+    pub defaultDPI: f64 = 90.0
+    pub defaultUnit: str = "px"
+    pub paths: Vec<SvgPath> = Vec.new()
+    pub gradients: std.Map<str, SvgGradient> = std.Map.new()
+    pub stylesheets: std.Map<str, std.Map<str, str>> = std.Map.new()
+    pub transformStack: Vec<three.math.Matrix3> = Vec.new()
+    pub currentTransform: three.math.Matrix3 = three.math.Matrix3.IDENTITY
+    pub ids: std.Map<str, XmlElement> = std.Map.new()
+}
+
+// ------------------------------------------------------------------ small helpers
+
+fn svg_byte_char(b: u8) -> str {
+    return std.text.from_utf8_slice([b]) ?? ""
+}
+
+fn svg_is_ws(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+fn svg_is_digit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8
+}
+
+fn svg_is_sign(b: u8) -> bool {
+    return b == 43u8 || b == 45u8
+}
+
+fn svg_is_exp(b: u8) -> bool {
+    return b == 101u8 || b == 69u8
+}
+
+fn svg_parse_num(s: str) -> f64 {
+    let t = s.trim()
+    if t.len() == 0u64 { return 0.0 }
+    match std.num.parse_f64(t) {
+        .Ok(v) => return v
+        .Err(_) => return 0.0
+    }
+}
+
+fn svg_push_i(mut s: str, v: f64) {
+    s.push(std.text.show(std.f64.floor(v + 0.5).to_i64()))
+    s.push(" ")
+}
+
+fn svg_codepoint_str(cp: u64) -> str {
+    if cp < 128u64 { return svg_byte_char(cp.to_u8()) }
+    let b = std.bytes.Bytes.new()
+    if cp < 2048u64 {
+        b.push_byte((192u64 | (cp >> 6u64)).to_u8())
+        b.push_byte((128u64 | (cp & 63u64)).to_u8())
+    } else if cp < 65536u64 {
+        b.push_byte((224u64 | (cp >> 12u64)).to_u8())
+        b.push_byte((128u64 | ((cp >> 6u64) & 63u64)).to_u8())
+        b.push_byte((128u64 | (cp & 63u64)).to_u8())
+    } else {
+        b.push_byte((240u64 | (cp >> 18u64)).to_u8())
+        b.push_byte((128u64 | ((cp >> 12u64) & 63u64)).to_u8())
+        b.push_byte((128u64 | ((cp >> 6u64) & 63u64)).to_u8())
+        b.push_byte((128u64 | (cp & 63u64)).to_u8())
+    }
+    return b.to_str() ?? ""
+}
+
+/// Decode the `&#nn;` / `&#xhh;` / `&amp;` entities of a CSS/XML attribute value.
+fn svg_decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let mut_out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            let semi = s.find_from(";", i + 1u64) ?? 0u64
+            if semi > i && semi - i < 12u64 {
+                let ent = s[i + 1u64..semi]
+                let mut_rep: str = ""
+                let mut_ok = true
+                if ent == "amp" { mut_rep = "&" } else if ent == "lt" { mut_rep = "<" } else if ent == "gt" { mut_rep = ">" } else if ent == "quot" { mut_rep = "\"" } else if ent == "apos" { mut_rep = "'" } else if ent.len() > 1u64 && ent.byte(0u64) == 35u8 {
+                    if ent.len() > 2u64 && (ent.byte(1u64) == 120u8 || ent.byte(1u64) == 88u8) {
+                        match std.num.parse_u64(ent[2u64..ent.len()]) {
+                            .Ok(v) => {
+                                // hex digits only
+                                let mut_hexok = true
+                                let k: u64 = 2u64
+                                while k < ent.len() {
+                                    let c = ent.byte(k)
+                                    let ishex = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+                                    if !ishex { mut_hexok = false }
+                                    k += 1u64
+                                }
+                                if mut_hexok { mut_rep = svg_codepoint_str(v) } else { mut_ok = false }
+                            }
+                            .Err(_) => { mut_ok = false }
+                        }
+                    } else {
+                        match std.num.parse_u64(ent[1u64..ent.len()]) {
+                            .Ok(v) => { mut_rep = svg_codepoint_str(v) }
+                            .Err(_) => { mut_ok = false }
+                        }
+                    }
+                } else {
+                    mut_ok = false
+                }
+                if mut_ok {
+                    mut_out.push(mut_rep)
+                    i = semi + 1u64
+                    continue
+                }
             }
+        }
+        mut_out.push(svg_byte_char(b))
+        i += 1u64
+    }
+    return mut_out
+}
+
+fn svg_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte((c + 32u8).to_u8())
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    return b.to_str() ?? ""
+}
+
+/// `/^\s*currentcolor\s*$/i`
+pub fn svg_is_current_color(s: str) -> bool {
+    return svg_lower(s.trim()) == "currentcolor"
+}
+
+/// Does the fill/stroke string start with `url(`?
+pub fn svg_is_gradient_url(s: str) -> bool {
+    return s.trim().starts_with("url")
+}
+
+/// Parse `url(#id)` -> Some(id) (`GRADIENT_URL_RE`).
+pub fn svg_gradient_url_id(s: str) -> Option<str> {
+    let t = s.trim()
+    if !t.starts_with("url(") { return .None }
+    let open = t.find("(") ?? 0u64
+    let close = t.find(")") ?? 0u64
+    if close <= open || close + 1u64 != t.len() { return .None }
+    let mut_inner = t[open + 1u64..close].trim()
+    if mut_inner.starts_with("\"") || mut_inner.starts_with("'") {
+        mut_inner = mut_inner[1u64..mut_inner.len()].trim()
+    }
+    if mut_inner.len() > 0u64 {
+        let last = mut_inner.byte(mut_inner.len() - 1u64)
+        if last == 34u8 || last == 39u8 {
+            mut_inner = mut_inner[0u64..mut_inner.len() - 1u64].trim()
+        }
+    }
+    if mut_inner.len() == 0u64 || mut_inner.byte(0u64) != 35u8 { return .None }
+    let id = mut_inner[1u64..mut_inner.len()]
+    if id.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let c = id.byte(i)
+        if svg_is_ws(c) || c == 41u8 || c == 39u8 || c == 34u8 { return .None }
+        i += 1u64
+    }
+    return .Some(id)
+}
+
+// ------------------------------------------------------------------ parseFloats
+
+fn svg_flush_number(mut number: str, mut exponent: str, mut result: Vec<f64>) {
+    if number.len() > 0u64 {
+        if exponent.len() == 0u64 {
+            result.push(svg_parse_num(number))
+        } else {
+            result.push(svg_parse_num(number) * std.f64.pow(10.0, svg_parse_num(exponent)))
+        }
+    }
+}
+
+fn svg_flag_position(resultLen: u64, flagPos1: u64, flagPos2: u64, stride: u64) -> bool {
+    if stride == 0u64 { return false }
+    let m = resultLen % stride
+    return m == flagPos1 || m == flagPos2
+}
+
+/// `parseFloats(input, flags, stride)` with flag positions `flagPos1` / `flagPos2`
+/// (pass `flagPos1 = 9999` to disable flag handling).
+pub fn svg_parse_floats_flags(input: str, flagPos1: u64, flagPos2: u64, stride: u64) -> Vec<f64> {
+    let result = Vec.new<f64>()
+    let mut_state: i64 = 0i64 // 0 SEP, 1 INT, 2 FLOAT, 3 EXP
+    let mut_number: str = ""
+    let mut_exponent: str = ""
+    let n = input.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let cur = input.byte(mut_i)
+        if stride > 0u64 && (cur == 48u8 || cur == 49u8) && svg_flag_position(result.len(), flagPos1, flagPos2, stride) {
+            svg_flush_number(mut_number.clone(), mut_exponent.clone(), mut result)
+            mut_number = ""
+            mut_exponent = ""
+            result.push(if cur == 48u8 { 0.0 } else { 1.0 })
+            mut_state = 1i64
+            mut_i += 1u64
             continue
         }
-        // implicit repeat of previous command (M -> L, m -> l)
-        if mut_cmd == 0u8 { mut_i += 1u64; continue }
-        let cmdCh = mut_cmd
-        let mut_isArc = cmdCh == 65u8 || cmdCh == 97u8
-        // read numeric args according to command
-        let want: u64 = svg_cmd_arg_count(cmdCh)
-        let mut_got: u64 = 0u64
-        let args = Vec.new<f64>()
-        while mut_got < want && mut_i < n {
-            let ch = pathData.byte(mut_i)
-            if is_ws(ch) || ch == 44u8 { mut_i += 1u64; continue }
-            if svg_is_cmd(ch) { break }
-            if mut_isArc && (mut_got == 3u64 || mut_got == 4u64) {
-                // arc flags are single characters '0'/'1'
-                args.push(if ch == 49u8 { 1.0 } else { 0.0 })
+        if mut_state == 0i64 {
+            if svg_is_ws(cur) {
                 mut_i += 1u64
-                mut_got += 1u64
                 continue
             }
-            let start = mut_i
-            if ch == 43u8 || ch == 45u8 { mut_i += 1u64 }
-            while mut_i < n && is_digit(pathData.byte(mut_i)) { mut_i += 1u64 }
-            if mut_i < n && pathData.byte(mut_i) == 46u8 {
+            if svg_is_digit(cur) || svg_is_sign(cur) {
+                mut_state = 1i64
+                mut_number = svg_byte_char(cur)
                 mut_i += 1u64
-                while mut_i < n && is_digit(pathData.byte(mut_i)) { mut_i += 1u64 }
+                continue
             }
-            if mut_i < n && (pathData.byte(mut_i) == 101u8 || pathData.byte(mut_i) == 69u8) {
-                let mut_e = mut_i + 1u64
-                if mut_e < n && (pathData.byte(mut_e) == 43u8 || pathData.byte(mut_e) == 45u8) { mut_e += 1u64 }
-                let mut_ed: u64 = 0u64
-                while mut_e < n && is_digit(pathData.byte(mut_e)) { mut_e += 1u64; mut_ed += 1u64 }
-                if mut_ed > 0u64 { mut_i = mut_e }
+            if cur == 46u8 {
+                mut_state = 2i64
+                mut_number = "."
+                mut_i += 1u64
+                continue
             }
-            if mut_i == start { mut_i += 1u64; break }
-            args.push(std.num.parse_f64(pathData[start..mut_i]) ?? 0.0)
-            mut_got += 1u64
+            if cur == 44u8 {
+                mut_i += 1u64
+                continue
+            }
         }
-        if mut_got == 0u64 { continue }
-        // append to the current command (repeat => new implicit command of same kind)
-        let mut_type: str = ""
-        mut_type.push_byte(cmdCh)
-        out.push(SVGPathCommand { type_: mut_type, args: args.clone() })
-        if cmdCh == 77u8 { mut_cmd = 76u8 } else if cmdCh == 109u8 { mut_cmd = 108u8 }
-        // after consuming one full command group, loop repeats (implicit command)
-    }
-    return out
-}
-
-fn svg_cmd_arg_count(c: u8) -> u64 {
-    if c == 77u8 || c == 109u8 || c == 76u8 || c == 108u8 || c == 84u8 || c == 116u8 { return 2u64 }
-    if c == 72u8 || c == 104u8 || c == 86u8 || c == 118u8 { return 1u64 }
-    if c == 67u8 || c == 99u8 { return 6u64 }
-    if c == 83u8 || c == 115u8 || c == 81u8 || c == 113u8 { return 4u64 }
-    if c == 65u8 || c == 97u8 { return 7u64 }
-    return 0u64
-}
-
-fn svg_num_str(v: f64) -> str {
-    let b = std.text.Builder.new()
-    b.push_f64(v)
-    return b.to_str()
-}
-
-// ---------------------------------------------------------------------------
-// Transforms
-// ---------------------------------------------------------------------------
-
-fn svg_parse_matrix_args(s: str) -> Vec<f64> {
-    let out = Vec.new<f64>()
-    let n = s.len()
-    let mut_i: u64 = 0u64
-    while mut_i < n {
-        let c = s.byte(mut_i)
-        if is_ws(c) || c == 44u8 { mut_i += 1u64; continue }
-        let start = mut_i
-        if c == 43u8 || c == 45u8 { mut_i += 1u64 }
-        while mut_i < n && (is_digit(s.byte(mut_i)) || s.byte(mut_i) == 46u8) { mut_i += 1u64 }
-        if mut_i < n && (s.byte(mut_i) == 101u8 || s.byte(mut_i) == 69u8) {
-            mut_i += 1u64
-            if mut_i < n && (s.byte(mut_i) == 43u8 || s.byte(mut_i) == 45u8) { mut_i += 1u64 }
-            while mut_i < n && is_digit(s.byte(mut_i)) { mut_i += 1u64 }
-        }
-        if mut_i == start { mut_i += 1u64; continue }
-        out.push(std.num.parse_f64(s[start..mut_i]) ?? 0.0)
-    }
-    return out
-}
-
-/// `parseTransform( transformString )` -> Matrix4 (identity when empty/unknown).
-pub fn parse_transform(transformString: str) -> three.math.Matrix4 {
-    let m = three.math.Matrix4 { elements: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
-    let n = transformString.len()
-    let mut_i: u64 = 0u64
-    while mut_i < n {
-        // find name
-        while mut_i < n && (is_ws(transformString.byte(mut_i)) || transformString.byte(mut_i) == 44u8) { mut_i += 1u64 }
-        let ns = mut_i
-        while mut_i < n && transformString.byte(mut_i) != 40u8 { mut_i += 1u64 }
-        if mut_i >= n { break }
-        let name = trim(transformString[ns..mut_i])
-        mut_i += 1u64
-        let as0 = mut_i
-        while mut_i < n && transformString.byte(mut_i) != 41u8 { mut_i += 1u64 }
-        let argsStr = transformString[as0..mut_i]
-        if mut_i < n { mut_i += 1u64 }
-        let args = svg_parse_matrix_args(argsStr)
-        let t = three.math.Matrix4 { elements: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
-        let mut_apply = true
-        if name == "matrix" && args.len() >= 6u64 {
-            t.set(args[0u64], args[2u64], 0.0, args[4u64], args[1u64], args[3u64], 0.0, args[5u64], 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-        } else if name == "translate" {
-            let tx = if args.len() > 0u64 { args[0u64] } else { 0.0 }
-            let ty = if args.len() > 1u64 { args[1u64] } else { 0.0 }
-            t.makeTranslation(tx, ty, 0.0)
-        } else if name == "scale" {
-            let sx = if args.len() > 0u64 { args[0u64] } else { 1.0 }
-            let sy = if args.len() > 1u64 { args[1u64] } else { sx }
-            t.makeScale(sx, sy, 1.0)
-        } else if name == "rotate" {
-            let ang = if args.len() > 0u64 { args[0u64] } else { 0.0 }
-            let rad = ang * std.f64.PI / 180.0
-            if args.len() >= 3u64 {
-                let cx = args[1u64]
-                let cy = args[2u64]
-                t.makeTranslation(cx, cy, 0.0)
-                let r = three.math.Matrix4 { elements: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
-                r.makeRotationZ(rad)
-                t.multiply(r)
-                let tr = three.math.Matrix4 { elements: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
-                tr.makeTranslation(-cx, -cy, 0.0)
-                t.multiply(tr)
-            } else {
-                t.makeRotationZ(rad)
+        if mut_state == 1i64 {
+            if svg_is_digit(cur) {
+                mut_number.push(svg_byte_char(cur))
+                mut_i += 1u64
+                continue
             }
-        } else if name == "skewX" {
-            let ang = if args.len() > 0u64 { args[0u64] } else { 0.0 }
-            t.set(1.0, std.f64.tan(ang * std.f64.PI / 180.0), 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-        } else if name == "skewY" {
-            let ang = if args.len() > 0u64 { args[0u64] } else { 0.0 }
-            t.set(1.0, 0.0, 0.0, 0.0, std.f64.tan(ang * std.f64.PI / 180.0), 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            if cur == 46u8 {
+                mut_number.push(".")
+                mut_state = 2i64
+                mut_i += 1u64
+                continue
+            }
+            if svg_is_exp(cur) {
+                mut_state = 3i64
+                mut_i += 1u64
+                continue
+            }
+            if svg_is_sign(cur) && mut_number.len() == 1u64 && svg_is_sign(mut_number.byte(0u64)) {
+                // JS throws here; skip the character
+                mut_i += 1u64
+                continue
+            }
+        }
+        if mut_state == 2i64 {
+            if svg_is_digit(cur) {
+                mut_number.push(svg_byte_char(cur))
+                mut_i += 1u64
+                continue
+            }
+            if svg_is_exp(cur) {
+                mut_state = 3i64
+                mut_i += 1u64
+                continue
+            }
+            if cur == 46u8 && mut_number.len() > 0u64 && mut_number.byte(mut_number.len() - 1u64) == 46u8 {
+                mut_i += 1u64
+                continue
+            }
+        }
+        if mut_state == 3i64 {
+            if svg_is_digit(cur) {
+                mut_exponent.push(svg_byte_char(cur))
+                mut_i += 1u64
+                continue
+            }
+            if svg_is_sign(cur) {
+                if mut_exponent.len() == 0u64 {
+                    mut_exponent.push(svg_byte_char(cur))
+                    mut_i += 1u64
+                    continue
+                }
+                if mut_exponent.len() == 1u64 && svg_is_sign(mut_exponent.byte(0u64)) {
+                    mut_i += 1u64
+                    continue
+                }
+            }
+        }
+        if svg_is_ws(cur) {
+            svg_flush_number(mut_number.clone(), mut_exponent.clone(), mut result)
+            mut_number = ""
+            mut_exponent = ""
+            mut_state = 0i64
+        } else if cur == 44u8 {
+            svg_flush_number(mut_number.clone(), mut_exponent.clone(), mut result)
+            mut_number = ""
+            mut_exponent = ""
+            mut_state = 0i64
+        } else if svg_is_sign(cur) {
+            svg_flush_number(mut_number.clone(), mut_exponent.clone(), mut result)
+            mut_number = svg_byte_char(cur)
+            mut_exponent = ""
+            mut_state = 1i64
+        } else if cur == 46u8 {
+            svg_flush_number(mut_number.clone(), mut_exponent.clone(), mut result)
+            mut_number = "."
+            mut_exponent = ""
+            mut_state = 2i64
         } else {
-            mut_apply = false
+            // JS throws SyntaxError; skip the character
         }
-        if mut_apply { m.multiply(t) }
+        mut_i += 1u64
     }
-    return m
+    svg_flush_number(mut_number.clone(), mut_exponent.clone(), mut result)
+    return result
 }
 
-// ---------------------------------------------------------------------------
-// Path normalization + transform
-// ---------------------------------------------------------------------------
-
-fn svg_cmd_is_rel(t: str) -> bool {
-    return t.len() > 0u64 && t.byte(0u64) >= 97u8 && t.byte(0u64) <= 122u8
+/// `parseFloats(input)` without flags.
+pub fn svg_parse_floats(input: str) -> Vec<f64> {
+    return svg_parse_floats_flags(input, 9999u64, 9999u64, 0u64)
 }
 
-fn svg_cmd_upper(t: str) -> str {
-    let o: str = ""
-    if t.len() > 0u64 { o.push_byte(to_upper(t.clone()).byte(0u64)) }
-    return o
+// ------------------------------------------------------------------ units
+
+fn svg_unit_conversion(from: str, to: str) -> f64 {
+    if from == "mm" {
+        if to == "mm" { return 1.0 } else if to == "cm" { return 0.1 } else if to == "in" { return 1.0 / 25.4 } else if to == "pt" { return 72.0 / 25.4 } else if to == "pc" { return 6.0 / 25.4 } else if to == "px" { return -1.0 }
+    } else if from == "cm" {
+        if to == "mm" { return 10.0 } else if to == "cm" { return 1.0 } else if to == "in" { return 1.0 / 2.54 } else if to == "pt" { return 72.0 / 2.54 } else if to == "pc" { return 6.0 / 2.54 } else if to == "px" { return -1.0 }
+    } else if from == "in" {
+        if to == "mm" { return 25.4 } else if to == "cm" { return 2.54 } else if to == "in" { return 1.0 } else if to == "pt" { return 72.0 } else if to == "pc" { return 6.0 } else if to == "px" { return -1.0 }
+    } else if from == "pt" {
+        if to == "mm" { return 25.4 / 72.0 } else if to == "cm" { return 2.54 / 72.0 } else if to == "in" { return 1.0 / 72.0 } else if to == "pt" { return 1.0 } else if to == "pc" { return 6.0 / 72.0 } else if to == "px" { return -1.0 }
+    } else if from == "pc" {
+        if to == "mm" { return 25.4 / 6.0 } else if to == "cm" { return 2.54 / 6.0 } else if to == "in" { return 1.0 / 6.0 } else if to == "pt" { return 72.0 / 6.0 } else if to == "pc" { return 1.0 } else if to == "px" { return -1.0 }
+    } else if from == "px" {
+        if to == "px" { return 1.0 }
+    }
+    return 1.0
 }
 
-/// Converts a path to absolute commands; H/V -> L, S -> C, T -> Q, implicit M->L handled
-/// by `parse_path`. Arcs keep their arguments (endpoints made absolute).
-pub fn path_to_absolute(commands: Vec<SVGPathCommand>) -> Vec<SVGPathCommand> {
-    let out = Vec.new<SVGPathCommand>()
-    let cx: f64 = 0.0
-    let cy: f64 = 0.0
-    let sx: f64 = 0.0
-    let sy: f64 = 0.0
-    for i in 0..commands.len() {
-        let c = commands[i]
-        let up = svg_cmd_upper(c.type_.clone())
-        let rel = svg_cmd_is_rel(c.type_.clone())
-        let a = c.args
-        let n = SVGPathCommand { type_: up.clone(), args: Vec.new<f64>() }
-        if up == "M" || up == "L" || up == "T" {
-            if a.len() >= 2u64 {
-                let x = if rel { cx + a[0u64] } else { a[0u64] }
-                let y = if rel { cy + a[1u64] } else { a[1u64] }
-                n.args.push(x)
-                n.args.push(y)
-                cx = x
-                cy = y
-                if up == "M" { sx = x; sy = y }
-            }
-        } else if up == "H" {
-            if a.len() >= 1u64 {
-                let x = if rel { cx + a[0u64] } else { a[0u64] }
-                n.type_ = "L"
-                n.args.push(x)
-                n.args.push(cy)
-                cx = x
-            }
-        } else if up == "V" {
-            if a.len() >= 1u64 {
-                let y = if rel { cy + a[0u64] } else { a[0u64] }
-                n.type_ = "L"
-                n.args.push(cx)
-                n.args.push(y)
-                cy = y
-            }
-        } else if up == "C" {
-            if a.len() >= 6u64 {
-                let mut_x1 = a[0u64]
-                let mut_y1 = a[1u64]
-                let mut_x2 = a[2u64]
-                let mut_y2 = a[3u64]
-                let mut_x = a[4u64]
-                let mut_y = a[5u64]
-                if rel {
-                    mut_x1 += cx; mut_y1 += cy; mut_x2 += cx; mut_y2 += cy; mut_x += cx; mut_y += cy
+/// `parseFloatWithUnits(string)`.
+pub fn svg_parse_float_with_units(s: str, defaultUnit: str, defaultDPI: f64) -> f64 {
+    let mut_text = s.trim()
+    let mut_theUnit: str = "px"
+    let units = ["mm", "cm", "in", "pt", "pc", "px"]
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if mut_text.ends_with(u) {
+            mut_theUnit = u
+            mut_text = mut_text[0u64..mut_text.len() - u.len()]
+            break
+        }
+        i += 1u64
+    }
+    let mut_scale: f64 = 1.0
+    if mut_theUnit == "px" && defaultUnit != "px" {
+        mut_scale = svg_unit_conversion("in", defaultUnit) / defaultDPI
+    } else {
+        mut_scale = svg_unit_conversion(mut_theUnit, defaultUnit)
+        if mut_scale < 0.0 {
+            mut_scale = svg_unit_conversion(mut_theUnit, "in") * defaultDPI
+        }
+    }
+    return mut_scale * svg_parse_num(mut_text)
+}
+
+// ------------------------------------------------------------------ transforms
+
+fn svg_identity() -> three.math.Matrix3 {
+    return three.math.Matrix3.IDENTITY
+}
+
+/// `parseTransformString(text, transform)`: applies each `name(args)` in reverse order
+/// by premultiplying into `transform`.
+pub fn svg_parse_transform_string(text: str, mut transform: three.math.Matrix3) -> three.math.Matrix3 {
+    let parts = text.split(")")
+    let mut_tIndex = parts.len().to_i64() - 1i64
+    while mut_tIndex >= 0i64 {
+        let raw = parts[mut_tIndex.to_u64()].trim()
+        if raw.len() > 0u64 {
+            let openParPos = raw.find("(") ?? 999999u64
+            if openParPos > 0u64 && openParPos < raw.len() {
+                let mut_start: u64 = 0u64
+                if mut_tIndex > 0i64 && raw.byte(0u64) == 44u8 { mut_start = 1u64 }
+                let transformType = raw[mut_start..openParPos].trim()
+                let array = svg_parse_floats(raw[openParPos + 1u64..raw.len()])
+                let mut_current = svg_identity()
+                if transformType == "translate" {
+                    if array.len() >= 1u64 {
+                        let tx = array[0]
+                        let mut_ty: f64 = 0.0
+                        if array.len() >= 2u64 { mut_ty = array[1] }
+                        mut_current.makeTranslation(tx, mut_ty)
+                    }
+                } else if transformType == "rotate" {
+                    if array.len() >= 1u64 {
+                        let mut_cx: f64 = 0.0
+                        let mut_cy: f64 = 0.0
+                        let angle = array[0] * std.f64.PI / 180.0
+                        if array.len() >= 3u64 {
+                            mut_cx = array[1]
+                            mut_cy = array[2]
+                        }
+                        let mut_t1 = svg_identity()
+                        mut_t1.makeTranslation(-mut_cx, -mut_cy)
+                        let mut_t2 = svg_identity()
+                        mut_t2.makeRotation(angle)
+                        let mut_t3 = svg_identity()
+                        mut_t3.multiplyMatrices(mut_t2, mut_t1)
+                        let mut_t4 = svg_identity()
+                        mut_t4.makeTranslation(mut_cx, mut_cy)
+                        mut_current.multiplyMatrices(mut_t4, mut_t3)
+                    }
+                } else if transformType == "scale" {
+                    if array.len() >= 1u64 {
+                        let scaleX = array[0]
+                        let mut_scaleY = scaleX
+                        if array.len() >= 2u64 { mut_scaleY = array[1] }
+                        mut_current.makeScale(scaleX, mut_scaleY)
+                    }
+                } else if transformType == "skewX" {
+                    if array.len() == 1u64 {
+                        mut_current.set(
+                            1.0, std.f64.tan(array[0] * std.f64.PI / 180.0), 0.0,
+                            0.0, 1.0, 0.0,
+                            0.0, 0.0, 1.0
+                        )
+                    }
+                } else if transformType == "skewY" {
+                    if array.len() == 1u64 {
+                        mut_current.set(
+                            1.0, 0.0, 0.0,
+                            std.f64.tan(array[0] * std.f64.PI / 180.0), 1.0, 0.0,
+                            0.0, 0.0, 1.0
+                        )
+                    }
+                } else if transformType == "matrix" {
+                    if array.len() == 6u64 {
+                        mut_current.set(
+                            array[0], array[2], array[4],
+                            array[1], array[3], array[5],
+                            0.0, 0.0, 1.0
+                        )
+                    }
                 }
-                n.args.push(mut_x1); n.args.push(mut_y1); n.args.push(mut_x2); n.args.push(mut_y2); n.args.push(mut_x); n.args.push(mut_y)
-                cx = mut_x
-                cy = mut_y
+                transform.premultiply(mut_current)
             }
-        } else if up == "S" || up == "Q" {
-            if a.len() >= 4u64 {
-                let mut_x1 = a[0u64]
-                let mut_y1 = a[1u64]
-                let mut_x = a[2u64]
-                let mut_y = a[3u64]
-                if rel {
-                    mut_x1 += cx; mut_y1 += cy; mut_x += cx; mut_y += cy
+        }
+        mut_tIndex -= 1i64
+    }
+    return transform
+}
+
+fn svg_is_transform_flipped(m: three.math.Matrix3) -> bool {
+    let te = m.elements
+    return te[0] * te[4] - te[1] * te[3] < 0.0
+}
+
+fn svg_get_transform_scale_x(m: three.math.Matrix3) -> f64 {
+    let te = m.elements
+    return std.f64.sqrt(te[0] * te[0] + te[1] * te[1])
+}
+
+fn svg_get_transform_scale_y(m: three.math.Matrix3) -> f64 {
+    let te = m.elements
+    return std.f64.sqrt(te[3] * te[3] + te[4] * te[4])
+}
+
+fn svg_is_transform_skewed(m: three.math.Matrix3) -> bool {
+    let te = m.elements
+    let basisDot = te[0] * te[3] + te[1] * te[4]
+    if basisDot == 0.0 { return false }
+    let sx = svg_get_transform_scale_x(m)
+    let sy = svg_get_transform_scale_y(m)
+    return std.f64.abs(basisDot / (sx * sy)) > std.f64.EPSILON
+}
+
+/// `getTransformScale(m)`: sqrt(|det|).
+pub fn svg_get_transform_scale(m: three.math.Matrix3) -> f64 {
+    let te = m.elements
+    let det = te[0] * te[4] - te[1] * te[3]
+    return std.f64.sqrt(std.f64.abs(det))
+}
+
+pub fn svg_eigen_decomposition(A: f64, B: f64, C: f64) -> SvgEigen {
+    let e = SvgEigen {}
+    let mut_rt1: f64 = 0.0
+    let mut_rt2: f64 = 0.0
+    let mut_cs: f64 = 0.0
+    let mut_sn: f64 = 0.0
+    let sm = A + C
+    let df = A - C
+    let rt = std.f64.sqrt(df * df + 4.0 * B * B)
+    if sm > 0.0 {
+        mut_rt1 = 0.5 * (sm + rt)
+        let t = 1.0 / mut_rt1
+        mut_rt2 = A * t * C - B * t * B
+    } else if sm < 0.0 {
+        mut_rt2 = 0.5 * (sm - rt)
+    } else {
+        mut_rt1 = 0.5 * rt
+        mut_rt2 = -0.5 * rt
+    }
+    if df > 0.0 {
+        mut_cs = df + rt
+    } else {
+        mut_cs = df - rt
+    }
+    if std.f64.abs(mut_cs) > 2.0 * std.f64.abs(B) {
+        let t = -2.0 * B / mut_cs
+        mut_sn = 1.0 / std.f64.sqrt(1.0 + t * t)
+        mut_cs = t * mut_sn
+    } else if std.f64.abs(B) == 0.0 {
+        mut_cs = 1.0
+        mut_sn = 0.0
+    } else {
+        let t = -0.5 * mut_cs / B
+        mut_cs = 1.0 / std.f64.sqrt(1.0 + t * t)
+        mut_sn = t * mut_cs
+    }
+    if df > 0.0 {
+        let t = mut_cs
+        mut_cs = -mut_sn
+        mut_sn = t
+    }
+    e.rt1 = mut_rt1
+    e.rt2 = mut_rt2
+    e.cs = mut_cs
+    e.sn = mut_sn
+    return e
+}
+
+fn svg_apply_matrix3_vec2(v: three.math.Vector2, m: three.math.Matrix3) -> three.math.Vector2 {
+    let e = m.elements
+    let x = v.x
+    let y = v.y
+    return three.math.Vector2.new(e[0] * x + e[3] * y + e[6], e[1] * x + e[4] * y + e[7])
+}
+
+fn svg_transform_ellipse_generic(mut curve: three.extras.EllipseCurve, m: three.math.Matrix3) {
+    let a = curve.xRadius
+    let b = curve.yRadius
+    let cosTheta = std.f64.cos(curve.aRotation)
+    let sinTheta = std.f64.sin(curve.aRotation)
+    let v1 = three.math.Vector3.new(a * cosTheta, a * sinTheta, 0.0)
+    let v2 = three.math.Vector3.new(-b * sinTheta, b * cosTheta, 0.0)
+    let f1 = v1.applyMatrix3(m)
+    let f2 = v2.applyMatrix3(m)
+    let mut_mF = svg_identity()
+    mut_mF.set(
+        f1.x, f2.x, 0.0,
+        f1.y, f2.y, 0.0,
+        0.0, 0.0, 1.0
+    )
+    let mut_mFInv = svg_identity()
+    mut_mFInv.to_copy(mut_mF)
+    mut_mFInv.invert()
+    let mut_mFInvT = svg_identity()
+    mut_mFInvT.to_copy(mut_mFInv)
+    mut_mFInvT.transpose()
+    let mut_mQ = svg_identity()
+    mut_mQ.to_copy(mut_mFInvT)
+    mut_mQ.multiply(mut_mFInv)
+    let mQe = mut_mQ.elements
+    let ed = svg_eigen_decomposition(mQe[0], mQe[1], mQe[4])
+    let rt1sqrt = std.f64.sqrt(ed.rt1)
+    let rt2sqrt = std.f64.sqrt(ed.rt2)
+    curve.xRadius = 1.0 / rt1sqrt
+    curve.yRadius = 1.0 / rt2sqrt
+    curve.aRotation = std.f64.atan2(ed.sn, ed.cs)
+    let isFullEllipse = (curve.aEndAngle - curve.aStartAngle) % (2.0 * std.f64.PI) < std.f64.EPSILON
+    if !isFullEllipse {
+        let mut_mDsqrt = svg_identity()
+        mut_mDsqrt.set(
+            rt1sqrt, 0.0, 0.0,
+            0.0, rt2sqrt, 0.0,
+            0.0, 0.0, 1.0
+        )
+        let mut_mRT = svg_identity()
+        mut_mRT.set(
+            ed.cs, ed.sn, 0.0,
+            -ed.sn, ed.cs, 0.0,
+            0.0, 0.0, 1.0
+        )
+        let mut_mDRF = svg_identity()
+        mut_mDRF.to_copy(mut_mDsqrt)
+        mut_mDRF.multiply(mut_mRT)
+        mut_mDRF.multiply(m)
+        let mDRF = mut_mDRF
+        let startAngle = svg_transform_angle(curve.aStartAngle, mDRF)
+        let endAngle = svg_transform_angle(curve.aEndAngle, mDRF)
+        curve.aStartAngle = startAngle
+        curve.aEndAngle = endAngle
+        if svg_is_transform_flipped(m) {
+            curve.aClockwise = !curve.aClockwise
+        }
+    }
+}
+
+fn svg_transform_angle(phi: f64, m: three.math.Matrix3) -> f64 {
+    let v = three.math.Vector3.new(std.f64.cos(phi), std.f64.sin(phi), 0.0)
+    let r = v.applyMatrix3(m)
+    return std.f64.atan2(r.y, r.x)
+}
+
+fn svg_transform_ellipse_no_skew(mut curve: three.extras.EllipseCurve, m: three.math.Matrix3) {
+    let sx = svg_get_transform_scale_x(m)
+    let sy = svg_get_transform_scale_y(m)
+    curve.xRadius *= sx
+    curve.yRadius *= sy
+    let te = m.elements
+    let theta = if sx > std.f64.EPSILON { std.f64.atan2(te[1], te[0]) } else { std.f64.atan2(-te[3], te[4]) }
+    curve.aRotation += theta
+    if svg_is_transform_flipped(m) {
+        curve.aStartAngle *= -1.0
+        curve.aEndAngle *= -1.0
+        curve.aClockwise = !curve.aClockwise
+    }
+}
+
+/// `transformPath(path, m)`: apply an affine matrix to every curve of a ShapePath.
+pub fn svg_transform_path(mut path: three.extras.ShapePath, m: three.math.Matrix3) {
+    let si: u64 = 0u64
+    while si < path.subPaths.len() {
+        let ci: u64 = 0u64
+        while ci < path.subPaths[si].base.curves.len() {
+            match path.subPaths[si].base.curves[ci].kind {
+                .Line(lc) => {
+                    let mut_c = lc.clone()
+                    mut_c.v1 = svg_apply_matrix3_vec2(mut_c.v1, m)
+                    mut_c.v2 = svg_apply_matrix3_vec2(mut_c.v2, m)
+                    path.subPaths[si].base.curves[ci].kind = .Line(mut_c)
                 }
-                n.args.push(mut_x1); n.args.push(mut_y1); n.args.push(mut_x); n.args.push(mut_y)
-                cx = mut_x
-                cy = mut_y
+                .CubicBezier(cb) => {
+                    let mut_c = cb.clone()
+                    mut_c.v0 = svg_apply_matrix3_vec2(mut_c.v0, m)
+                    mut_c.v1 = svg_apply_matrix3_vec2(mut_c.v1, m)
+                    mut_c.v2 = svg_apply_matrix3_vec2(mut_c.v2, m)
+                    mut_c.v3 = svg_apply_matrix3_vec2(mut_c.v3, m)
+                    path.subPaths[si].base.curves[ci].kind = .CubicBezier(mut_c)
+                }
+                .QuadraticBezier(qb) => {
+                    let mut_c = qb.clone()
+                    mut_c.v0 = svg_apply_matrix3_vec2(mut_c.v0, m)
+                    mut_c.v1 = svg_apply_matrix3_vec2(mut_c.v1, m)
+                    mut_c.v2 = svg_apply_matrix3_vec2(mut_c.v2, m)
+                    path.subPaths[si].base.curves[ci].kind = .QuadraticBezier(mut_c)
+                }
+                .Ellipse(ec) => {
+                    let mut_c = ec.clone()
+                    let center = svg_apply_matrix3_vec2(three.math.Vector2.new(mut_c.aX, mut_c.aY), m)
+                    mut_c.aX = center.x
+                    mut_c.aY = center.y
+                    if svg_is_transform_skewed(m) {
+                        svg_transform_ellipse_generic(mut_c, m)
+                    } else {
+                        svg_transform_ellipse_no_skew(mut_c, m)
+                    }
+                    path.subPaths[si].base.curves[ci].kind = .Ellipse(mut_c)
+                }
+                _ => {}
             }
-        } else if up == "A" {
-            if a.len() >= 7u64 {
-                let mut_x = a[5u64]
-                let mut_y = a[6u64]
-                if rel { mut_x += cx; mut_y += cy }
-                n.args.push(a[0u64]); n.args.push(a[1u64]); n.args.push(a[2u64]); n.args.push(a[3u64]); n.args.push(a[4u64]); n.args.push(mut_x); n.args.push(mut_y)
-                cx = mut_x
-                cy = mut_y
-            }
-        } else if up == "Z" {
-            cx = sx
-            cy = sy
+            ci += 1u64
         }
-        out.push(n)
+        si += 1u64
     }
-    return out
 }
 
-fn svg_xf(m: three.math.Matrix4, x: f64, y: f64) -> (f64, f64) {
-    let e = m.elements
-    return (e[0u64] * x + e[4u64] * y + e[12u64], e[1u64] * x + e[5u64] * y + e[13u64])
+// ------------------------------------------------------------------ path node parsers
+
+fn svg_get_reflection(a: f64, b: f64) -> f64 {
+    return a - (b - a)
 }
 
-/// Applies a matrix to absolute commands (endpoints/control points transformed; arc
-/// radii are scaled by the matrix's X/Y scale magnitudes — documented approximation).
-pub fn apply_transform_to_path(commands: Vec<SVGPathCommand>, m: three.math.Matrix4) -> Vec<SVGPathCommand> {
-    let abs = path_to_absolute(commands)
-    let out = Vec.new<SVGPathCommand>()
-    let e = m.elements
-    let scaleX = std.f64.sqrt(e[0u64] * e[0u64] + e[1u64] * e[1u64])
-    let scaleY = std.f64.sqrt(e[4u64] * e[4u64] + e[5u64] * e[5u64])
-    for i in 0..abs.len() {
-        let c = abs[i]
-        let n = SVGPathCommand { type_: c.type_.clone(), args: Vec.new<f64>() }
-        let a = c.args
-        if c.type_ == "M" || c.type_ == "L" || c.type_ == "T" {
-            if a.len() >= 2u64 {
-                let p = svg_xf(m, a[0u64], a[1u64])
-                n.args.push(p.0); n.args.push(p.1)
+fn svg_cur_index(sp: three.extras.ShapePath) -> Option<u64> {
+    return sp.currentPath
+}
+
+fn svg_set_autoclose(mut sp: three.extras.ShapePath, v: bool) {
+    match sp.currentPath {
+        .Some(i) => sp.subPaths[i].base.autoClose = v
+        .None => {}
+    }
+}
+
+fn svg_cur_curves_len(sp: three.extras.ShapePath) -> u64 {
+    match sp.currentPath {
+        .Some(i) => return sp.subPaths[i].base.curves.len()
+        .None => return 0u64
+    }
+}
+
+fn svg_set_current_point(mut sp: three.extras.ShapePath, x: f64, y: f64) {
+    match sp.currentPath {
+        .Some(i) => sp.subPaths[i].currentPoint.set(x, y)
+        .None => {}
+    }
+}
+
+fn svg_svg_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy
+    let len = std.f64.sqrt(ux * ux + uy * uy) * std.f64.sqrt(vx * vx + vy * vy)
+    let mut_ang = std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, dot / len)))
+    if ux * vy - uy * vx < 0.0 { mut_ang = -mut_ang }
+    return mut_ang
+}
+
+/// `parseArcCommand(path, rx, ry, x_axis_rotation, large_arc_flag, sweep_flag, start, end)`.
+fn svg_parse_arc_command(mut sp: three.extras.ShapePath, rxIn: f64, ryIn: f64, xAxisRotationIn: f64, largeArcFlag: f64, sweepFlag: f64, start: three.math.Vector2, end: three.math.Vector2) {
+    if rxIn == 0.0 || ryIn == 0.0 {
+        three.extras.ShapePath.lineTo(mut sp, end.x, end.y)
+        return
+    }
+    let xAxisRotation = xAxisRotationIn * std.f64.PI / 180.0
+    let mut_rx = std.f64.abs(rxIn)
+    let mut_ry = std.f64.abs(ryIn)
+    let dx2 = (start.x - end.x) / 2.0
+    let dy2 = (start.y - end.y) / 2.0
+    let x1p = std.f64.cos(xAxisRotation) * dx2 + std.f64.sin(xAxisRotation) * dy2
+    let y1p = -std.f64.sin(xAxisRotation) * dx2 + std.f64.cos(xAxisRotation) * dy2
+    let mut_rxs = mut_rx * mut_rx
+    let mut_rys = mut_ry * mut_ry
+    let x1ps = x1p * x1p
+    let y1ps = y1p * y1p
+    let cr = x1ps / mut_rxs + y1ps / mut_rys
+    if cr > 1.0 {
+        let s = std.f64.sqrt(cr)
+        mut_rx = s * mut_rx
+        mut_ry = s * mut_ry
+        mut_rxs = mut_rx * mut_rx
+        mut_rys = mut_ry * mut_ry
+    }
+    let dq = mut_rxs * y1ps + mut_rys * x1ps
+    let pq = (mut_rxs * mut_rys - dq) / dq
+    let mut_q = std.f64.sqrt(std.f64.max(0.0, pq))
+    if largeArcFlag == sweepFlag { mut_q = -mut_q }
+    let cxp = mut_q * mut_rx * y1p / mut_ry
+    let cyp = -mut_q * mut_ry * x1p / mut_rx
+    let cx = std.f64.cos(xAxisRotation) * cxp - std.f64.sin(xAxisRotation) * cyp + (start.x + end.x) / 2.0
+    let cy = std.f64.sin(xAxisRotation) * cxp + std.f64.cos(xAxisRotation) * cyp + (start.y + end.y) / 2.0
+    let theta = svg_svg_angle(1.0, 0.0, (x1p - cxp) / mut_rx, (y1p - cyp) / mut_ry)
+    let delta = svg_svg_angle((x1p - cxp) / mut_rx, (y1p - cyp) / mut_ry, (-x1p - cxp) / mut_rx, (-y1p - cyp) / mut_ry) % (std.f64.PI * 2.0)
+    match sp.currentPath {
+        .Some(i) => {
+            let mut_sub = sp.subPaths[i].clone()
+            three.extras.Path.absellipse(mut mut_sub, cx, cy, mut_rx, mut_ry, theta, theta + delta, sweepFlag == 0.0, xAxisRotation)
+            sp.subPaths[i] = mut_sub
+        }
+        .None => {}
+    }
+}
+
+/// `parsePathNode(node)`: the SVG `d` attribute -> ShapePath (all 20 path commands).
+pub fn svg_parse_path_data(d: str) -> Option<three.extras.ShapePath> {
+    if d == "" || d == "none" { return .None }
+    let path = three.extras.ShapePath.new()
+    let point = three.math.Vector2.zero()
+    let control = three.math.Vector2.zero()
+    let firstPoint = three.math.Vector2.zero()
+    let mut_isPathClosed = false
+    // command = /[a-df-z][^a-df-z]*/ig
+    let commands = Vec.new<str>()
+    let mut_cur: str = ""
+    let mut_hasCur = false
+    let i0: u64 = 0u64
+    while i0 < d.len() {
+        let c = d.byte(i0)
+        let isLetter = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let isCmd = isLetter && !(c == 101u8 || c == 69u8)
+        if isCmd {
+            if mut_hasCur { commands.push(mut_cur.clone()) }
+            mut_cur = svg_char_from(d, i0)
+            mut_hasCur = true
+        } else if mut_hasCur {
+            mut_cur.push(svg_byte_char(c))
+        }
+        i0 += 1u64
+    }
+    if mut_hasCur { commands.push(mut_cur.clone()) }
+
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        let command = commands[ci]
+        let typeChar = command.byte(0u64)
+        let data = command[1u64..command.len()].trim()
+        if mut_isPathClosed {
+            if typeChar != 77u8 && typeChar != 109u8 && typeChar != 90u8 && typeChar != 122u8 {
+                three.extras.ShapePath.moveTo(mut path, firstPoint.x, firstPoint.y)
             }
-        } else if c.type_ == "C" {
-            if a.len() >= 6u64 {
-                let p1 = svg_xf(m, a[0u64], a[1u64])
-                let p2 = svg_xf(m, a[2u64], a[3u64])
-                let p3 = svg_xf(m, a[4u64], a[5u64])
-                n.args.push(p1.0); n.args.push(p1.1); n.args.push(p2.0); n.args.push(p2.1); n.args.push(p3.0); n.args.push(p3.1)
+            mut_isPathClosed = false
+        }
+        if typeChar == 77u8 { // M
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 1u64 < numbers.len() {
+                point.x = numbers[mut_j]
+                point.y = numbers[mut_j + 1u64]
+                control.x = point.x
+                control.y = point.y
+                if mut_j == 0u64 {
+                    three.extras.ShapePath.moveTo(mut path, point.x, point.y)
+                    firstPoint.set(point.x, point.y)
+                } else {
+                    three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                }
+                mut_j += 2u64
             }
-        } else if c.type_ == "S" || c.type_ == "Q" {
-            if a.len() >= 4u64 {
-                let p1 = svg_xf(m, a[0u64], a[1u64])
-                let p2 = svg_xf(m, a[2u64], a[3u64])
-                n.args.push(p1.0); n.args.push(p1.1); n.args.push(p2.0); n.args.push(p2.1)
+        } else if typeChar == 72u8 { // H
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j < numbers.len() {
+                point.x = numbers[mut_j]
+                control.x = point.x
+                control.y = point.y
+                three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                mut_j += 1u64
             }
-        } else if c.type_ == "A" {
-            if a.len() >= 7u64 {
-                let p = svg_xf(m, a[5u64], a[6u64])
-                n.args.push(a[0u64] * scaleX); n.args.push(a[1u64] * scaleY); n.args.push(a[2u64]); n.args.push(a[3u64]); n.args.push(a[4u64]); n.args.push(p.0); n.args.push(p.1)
+        } else if typeChar == 86u8 { // V
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j < numbers.len() {
+                point.y = numbers[mut_j]
+                control.x = point.x
+                control.y = point.y
+                three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                mut_j += 1u64
+            }
+        } else if typeChar == 76u8 { // L
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 1u64 < numbers.len() {
+                point.x = numbers[mut_j]
+                point.y = numbers[mut_j + 1u64]
+                control.x = point.x
+                control.y = point.y
+                three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                mut_j += 2u64
+            }
+        } else if typeChar == 67u8 { // C
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 5u64 < numbers.len() {
+                three.extras.ShapePath.bezierCurveTo(mut path, numbers[mut_j], numbers[mut_j + 1u64], numbers[mut_j + 2u64], numbers[mut_j + 3u64], numbers[mut_j + 4u64], numbers[mut_j + 5u64])
+                control.x = numbers[mut_j + 2u64]
+                control.y = numbers[mut_j + 3u64]
+                point.x = numbers[mut_j + 4u64]
+                point.y = numbers[mut_j + 5u64]
+                mut_j += 6u64
+            }
+        } else if typeChar == 83u8 { // S
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 3u64 < numbers.len() {
+                let rx = svg_get_reflection(point.x, control.x)
+                let ry = svg_get_reflection(point.y, control.y)
+                three.extras.ShapePath.bezierCurveTo(mut path, rx, ry, numbers[mut_j], numbers[mut_j + 1u64], numbers[mut_j + 2u64], numbers[mut_j + 3u64])
+                control.x = numbers[mut_j]
+                control.y = numbers[mut_j + 1u64]
+                point.x = numbers[mut_j + 2u64]
+                point.y = numbers[mut_j + 3u64]
+                mut_j += 4u64
+            }
+        } else if typeChar == 81u8 { // Q
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 3u64 < numbers.len() {
+                three.extras.ShapePath.quadraticCurveTo(mut path, numbers[mut_j], numbers[mut_j + 1u64], numbers[mut_j + 2u64], numbers[mut_j + 3u64])
+                control.x = numbers[mut_j]
+                control.y = numbers[mut_j + 1u64]
+                point.x = numbers[mut_j + 2u64]
+                point.y = numbers[mut_j + 3u64]
+                mut_j += 4u64
+            }
+        } else if typeChar == 84u8 { // T
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 1u64 < numbers.len() {
+                let rx = svg_get_reflection(point.x, control.x)
+                let ry = svg_get_reflection(point.y, control.y)
+                three.extras.ShapePath.quadraticCurveTo(mut path, rx, ry, numbers[mut_j], numbers[mut_j + 1u64])
+                control.x = rx
+                control.y = ry
+                point.x = numbers[mut_j]
+                point.y = numbers[mut_j + 1u64]
+                mut_j += 2u64
+            }
+        } else if typeChar == 65u8 { // A
+            let numbers = svg_parse_floats_flags(data, 3u64, 4u64, 7u64)
+            let mut_j: u64 = 0u64
+            while mut_j + 6u64 < numbers.len() {
+                if numbers[mut_j + 5u64] == point.x && numbers[mut_j + 6u64] == point.y {
+                    mut_j += 7u64
+                    continue
+                }
+                let start = point.clone()
+                point.x = numbers[mut_j + 5u64]
+                point.y = numbers[mut_j + 6u64]
+                control.x = point.x
+                control.y = point.y
+                svg_parse_arc_command(mut path, numbers[mut_j], numbers[mut_j + 1u64], numbers[mut_j + 2u64], numbers[mut_j + 3u64], numbers[mut_j + 4u64], start, point.clone())
+                mut_j += 7u64
+            }
+        } else if typeChar == 109u8 { // m
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 1u64 < numbers.len() {
+                point.x += numbers[mut_j]
+                point.y += numbers[mut_j + 1u64]
+                control.x = point.x
+                control.y = point.y
+                if mut_j == 0u64 {
+                    three.extras.ShapePath.moveTo(mut path, point.x, point.y)
+                    firstPoint.set(point.x, point.y)
+                } else {
+                    three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                }
+                mut_j += 2u64
+            }
+        } else if typeChar == 104u8 { // h
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j < numbers.len() {
+                point.x += numbers[mut_j]
+                control.x = point.x
+                control.y = point.y
+                three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                mut_j += 1u64
+            }
+        } else if typeChar == 118u8 { // v
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j < numbers.len() {
+                point.y += numbers[mut_j]
+                control.x = point.x
+                control.y = point.y
+                three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                mut_j += 1u64
+            }
+        } else if typeChar == 108u8 { // l
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 1u64 < numbers.len() {
+                point.x += numbers[mut_j]
+                point.y += numbers[mut_j + 1u64]
+                control.x = point.x
+                control.y = point.y
+                three.extras.ShapePath.lineTo(mut path, point.x, point.y)
+                mut_j += 2u64
+            }
+        } else if typeChar == 99u8 { // c
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 5u64 < numbers.len() {
+                three.extras.ShapePath.bezierCurveTo(mut path, point.x + numbers[mut_j], point.y + numbers[mut_j + 1u64], point.x + numbers[mut_j + 2u64], point.y + numbers[mut_j + 3u64], point.x + numbers[mut_j + 4u64], point.y + numbers[mut_j + 5u64])
+                control.x = point.x + numbers[mut_j + 2u64]
+                control.y = point.y + numbers[mut_j + 3u64]
+                point.x += numbers[mut_j + 4u64]
+                point.y += numbers[mut_j + 5u64]
+                mut_j += 6u64
+            }
+        } else if typeChar == 115u8 { // s
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 3u64 < numbers.len() {
+                let rx = svg_get_reflection(point.x, control.x)
+                let ry = svg_get_reflection(point.y, control.y)
+                three.extras.ShapePath.bezierCurveTo(mut path, rx, ry, point.x + numbers[mut_j], point.y + numbers[mut_j + 1u64], point.x + numbers[mut_j + 2u64], point.y + numbers[mut_j + 3u64])
+                control.x = point.x + numbers[mut_j]
+                control.y = point.y + numbers[mut_j + 1u64]
+                point.x += numbers[mut_j + 2u64]
+                point.y += numbers[mut_j + 3u64]
+                mut_j += 4u64
+            }
+        } else if typeChar == 113u8 { // q
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 3u64 < numbers.len() {
+                three.extras.ShapePath.quadraticCurveTo(mut path, point.x + numbers[mut_j], point.y + numbers[mut_j + 1u64], point.x + numbers[mut_j + 2u64], point.y + numbers[mut_j + 3u64])
+                control.x = point.x + numbers[mut_j]
+                control.y = point.y + numbers[mut_j + 1u64]
+                point.x += numbers[mut_j + 2u64]
+                point.y += numbers[mut_j + 3u64]
+                mut_j += 4u64
+            }
+        } else if typeChar == 116u8 { // t
+            let numbers = svg_parse_floats(data)
+            let mut_j: u64 = 0u64
+            while mut_j + 1u64 < numbers.len() {
+                let rx = svg_get_reflection(point.x, control.x)
+                let ry = svg_get_reflection(point.y, control.y)
+                three.extras.ShapePath.quadraticCurveTo(mut path, rx, ry, point.x + numbers[mut_j], point.y + numbers[mut_j + 1u64])
+                control.x = rx
+                control.y = ry
+                point.x = point.x + numbers[mut_j]
+                point.y = point.y + numbers[mut_j + 1u64]
+                mut_j += 2u64
+            }
+        } else if typeChar == 97u8 { // a
+            let numbers = svg_parse_floats_flags(data, 3u64, 4u64, 7u64)
+            let mut_j: u64 = 0u64
+            while mut_j + 6u64 < numbers.len() {
+                if numbers[mut_j + 5u64] == 0.0 && numbers[mut_j + 6u64] == 0.0 {
+                    mut_j += 7u64
+                    continue
+                }
+                let start = point.clone()
+                point.x += numbers[mut_j + 5u64]
+                point.y += numbers[mut_j + 6u64]
+                control.x = point.x
+                control.y = point.y
+                svg_parse_arc_command(mut path, numbers[mut_j], numbers[mut_j + 1u64], numbers[mut_j + 2u64], numbers[mut_j + 3u64], numbers[mut_j + 4u64], start, point.clone())
+                mut_j += 7u64
+            }
+        } else if typeChar == 90u8 || typeChar == 122u8 { // Z z
+            svg_set_autoclose(mut path, true)
+            if svg_cur_curves_len(path) > 0u64 {
+                point.x = firstPoint.x
+                point.y = firstPoint.y
+                svg_set_current_point(mut path, point.x, point.y)
+                mut_isPathClosed = true
             }
         }
-        out.push(n)
+        ci += 1u64
     }
-    return out
+    return .Some(path)
 }
 
-// ---------------------------------------------------------------------------
-// Style parsing
-// ---------------------------------------------------------------------------
-
-fn svg_style_set(mut st: SVGStyle, key: str, value: str) {
-    let k = trim(key.clone())
-    let v = trim(value.clone())
-    if k == "fill" { st.fill = v.clone() }
-    else if k == "fill-opacity" { st.fillOpacity = parse_float(v.clone()) }
-    else if k == "fill-rule" { st.fillRule = v.clone() }
-    else if k == "stroke" { st.stroke = v.clone() }
-    else if k == "stroke-opacity" { st.strokeOpacity = parse_float(v.clone()) }
-    else if k == "stroke-width" { st.strokeWidth = parse_float(v.clone()) }
-    else if k == "stroke-linecap" { st.strokeLinecap = v.clone() }
-    else if k == "stroke-linejoin" { st.strokeLinejoin = v.clone() }
-    else if k == "stroke-miterlimit" { st.strokeMiterlimit = parse_float(v.clone()) }
-    else if k == "opacity" { st.opacity = parse_float(v.clone()) }
-    else if k == "display" { st.display = v != "none" }
-    else if k == "visibility" { st.visibility = v != "hidden" && v != "collapse" }
+fn svg_char_from(d: str, i: u64) -> str {
+    return std.text.from_utf8_slice([d.byte(i)]) ?? ""
 }
 
-fn svg_parse_style_attr(mut st: SVGStyle, styleAttr: str) {
-    let parts = split_char(styleAttr, 59u8) // ';'
-    for i in 0..parts.len() {
-        if find(parts[i].clone(), ":") is .Some(ci) {
-            let key = parts[i][0u64..ci]
-            let val = parts[i][ci + 1u64..parts[i].len()]
-            svg_style_set(mut st, key.clone(), val.clone())
-        }
+fn svg_parse_path_node(node: XmlElement) -> Option<three.extras.ShapePath> {
+    match node.attr("d") {
+        .Some(d) => return svg_parse_path_data(d)
+        .None => return .None
     }
 }
 
-/// `parseStyle( node, node.style )`: presentation attributes then inline `style`.
-pub fn parse_style(node: XmlElement) -> SVGStyle {
-    let st = SVGStyle {}
-    let names: [str; 12] = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-opacity", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "opacity", "display", "visibility"]
-    for i in 0..12u64 {
-        if XmlElement.attr(node.clone(), names[i]) is .Some(v) {
-            svg_style_set(mut st, names[i].clone(), v.clone())
-        }
+fn svg_parse_rect_node(node: XmlElement, defaultUnit: str, defaultDPI: f64) -> Option<three.extras.ShapePath> {
+    let x = svg_parse_float_with_units(node.attr("x") ?? "0", defaultUnit, defaultDPI)
+    let y = svg_parse_float_with_units(node.attr("y") ?? "0", defaultUnit, defaultDPI)
+    let w = svg_parse_float_with_units(node.attr("width") ?? "0", defaultUnit, defaultDPI)
+    let h = svg_parse_float_with_units(node.attr("height") ?? "0", defaultUnit, defaultDPI)
+    let rxRaw = node.attr("rx") ?? node.attr("ry") ?? "0"
+    let ryRaw = node.attr("ry") ?? node.attr("rx") ?? "0"
+    let rx = std.f64.min(svg_parse_float_with_units(rxRaw, defaultUnit, defaultDPI), w / 2.0)
+    let ry = std.f64.min(svg_parse_float_with_units(ryRaw, defaultUnit, defaultDPI), h / 2.0)
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let bci = 1.0 - 0.551915024494
+    let path = three.extras.ShapePath.new()
+    three.extras.ShapePath.moveTo(mut path, x + rx, y)
+    three.extras.ShapePath.lineTo(mut path, x + w - rx, y)
+    if rx != 0.0 || ry != 0.0 {
+        three.extras.ShapePath.bezierCurveTo(mut path, x + w - rx * bci, y, x + w, y + ry * bci, x + w, y + ry)
     }
-    if XmlElement.attr(node, "style") is .Some(s) {
-        svg_parse_style_attr(mut st, s.clone())
+    three.extras.ShapePath.lineTo(mut path, x + w, y + h - ry)
+    if rx != 0.0 || ry != 0.0 {
+        three.extras.ShapePath.bezierCurveTo(mut path, x + w, y + h - ry * bci, x + w - rx * bci, y + h, x + w - rx, y + h)
     }
-    return st
+    three.extras.ShapePath.lineTo(mut path, x + rx, y + h)
+    if rx != 0.0 || ry != 0.0 {
+        three.extras.ShapePath.bezierCurveTo(mut path, x + rx * bci, y + h, x, y + h - ry * bci, x, y + h - ry)
+    }
+    three.extras.ShapePath.lineTo(mut path, x, y + ry)
+    if rx != 0.0 || ry != 0.0 {
+        three.extras.ShapePath.bezierCurveTo(mut path, x, y + ry * bci, x + rx * bci, y, x + rx, y)
+    }
+    return .Some(path)
 }
 
-// ---------------------------------------------------------------------------
-// Shapes -> path
-// ---------------------------------------------------------------------------
-
-/// `pointsToPath( points, closed )` from a "x,y x,y ..." string.
-pub fn points_to_path(points: str, closed: bool) -> Vec<SVGPathCommand> {
-    let out = Vec.new<SVGPathCommand>()
-    let nums = svg_parse_matrix_args(points)
+fn svg_parse_points_node(node: XmlElement, defaultUnit: str, defaultDPI: f64, close: bool) -> three.extras.ShapePath {
+    let path = three.extras.ShapePath.new()
+    let pts = node.attr("points") ?? ""
+    let numbers = svg_parse_floats(pts)
+    let mut_index: u64 = 0u64
     let mut_i: u64 = 0u64
-    while mut_i + 1u64 < nums.len() {
-        let c = SVGPathCommand { type_: if mut_i == 0u64 { "M" } else { "L" }, args: Vec.new<f64>() }
-        c.args.push(nums[mut_i])
-        c.args.push(nums[mut_i + 1u64])
-        out.push(c)
+    while mut_i + 1u64 < numbers.len() {
+        // parseFloatWithUnits(a) on a numeric token: units are absent -> plain number
+        let x = numbers[mut_i]
+        let y = numbers[mut_i + 1u64]
+        if mut_index == 0u64 {
+            three.extras.ShapePath.moveTo(mut path, x, y)
+        } else {
+            three.extras.ShapePath.lineTo(mut path, x, y)
+        }
+        mut_index += 1u64
         mut_i += 2u64
     }
-    if closed && out.len() > 0u64 {
-        out.push(SVGPathCommand { type_: "Z", args: Vec.new<f64>() })
+    svg_set_autoclose(mut path, close)
+    return path
+}
+
+fn svg_parse_circle_node(node: XmlElement, defaultUnit: str, defaultDPI: f64) -> Option<three.extras.ShapePath> {
+    let x = svg_parse_float_with_units(node.attr("cx") ?? "0", defaultUnit, defaultDPI)
+    let y = svg_parse_float_with_units(node.attr("cy") ?? "0", defaultUnit, defaultDPI)
+    let r = svg_parse_float_with_units(node.attr("r") ?? "0", defaultUnit, defaultDPI)
+    if r == 0.0 { return .None }
+    let subpath = three.extras.Path.new()
+    three.extras.Path.absarc(mut subpath, x, y, r, 0.0, std.f64.PI * 2.0, false)
+    let path = three.extras.ShapePath.new()
+    path.subPaths.push(subpath)
+    path.currentPath = .Some(0u64)
+    return .Some(path)
+}
+
+fn svg_parse_ellipse_node(node: XmlElement, defaultUnit: str, defaultDPI: f64) -> Option<three.extras.ShapePath> {
+    let x = svg_parse_float_with_units(node.attr("cx") ?? "0", defaultUnit, defaultDPI)
+    let y = svg_parse_float_with_units(node.attr("cy") ?? "0", defaultUnit, defaultDPI)
+    let rx = svg_parse_float_with_units(node.attr("rx") ?? "0", defaultUnit, defaultDPI)
+    let ry = svg_parse_float_with_units(node.attr("ry") ?? "0", defaultUnit, defaultDPI)
+    if rx == 0.0 || ry == 0.0 { return .None }
+    let subpath = three.extras.Path.new()
+    three.extras.Path.absellipse(mut subpath, x, y, rx, ry, 0.0, std.f64.PI * 2.0, false, 0.0)
+    let path = three.extras.ShapePath.new()
+    path.subPaths.push(subpath)
+    path.currentPath = .Some(0u64)
+    return .Some(path)
+}
+
+fn svg_parse_line_node(node: XmlElement, defaultUnit: str, defaultDPI: f64) -> three.extras.ShapePath {
+    let x1 = svg_parse_float_with_units(node.attr("x1") ?? "0", defaultUnit, defaultDPI)
+    let y1 = svg_parse_float_with_units(node.attr("y1") ?? "0", defaultUnit, defaultDPI)
+    let x2 = svg_parse_float_with_units(node.attr("x2") ?? "0", defaultUnit, defaultDPI)
+    let y2 = svg_parse_float_with_units(node.attr("y2") ?? "0", defaultUnit, defaultDPI)
+    let path = three.extras.ShapePath.new()
+    three.extras.ShapePath.moveTo(mut path, x1, y1)
+    three.extras.ShapePath.lineTo(mut path, x2, y2)
+    svg_set_autoclose(mut path, false)
+    return path
+}
+
+// ------------------------------------------------------------------ CSS / styles
+
+fn svg_merge_map(source: std.Map<str, str>, mut dest: std.Map<str, str>) {
+    let keys = source.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match source.lookup(k.clone()) {
+            .Some(v) => dest.insert(k, v.clone())
+            .None => {}
+        }
+        i += 1u64
+    }
+}
+
+fn svg_parse_declarations(body: str, mut out: std.Map<str, str>) {
+    let decls = body.split(";")
+    let i: u64 = 0u64
+    while i < decls.len() {
+        let d = decls[i].trim()
+        let colon = d.find(":") ?? 999999u64
+        if colon > 0u64 && colon < d.len() {
+            let prop = d[0u64..colon].trim()
+            let mut_val = d[colon + 1u64..d.len()].trim()
+            // strip a trailing !important
+            let imp = mut_val.find("!important") ?? 999999u64
+            if imp < mut_val.len() { mut_val = mut_val[0u64..imp].trim() }
+            if prop.len() > 0u64 {
+                out.insert(prop.clone(), mut_val.clone())
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Parse a `<style>` sheet into `stylesheets[selector] = { prop: value }`.
+pub fn svg_parse_css(text: str, mut stylesheets: std.Map<str, std.Map<str, str>>) {
+    let mut_pos: u64 = 0u64
+    let n = text.len()
+    while mut_pos < n {
+        let open = text.find_from("{", mut_pos) ?? n
+        if open >= n { break }
+        let close = text.find_from("}", open + 1u64) ?? n
+        let selectorText = text[mut_pos..open].trim()
+        let body = if close > open + 1u64 { text[open + 1u64..close] } else { "" }
+        mut_pos = if close < n { close + 1u64 } else { n }
+        if selectorText.len() == 0u64 || selectorText.starts_with("@") { continue }
+        let defs = std.Map.new<str, str>()
+        svg_parse_declarations(body, mut defs)
+        let selectors = selectorText.split(",")
+        let si: u64 = 0u64
+        while si < selectors.len() {
+            let sel = selectors[si].trim()
+            if sel.len() > 0u64 {
+                let existing = match stylesheets.lookup(sel.clone()) {
+                    .Some(m) => m.clone()
+                    .None => std.Map.new<str, str>()
+                }
+                svg_merge_map(defs, mut existing)
+                stylesheets.insert(sel.clone(), existing)
+            }
+            si += 1u64
+        }
+    }
+}
+
+fn svg_style_value(node: XmlElement, sheets: std.Map<str, str>, inlineStyle: std.Map<str, str>, name: str) -> Option<str> {
+    let mut_out: Option<str> = .None
+    match node.attr(name) {
+        .Some(v) => mut_out = .Some(v)
+        .None => {}
+    }
+    match sheets.lookup(name) {
+        .Some(v) => {
+            if v.len() > 0u64 { mut_out = .Some(v.clone()) }
+        }
+        .None => {}
+    }
+    match inlineStyle.lookup(name) {
+        .Some(v) => {
+            if v.len() > 0u64 { mut_out = .Some(v.clone()) }
+        }
+        .None => {}
+    }
+    return mut_out
+}
+
+fn svg_clamp01(v: f64) -> f64 {
+    return std.f64.max(0.0, std.f64.min(1.0, v))
+}
+
+/// `parseStyle(node, style)`: attribute < stylesheet (`.class`, `#id`) < inline style.
+pub fn svg_parse_style(node: XmlElement, style: SvgStyle, stylesheets: std.Map<str, std.Map<str, str>>, defaultUnit: str, defaultDPI: f64) -> SvgStyle {
+    let out = style.clone()
+    let sheets = std.Map.new<str, str>()
+    match node.attr("class") {
+        .Some(cls) => {
+            let classes = cls.split(" ")
+            let i: u64 = 0u64
+            while i < classes.len() {
+                let c = classes[i].trim()
+                if c.len() > 0u64 {
+                    match stylesheets.lookup("." + c) {
+                        .Some(m) => svg_merge_map(m, mut sheets)
+                        .None => {}
+                    }
+                }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    match node.attr("id") {
+        .Some(id) => {
+            match stylesheets.lookup("#" + id) {
+                .Some(m) => svg_merge_map(m, mut sheets)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let inlineStyle = std.Map.new<str, str>()
+    match node.attr("style") {
+        .Some(s) => svg_parse_declarations(s, mut inlineStyle)
+        .None => {}
+    }
+
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "color") {
+        .Some(v) => out.color = v
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "fill") {
+        .Some(v) => out.fill = .Some(v)
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "fill-opacity") {
+        .Some(v) => out.fillOpacity = svg_clamp01(svg_parse_float_with_units(v, defaultUnit, defaultDPI))
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "fill-rule") {
+        .Some(v) => out.fillRule = .Some(v)
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "opacity") {
+        .Some(v) => out.opacity = svg_clamp01(svg_parse_float_with_units(v, defaultUnit, defaultDPI))
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "stroke") {
+        .Some(v) => out.stroke = .Some(v)
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "stroke-opacity") {
+        .Some(v) => out.strokeOpacity = svg_clamp01(svg_parse_float_with_units(v, defaultUnit, defaultDPI))
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "stroke-width") {
+        .Some(v) => out.strokeWidth = std.f64.max(0.0, svg_parse_float_with_units(v, defaultUnit, defaultDPI))
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "stroke-linejoin") {
+        .Some(v) => out.strokeLineJoin = v
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "stroke-linecap") {
+        .Some(v) => out.strokeLineCap = v
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "stroke-miterlimit") {
+        .Some(v) => out.strokeMiterLimit = std.f64.max(0.0, svg_parse_float_with_units(v, defaultUnit, defaultDPI))
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "visibility") {
+        .Some(v) => out.visibility = .Some(v)
+        .None => {}
+    }
+    match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "display") {
+        .Some(v) => out.display = .Some(v)
+        .None => {}
     }
     return out
 }
 
-fn svg_attr_f64(e: XmlElement, name: str, fallback: f64) -> f64 {
-    if XmlElement.attr(e, name) is .Some(v) { return parse_float(v.clone()) }
-    return fallback
+// ------------------------------------------------------------------ gradients
+
+fn svg_collect_ids(e: XmlElement, mut ids: std.Map<str, XmlElement>) {
+    match e.attr("id") {
+        .Some(id) => {
+            if id.len() > 0u64 && !ids.contains(id.clone()) { ids.insert(id.clone(), e.clone()) }
+        }
+        .None => {}
+    }
+    let kids = e.child_elements()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        svg_collect_ids(kids[i].clone(), mut ids)
+        i += 1u64
+    }
 }
 
-/// Converts one SVG shape element (`path`, `rect`, `circle`, `ellipse`, `line`,
-/// `polyline`, `polygon`) to path commands. `None` for unsupported elements.
-pub fn shape_to_path(e: XmlElement) -> Option<Vec<SVGPathCommand>> {
-    let name = e.name.clone()
-    let out = Vec.new<SVGPathCommand>()
-    if name == "path" {
-        let d = XmlElement.attr(e, "d") ?? ""
-        return .Some(parse_path(d.clone()))
+fn svg_collect_named(e: XmlElement, name: str, mut out: Vec<XmlElement>) {
+    let kids = e.child_elements()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let k = kids[i].clone()
+        if k.name == name { out.push(k.clone()) }
+        svg_collect_named(k, name, mut out)
+        i += 1u64
     }
-    if name == "rect" {
-        let x = svg_attr_f64(e.clone(), "x", 0.0)
-        let y = svg_attr_f64(e.clone(), "y", 0.0)
-        let w = svg_attr_f64(e.clone(), "width", 0.0)
-        let h = svg_attr_f64(e.clone(), "height", 0.0)
-        if w <= 0.0 || h <= 0.0 { return .Some(out) }
-        let mut_rx = svg_attr_f64(e.clone(), "rx", 0.0)
-        let mut_ry = svg_attr_f64(e.clone(), "ry", 0.0)
-        if XmlElement.attr(e.clone(), "rx") is .None && XmlElement.attr(e.clone(), "ry") is .Some(_) { mut_rx = mut_ry }
-        if XmlElement.attr(e.clone(), "ry") is .None && XmlElement.attr(e.clone(), "rx") is .Some(_) { mut_ry = mut_rx }
-        if mut_rx > w / 2.0 { mut_rx = w / 2.0 }
-        if mut_ry > h / 2.0 { mut_ry = h / 2.0 }
-        if mut_rx > 0.0 && mut_ry > 0.0 {
-            let m = SVGPathCommand { type_: "M", args: Vec.new<f64>() }
-            m.args.push(x + mut_rx); m.args.push(y)
-            out.push(m)
-            let l1 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-            l1.args.push(x + w - mut_rx); l1.args.push(y)
-            out.push(l1)
-            let a1 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-            a1.args.push(mut_rx); a1.args.push(mut_ry); a1.args.push(0.0); a1.args.push(0.0); a1.args.push(1.0); a1.args.push(x + w); a1.args.push(y + mut_ry)
-            out.push(a1)
-            let l2 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-            l2.args.push(x + w); l2.args.push(y + h - mut_ry)
-            out.push(l2)
-            let a2 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-            a2.args.push(mut_rx); a2.args.push(mut_ry); a2.args.push(0.0); a2.args.push(0.0); a2.args.push(1.0); a2.args.push(x + w - mut_rx); a2.args.push(y + h)
-            out.push(a2)
-            let l3 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-            l3.args.push(x + mut_rx); l3.args.push(y + h)
-            out.push(l3)
-            let a3 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-            a3.args.push(mut_rx); a3.args.push(mut_ry); a3.args.push(0.0); a3.args.push(0.0); a3.args.push(1.0); a3.args.push(x); a3.args.push(y + h - mut_ry)
-            out.push(a3)
-            let l4 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-            l4.args.push(x); l4.args.push(y + mut_ry)
-            out.push(l4)
-            let a4 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-            a4.args.push(mut_rx); a4.args.push(mut_ry); a4.args.push(0.0); a4.args.push(0.0); a4.args.push(1.0); a4.args.push(x + mut_rx); a4.args.push(y)
-            out.push(a4)
-            out.push(SVGPathCommand { type_: "Z", args: Vec.new<f64>() })
-            return .Some(out)
+}
+
+fn svg_gradient_coord(s: str, defaultUnit: str, defaultDPI: f64) -> f64 {
+    if s.ends_with("%") {
+        return svg_parse_num(s[0u64..s.len() - 1u64]) / 100.0
+    }
+    return svg_parse_float_with_units(s, defaultUnit, defaultDPI)
+}
+
+fn svg_parse_gradients(root: XmlElement, defaultUnit: str, defaultDPI: f64) -> std.Map<str, SvgGradient> {
+    let out = std.Map.new<str, SvgGradient>()
+    let nodes = Vec.new<XmlElement>()
+    svg_collect_named(root, "linearGradient", mut nodes)
+    svg_collect_named(root, "radialGradient", mut nodes)
+    let entries = std.Map.new<str, SvgGradientEntry>()
+    let order = Vec.new<str>()
+    let attrsList = ["x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy", "gradientUnits", "gradientTransform", "spreadMethod"]
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node = nodes[i].clone()
+        let id = node.attr("id") ?? ""
+        if id.len() > 0u64 {
+            let entry = SvgGradientEntry {
+                id: id.clone(),
+                type: if node.name == "radialGradient" { "radialGradient" } else { "linearGradient" }
+            }
+            let href = node.attr("xlink:href") ?? node.attr("href") ?? ""
+            if href.starts_with("#") { entry.href = href[1u64..href.len()] }
+            let a: u64 = 0u64
+            while a < attrsList.len() {
+                let name = attrsList[a]
+                match node.attr(name) {
+                    .Some(v) => entry.attrs.insert(name.clone(), v)
+                    .None => {}
+                }
+                a += 1u64
+            }
+            let stopNodes = Vec.new<XmlElement>()
+            svg_collect_named(node, "stop", mut stopNodes)
+            if stopNodes.len() > 0u64 {
+                entry.has_stops = true
+                let si: u64 = 0u64
+                while si < stopNodes.len() {
+                    let s = stopNodes[si].clone()
+                    let inlineStyle = std.Map.new<str, str>()
+                    match s.attr("style") {
+                        .Some(st) => svg_parse_declarations(st, mut inlineStyle)
+                        .None => {}
+                    }
+                    let mut_color = s.attr("stop-color") ?? ""
+                    if mut_color.len() == 0u64 {
+                        mut_color = inlineStyle.lookup("stop-color") ?? ""
+                    }
+                    if mut_color.len() == 0u64 { mut_color = "#000" }
+                    let mut_opText = s.attr("stop-opacity") ?? ""
+                    if mut_opText.len() == 0u64 {
+                        mut_opText = inlineStyle.lookup("stop-opacity") ?? ""
+                    }
+                    let mut_opacity: f64 = 1.0
+                    if mut_opText.len() > 0u64 {
+                        mut_opacity = std.f64.max(0.0, std.f64.min(1.0, svg_parse_num(mut_opText)))
+                    }
+                    let offsetText = s.attr("offset") ?? "0"
+                    let mut_off = svg_parse_num(offsetText)
+                    if offsetText.trim().ends_with("%") { mut_off = mut_off / 100.0 }
+                    let offset = std.f64.max(0.0, std.f64.min(1.0, mut_off))
+                    entry.stops.push(SvgGradientStop { offset: offset, color: mut_color, opacity: mut_opacity })
+                    si += 1u64
+                }
+            }
+            if !entries.contains(id.clone()) { order.push(id.clone()) }
+            entries.insert(id, entry)
         }
-        let m = SVGPathCommand { type_: "M", args: Vec.new<f64>() }
-        m.args.push(x); m.args.push(y)
-        out.push(m)
-        let l1 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-        l1.args.push(x + w); l1.args.push(y)
-        out.push(l1)
-        let l2 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-        l2.args.push(x + w); l2.args.push(y + h)
-        out.push(l2)
-        let l3 = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-        l3.args.push(x); l3.args.push(y + h)
-        out.push(l3)
-        out.push(SVGPathCommand { type_: "Z", args: Vec.new<f64>() })
-        return .Some(out)
+        i += 1u64
     }
-    if name == "circle" || name == "ellipse" {
-        let cx = svg_attr_f64(e.clone(), "cx", 0.0)
-        let cy = svg_attr_f64(e.clone(), "cy", 0.0)
-        let mut_rx = 0.0
-        let mut_ry = 0.0
-        if name == "circle" {
-            let r = svg_attr_f64(e.clone(), "r", 0.0)
-            mut_rx = r
-            mut_ry = r
+    // resolve href inheritance (nearest ancestor first, up to 16 hops)
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let id = order[oi].clone()
+        let entry = match entries.lookup(id.clone()) { .Some(e) => e.clone(), .None => SvgGradientEntry {} }
+        let mut_cur = entry.href.clone()
+        let mut_visited = std.Set.new<str>()
+        mut_visited.insert(id.clone())
+        let mut_hops: u64 = 0u64
+        while mut_cur.len() > 0u64 && mut_hops < 16u64 && !mut_visited.contains(mut_cur.clone()) {
+            mut_visited.insert(mut_cur.clone())
+            match entries.lookup(mut_cur.clone()) {
+                .Some(parent) => {
+                    if !entry.has_stops && parent.has_stops {
+                        entry.has_stops = true
+                        entry.stops = parent.stops.clone()
+                    }
+                    let keys = parent.attrs.keys_view()
+                    let ki: u64 = 0u64
+                    while ki < keys.len() {
+                        let k = keys[ki].clone()
+                        if !entry.attrs.contains(k.clone()) {
+                            match parent.attrs.lookup(k.clone()) {
+                                .Some(v) => entry.attrs.insert(k, v.clone())
+                                .None => {}
+                            }
+                        }
+                        ki += 1u64
+                    }
+                    mut_cur = parent.href.clone()
+                }
+                .None => { mut_cur = "" }
+            }
+            mut_hops += 1u64
+        }
+        let a = entry.attrs
+        let units = if (a.lookup("gradientUnits") ?? "") == "userSpaceOnUse" { "userSpaceOnUse" } else { "objectBoundingBox" }
+        let spreadRaw = a.lookup("spreadMethod") ?? ""
+        let spread = if spreadRaw == "reflect" || spreadRaw == "repeat" { spreadRaw } else { "pad" }
+        let g = SvgGradient {
+            type: entry.type.clone(),
+            gradientUnits: units.clone(),
+            spreadMethod: spread
+        }
+        // sort stops by offset (stable insertion sort)
+        let stops = entry.stops.clone()
+        let mut_sk: u64 = 1u64
+        while mut_sk < stops.len() {
+            let cur = stops[mut_sk].clone()
+            let mut_m = mut_sk.to_i64() - 1i64
+            while mut_m >= 0i64 && stops[mut_m.to_u64()].offset > cur.offset {
+                stops[(mut_m + 1i64).to_u64()] = stops[mut_m.to_u64()].clone()
+                mut_m -= 1i64
+            }
+            stops[(mut_m + 1i64).to_u64()] = cur
+            mut_sk += 1u64
+        }
+        g.stops = stops
+        match a.lookup("gradientTransform") {
+            .Some(gt) => {
+                if gt.len() > 0u64 {
+                    let mut_m = svg_identity()
+                    mut_m = svg_parse_transform_string(gt, mut_m)
+                    g.has_gradientTransform = true
+                    g.gradientTransform = mut_m
+                }
+            }
+            .None => {}
+        }
+        if entry.type == "linearGradient" {
+            g.x1 = match a.lookup("x1") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => 0.0 }
+            g.y1 = match a.lookup("y1") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => 0.0 }
+            g.x2 = match a.lookup("x2") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => if units == "objectBoundingBox" { 1.0 } else { 0.0 } }
+            g.y2 = match a.lookup("y2") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => 0.0 }
         } else {
-            mut_rx = svg_attr_f64(e.clone(), "rx", 0.0)
-            mut_ry = svg_attr_f64(e.clone(), "ry", 0.0)
+            let defCenter = if units == "objectBoundingBox" { 0.5 } else { 0.0 }
+            let defR = if units == "objectBoundingBox" { 0.5 } else { 0.0 }
+            g.cx = match a.lookup("cx") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => defCenter }
+            g.cy = match a.lookup("cy") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => defCenter }
+            g.r = match a.lookup("r") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => defR }
+            g.fx = match a.lookup("fx") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => g.cx }
+            g.fy = match a.lookup("fy") { .Some(v) => svg_gradient_coord(v, defaultUnit, defaultDPI), .None => g.cy }
         }
-        if mut_rx <= 0.0 || mut_ry <= 0.0 { return .Some(out) }
-        let m = SVGPathCommand { type_: "M", args: Vec.new<f64>() }
-        m.args.push(cx + mut_rx); m.args.push(cy)
-        out.push(m)
-        let a1 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-        a1.args.push(mut_rx); a1.args.push(mut_ry); a1.args.push(0.0); a1.args.push(0.0); a1.args.push(1.0); a1.args.push(cx); a1.args.push(cy + mut_ry)
-        out.push(a1)
-        let a2 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-        a2.args.push(mut_rx); a2.args.push(mut_ry); a2.args.push(0.0); a2.args.push(0.0); a2.args.push(1.0); a2.args.push(cx - mut_rx); a2.args.push(cy)
-        out.push(a2)
-        let a3 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-        a3.args.push(mut_rx); a3.args.push(mut_ry); a3.args.push(0.0); a3.args.push(0.0); a3.args.push(1.0); a3.args.push(cx); a3.args.push(cy - mut_ry)
-        out.push(a3)
-        let a4 = SVGPathCommand { type_: "A", args: Vec.new<f64>() }
-        a4.args.push(mut_rx); a4.args.push(mut_ry); a4.args.push(0.0); a4.args.push(0.0); a4.args.push(1.0); a4.args.push(cx + mut_rx); a4.args.push(cy)
-        out.push(a4)
-        out.push(SVGPathCommand { type_: "Z", args: Vec.new<f64>() })
-        return .Some(out)
+        out.insert(id.clone(), g)
+        oi += 1u64
     }
-    if name == "line" {
-        let m = SVGPathCommand { type_: "M", args: Vec.new<f64>() }
-        m.args.push(svg_attr_f64(e.clone(), "x1", 0.0)); m.args.push(svg_attr_f64(e.clone(), "y1", 0.0))
-        out.push(m)
-        let l = SVGPathCommand { type_: "L", args: Vec.new<f64>() }
-        l.args.push(svg_attr_f64(e.clone(), "x2", 0.0)); l.args.push(svg_attr_f64(e.clone(), "y2", 0.0))
-        out.push(l)
-        return .Some(out)
-    }
-    if name == "polyline" || name == "polygon" {
-        let pts = XmlElement.attr(e, "points") ?? ""
-        return .Some(points_to_path(pts.clone(), name == "polygon"))
-    }
-    return .None
+    return out
 }
 
-// ---------------------------------------------------------------------------
-// Pure path math (replaces DOM getTotalLength / getBBox)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------ node walking
 
-fn svg_lerp(a: f64, b: f64, t: f64) -> f64 { return a + (b - a) * t }
-
-fn svg_sample_cubic(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
-    let u = 1.0 - t
-    let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0
-    let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1
-    return (x, y)
+fn svg_get_node_transform(mut p: SvgParser, node: XmlElement) -> Option<three.math.Matrix3> {
+    let hasXY = node.name == "use" && (node.has_attr("x") || node.has_attr("y"))
+    if !(node.has_attr("transform") || hasXY) { return .None }
+    let mut_transform = svg_identity()
+    if hasXY {
+        let tx = svg_parse_float_with_units(node.attr("x") ?? "0", p.defaultUnit.clone(), p.defaultDPI)
+        let ty = svg_parse_float_with_units(node.attr("y") ?? "0", p.defaultUnit.clone(), p.defaultDPI)
+        mut_transform.makeTranslation(tx, ty)
+    }
+    match node.attr("transform") {
+        .Some(text) => {
+            mut_transform = svg_parse_transform_string(text, mut_transform)
+        }
+        .None => {}
+    }
+    if p.transformStack.len() > 0u64 {
+        mut_transform.premultiply(p.transformStack[p.transformStack.len() - 1u64])
+    }
+    p.currentTransform.to_copy(mut_transform)
+    p.transformStack.push(mut_transform.clone())
+    return .Some(mut_transform)
 }
 
-fn svg_sample_quad(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), t: f64) -> (f64, f64) {
-    let u = 1.0 - t
-    return (u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0, u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1)
-}
-
-/// Approximate arc length: polylines with 16 samples per curve segment; arcs are
-/// sampled as elliptical arcs from the current point to the endpoint.
-pub fn path_length(commands: Vec<SVGPathCommand>) -> f64 {
-    let abs = path_to_absolute(commands)
-    let mut_len: f64 = 0.0
-    let cx: f64 = 0.0
-    let cy: f64 = 0.0
-    let sx: f64 = 0.0
-    let sy: f64 = 0.0
-    let mut_prev: (f64, f64) = (0.0, 0.0)
-    for i in 0..abs.len() {
-        let c = abs[i]
-        let a = c.args
-        if c.type_ == "M" {
-            if a.len() >= 2u64 { cx = a[0u64]; cy = a[1u64]; sx = cx; sy = cy; mut_prev = (cx, cy) }
-        } else if c.type_ == "L" {
-            if a.len() >= 2u64 {
-                mut_len += std.f64.hypot(a[0u64] - cx, a[1u64] - cy)
-                cx = a[0u64]; cy = a[1u64]; mut_prev = (cx, cy)
-            }
-        } else if c.type_ == "C" {
-            if a.len() >= 6u64 {
-                let p0 = (cx, cy)
-                let p1 = (a[0u64], a[1u64])
-                let p2 = (a[2u64], a[3u64])
-                let p3 = (a[4u64], a[5u64])
-                let mut_last = p0
-                for s in 1..17u64 {
-                    let pt = svg_sample_cubic(p0, p1, p2, p3, s.to_f64() / 16.0)
-                    mut_len += std.f64.hypot(pt.0 - mut_last.0, pt.1 - mut_last.1)
-                    mut_last = pt
+fn svg_parse_node(mut p: SvgParser, node: XmlElement, styleIn: SvgStyle, depth: u64) {
+    if depth > 64u64 { return }
+    let style = svg_parse_style(node, styleIn, p.stylesheets.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    match style.display {
+        .Some(d) => {
+            if d == "none" { return }
+        }
+        .None => {}
+    }
+    let transform = svg_get_node_transform(mut p, node.clone())
+    let mut_isDefsNode = false
+    let mut_path: Option<three.extras.ShapePath> = .None
+    let nodeName = node.name.clone()
+    if nodeName == "path" {
+        if node.has_attr("d") { mut_path = svg_parse_path_node(node.clone()) }
+    } else if nodeName == "rect" {
+        mut_path = svg_parse_rect_node(node.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    } else if nodeName == "polygon" {
+        mut_path = .Some(svg_parse_points_node(node.clone(), p.defaultUnit.clone(), p.defaultDPI, true))
+    } else if nodeName == "polyline" {
+        mut_path = .Some(svg_parse_points_node(node.clone(), p.defaultUnit.clone(), p.defaultDPI, false))
+    } else if nodeName == "circle" {
+        mut_path = svg_parse_circle_node(node.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    } else if nodeName == "ellipse" {
+        mut_path = svg_parse_ellipse_node(node.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    } else if nodeName == "line" {
+        mut_path = .Some(svg_parse_line_node(node.clone(), p.defaultUnit.clone(), p.defaultDPI))
+    } else if nodeName == "defs" || nodeName == "clipPath" || nodeName == "mask" || nodeName == "pattern" || nodeName == "marker" {
+        mut_isDefsNode = true
+    } else if nodeName == "use" {
+        let href = node.attr("xlink:href") ?? node.attr("href") ?? ""
+        let usedNodeId = if href.len() > 0u64 { href[1u64..href.len()] } else { "" }
+        match p.ids.lookup(usedNodeId) {
+            .Some(usedNode) => svg_parse_node(mut p, usedNode.clone(), style.clone(), depth + 1u64)
+            .None => {}
+        }
+    }
+    match mut_path {
+        .Some(mut_pathVal) => {
+            let mut_style = style.clone()
+            match mut_style.fill {
+                .Some(f) => {
+                    if svg_is_current_color(f) { mut_style.fill = .Some(mut_style.color.clone()) }
                 }
-                cx = p3.0; cy = p3.1; mut_prev = (cx, cy)
+                .None => {}
             }
-        } else if c.type_ == "Q" {
-            if a.len() >= 4u64 {
-                let p0 = (cx, cy)
-                let p1 = (a[0u64], a[1u64])
-                let p2 = (a[2u64], a[3u64])
-                let mut_last = p0
-                for s in 1..17u64 {
-                    let pt = svg_sample_quad(p0, p1, p2, s.to_f64() / 16.0)
-                    mut_len += std.f64.hypot(pt.0 - mut_last.0, pt.1 - mut_last.1)
-                    mut_last = pt
+            match mut_style.stroke {
+                .Some(s) => {
+                    if svg_is_current_color(s) { mut_style.stroke = .Some(mut_style.color.clone()) }
                 }
-                cx = p2.0; cy = p2.1; mut_prev = (cx, cy)
+                .None => {}
             }
-        } else if c.type_ == "A" {
-            if a.len() >= 7u64 {
-                let rx = std.f64.abs(a[0u64])
-                let ry = std.f64.abs(a[1u64])
-                let mut_x = a[5u64]
-                let mut_y = a[6u64]
-                // ellipse centered midway (approx): chord-based sampling
-                let mx = (cx + mut_x) / 2.0
-                let my = (cy + mut_y) / 2.0
-                let mut_last = (cx, cy)
-                for s in 1..17u64 {
-                    let t = s.to_f64() / 16.0
-                    let ang = t * std.f64.PI
-                    let px = mx + (cx - mx) * std.f64.cos(ang) + (if a[4u64] != 0.0 { -1.0 } else { 1.0 }) * rx * 0.2 * std.f64.sin(ang)
-                    let py = my + (cy - my) * std.f64.cos(ang) + (if a[4u64] != 0.0 { -1.0 } else { 1.0 }) * ry * 0.2 * std.f64.sin(ang)
-                    mut_len += std.f64.hypot(px - mut_last.0, py - mut_last.1)
-                    mut_last = (px, py)
+            let mut_pathColor = three.math.Color.new(1.0, 1.0, 1.0)
+            match mut_style.fill {
+                .Some(f) => {
+                    if f != "none" && !svg_is_gradient_url(f) {
+                        mut_pathColor.setStyle(f, three.constants.SRGBColorSpace)
+                    }
                 }
-                mut_len += std.f64.hypot(mut_x - mut_last.0, mut_y - mut_last.1)
-                cx = mut_x; cy = mut_y; mut_prev = (cx, cy)
+                .None => {}
             }
-        } else if c.type_ == "Z" {
-            mut_len += std.f64.hypot(sx - cx, sy - cy)
-            cx = sx; cy = sy; mut_prev = (cx, cy)
+            svg_transform_path(mut mut_pathVal, p.currentTransform)
+            match mut_style.fillRule {
+                .Some(fr) => mut_pathVal.fillRule = fr
+                .None => {}
+            }
+            let mut_pathStyle = mut_style.clone()
+            mut_pathStyle.strokeWidth = mut_style.strokeWidth * svg_get_transform_scale(p.currentTransform)
+            let nodeId = node.attr("id") ?? ""
+            p.paths.push(SvgPath {
+                path: mut_pathVal,
+                color: mut_pathColor,
+                style: mut_pathStyle,
+                transform: p.currentTransform.clone(),
+                gradients: p.gradients.clone(),
+                node_id: nodeId,
+                strokeWidth: mut_style.strokeWidth * svg_get_transform_scale(p.currentTransform)
+            })
         }
+        .None => {}
     }
-    return mut_len
-}
-
-/// Bounding box of the path's control/anchor points: [minX, minY, maxX, maxY].
-pub fn path_bbox(commands: Vec<SVGPathCommand>) -> [f64; 4] {
-    let abs = path_to_absolute(commands)
-    let bb: [f64; 4] = [1e300, 1e300, -1e300, -1e300]
-    let mut_has = false
-    for i in 0..abs.len() {
-        let a = abs[i].args
-        let t = abs[i].type_
-        let mut_k: u64 = 0u64
-        if t == "C" {
-            while mut_k + 1u64 < a.len() { bb[0u64] = if a[mut_k] < bb[0u64] { a[mut_k] } else { bb[0u64] }; bb[1u64] = if a[mut_k + 1u64] < bb[1u64] { a[mut_k + 1u64] } else { bb[1u64] }; bb[2u64] = if a[mut_k] > bb[2u64] { a[mut_k] } else { bb[2u64] }; bb[3u64] = if a[mut_k + 1u64] > bb[3u64] { a[mut_k + 1u64] } else { bb[3u64] }; mut_has = true; mut_k += 2u64 }
-        } else if t == "A" {
-            if a.len() >= 7u64 { let x = a[5u64]; let y = a[6u64]; bb[0u64] = if x < bb[0u64] { x } else { bb[0u64] }; bb[1u64] = if y < bb[1u64] { y } else { bb[1u64] }; bb[2u64] = if x > bb[2u64] { x } else { bb[2u64] }; bb[3u64] = if y > bb[3u64] { y } else { bb[3u64] }; mut_has = true }
-        } else if a.len() >= 2u64 {
-            let x = a[0u64]; let y = a[1u64]
-            bb[0u64] = if x < bb[0u64] { x } else { bb[0u64] }; bb[1u64] = if y < bb[1u64] { y } else { bb[1u64] }; bb[2u64] = if x > bb[2u64] { x } else { bb[2u64] }; bb[3u64] = if y > bb[3u64] { y } else { bb[3u64] }; mut_has = true
+    let kids = node.child_elements()
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if !mut_isDefsNode {
+            let child = kids[i].clone()
+            if child.name != "symbol" {
+                svg_parse_node(mut p, child, style.clone(), depth + 1u64)
+            }
         }
+        i += 1u64
     }
-    if !mut_has { return [0.0, 0.0, 0.0, 0.0] }
-    return bb
-}
-
-// ---------------------------------------------------------------------------
-// Document parse (XML -> paths with transform + style; no tessellation)
-// ---------------------------------------------------------------------------
-
-fn svg_collect_paths(e: XmlElement, parentM: three.math.Matrix4, mut out: Vec<SVGPath>) {
-    let mut_here = three.math.Matrix4 { elements: parentM.elements.clone() }
-    if XmlElement.attr(e.clone(), "transform") is .Some(tr) {
-        let t = parse_transform(tr.clone())
-        let m2 = three.math.Matrix4 { elements: parentM.elements.clone() }
-        m2.multiply(t)
-        mut_here = m2
-    }
-    let st = parse_style(e.clone())
-    if shape_to_path(e.clone()) is .Some(cmds) {
-        if cmds.len() > 0u64 {
-            let p = SVGPath { commands: apply_transform_to_path(cmds, mut_here), style: st.clone(), transform: mut_here.clone(), id: XmlElement.attr(e.clone(), "id") ?? "" }
-            out.push(p)
+    if transform is .Some(_) {
+        p.transformStack.pop()
+        if p.transformStack.len() > 0u64 {
+            p.currentTransform.to_copy(p.transformStack[p.transformStack.len() - 1u64])
+        } else {
+            p.currentTransform.identity()
         }
-    }
-    let kids = XmlElement.child_elements(e)
-    for i in 0..kids.len() {
-        let n = kids[i].name.clone()
-        if n == "defs" || n == "style" || n == "title" || n == "desc" || n == "metadata" || n == "clipPath" || n == "mask" { continue }
-        svg_collect_paths(kids[i].clone(), mut_here.clone(), mut out)
     }
 }
 
-/// `parse( text )` -> SVGDocument (paths in document order, transforms applied).
-pub fn SVGLoader.parse(text: str) -> Result<SVGDocument, str> {
-    let doc = SVGDocument {}
-    let rootOpt = xu_parse(text)
-    if rootOpt is .None { return .Err("THREE.SVGLoader: Invalid SVG document.") }
-    let root = rootOpt ?? XmlElement {}
-    let svgNode = if root.name == "svg" { root.clone() } else { root.first_named("svg") ?? XmlElement {} }
-    if XmlElement.attr(svgNode.clone(), "width") is .Some(w) { doc.width = parse_float(w.clone()) }
-    if XmlElement.attr(svgNode.clone(), "height") is .Some(h) { doc.height = parse_float(h.clone()) }
-    if XmlElement.attr(svgNode.clone(), "viewBox") is .Some(vb) {
-        let nums = svg_parse_matrix_args(vb.clone())
-        if nums.len() >= 4u64 {
-            doc.viewBox = [nums[0u64], nums[1u64], nums[2u64], nums[3u64]]
-            doc.hasViewBox = true
+/// `SVGLoader.parse(text)` with the parser error surfaced.
+pub fn SVGLoader.try_parse(loader: SVGLoader, text: str) -> Result<SvgData, str> {
+    let root = match parse_xml(text) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let mut_p = SvgParser { defaultDPI: loader.defaultDPI, defaultUnit: loader.defaultUnit.clone() }
+    svg_collect_ids(root.clone(), mut mut_p.ids)
+    let rootName = root.name.clone()
+    let gradients = svg_parse_gradients(root.clone(), loader.defaultUnit.clone(), loader.defaultDPI)
+    mut_p.gradients = gradients.clone()
+    // stylesheets: every <style> element
+    let styleNodes = Vec.new<XmlElement>()
+    if rootName == "style" { styleNodes.push(root.clone()) }
+    svg_collect_named(root.clone(), "style", mut styleNodes)
+    let si: u64 = 0u64
+    while si < styleNodes.len() {
+        svg_parse_css(styleNodes[si].text_content(), mut mut_p.stylesheets)
+        si += 1u64
+    }
+    let defaultStyle = SvgStyle {}
+    svg_parse_node(mut mut_p, root.clone(), defaultStyle, 0u64)
+    let data = SvgData { paths: mut_p.paths.clone(), gradients: gradients, root: root.clone(), ok: true }
+    return .Ok(data)
+}
+
+/// `parse(text)` -> `SvgData` (empty result with `ok = false` on malformed XML).
+pub fn SVGLoader.parse(loader: SVGLoader, text: str) -> SvgData {
+    match SVGLoader.try_parse(loader, text) {
+        .Ok(d) => return d
+        .Err(_) => return SvgData { ok: false }
+    }
+}
+
+// ------------------------------------------------------------------ materials
+
+/// `SVGLoader.createFillMaterial(shapePath)` -> `Option<MeshBasicMaterial>`.
+/// Gradient fills fall back to the solid path color (no canvas rasterizer in Blood;
+/// use `SVGLoader.gradientTextureInfo` to build a texture in the host).
+pub fn SVGLoader.createFillMaterial(shapePath: SvgPath) -> Option<three.materials.MeshBasicMaterial> {
+    let style = shapePath.style.clone()
+    match style.fill {
+        .Some(f) => {
+            if f == "none" { return .None }
+        }
+        .None => { return .None }
+    }
+    let material = three.materials.MeshBasicMaterial.new()
+    material.material.opacity = style.fillOpacity * style.opacity
+    material.material.transparent = true
+    material.material.side = three.constants.DoubleSide
+    material.material.depthWrite = false
+    material.color = shapePath.color.clone()
+    return .Some(material)
+}
+
+/// `SVGLoader.createStrokeMaterial(shapePath)` -> `Option<MeshBasicMaterial>`.
+pub fn SVGLoader.createStrokeMaterial(shapePath: SvgPath) -> Option<three.materials.MeshBasicMaterial> {
+    let style = shapePath.style.clone()
+    match style.stroke {
+        .Some(s) => {
+            if s == "none" { return .None }
+            let material = three.materials.MeshBasicMaterial.new()
+            material.color.setStyle(s, three.constants.SRGBColorSpace)
+            material.material.opacity = style.strokeOpacity * style.opacity
+            material.material.transparent = true
+            material.material.side = three.constants.DoubleSide
+            material.material.depthWrite = false
+            return .Some(material)
+        }
+        .None => return .None
+    }
+}
+
+/// `SVGLoader.createShapes(shapePath)` (r185+ deprecated alias of `shapePath.toShapes()`).
+pub fn SVGLoader.createShapes(mut shapePath: three.extras.ShapePath) -> Vec<three.extras.Shape> {
+    return shapePath.toShapes()
+}
+
+/// `SVGLoader.getStrokeStyle(width, color, lineJoin, lineCap, miterLimit)`.
+pub fn SVGLoader.getStrokeStyle(width: f64, color: str, lineJoin: str, lineCap: str, miterLimit: f64) -> SvgStrokeStyle {
+    return SvgStrokeStyle {
+        strokeColor: color.clone(),
+        strokeWidth: width,
+        strokeLineJoin: lineJoin.clone(),
+        strokeLineCap: lineCap.clone(),
+        strokeMiterLimit: miterLimit
+    }
+}
+
+// ------------------------------------------------------------------ local bbox / gradient texture info
+
+/// `computeLocalBBox(shapePath, worldTransform)`: bbox of all sub-path points in the
+/// shape's local space (inverse of `worldTransform` applied). `None` when empty.
+pub fn svg_compute_local_bbox(shapePath: three.extras.ShapePath, worldTransform: three.math.Matrix3) -> Option<SvgLocalBBox> {
+    let mut_inv = svg_identity()
+    mut_inv.to_copy(worldTransform)
+    mut_inv.invert()
+    let box = three.math.Box2.empty()
+    let si: u64 = 0u64
+    while si < shapePath.subPaths.len() {
+        let mut_sub = shapePath.subPaths[si].clone()
+        let pts = three.extras.Path.getPoints(mut mut_sub, 12u64)
+        let pi: u64 = 0u64
+        while pi < pts.len() {
+            let q = svg_apply_matrix3_vec2(pts[pi], mut_inv)
+            box.expandByPoint(q)
+            pi += 1u64
+        }
+        si += 1u64
+    }
+    if box.isEmpty() { return .None }
+    return .Some(SvgLocalBBox { minX: box.min.x, minY: box.min.y, width: box.max.x - box.min.x, height: box.max.y - box.min.y })
+}
+
+/// Bounding box of a ShapePath in its own (already transformed) coordinates.
+pub fn svg_path_bounding_box(shapePath: three.extras.ShapePath) -> Option<SvgLocalBBox> {
+    let box = three.math.Box2.empty()
+    let si: u64 = 0u64
+    while si < shapePath.subPaths.len() {
+        let mut_sub = shapePath.subPaths[si].clone()
+        let pts = three.extras.Path.getPoints(mut mut_sub, 12u64)
+        let pi: u64 = 0u64
+        while pi < pts.len() {
+            box.expandByPoint(pts[pi])
+            pi += 1u64
+        }
+        si += 1u64
+    }
+    if box.isEmpty() { return .None }
+    return .Some(SvgLocalBBox { minX: box.min.x, minY: box.min.y, width: box.max.x - box.min.x, height: box.max.y - box.min.y })
+}
+
+/// Total path length of a ShapePath (the DOM `getTotalLength` replacement).
+pub fn svg_path_length(shapePath: three.extras.ShapePath) -> f64 {
+    let mut_total: f64 = 0.0
+    let si: u64 = 0u64
+    while si < shapePath.subPaths.len() {
+        let mut_sub = shapePath.subPaths[si].clone()
+        mut_total += three.extras.Path.getLength(mut mut_sub)
+        si += 1u64
+    }
+    return mut_total
+}
+
+fn svg_resolve_gradient_point(x: f64, y: f64, gradient: SvgGradient, isBBoxUnits: bool, localBBox: SvgLocalBBox, worldTransform: three.math.Matrix3, hasWorld: bool) -> three.math.Vector3 {
+    let mut_out = three.math.Vector3.new(x, y, 1.0)
+    if gradient.has_gradientTransform {
+        mut_out.applyMatrix3(gradient.gradientTransform)
+    }
+    if isBBoxUnits {
+        mut_out.set(localBBox.minX + mut_out.x * localBBox.width, localBBox.minY + mut_out.y * localBBox.height, 1.0)
+    }
+    if hasWorld {
+        mut_out.applyMatrix3(worldTransform)
+    }
+    return mut_out
+}
+
+/// Canvas-free part of `buildGradientTexture(gradient, shapePath, resolution)`:
+/// computes the texture matrix and wrap/filter flags that the JS code would apply to
+/// the `CanvasTexture`. Returns `None` for missing stops, an empty bbox, `r <= 0` or a
+/// singular transform.
+pub fn SVGLoader.gradientTextureInfo(gradient: Option<SvgGradient>, shapePath: SvgPath, resolution: f64) -> Option<SvgGradientInfo> {
+    let g = match gradient {
+        .Some(v) => v
+        .None => return .None
+    }
+    if g.stops.len() == 0u64 { return .None }
+    let isBBoxUnits = g.gradientUnits == "objectBoundingBox"
+    let mut_localBBox = SvgLocalBBox {}
+    if isBBoxUnits {
+        match svg_compute_local_bbox(shapePath.path, shapePath.transform) {
+            .Some(bb) => mut_localBBox = bb
+            .None => return .None
         }
     }
-    let ident = three.math.Matrix4 { elements: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
-    svg_collect_paths(svgNode, ident, mut doc.paths)
-    return .Ok { value: doc }
+    let info = SvgGradientInfo { type: g.type.clone(), resolution: resolution, stops: g.stops.clone() }
+    let mut_texMatrix = svg_identity()
+    if g.type == "linearGradient" {
+        let p1 = svg_resolve_gradient_point(g.x1, g.y1, g.clone(), isBBoxUnits, mut_localBBox, shapePath.transform, true)
+        let p2 = svg_resolve_gradient_point(g.x2, g.y2, g.clone(), isBBoxUnits, mut_localBBox, shapePath.transform, true)
+        let dx = p2.x - p1.x
+        let dy = p2.y - p1.y
+        let mut_len2 = dx * dx + dy * dy
+        if mut_len2 == 0.0 { mut_len2 = 1e-20 }
+        let a = dx / mut_len2
+        let b = dy / mut_len2
+        let c = -(a * p1.x + b * p1.y)
+        mut_texMatrix.set(
+            a, b, c,
+            0.0, 0.0, 0.5,
+            0.0, 0.0, 1.0
+        )
+    } else {
+        let cx = g.cx
+        let cy = g.cy
+        let fx = g.fx
+        let fy = g.fy
+        let r = g.r
+        if r <= 0.0 { return .None }
+        let localMinX = cx - r
+        let localMinY = cy - r
+        let localSpan = 2.0 * r
+        let mut_toWorld = svg_identity()
+        mut_toWorld.to_copy(shapePath.transform)
+        if isBBoxUnits {
+            let mut_bb = svg_identity()
+            mut_bb.set(mut_localBBox.width, 0.0, mut_localBBox.minX, 0.0, mut_localBBox.height, mut_localBBox.minY, 0.0, 0.0, 1.0)
+            mut_toWorld.multiply(mut_bb)
+        }
+        if g.has_gradientTransform {
+            mut_toWorld.multiply(g.gradientTransform)
+        }
+        if mut_toWorld.determinant() == 0.0 { return .None }
+        let mut_norm = svg_identity()
+        mut_norm.set(
+            1.0 / localSpan, 0.0, -localMinX / localSpan,
+            0.0, 1.0 / localSpan, -localMinY / localSpan,
+            0.0, 0.0, 1.0
+        )
+        let mut_inv = svg_identity()
+        mut_inv.to_copy(mut_toWorld)
+        mut_inv.invert()
+        mut_texMatrix.to_copy(mut_norm)
+        mut_texMatrix.multiply(mut_inv)
+    }
+    info.texture_matrix = mut_texMatrix
+    if g.spreadMethod == "reflect" {
+        info.wrap = three.constants.MirroredRepeatWrapping
+    } else if g.spreadMethod == "repeat" {
+        info.wrap = three.constants.RepeatWrapping
+    } else {
+        info.wrap = three.constants.ClampToEdgeWrapping
+    }
+    if g.type != "linearGradient" {
+        info.generateMipmaps = false
+        info.min_filter = three.constants.LinearFilter
+    }
+    return .Some(info)
+}
+
+// ------------------------------------------------------------------ pointsToStroke
+
+struct SvgStrokeState {
+    pub arcDivisions: u64 = 12u64,
+    pub strokeWidth2: f64 = 0.5,
+    pub lineJoin: str = "miter",
+    pub lineCap: str = "butt",
+    pub miterLimit: f64 = 4.0,
+    pub vertices: Vec<f64> = Vec.new(),
+    pub normals: Vec<f64> = Vec.new(),
+    pub uvs: Vec<f64> = Vec.new(),
+    pub numVertices: u64 = 0u64,
+    pub currentCoordinate: u64 = 0u64,
+    pub currentCoordinateUV: u64 = 0u64,
+    pub u0: f64 = 0.0,
+    pub u1: f64 = 0.0,
+    pub lastPointL: three.math.Vector2 = three.math.Vector2.zero(),
+    pub lastPointR: three.math.Vector2 = three.math.Vector2.zero(),
+    pub currentPointL: three.math.Vector2 = three.math.Vector2.zero(),
+    pub currentPointR: three.math.Vector2 = three.math.Vector2.zero(),
+    pub nextPointL: three.math.Vector2 = three.math.Vector2.zero(),
+    pub nextPointR: three.math.Vector2 = three.math.Vector2.zero(),
+    pub innerPoint: three.math.Vector2 = three.math.Vector2.zero(),
+    pub outerPoint: three.math.Vector2 = three.math.Vector2.zero(),
+    pub currentPoint: three.math.Vector2 = three.math.Vector2.zero(),
+    pub innerSideModified: bool = false,
+    pub joinIsOnLeftSide: bool = false,
+    pub isMiter: bool = false,
+}
+
+fn svg_get_normal(p1: three.math.Vector2, p2: three.math.Vector2) -> three.math.Vector2 {
+    let mut_r = three.math.Vector2.new(p2.x - p1.x, p2.y - p1.y)
+    mut_r.set(-mut_r.y, mut_r.x)
+    mut_r.normalize()
+    return mut_r
+}
+
+fn svg_add_vertex(mut st: SvgStrokeState, position: three.math.Vector2, u: f64, v: f64) {
+    st.vertices.push(position.x)
+    st.vertices.push(position.y)
+    st.vertices.push(0.0)
+    st.normals.push(0.0)
+    st.normals.push(0.0)
+    st.normals.push(1.0)
+    st.currentCoordinate += 3u64
+    st.uvs.push(u)
+    st.uvs.push(v)
+    st.currentCoordinateUV += 2u64
+    st.numVertices += 3u64
+}
+
+fn svg_make_circular_sector(mut st: SvgStrokeState, center: three.math.Vector2, p1: three.math.Vector2, p2: three.math.Vector2, u: f64, v: f64) {
+    let mut_n1 = three.math.Vector2.new(p1.x - center.x, p1.y - center.y)
+    mut_n1.normalize()
+    let mut_n2 = three.math.Vector2.new(p2.x - center.x, p2.y - center.y)
+    mut_n2.normalize()
+    let mut_angle = std.f64.PI
+    let dot = mut_n1.dot(mut_n2)
+    if std.f64.abs(dot) < 1.0 { mut_angle = std.f64.abs(std.f64.acos(dot)) }
+    mut_angle /= st.arcDivisions.to_f64()
+    let mut_p3 = p1.clone()
+    let mut_i: u64 = 0u64
+    while mut_i + 1u64 < st.arcDivisions {
+        let mut_p4 = mut_p3.clone()
+        mut_p4.rotateAround(center, mut_angle)
+        svg_add_vertex(mut st, mut_p3, u, v)
+        svg_add_vertex(mut st, mut_p4, u, v)
+        svg_add_vertex(mut st, center, u, 0.5)
+        mut_p3 = mut_p4
+        mut_i += 1u64
+    }
+    svg_add_vertex(mut st, mut_p3, u, v)
+    svg_add_vertex(mut st, p2, u, v)
+    svg_add_vertex(mut st, center, u, 0.5)
+}
+
+fn svg_make_segment_triangles(mut st: SvgStrokeState) {
+    svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+    svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+    svg_add_vertex(mut st, st.currentPointL, st.u1, 0.0)
+    svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+    svg_add_vertex(mut st, st.currentPointL, st.u1, 0.0)
+    svg_add_vertex(mut st, st.currentPointR, st.u1, 1.0)
+}
+
+fn svg_make_segment_with_bevel_join(mut st: SvgStrokeState, joinIsOnLeftSide: bool, innerSideModified: bool, u: f64) {
+    if innerSideModified {
+        if joinIsOnLeftSide {
+            svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.currentPointL, st.u1, 0.0)
+            svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.currentPointL, st.u1, 0.0)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 1.0)
+            svg_add_vertex(mut st, st.currentPointL, u, 0.0)
+            svg_add_vertex(mut st, st.nextPointL, u, 0.0)
+            svg_add_vertex(mut st, st.innerPoint, u, 0.5)
+        } else {
+            svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.currentPointR, st.u1, 1.0)
+            svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 0.0)
+            svg_add_vertex(mut st, st.currentPointR, st.u1, 1.0)
+            svg_add_vertex(mut st, st.currentPointR, u, 1.0)
+            svg_add_vertex(mut st, st.innerPoint, u, 0.0)
+            svg_add_vertex(mut st, st.nextPointR, u, 1.0)
+        }
+    } else {
+        if joinIsOnLeftSide {
+            svg_add_vertex(mut st, st.currentPointL, u, 0.0)
+            svg_add_vertex(mut st, st.nextPointL, u, 0.0)
+            svg_add_vertex(mut st, st.currentPoint, u, 0.5)
+        } else {
+            svg_add_vertex(mut st, st.currentPointR, u, 1.0)
+            svg_add_vertex(mut st, st.currentPoint, u, 0.5)
+            svg_add_vertex(mut st, st.nextPointR, u, 1.0)
+        }
+    }
+}
+
+fn svg_create_segment_triangles_with_middle_section(mut st: SvgStrokeState, joinIsOnLeftSide: bool, innerSideModified: bool) {
+    if innerSideModified {
+        if joinIsOnLeftSide {
+            svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.currentPointL, st.u1, 0.0)
+            svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.currentPointL, st.u1, 0.0)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 1.0)
+            svg_add_vertex(mut st, st.currentPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.currentPoint, st.u1, 0.5)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 1.0)
+            svg_add_vertex(mut st, st.currentPoint, st.u1, 0.5)
+            svg_add_vertex(mut st, st.nextPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 1.0)
+        } else {
+            svg_add_vertex(mut st, st.lastPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.currentPointR, st.u1, 1.0)
+            svg_add_vertex(mut st, st.lastPointL, st.u0, 0.0)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 0.0)
+            svg_add_vertex(mut st, st.currentPointR, st.u1, 1.0)
+            svg_add_vertex(mut st, st.currentPointR, st.u0, 1.0)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 0.0)
+            svg_add_vertex(mut st, st.currentPoint, st.u1, 0.5)
+            svg_add_vertex(mut st, st.currentPoint, st.u1, 0.5)
+            svg_add_vertex(mut st, st.innerPoint, st.u1, 0.0)
+            svg_add_vertex(mut st, st.nextPointR, st.u0, 1.0)
+        }
+    }
+}
+
+fn svg_vec2_to_array(v: three.math.Vector2, mut arr: Vec<f64>, offset: u64) {
+    arr[offset] = v.x
+    arr[offset + 1u64] = v.y
+}
+
+fn svg_add_cap_geometry(mut st: SvgStrokeState, center: three.math.Vector2, p1: three.math.Vector2, p2: three.math.Vector2, joinIsOnLeftSide: bool, start: bool, u: f64) {
+    if st.lineCap == "round" {
+        if start {
+            svg_make_circular_sector(mut st, center, p2, p1, u, 0.5)
+        } else {
+            svg_make_circular_sector(mut st, center, p1, p2, u, 0.5)
+        }
+    } else if st.lineCap == "square" {
+        if start {
+            let mut_v1 = three.math.Vector2.new(p1.x - center.x, p1.y - center.y)
+            let mut_v2 = three.math.Vector2.new(mut_v1.y, -mut_v1.x)
+            let mut_v3 = three.math.Vector2.new(0.0, 0.0)
+            mut_v3.addVectors(mut_v1, mut_v2)
+            mut_v3.add(center)
+            let mut_v4 = three.math.Vector2.new(0.0, 0.0)
+            mut_v4.subVectors(mut_v2, mut_v1)
+            mut_v4.add(center)
+            if joinIsOnLeftSide {
+                svg_vec2_to_array(mut_v3, mut st.vertices, 3u64)
+                svg_vec2_to_array(mut_v4, mut st.vertices, 0u64)
+                svg_vec2_to_array(mut_v4, mut st.vertices, 9u64)
+            } else {
+                svg_vec2_to_array(mut_v3, mut st.vertices, 3u64)
+                if st.uvs[3u64 * 2u64 + 1u64] == 1.0 {
+                    svg_vec2_to_array(mut_v4, mut st.vertices, 9u64)
+                } else {
+                    svg_vec2_to_array(mut_v3, mut st.vertices, 9u64)
+                }
+                svg_vec2_to_array(mut_v4, mut st.vertices, 0u64)
+            }
+        } else {
+            let mut_v1 = three.math.Vector2.new(p2.x - center.x, p2.y - center.y)
+            let mut_v2 = three.math.Vector2.new(mut_v1.y, -mut_v1.x)
+            let mut_v3 = three.math.Vector2.new(0.0, 0.0)
+            mut_v3.addVectors(mut_v1, mut_v2)
+            mut_v3.add(center)
+            let mut_v4 = three.math.Vector2.new(0.0, 0.0)
+            mut_v4.subVectors(mut_v2, mut_v1)
+            mut_v4.add(center)
+            let vl = st.vertices.len()
+            if joinIsOnLeftSide {
+                svg_vec2_to_array(mut_v3, mut st.vertices, vl - 3u64)
+                svg_vec2_to_array(mut_v4, mut st.vertices, vl - 6u64)
+                svg_vec2_to_array(mut_v4, mut st.vertices, vl - 12u64)
+            } else {
+                svg_vec2_to_array(mut_v4, mut st.vertices, vl - 6u64)
+                svg_vec2_to_array(mut_v3, mut st.vertices, vl - 3u64)
+                svg_vec2_to_array(mut_v4, mut st.vertices, vl - 12u64)
+            }
+        }
+    }
+}
+
+fn svg_remove_duplicated_points(points: Vec<three.math.Vector2>, minDistance: f64) -> Vec<three.math.Vector2> {
+    let mut_dup = false
+    let i: u64 = 1u64
+    while i + 1u64 < points.len() {
+        if points[i].distanceTo(points[i + 1u64]) < minDistance {
+            mut_dup = true
+            break
+        }
+        i += 1u64
+    }
+    if !mut_dup { return points }
+    let out = Vec.new<three.math.Vector2>()
+    out.push(points[0].clone())
+    let mut_j: u64 = 1u64
+    while mut_j + 1u64 < points.len() {
+        if points[mut_j].distanceTo(points[mut_j + 1u64]) >= minDistance {
+            out.push(points[mut_j].clone())
+        }
+        mut_j += 1u64
+    }
+    out.push(points[points.len() - 1u64].clone())
+    return out
+}
+
+/// `SVGLoader.pointsToStrokeWithBuffers(points, style, arcDivisions, minDistance,
+/// vertices, normals, uvs, vertexOffset) -> numVertices`.
+pub fn SVGLoader.pointsToStrokeWithBuffers(pointsIn: [three.math.Vector2], style: SvgStrokeStyle, arcDivisions: u64, minDistance: f64, mut vertices: Vec<f64>, mut normals: Vec<f64>, mut uvs: Vec<f64>, vertexOffset: u64) -> u64 {
+    let mut_st = SvgStrokeState {
+        arcDivisions: arcDivisions,
+        strokeWidth2: style.strokeWidth / 2.0,
+        lineJoin: style.strokeLineJoin.clone(),
+        lineCap: style.strokeLineCap.clone(),
+        miterLimit: style.strokeMiterLimit,
+        vertices: vertices.clone(),
+        normals: normals.clone(),
+        uvs: uvs.clone(),
+        currentCoordinate: vertexOffset * 3u64,
+        currentCoordinateUV: vertexOffset * 2u64
+    }
+    let mut_points = svg_remove_duplicated_points(pointsIn.to_vec(), minDistance)
+    let isZeroLength = mut_points.len() == 1u64 || (mut_points.len() == 2u64 && mut_points[0].distanceTo(mut_points[1]) < minDistance)
+    if isZeroLength && (style.strokeLineCap == "round" || style.strokeLineCap == "square") && mut_points.len() >= 1u64 {
+        let p0 = mut_points[0].clone()
+        let p1 = three.math.Vector2.new(p0.x + minDistance, p0.y)
+        let fixed = Vec.new<three.math.Vector2>()
+        fixed.push(p0)
+        fixed.push(p1)
+        mut_points = fixed
+    }
+    let numPoints = mut_points.len()
+    if numPoints < 2u64 {
+        return 0u64
+    }
+    let oldLen = mut_st.vertices.len()
+    let isClosed = mut_points[0].equals(mut_points[numPoints - 1u64])
+    let mut_previousPoint = mut_points[0].clone()
+    let strokeWidth2 = mut_st.strokeWidth2
+    let deltaU = 1.0 / (numPoints - 1u64).to_f64()
+    let mut_u0: f64 = 0.0
+    let mut_u1: f64 = 0.0
+    let mut_initialJoinIsOnLeftSide = false
+    let mut_tempV2_1 = svg_get_normal(mut_points[0], mut_points[1])
+    mut_tempV2_1.multiplyScalar(strokeWidth2)
+    mut_st.lastPointL = three.math.Vector2.new(mut_points[0].x - mut_tempV2_1.x, mut_points[0].y - mut_tempV2_1.y)
+    mut_st.lastPointR = three.math.Vector2.new(mut_points[0].x + mut_tempV2_1.x, mut_points[0].y + mut_tempV2_1.y)
+    let point0L = mut_st.lastPointL.clone()
+    let point0R = mut_st.lastPointR.clone()
+    let mut_hasJoinSide = false
+    let mut_iPoint: u64 = 1u64
+    while mut_iPoint < numPoints {
+        let currentPoint = mut_points[mut_iPoint].clone()
+        mut_st.currentPoint = currentPoint.clone()
+        let mut_nextPoint: Option<three.math.Vector2> = .None
+        if mut_iPoint == numPoints - 1u64 {
+            if isClosed { mut_nextPoint = .Some(mut_points[1].clone()) }
+        } else {
+            mut_nextPoint = .Some(mut_points[mut_iPoint + 1u64].clone())
+        }
+        let normal1 = svg_get_normal(mut_previousPoint, currentPoint)
+        let tempV2_3a = three.math.Vector2.new(normal1.x * strokeWidth2, normal1.y * strokeWidth2)
+        mut_st.currentPointL = three.math.Vector2.new(currentPoint.x - tempV2_3a.x, currentPoint.y - tempV2_3a.y)
+        mut_st.currentPointR = three.math.Vector2.new(currentPoint.x + tempV2_3a.x, currentPoint.y + tempV2_3a.y)
+        mut_u1 = mut_u0 + deltaU
+        mut_st.u0 = mut_u0
+        mut_st.u1 = mut_u1
+        mut_st.innerSideModified = false
+        match mut_nextPoint {
+            .Some(nextPoint) => {
+                let normal2 = svg_get_normal(currentPoint, nextPoint)
+                let tempV2_3b = three.math.Vector2.new(normal2.x * strokeWidth2, normal2.y * strokeWidth2)
+                mut_st.nextPointL = three.math.Vector2.new(currentPoint.x - tempV2_3b.x, currentPoint.y - tempV2_3b.y)
+                mut_st.nextPointR = three.math.Vector2.new(currentPoint.x + tempV2_3b.x, currentPoint.y + tempV2_3b.y)
+                let mut_joinIsOnLeftSide = true
+                let mut_tempV2_3 = three.math.Vector2.new(nextPoint.x - mut_previousPoint.x, nextPoint.y - mut_previousPoint.y)
+                if normal1.dot(mut_tempV2_3) < 0.0 { mut_joinIsOnLeftSide = false }
+                if mut_iPoint == 1u64 { mut_initialJoinIsOnLeftSide = mut_joinIsOnLeftSide }
+                mut_tempV2_3.subVectors(nextPoint, currentPoint)
+                mut_tempV2_3.normalize()
+                let dot = std.f64.abs(normal1.dot(mut_tempV2_3))
+                if dot > std.f64.EPSILON {
+                    let miterSide = strokeWidth2 / dot
+                    mut_tempV2_3.multiplyScalar(-miterSide)
+                    let mut_tempV2_4 = three.math.Vector2.new(currentPoint.x - mut_previousPoint.x, currentPoint.y - mut_previousPoint.y)
+                    let mut_tempV2_5 = mut_tempV2_4.clone()
+                    mut_tempV2_5.setLength(miterSide)
+                    mut_tempV2_5.add(mut_tempV2_3)
+                    mut_st.innerPoint = three.math.Vector2.new(-mut_tempV2_5.x, -mut_tempV2_5.y)
+                    let miterLength2 = mut_tempV2_5.length()
+                    let segmentLengthPrev = mut_tempV2_4.length()
+                    mut_tempV2_4.divideScalar(segmentLengthPrev)
+                    let mut_tempV2_6 = three.math.Vector2.new(nextPoint.x - currentPoint.x, nextPoint.y - currentPoint.y)
+                    let segmentLengthNext = mut_tempV2_6.length()
+                    mut_tempV2_6.divideScalar(segmentLengthNext)
+                    if -mut_tempV2_4.dot(mut_st.innerPoint) < segmentLengthPrev && mut_tempV2_6.dot(mut_st.innerPoint) < segmentLengthNext {
+                        mut_st.innerSideModified = true
+                    }
+                    mut_st.outerPoint = three.math.Vector2.new(mut_tempV2_5.x + currentPoint.x, mut_tempV2_5.y + currentPoint.y)
+                    mut_st.innerPoint.add(currentPoint)
+                    if mut_st.innerSideModified {
+                        let refPt = if mut_joinIsOnLeftSide { mut_st.lastPointR.clone() } else { mut_st.lastPointL.clone() }
+                        let foldCross = (mut_st.outerPoint.x - refPt.x) * (mut_st.innerPoint.y - refPt.y) - (mut_st.outerPoint.y - refPt.y) * (mut_st.innerPoint.x - refPt.x)
+                        if (mut_joinIsOnLeftSide && foldCross < 0.0) || (!mut_joinIsOnLeftSide && foldCross > 0.0) {
+                            mut_st.innerPoint = refPt
+                        }
+                    }
+                    let mut_isMiter = false
+                    if mut_st.innerSideModified {
+                        if mut_joinIsOnLeftSide {
+                            mut_st.nextPointR = mut_st.innerPoint.clone()
+                            mut_st.currentPointR = mut_st.innerPoint.clone()
+                        } else {
+                            mut_st.nextPointL = mut_st.innerPoint.clone()
+                            mut_st.currentPointL = mut_st.innerPoint.clone()
+                        }
+                    } else {
+                        svg_make_segment_triangles(mut mut_st)
+                    }
+                    let joinType = style.strokeLineJoin.clone()
+                    if joinType == "bevel" {
+                        svg_make_segment_with_bevel_join(mut mut_st, mut_joinIsOnLeftSide, mut_st.innerSideModified, mut_u1)
+                    } else if joinType == "round" {
+                        svg_create_segment_triangles_with_middle_section(mut mut_st, mut_joinIsOnLeftSide, mut_st.innerSideModified)
+                        if mut_joinIsOnLeftSide {
+                            svg_make_circular_sector(mut mut_st, currentPoint.clone(), mut_st.currentPointL.clone(), mut_st.nextPointL.clone(), mut_u1, 0.0)
+                        } else {
+                            svg_make_circular_sector(mut mut_st, currentPoint.clone(), mut_st.nextPointR.clone(), mut_st.currentPointR.clone(), mut_u1, 1.0)
+                        }
+                    } else {
+                        let miterFraction = (strokeWidth2 * style.strokeMiterLimit) / miterLength2
+                        if miterFraction < 1.0 {
+                            if joinType != "miter-clip" {
+                                svg_make_segment_with_bevel_join(mut mut_st, mut_joinIsOnLeftSide, mut_st.innerSideModified, mut_u1)
+                            } else {
+                                svg_create_segment_triangles_with_middle_section(mut mut_st, mut_joinIsOnLeftSide, mut_st.innerSideModified)
+                                if mut_joinIsOnLeftSide {
+                                    let mut_t6 = three.math.Vector2.new(mut_st.outerPoint.x - mut_st.currentPointL.x, mut_st.outerPoint.y - mut_st.currentPointL.y)
+                                    mut_t6.multiplyScalar(miterFraction)
+                                    mut_t6.add(mut_st.currentPointL)
+                                    let mut_t7 = three.math.Vector2.new(mut_st.outerPoint.x - mut_st.nextPointL.x, mut_st.outerPoint.y - mut_st.nextPointL.y)
+                                    mut_t7.multiplyScalar(miterFraction)
+                                    mut_t7.add(mut_st.nextPointL)
+                                    svg_add_vertex(mut mut_st, mut_st.currentPointL, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_t6, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_t6, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_t7, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_t7, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.nextPointL, mut_u1, 0.0)
+                                } else {
+                                    let mut_t6 = three.math.Vector2.new(mut_st.outerPoint.x - mut_st.currentPointR.x, mut_st.outerPoint.y - mut_st.currentPointR.y)
+                                    mut_t6.multiplyScalar(miterFraction)
+                                    mut_t6.add(mut_st.currentPointR)
+                                    let mut_t7 = three.math.Vector2.new(mut_st.outerPoint.x - mut_st.nextPointR.x, mut_st.outerPoint.y - mut_st.nextPointR.y)
+                                    mut_t7.multiplyScalar(miterFraction)
+                                    mut_t7.add(mut_st.nextPointR)
+                                    svg_add_vertex(mut mut_st, mut_st.currentPointR, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_t6, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_t7, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_t6, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_st.nextPointR, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_t7, mut_u1, 1.0)
+                                }
+                            }
+                        } else {
+                            if mut_st.innerSideModified {
+                                if mut_joinIsOnLeftSide {
+                                    svg_add_vertex(mut mut_st, mut_st.lastPointR, mut_u0, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_st.lastPointL, mut_u0, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.lastPointR, mut_u0, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.innerPoint, mut_u1, 1.0)
+                                } else {
+                                    svg_add_vertex(mut mut_st, mut_st.lastPointR, mut_u0, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_st.lastPointL, mut_u0, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_st.lastPointL, mut_u0, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.innerPoint, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 1.0)
+                                }
+                                if mut_joinIsOnLeftSide {
+                                    mut_st.nextPointL = mut_st.outerPoint.clone()
+                                } else {
+                                    mut_st.nextPointR = mut_st.outerPoint.clone()
+                                }
+                            } else {
+                                if mut_joinIsOnLeftSide {
+                                    svg_add_vertex(mut mut_st, mut_st.currentPointL, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 0.0)
+                                    svg_add_vertex(mut mut_st, mut_st.nextPointL, mut_u1, 0.0)
+                                } else {
+                                    svg_add_vertex(mut mut_st, mut_st.currentPointR, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, currentPoint, mut_u1, 0.5)
+                                    svg_add_vertex(mut mut_st, mut_st.nextPointR, mut_u1, 1.0)
+                                    svg_add_vertex(mut mut_st, mut_st.outerPoint, mut_u1, 1.0)
+                                }
+                            }
+                            mut_isMiter = true
+                        }
+                    }
+                    mut_st.joinIsOnLeftSide = mut_joinIsOnLeftSide
+                    mut_st.isMiter = mut_isMiter
+                    mut_hasJoinSide = true
+                } else {
+                    svg_make_segment_triangles(mut mut_st)
+                }
+            }
+            .None => {
+                svg_make_segment_triangles(mut mut_st)
+            }
+        }
+        if !isClosed && mut_iPoint == numPoints - 1u64 {
+            svg_add_cap_geometry(mut mut_st, mut_points[0].clone(), point0L.clone(), point0R.clone(), mut_st.joinIsOnLeftSide, true, mut_u0)
+        }
+        mut_u0 = mut_u1
+        mut_previousPoint = currentPoint.clone()
+        mut_st.lastPointL = mut_st.nextPointL.clone()
+        mut_st.lastPointR = mut_st.nextPointR.clone()
+        mut_iPoint += 1u64
+    }
+    if !isClosed {
+        svg_add_cap_geometry(mut mut_st, mut_st.currentPoint.clone(), mut_st.currentPointL.clone(), mut_st.currentPointR.clone(), mut_st.joinIsOnLeftSide, false, mut_u1)
+    } else if mut_st.innerSideModified {
+        let mut_lastOuter = mut_st.outerPoint.clone()
+        let mut_lastInner = mut_st.innerPoint.clone()
+        if mut_initialJoinIsOnLeftSide != mut_st.joinIsOnLeftSide {
+            mut_lastOuter = mut_st.innerPoint.clone()
+            mut_lastInner = mut_st.outerPoint.clone()
+        }
+        if mut_st.joinIsOnLeftSide {
+            if mut_st.isMiter || mut_initialJoinIsOnLeftSide {
+                svg_vec2_to_array(mut_lastInner, mut mut_st.vertices, 0u64)
+                svg_vec2_to_array(mut_lastInner, mut mut_st.vertices, 9u64)
+                if mut_st.isMiter {
+                    svg_vec2_to_array(mut_lastOuter, mut mut_st.vertices, 3u64)
+                }
+            }
+        } else {
+            if mut_st.isMiter || !mut_initialJoinIsOnLeftSide {
+                svg_vec2_to_array(mut_lastInner, mut mut_st.vertices, 3u64)
+                svg_vec2_to_array(mut_lastInner, mut mut_st.vertices, 9u64)
+                if mut_st.isMiter {
+                    svg_vec2_to_array(mut_lastOuter, mut mut_st.vertices, 0u64)
+                }
+            }
+        }
+    }
+    // fix triangle winding (ShapeUtils.area < 0 -> swap first vertex)
+    let tri0 = three.math.Vector2.zero()
+    let tri1 = three.math.Vector2.zero()
+    let tri2 = three.math.Vector2.zero()
+    let mut_t = vertexOffset * 3u64
+    while mut_t < mut_st.currentCoordinate {
+        tri0.set(mut_st.vertices[mut_t], mut_st.vertices[mut_t + 1u64])
+        tri1.set(mut_st.vertices[mut_t + 3u64], mut_st.vertices[mut_t + 4u64])
+        tri2.set(mut_st.vertices[mut_t + 6u64], mut_st.vertices[mut_t + 7u64])
+        if three.extras.ShapeUtils.area([tri0, tri1, tri2]) < 0.0 {
+            mut_st.vertices[mut_t + 3u64] = tri0.x
+            mut_st.vertices[mut_t + 4u64] = tri0.y
+        }
+        mut_t += 9u64
+    }
+    let i: u64 = oldLen
+    while i < mut_st.vertices.len() {
+        vertices.push(mut_st.vertices[i])
+        i += 1u64
+    }
+    let ni: u64 = oldLen
+    while ni < mut_st.normals.len() {
+        normals.push(mut_st.normals[ni])
+        ni += 1u64
+    }
+    let ui: u64 = oldLen / 3u64 * 2u64
+    while ui < mut_st.uvs.len() {
+        uvs.push(mut_st.uvs[ui])
+        ui += 1u64
+    }
+    return mut_st.numVertices
+}
+
+/// `SVGLoader.pointsToStroke(points, style, arcDivisions, minDistance)` -> BufferGeometry
+/// with `position`, `normal` and `uv` attributes (`None` for < 2 points).
+pub fn SVGLoader.pointsToStroke(points: [three.math.Vector2], style: SvgStrokeStyle, arcDivisions: u64, minDistance: f64) -> Option<three.core.BufferGeometry> {
+    let vertices = Vec.new<f64>()
+    let normals = Vec.new<f64>()
+    let uvs = Vec.new<f64>()
+    let count = SVGLoader.pointsToStrokeWithBuffers(points, style, arcDivisions, minDistance, mut vertices, mut normals, mut uvs, 0u64)
+    if count == 0u64 { return .None }
+    let geometry = three.core.BufferGeometry.new()
+    let posAttr = three.core.BufferAttribute.new(.F64(vertices.clone()), 3u64, false)
+    let norAttr = three.core.BufferAttribute.new(.F64(normals.clone()), 3u64, false)
+    let uvAttr = three.core.BufferAttribute.new(.F64(uvs.clone()), 2u64, false)
+    geometry.setAttribute("position", move posAttr)
+    geometry.setAttribute("normal", move norAttr)
+    geometry.setAttribute("uv", move uvAttr)
+    return .Some(geometry)
 }
