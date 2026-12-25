@@ -22,6 +22,18 @@
 /// - `compileCubemapShader()` / `compileEquirectangularShader()` create the material and
 ///   record a compile request (`lastCompileRequest`, `compileRequests`); the pipeline's
 ///   shader compile is performed by the GPU layer on first draw.
+/// - Renderer-attached API: because Blood structs are values and `WebGLPipeline` owns a
+///   `PMREMGenerator` (which embeds this generator), a pipeline cannot be stored inside
+///   the generator (value cycle). The documented API is therefore exposed with explicit
+///   renderer/pipeline arguments: `fromTextureWith(renderer, pipeline, mapping,
+///   isRenderTargetTexture, envMapId, target, lod)` performs the full `fromTexture`
+///   bookkeeping and then draws the six cube faces through `fromTextureGpu` into a GPU
+///   cube target of `target`'s size (`lastGpuTarget`, pass counters); `renderWith(...)`
+///   draws the recorded material into `target`'s size at `lod`; and
+///   `compileCubemapShaderWith` / `compileEquirectangularShaderWith` compile the copy
+///   material's program through `compileCubemapShaderGpu` /
+///   `compileEquirectangularShaderGpu`. The pure forms remain plan-only without a
+///   renderer.
 /// - `createCubeRenderTarget` builds a real `three.core.RenderTarget` with the three.js
 ///   options (LinearMipmapLinearFilter, HalfFloatType, LinearSRGBColorSpace).
 /// - `texture.mapping`, `texture.isRenderTargetTexture` are passed as plain arguments
@@ -92,6 +104,8 @@ pub struct CubeMapGenerator {
     pub lastCompileRequest: Option<CubeCompileRequest> = .None
     /// All compile requests recorded.
     pub compileRequests: Vec<CubeCompileRequest> = Vec.new()
+    /// GPU cube target of the last `fromTextureWith` / `renderWith` / `fromTextureGpu` draw.
+    pub lastGpuTarget: Option<PMREMCubeTarget> = .None
 }
 
 /// three.js `new CubeMapGenerator(renderer, name)`.
@@ -303,4 +317,135 @@ pub fn CubeMapGenerator.dispose(mut g: CubeMapGenerator) {
     g.cubemapMaterial = .None
     g.equirectMaterial = .None
     g.hasBoxMesh = false
+}
+
+// ---------------------------------------------------------------------------
+// Renderer-attached API (explicit renderer / pipeline values)
+// ---------------------------------------------------------------------------
+
+/// Synthetic source texture for `fromTextureWith` / `renderWith` (id = `envMapId`,
+/// mapping/flip from the recorded material state; cube sources carry one face image of
+/// `faceWidth`).
+priv fn cubeMapSynthTexture(mapping: i64, isRenderTargetTexture: bool, envMapId: Option<u64>, faceWidth: f64) -> three.textures.Texture {
+    let tex = three.textures.Texture.default()
+    tex.id = envMapId ?? 0u64
+    tex.mapping = mapping
+    tex.isRenderTargetTexture = isRenderTargetTexture
+    if isCubeMapping(mapping) {
+        let src = three.textures.TextureSource.new(Vec.new<u8>(), faceWidth, faceWidth)
+        tex.cubeImages.push(src)
+    }
+    return tex
+}
+
+/// `fromTexture(texture, renderTarget)` with a renderer/pipeline attached: performs the
+/// same material selection / uniform bookkeeping as the pure `fromTexture`, then draws
+/// the six cube faces into a GPU cube target of `target`'s size through
+/// `fromTextureGpu` (lod 0) and returns the target. Sets `lastGpuTarget` and the pass
+/// counters.
+pub fn CubeMapGenerator.fromTextureWith(
+    mut g: CubeMapGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    mapping: i64,
+    isRenderTargetTexture: bool,
+    envMapId: Option<u64>,
+    move renderTarget: Option<three.core.RenderTarget>,
+    lod: u64
+) -> Option<three.core.RenderTarget> needs { three.gl.Gl, three.webgl.TexGl } {
+    if isCubeMapping(mapping) {
+        if g.cubemapMaterial.is_none() {
+            g.cubemapMaterial = .Some(getCubemapMaterial(g.name))
+        }
+        g.flipEnvMap = if isRenderTargetTexture { 1.0 } else { -1.0 }
+        g.lastMaterialKind = "cubemap"
+    } else {
+        if g.equirectMaterial.is_none() {
+            g.equirectMaterial = .Some(getEquirectMaterial(g.name))
+        }
+        g.lastMaterialKind = "equirect"
+    }
+    g.envMapId = envMapId
+    match renderTarget {
+        .Some(target) => {
+            let tex = cubeMapSynthTexture(mapping, isRenderTargetTexture, envMapId, target.width)
+            let cube = pmremCreateCubeTargetGpu(mut p, target.width, 0u64, false, false)
+            let _ = g.fromTextureGpu(mut r, mut p, tex, cube, lod)
+            g.lastGpuTarget = .Some(pmremCopyCubeTarget(cube))
+            return .Some(target)
+        },
+        .None => return .None
+    }
+}
+
+/// `render(target, lod, material)` with a renderer/pipeline attached: draws the six cube
+/// faces of `target`'s size at mip level `lod` through `fromTextureGpu` using the
+/// recorded material state (`lastMaterialKind`, `flipEnvMap`, `envMapId`). Returns true
+/// when the draw was issued.
+pub fn CubeMapGenerator.renderWith(
+    mut g: CubeMapGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    target: three.core.RenderTarget,
+    lod: u64
+) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
+    g.activeMipmapLevel = lod
+    let is_cube = g.lastMaterialKind == "cubemap"
+    let mapping = if is_cube { three.constants.CubeReflectionMapping } else { three.constants.EquirectangularReflectionMapping }
+    let tex = cubeMapSynthTexture(mapping, g.flipEnvMap == 1.0, g.envMapId, target.width)
+    let cube = pmremCreateCubeTargetGpu(mut p, target.width, 0u64, false, false)
+    let faces = g.fromTextureGpu(mut r, mut p, tex, cube, lod)
+    g.lastGpuTarget = .Some(pmremCopyCubeTarget(cube))
+    return faces > 0u64
+}
+
+/// `compileCubemapShader()` with a renderer/pipeline attached: creates the material,
+/// records the compile request and compiles the `${name}CubemapToCubemap` program for
+/// real through `compileCubemapShaderGpu`.
+pub fn CubeMapGenerator.compileCubemapShaderWith(
+    mut g: CubeMapGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    if g.cubemapMaterial.is_none() {
+        g.cubemapMaterial = .Some(getCubemapMaterial(g.name))
+    }
+    match g.cubemapMaterial {
+        .Some(m) => {
+            let req = CubeCompileRequest { renderer: generator_renderer_name(g), material: m.name.clone(), fragmentShaderName: m.fragmentShaderName.clone() }
+            g.lastCompileRequest = .Some(req.clone())
+            g.compileRequests.push(move req)
+        },
+        .None => {}
+    }
+    let helper = PMREMGenerator.new(generator_renderer_name(g))
+    helper.cubeMapGenerator = g.clone()
+    PMREMGenerator.compileCubemapShaderGpu(mut helper, mut r, mut p)
+    g.cubemapMaterial = helper.cubeMapGenerator.cubemapMaterial.clone()
+}
+
+/// `compileEquirectangularShader()` with a renderer/pipeline attached: creates the
+/// material, records the compile request and compiles the
+/// `${name}EquirectangularToCubemap` program for real through
+/// `compileEquirectangularShaderGpu`.
+pub fn CubeMapGenerator.compileEquirectangularShaderWith(
+    mut g: CubeMapGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    if g.equirectMaterial.is_none() {
+        g.equirectMaterial = .Some(getEquirectMaterial(g.name))
+    }
+    match g.equirectMaterial {
+        .Some(m) => {
+            let req = CubeCompileRequest { renderer: generator_renderer_name(g), material: m.name.clone(), fragmentShaderName: m.fragmentShaderName.clone() }
+            g.lastCompileRequest = .Some(req.clone())
+            g.compileRequests.push(move req)
+        },
+        .None => {}
+    }
+    let helper = PMREMGenerator.new(generator_renderer_name(g))
+    helper.cubeMapGenerator = g.clone()
+    PMREMGenerator.compileEquirectangularShaderGpu(mut helper, mut r, mut p)
+    g.equirectMaterial = helper.cubeMapGenerator.equirectMaterial.clone()
 }

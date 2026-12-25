@@ -5,9 +5,26 @@
 /// Port notes / deviations:
 /// - three.js `QuadMesh extends Mesh` and uses node-based TSL (`_vertexNode`) for the
 ///   clip-space triangle; `render(renderer)` temporarily swaps `material.vertexNode`.
-///   The nodes/TSL layer and `Material.vertexNode` do not exist in Blood, so `render`
-///   and `renderAsync` are documented no-op stubs that record the last renderer id; a
-///   concrete renderer handles the quad draw itself.
+///   The TSL layer and `Material.vertexNode` do not exist in Blood, so the quad draw is
+///   wired to the real renderer pipelines instead:
+///   - `render(renderer, pipeline, target, width, height)` is the real draw: it renders
+///     the quad mesh into `target` through the WebGL pipeline's
+///     `renderNodeMaterialQuad` (builds the material's node graph into a fullscreen
+///     triangle program, binds uniforms/textures and draws into the target framebuffer,
+///     MRT included). The material's node graph comes from `node_material` when set
+///     (`QuadMesh.newWithNodeMaterial` / `setNodeMaterial`); otherwise the quad mesh's
+///     `material` is wrapped in a `NodeMaterial` and built through the regular
+///     node-material pipeline. It records `lastRendererId`, `lastTargetId`,
+///     `lastDrawIssued` and `renderCount`.
+///   - `renderCommon(renderer, pipeline)` is the common Renderer path: it sets up the
+///     clip-space orthographic camera (`projectionMatrix` refreshed) and runs
+///     `renderer.renderScene` with a `RenderSceneRequest` flagged `isQuadMesh`, so the
+///     RendererPipeline builds a fullscreen-pass render context and dispatches the draw
+///     through the installed backend hooks / WebGL / WebGPU backend.
+///   - `renderWithId(renderer_id)` keeps the id-only recording form (no pipeline value is
+///     available to issue a draw with).
+///   - `renderAsync(renderer_id)` (deprecated in three.js r181) is reduced to
+///     `renderWithId`.
 /// - `QuadGeometry` is a `three.core.BufferGeometry` built with `BufferAttribute`s
 ///   (`position`: `[-1,3,0, -1,-1,0, 3,-1,0]`, `uv`: `[0,-1,0,1,2,1]` or flipped
 ///   `[0,2,0,0,2,0]`), matching three.js.
@@ -42,6 +59,15 @@ pub struct QuadMesh {
     pub camera: three.cameras.OrthographicCamera = three.cameras.OrthographicCamera.new(-1.0, 1.0, 1.0, -1.0, 0.0, 1.0)
     pub isQuadMesh: bool = true
     pub lastRendererId: u64 = 0
+    /// `NodeMaterial` whose node graph (`fragmentNode` / node slots) is rendered by
+    /// `render`; `mesh.material` mirrors `node_material.material`.
+    pub node_material: Option<three.materials.nodes.NodeMaterial> = .None
+    /// Target id of the last real draw (`render`).
+    pub lastTargetId: Option<u64> = .None
+    /// True when the last `render` issued a draw.
+    pub lastDrawIssued: bool = false
+    /// Number of real draws issued by `render`.
+    pub renderCount: u64 = 0
 }
 
 /// `new QuadMesh(material)` with the shared quad geometry and the clip-space camera.
@@ -50,12 +76,85 @@ pub fn QuadMesh.new(move material: three.materials.Material) -> QuadMesh {
     return QuadMesh { mesh: move m }
 }
 
-/// `render(renderer)`: the WebGL pipeline executes node-material quads through
-/// `WebGLPipeline.renderNodeMaterialQuad` (the material's node graph is built into a
-/// fullscreen-triangle program there). This entry point records the renderer id; use
-/// `renderNodeMaterial` to actually draw a `NodeMaterial` into a render target.
-pub fn QuadMesh.render(mut q: QuadMesh, renderer_id: u64) {
+/// `new QuadMesh(nodeMaterial.material)` keeping the `NodeMaterial` so `render` can
+/// build its node graph into the fullscreen-triangle program.
+pub fn QuadMesh.newWithNodeMaterial(move nm: three.materials.nodes.NodeMaterial) -> QuadMesh {
+    let q = QuadMesh.new(nm.material.clone())
+    q.node_material = .Some(nm)
+    return q
+}
+
+/// Bind a `NodeMaterial` to the quad mesh (`mesh.material` is updated too).
+pub fn QuadMesh.setNodeMaterial(mut q: QuadMesh, move nm: three.materials.nodes.NodeMaterial) {
+    q.mesh.material = nm.material.clone()
+    q.node_material = .Some(nm)
+}
+
+/// `render(renderer)`: renders the quad mesh into `target` through the WebGL pipeline
+/// (`renderNodeMaterialQuad`). Uses `node_material` when bound, otherwise wraps the quad
+/// mesh's `material` in a `NodeMaterial`. Returns true when the draw was issued.
+pub fn QuadMesh.render(
+    mut q: QuadMesh,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    target: three.core.RenderTarget,
+    width: f64,
+    height: f64
+) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
+    q.lastRendererId = p.rendererId
+    q.lastTargetId = .Some(target.texture())
+    let nm = match q.node_material.clone() {
+        .Some(n) => n,
+        .None => {
+            let wrapped = three.materials.nodes.NodeMaterial.new()
+            wrapped.material = q.mesh.material.clone()
+            wrapped
+        }
+    }
+    let drew = r.renderNodeMaterialQuad(mut p, nm, target, q.clone(), width, height)
+    q.lastDrawIssued = drew
+    if drew == true {
+        q.renderCount += 1u64
+    }
+    return drew
+}
+
+/// Common `Renderer` path of `render(renderer)`: updates the clip-space orthographic
+/// camera and renders the quad mesh as a fullscreen-pass scene through
+/// `Renderer.renderScene` (the pipeline's backend draw / hooks execute the quad draw).
+pub fn QuadMesh.renderCommon(
+    mut q: QuadMesh,
+    mut r: Renderer,
+    mut p: RendererPipeline
+) -> Option<u64> needs { three.gl.Gl } {
+    q.lastRendererId = r.backend_id
+    q.camera.updateProjectionMatrix()
+    let req = RenderSceneRequest {
+        scene_id: q.mesh.object.id,
+        camera_id: q.camera.object.id,
+        isScene: true,
+        isQuadMesh: true,
+        isSceneOrGroup: true,
+        useFrameBufferTarget: false,
+        camera: CameraUpdateInfo {
+            id: q.camera.object.id,
+            isOrthographicCamera: true,
+            matrixWorldAutoUpdate: q.camera.object.matrixWorldAutoUpdate
+        }
+    }
+    let idx = r.renderScene(mut p, req)
+    q.lastDrawIssued = idx.is_some()
+    if idx.is_some() {
+        q.renderCount += 1u64
+    }
+    return idx
+}
+
+/// Id-only form of `render(renderer)` (no pipeline value available): records the
+/// renderer id without issuing a draw.
+pub fn QuadMesh.renderWithId(mut q: QuadMesh, renderer_id: u64) {
     q.lastRendererId = renderer_id
+    q.lastDrawIssued = false
 }
 
 /// `_quadMesh.material = material; renderer.setRenderTarget( target );
@@ -71,9 +170,16 @@ pub fn QuadMesh.renderNodeMaterial(
     height: f64
 ) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
     q.mesh.material = material_node.material.clone()
+    q.node_material = .Some(material_node.clone())
     // real renderer id: the GL context handle the pipeline was created with
     q.lastRendererId = p.rendererId
-    return p.renderNodeMaterialQuad(material_node, target, q.clone(), width, height)
+    q.lastTargetId = .Some(target.texture())
+    let drew = p.renderNodeMaterialQuad(material_node, target, q.clone(), width, height)
+    q.lastDrawIssued = drew
+    if drew == true {
+        q.renderCount += 1u64
+    }
+    return drew
 }
 
 /// `renderNodeMaterial` with an explicit renderer id (the JS `_quadMesh.render( renderer )`
@@ -88,11 +194,18 @@ pub fn QuadMesh.renderNodeMaterialWithRenderer(
     height: f64
 ) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
     q.mesh.material = material_node.material.clone()
+    q.node_material = .Some(material_node.clone())
     q.lastRendererId = renderer_id
-    return p.renderNodeMaterialQuad(material_node, target, q.clone(), width, height)
+    q.lastTargetId = .Some(target.texture())
+    let drew = p.renderNodeMaterialQuad(material_node, target, q.clone(), width, height)
+    q.lastDrawIssued = drew
+    if drew == true {
+        q.renderCount += 1u64
+    }
+    return drew
 }
 
-/// `renderAsync(renderer)` (deprecated in three.js r181) — delegates to `render`.
+/// `renderAsync(renderer)` (deprecated in three.js r181) — delegates to the id-only form.
 pub fn QuadMesh.renderAsync(mut q: QuadMesh, renderer_id: u64) {
-    q.render(renderer_id)
+    q.renderWithId(renderer_id)
 }
