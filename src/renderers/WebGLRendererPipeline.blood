@@ -394,6 +394,17 @@ pub struct WebGLPipeline {
     /// (`CreatePmremEquirect` / `CreatePmremCube`) and fell back to the source
     /// texture id because the source subtype cannot be converted (cube DataTexture).
     pub pmremFallbacks: u64 = 0
+    /// Per-renderer BackgroundBlurGenerator (three.js `blurGenerator` in WebGLBackground).
+    pub backgroundBlurGenerator: Option<three.extras.BackgroundBlurGenerator> = .None
+    /// Background blur cache keyed by source texture id (three.js `blurredMaps`).
+    pub backgroundBlurEntries: std.Map<u64, three.webgl.BackgroundBlurEntry> = std.Map.new()
+    /// Blurred cube targets keyed by generated texture id.
+    pub backgroundBlurTargets: std.Map<u64, three.extras.PMREMCubeTarget> = std.Map.new()
+    pub backgroundBlurGenerations: u64 = 0
+    pub backgroundBlurReuses: u64 = 0
+    pub backgroundBlurDraws: u64 = 0
+    pub backgroundBlurFramebufferBinds: u64 = 0
+    pub backgroundBlurPasses: u64 = 0
     pub outputPasses: Vec<three.webgl.OutputPass> = Vec.new()
     pub outputPassesRun: u64 = 0
     pub outputQuadDraws: u64 = 0
@@ -3996,6 +4007,71 @@ pub fn ensurePmremTarget(
     }
 }
 
+/// three.js `WebGLBackground.getBlurred(scene)`: generate (or reuse) the blurred cube
+/// environment map for `scene.backgroundBlurriness > 0` through BackgroundBlurGenerator.
+/// The cache entry is keyed by the source texture id and invalidated when the source
+/// texture's `pmremVersion` or `scene.backgroundBlurriness` changes; the blurred cube
+/// target is reused when its size still matches. Returns `None` when the source image
+/// is not ready yet (three.js returns null and retries next frame).
+pub fn ensureBackgroundBlurTarget(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    texture: three.textures.Texture,
+    blurriness: f64
+) -> Option<three.extras.PMREMCubeTarget> needs { three.gl.Gl, three.webgl.TexGl } {
+    let src = copyTextureOwned(texture)
+    let isCube = three.webgl.isCubeMapping(src.mapping)
+    let isEquirect = three.webgl.isEquirectangularMapping(src.mapping)
+    if !isCube && !isEquirect { return .None }
+    let ready = if isCube {
+        three.webgl.blurredReady(true, src.source.height, src.cubeImages.len())
+    } else {
+        three.webgl.blurredReady(false, src.source.height, 0u64)
+    }
+    if !ready { return .None }
+
+    let mutHasEntry = false
+    let mutEntry = three.webgl.BackgroundBlurEntry {}
+    match p.backgroundBlurEntries.lookup(src.id) {
+        .Some(e) => { mutHasEntry = true; mutEntry = e }
+        .None => {}
+    }
+    let needsRebuild = three.webgl.blurredNeedsRebuild(mutHasEntry, mutEntry.version, src.pmremVersion, mutEntry.blurriness, blurriness)
+    if mutHasEntry && mutEntry.textureId == src.id && !needsRebuild {
+        match p.backgroundBlurTargets.lookup(mutEntry.targetTextureId) {
+            .Some(t) => {
+                p.backgroundBlurReuses += 1u64
+                return .Some(three.extras.pmremCopyCubeTarget(t))
+            }
+            .None => {}
+        }
+    }
+    let g = match p.backgroundBlurGenerator.clone() {
+        .Some(x) => x
+        .None => three.extras.BackgroundBlurGenerator.new("webgl-renderer")
+    }
+    let mutReuse: Option<three.extras.PMREMCubeTarget> = .None
+    if mutHasEntry && mutEntry.textureId == src.id {
+        match p.backgroundBlurTargets.lookup(mutEntry.targetTextureId) {
+            .Some(t) => { mutReuse = .Some(three.extras.pmremCopyCubeTarget(t)) }
+            .None => {}
+        }
+    }
+    let target = three.extras.BackgroundBlurGenerator.fromTextureGpu(mut g, mut r, mut p, copyTextureOwned(src), blurriness, mutReuse)
+    p.backgroundBlurGenerator = .Some(g)
+    p.backgroundBlurTargets.insert(target.textureId, three.extras.pmremCopyCubeTarget(target))
+    p.backgroundBlurEntries.insert(src.id, three.webgl.BackgroundBlurEntry {
+        textureId: src.id,
+        version: src.pmremVersion,
+        blurriness: blurriness,
+        targetTextureId: target.textureId,
+        targetRenderTargetId: target.renderTargetId
+    })
+    p.background.blurredMaps.insert(src.id, target.textureId)
+    p.backgroundBlurGenerations += 1u64
+    return .Some(target)
+}
+
 /// Texture descriptor for a cached PMREM texture id: the generated cube target's
 /// descriptor when known, otherwise a minimal PMREM cube alias (for callers that
 /// registered a PMREM id manually with `environments.registerPmrem`).
@@ -4330,13 +4406,33 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
     params.backgroundRotationZ = scene.backgroundRotation.z
     let mutResolvedId = 0u64
     let mutHasTexture = false
+    let mutBlurred = false
     match scene.backgroundTexture.clone() {
         .Some(t) => {
             mutHasTexture = true
             params.background = three.webgl.BackgroundInput.Texture(backgroundTextureInfoOf(t))
             let bgOwned = copyTextureOwned(t)
             p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(bgOwned)))
-            mutResolvedId = resolveBackgroundTextureId(p, bgOwned, scene.backgroundBlurriness)
+            let isEnvMap = three.webgl.isCubeMapping(bgOwned.mapping) || three.webgl.isEquirectangularMapping(bgOwned.mapping)
+            if isEnvMap && scene.backgroundBlurriness > 0.0 && t.isPMREMTexture == false {
+                // three.js WebGLBackground.getBackground -> getBlurred(scene)
+                match ensureBackgroundBlurTarget(mut r, mut p, copyTextureOwned(bgOwned), scene.backgroundBlurriness) {
+                    .Some(blurTarget) => {
+                        mutResolvedId = blurTarget.textureId
+                        mutBlurred = true
+                        // the background draw binds the blurred cube render target texture
+                        params.background = three.webgl.BackgroundInput.Texture(backgroundTextureInfoOf(copyTextureOwned(blurTarget.texture)))
+                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(blurTarget.texture)))
+                    }
+                    .None => {
+                        // image not ready: three.js returns null -> no background draw
+                        mutResolvedId = 0u64
+                        mutBlurred = true
+                    }
+                }
+            } else {
+                mutResolvedId = resolveBackgroundTextureId(p, bgOwned, scene.backgroundBlurriness)
+            }
         }
         .None => {
             match scene.background {
@@ -4410,7 +4506,7 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
     for i in 0..envMapSources.len() {
         let _ = ensurePmremTarget(mut r, mut p, copyTextureOwned(envMapSources[i]))
     }
-    if mutHasTexture && mutResolvedId != 0u64 {
+    if mutHasTexture && mutResolvedId != 0u64 && !mutBlurred {
         match scene.backgroundTexture.clone() {
             .Some(bt) => {
                 if bt.id != mutResolvedId {

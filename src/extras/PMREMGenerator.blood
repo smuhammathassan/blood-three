@@ -15,8 +15,8 @@
 /// - The PMREM result is an r189dev cube render target with only the prefiltered mip
 ///   levels (`maxLod = log2(size) - LOD_MIN`, `isPMREMTexture = true`,
 ///   `CubeReflectionMapping`), matching `WebGLCubeRenderTarget` semantics.
-/// - `fromSceneGpu` runs target allocation + optional blur + convolution, but the
-///   six-face capture of arbitrary scene geometry (CubeCamera.update) is not executed.
+/// - `fromSceneGpu` captures the scene through a CubeCamera (six face renders into the
+///   source cube target via `renderPipeline`), then runs optional blur + convolution.
 namespace three.extras
 
 pub const PMREM_MIN_SIZE: f64 = 256.0
@@ -105,6 +105,8 @@ pub struct PMREMGenerator {
     pub lastPassMaterialId: u64 = 0
     pub lastPassLod: u64 = 0
     pub lastPassTargetId: u64 = 0
+    /// Total scene faces rendered by `fromSceneGpu` captures.
+    pub sceneCaptureFaces: u64 = 0
 }
 
 /// three.js `new PMREMGenerator(renderer)`.
@@ -940,27 +942,143 @@ pub fn PMREMGenerator.fromCubemapGpu(
 }
 
 /// three.js `fromScene(scene, sigma, near, far, options)` (GPU): allocates the PMREM +
-/// source targets, runs the optional spherical Gaussian blur and the PMREM convolution.
-/// The six-face capture of arbitrary scene geometry through a CubeCamera is not
-/// executed by the recording pipeline (the source target is cleared by the caller's
-/// render target state); equirectangular / cubemap environments use
-/// `fromEquirectangularGpu` / `fromCubemapGpu`.
+/// source targets, captures the scene through a `CubeCamera(near, far, sourceTarget)`
+/// positioned at `position` (six face renders through `WebGLRenderer.renderPipeline`
+/// with the source cube target bound, autoClear forced on and a null background
+/// replaced by the renderer clear color, as in three.js), then runs the optional
+/// spherical Gaussian blur and the PMREM convolution.
 pub fn PMREMGenerator.fromSceneGpu(
     mut g: PMREMGenerator,
     mut r: three.renderers.WebGLRenderer,
     mut p: three.renderers.WebGLPipeline,
+    mut scene: three.scenes.Scene,
     sigma: f64,
+    near: f64,
+    far: f64,
     size: f64,
-    depthBuffer: bool
+    depthBuffer: bool,
+    position: three.math.Vector3
 ) -> PMREMCubeTarget needs { three.gl.Gl, three.webgl.TexGl } {
     PMREMGenerator.setSize(mut g, size)
     let pmremTarget = PMREMGenerator.allocateTargetGpu(mut g, mut p)
-    let _sourceTarget = PMREMGenerator.getSourceTargetGpu(mut g, mut p, true)
+    let sourceTarget = PMREMGenerator.getSourceTargetGpu(mut g, mut p, true)
+    PMREMGenerator.captureSceneFacesGpu(mut g, mut r, mut p, mut scene, sourceTarget, near, far, position)
     if sigma > 0.0 {
         PMREMGenerator.blurGpu(mut g, mut r, mut p, pmremTarget, sigma)
     }
     PMREMGenerator.applyPmremGpu(mut g, mut r, mut p, pmremTarget)
     return pmremCopyCubeTarget(pmremTarget)
+}
+
+/// `new CubeCamera( near, far, sourceTarget ); cubeCamera.position.copy( position );
+/// cubeCamera.update( renderer, scene )` on the pipeline render path: bind the source
+/// cube target's face framebuffers (through `setRenderTargetInternal`) and render the
+/// scene with each of the six perspective cameras. Mipmaps stay frozen for faces 0-4
+/// and are generated on face 5 (three.js CubeCamera.update), and the caller's render
+/// target / autoClear / scene.background state is restored afterwards.
+pub fn PMREMGenerator.captureSceneFacesGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    mut scene: three.scenes.Scene,
+    sourceTarget: PMREMCubeTarget,
+    near: f64,
+    far: f64,
+    position: three.math.Vector3
+) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
+    let baseTarget = createCubeRenderTarget(sourceTarget.width, true, sourceTarget.depthBuffer)
+    let cube = three.cameras.CubeCamera.new(near, far, .Some(baseTarget.clone()))
+    // CubeCamera.updateCoordinateSystem(): orient the six cameras at the origin,
+    // then move the cube camera to `position` (camera matrices stay local to it).
+    cube.coordinateSystem = .Some(three.constants.WebGLCoordinateSystem)
+    three.cameras.CubeCamera.updateCoordinateSystem(mut cube)
+    let translation = three.math.Matrix4.IDENTITY
+    translation.makeTranslation(position.x, position.y, position.z)
+    let mutFaces = 0u64
+
+    // WebGLRenderTarget view of the source cube target (key = renderTargetId).
+    let opts = three.core.RenderTargetOptions.new()
+    opts.generateMipmaps = true
+    opts.depthBuffer = true
+    let wrt = three.renderers.WebGLRenderTarget.new(sourceTarget.width, sourceTarget.width, opts)
+    wrt.id = sourceTarget.renderTargetId
+    wrt.target.set_texture(sourceTarget.textureId)
+    wrt.target.depthBuffer = sourceTarget.depthBuffer
+
+    let prevTarget = three.renderers.WebGLRenderer._copy_target_opt(r._currentRenderTarget)
+    let prevFace = r._currentActiveCubeFace
+    let prevMip = r._currentActiveMipmapLevel
+    let prevAutoClear = r.autoClear
+    let prevAutoClearColor = r.autoClearColor
+    let prevAutoClearDepth = r.autoClearDepth
+    let prevAutoClearStencil = r.autoClearStencil
+    let prevBackground = scene.background
+    let prevBackgroundTexture = scene.backgroundTexture.clone()
+
+    r.autoClear = true
+    r.autoClearColor = true
+    r.autoClearDepth = true
+    r.autoClearStencil = true
+    if scene.background is .None && scene.backgroundTexture is .None {
+        let cc = three.math.Color.new(0.0, 0.0, 0.0)
+        let clear = r.getClearColor(mut cc)
+        scene.background = .Some(clear.clone())
+    }
+
+    // CubeCamera.update: freeze mipmap generation for faces 0-4, restore it before face 5.
+    let viewIdx = p.renderTargetViewIndex(sourceTarget.renderTargetId)
+    let face: u64 = 0u64
+    while face < 6u64 {
+        match viewIdx {
+            .Some(vi) => {
+                let v = p.renderTargetViews[vi].clone()
+                if v.textures.len() > 0u64 {
+                    let t = v.textures[0].clone()
+                    t.texture.mipmapsAutoUpdate = face == 5u64
+                    v.textures[0u64] = t
+                    p.renderTargetViews[vi] = v
+                }
+            }
+            .None => {}
+        }
+        r.setRenderTargetInternal(mut p, .Some(wrt.clone()), face, 0u64)
+        let cam = cube.cameras[face]
+        // camera.matrixWorld = translation(position) * localMatrix
+        let world = three.math.Matrix4.IDENTITY
+        world.multiplyMatrices(translation, cam.object.matrix)
+        cam.object.matrixWorld.to_copy(world)
+        cam.matrixWorldInverse.to_copy(world)
+        cam.matrixWorldInverse.invert()
+        let baseCam = three.cameras.Camera.fromPerspectiveCamera(cam)
+        r.renderPipeline(mut p, mut scene, mut baseCam)
+        mutFaces += 1u64
+        face += 1u64
+    }
+    // Restore mipmapsAutoUpdate on the source target view (three.js restores the texture flag).
+    match viewIdx {
+        .Some(vi) => {
+            let v = p.renderTargetViews[vi].clone()
+            if v.textures.len() > 0u64 {
+                let t = v.textures[0].clone()
+                t.texture.mipmapsAutoUpdate = true
+                v.textures[0u64] = t
+                p.renderTargetViews[vi] = v
+            }
+        }
+        .None => {}
+    }
+
+    r.setRenderTargetInternal(mut p, prevTarget, prevFace, prevMip)
+    r.autoClear = prevAutoClear
+    r.autoClearColor = prevAutoClearColor
+    r.autoClearDepth = prevAutoClearDepth
+    r.autoClearStencil = prevAutoClearStencil
+    scene.background = prevBackground
+    scene.backgroundTexture = prevBackgroundTexture
+
+    g.sourceTarget = .Some(baseTarget)
+    g.sceneCaptureFaces += mutFaces
+    return mutFaces
 }
 
 /// three.js `compileCubemapShader()` (GPU): creates + registers the cubemap copy

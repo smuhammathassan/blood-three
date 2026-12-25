@@ -1,7 +1,7 @@
 /// Port of three/src/extras/BackgroundBlurGenerator.js (three.js r189dev).
 /// Generates a blurred, mipmapped cube environment map used for `scene.backgroundBlurriness`.
 ///
-/// Port notes (no WebGLRenderer yet):
+/// Port notes (pure API + GPU path):
 /// - The renderer, CubeCamera, source texture and BackgroundBlur ShaderMaterial are GPU
 ///   objects that do not exist in Blood yet. The generator keeps the full public surface
 ///   and the complete pure parameter math (`blurParams` and helpers, identical formulas),
@@ -13,7 +13,9 @@
 ///   source-target bookkeeping, computes all uniforms, and returns the target
 ///   (a new `three.core.RenderTarget` when `renderTarget` is `.None` or its width no longer
 ///   matches). The GPU blur render (`cubeMapGenerator.render`) is a placeholder no-op.
-/// - GLSL for the BackgroundBlur material is not embedded here.
+/// - The GPU path (`fromTextureGpu`, `drawCubePassGpu`, `disposeGpu`) runs the real
+///   BackgroundBlur copy + blur passes through the WebGLRenderer pipeline (cube render
+///   targets allocated with WebGLTextures.setupRenderTarget, embedded GLSL).
 namespace three.extras
 
 pub const BACKGROUND_BLUR_MAX_SIZE: f64 = 256.0
@@ -97,6 +99,15 @@ pub struct BackgroundBlurGenerator {
     pub level: f64 = 0.0
     pub sourceSize: f64 = 0.0
     pub radius: f64 = 0.0
+    // GPU state (BackgroundBlurGenerator.js + CubeMapGenerator.js on the renderer pipeline)
+    pub sourceGpu: Option<PMREMCubeTarget> = .None
+    pub blurGpu: Option<PMREMCubeTarget> = .None
+    pub equirectMaterialId: u64 = 0
+    pub cubemapMaterialId: u64 = 0
+    pub blurMaterialId: u64 = 0
+    pub envMapId: u64 = 0
+    /// Total cube faces rendered (copy passes + blur passes).
+    pub gpuFacesRendered: u64 = 0
 }
 
 /// three.js `new BackgroundBlurGenerator(renderer)`.
@@ -158,4 +169,427 @@ pub fn BackgroundBlurGenerator.dispose(mut g: BackgroundBlurGenerator) {
     g.sourceTarget = .None
     g.blurMaterial = .None
     CubeMapGenerator.dispose(mut g.cubeMapGenerator)
+}
+
+
+// ---------------------------------------------------------------------------
+// GPU path: BackgroundBlurGenerator on the WebGLRenderer pipeline
+// ---------------------------------------------------------------------------
+
+pub const BLUR_EQUIRECT_FRAGMENT: str = r#"
+varying vec3 vWorldDirection;
+
+uniform sampler2D envMap;
+
+#include <common>
+
+void main() {
+
+	// Average four subpixel samples to preserve small, bright features.
+	vec3 direction = normalize( vWorldDirection );
+	vec3 dx = dFdx( direction ) * 0.25;
+	vec3 dy = dFdy( direction ) * 0.25;
+
+	vec3 color = textureLod( envMap, equirectUv( normalize( direction - dx - dy ) ), 0.0 ).rgb;
+	color += textureLod( envMap, equirectUv( normalize( direction + dx - dy ) ), 0.0 ).rgb;
+	color += textureLod( envMap, equirectUv( normalize( direction - dx + dy ) ), 0.0 ).rgb;
+	color += textureLod( envMap, equirectUv( normalize( direction + dx + dy ) ), 0.0 ).rgb;
+	gl_FragColor = vec4( color * 0.25, 1.0 );
+
+}
+"#
+
+pub const BLUR_CUBEMAP_FRAGMENT: str = r#"
+varying vec3 vWorldDirection;
+
+uniform samplerCube envMap;
+uniform float flipEnvMap;
+
+void main() {
+
+	gl_FragColor = vec4( textureLod( envMap, vec3( flipEnvMap * vWorldDirection.x, vWorldDirection.yz ), 0.0 ).rgb, 1.0 );
+
+}
+"#
+
+pub const BLUR_FRAGMENT: str = r#"
+#include <common>
+
+uniform samplerCube envMap;
+uniform float falloff;
+uniform float level;
+uniform int sourceSize;
+uniform int radius;
+
+varying vec3 vWorldDirection;
+
+vec3 sampleSource( vec3 tap ) {
+
+	vec3 a = abs( tap );
+
+	float m = max( a.x, max( a.y, a.z ) );
+
+	return textureLod( envMap, tap, m < 1.0 ? level - 2.0 * log2( m ) : level ).rgb;
+
+}
+
+void main() {
+
+	vec3 direction = normalize( vWorldDirection );
+	float spacing = 2.0 / float( sourceSize );
+	vec3 color = vec3( 0.0 );
+	float weightSum = 0.0;
+
+	if ( radius > 0 ) {
+
+		vec3 up = abs( direction.z ) < 0.999 ? vec3( 0.0, 0.0, 1.0 ) : vec3( 1.0, 0.0, 0.0 );
+		vec3 tangent = normalize( cross( up, direction ) );
+		vec3 bitangent = cross( direction, tangent );
+
+		int radius2 = radius * radius;
+
+		for ( int i = - radius; i <= radius; i ++ ) {
+
+			int jMax = int( sqrt( float( radius2 - i * i ) + 0.5 ) );
+			float ox = float( i ) * spacing;
+			vec3 row = direction + ox * tangent;
+
+			for ( int j = 0; j <= jMax; j ++ ) {
+
+				float oy = float( j ) * spacing;
+				float r2 = ox * ox + oy * oy;
+				float theta = atan( sqrt( r2 ) );
+				float invR = inversesqrt( 1.0 + r2 );
+				float weight = exp( falloff * theta * theta ) * invR * invR * invR;
+				vec3 dy = oy * bitangent;
+
+				color += weight * sampleSource( row + dy );
+				weightSum += weight;
+
+				if ( j > 0 ) {
+
+					color += weight * sampleSource( row - dy );
+					weightSum += weight;
+
+				}
+
+			}
+
+		}
+
+	} else {
+
+		for ( int axis = 0; axis < 3; axis ++ ) {
+
+			for ( int y = 0; y < sourceSize; y ++ ) {
+
+				for ( int x = 0; x < sourceSize; x ++ ) {
+
+					vec2 st = ( vec2( float( x ), float( y ) ) + 0.5 ) * spacing - 1.0;
+
+					vec3 d = axis == 0 ? vec3( 1.0, st ) : axis == 1 ? vec3( st.x, 1.0, st.y ) : vec3( st, 1.0 );
+					float r2 = dot( d, d );
+					float solidAngle = inversesqrt( r2 * r2 * r2 );
+					float theta = acos( clamp( dot( direction, d * inversesqrt( r2 ) ), - 1.0, 1.0 ) );
+					float weight = exp( falloff * theta * theta ) * solidAngle;
+
+					color += weight * textureLod( envMap, d, level ).rgb;
+					weightSum += weight;
+
+					theta = PI - theta;
+					weight = exp( falloff * theta * theta ) * solidAngle;
+
+					color += weight * textureLod( envMap, - d, level ).rgb;
+					weightSum += weight;
+
+				}
+
+			}
+
+		}
+
+	}
+
+	gl_FragColor = vec4( color / weightSum, 1.0 );
+
+}
+"#
+
+/// Allocate a cube render target for the blur generator (source or blurred result)
+/// and register its `TextureRenderTarget` view + framebuffers with `WebGLTextures`.
+pub fn blurCreateCubeTargetGpu(
+    mut p: three.renderers.WebGLPipeline,
+    size: f64,
+    generateMipmaps: bool,
+    depthBuffer: bool,
+    minFilter: i64
+) -> PMREMCubeTarget needs { three.webgl.TexGl } {
+    let rtId = pmremAllocId(mut p, PMREM_ID_KIND_TARGET)
+    let texId = pmremAllocId(mut p, PMREM_ID_KIND_TARGET)
+    let tex = pmremMakeCubeTexture(texId, "BackgroundBlur", size, 0u64, false)
+    tex.generateMipmaps = generateMipmaps
+    tex.mipmapsAutoUpdate = generateMipmaps
+    tex.minFilter = minFilter
+    let view = three.webgl.TextureRenderTarget {}
+    view.id = rtId
+    view.width = size
+    view.height = size
+    view.depth = 1.0
+    view.isCube = true
+    view.depthBuffer = depthBuffer
+    view.stencilBuffer = false
+    view.samples = 0u64
+    view.textures.push(three.webgl.TextureRef.from_texture(tex.clone()))
+    p.registerRenderTargetView(view.clone())
+    let textures = p.textures
+    textures.setupRenderTarget(view)
+    p.textures = textures
+    let mutGl = 0u64
+    match p.textures.properties.lookup(texId) {
+        .Some(tp) => { mutGl = tp.webglTexture }
+        .None => {}
+    }
+    return PMREMCubeTarget {
+        renderTargetId: rtId,
+        textureId: texId,
+        width: size,
+        maxLod: 0u64,
+        mipCount: 0u64,
+        glTexture: mutGl,
+        depthBuffer: depthBuffer,
+        allocated: true,
+        isPMREM: false,
+        texture: tex
+    }
+}
+
+priv fn blurUniformF(name: str, v: f64) -> three.core.Uniform {
+    return three.core.Uniform.new(name.clone(), .F64(v))
+}
+
+priv fn blurUniformI(name: str, v: i64) -> three.core.Uniform {
+    return three.core.Uniform.new(name.clone(), .I64(v))
+}
+
+priv fn blurNewMaterial(mut p: three.renderers.WebGLPipeline, kind: u64, name: str, fragment: str, uniforms: std.Map<str, three.core.Uniform>) -> u64 {
+    let id = pmremAllocId(mut p, PMREM_ID_KIND_MATERIAL) + kind
+    let defines = std.Map.new<str, str>()
+    let sm = three.renderers.makePipelineShaderMaterial(
+        id, name, PMREM_CUBE_VERTEX, fragment, defines, uniforms,
+        three.constants.BackSide, false, false, false
+    )
+    p.upsertShaderMaterial(move sm)
+    return id
+}
+
+pub fn BackgroundBlurGenerator.ensureGpuMaterials(mut g: BackgroundBlurGenerator, mut p: three.renderers.WebGLPipeline, mapping: i64, flipEnvMap: f64) {
+    if three.webgl.isCubeMapping(mapping) {
+        if g.cubemapMaterialId == 0u64 {
+            let u = std.Map.new<str, three.core.Uniform>()
+            u.insert("envMap", blurUniformI("envMap", 0i64))
+            u.insert("flipEnvMap", blurUniformF("flipEnvMap", flipEnvMap))
+            g.cubemapMaterialId = blurNewMaterial(mut p, 7u64, "BackgroundBlurCubemapToCubemap", BLUR_CUBEMAP_FRAGMENT, u)
+        }
+        g.cubeMapGenerator.cubemapMaterial = .Some(three.extras.getCubemapMaterial(g.cubeMapGenerator.name))
+        g.cubeMapGenerator.flipEnvMap = flipEnvMap
+        g.cubeMapGenerator.lastMaterialKind = "cubemap"
+    } else {
+        if g.equirectMaterialId == 0u64 {
+            let u = std.Map.new<str, three.core.Uniform>()
+            u.insert("envMap", blurUniformI("envMap", 0i64))
+            g.equirectMaterialId = blurNewMaterial(mut p, 8u64, "BackgroundBlurEquirectangularToCubemap", BLUR_EQUIRECT_FRAGMENT, u)
+        }
+        g.cubeMapGenerator.equirectMaterial = .Some(three.extras.getEquirectMaterial(g.cubeMapGenerator.name))
+        g.cubeMapGenerator.lastMaterialKind = "equirect"
+    }
+    if g.blurMaterialId == 0u64 {
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", blurUniformI("envMap", 0i64))
+        u.insert("falloff", blurUniformF("falloff", 0.0))
+        u.insert("level", blurUniformF("level", 0.0))
+        u.insert("sourceSize", blurUniformI("sourceSize", 0i64))
+        u.insert("radius", blurUniformI("radius", 0i64))
+        g.blurMaterialId = blurNewMaterial(mut p, 9u64, "BackgroundBlur", BLUR_FRAGMENT, u)
+        g.blurMaterial = .Some(createCubeMaterial("BackgroundBlur", "background_blur"))
+    }
+}
+
+/// Render `materialId` into all six faces of `target` (`CubeMapGenerator.render` ->
+/// CubeCamera update on the pipeline render path).
+pub fn BackgroundBlurGenerator.drawCubePassGpu(
+    mut g: BackgroundBlurGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    target: PMREMCubeTarget,
+    materialId: u64
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let geo = three.renderers.ensureBackgroundCubeGeometry()
+    let scene = three.scenes.Scene.new_default()
+    scene.object.id = PMREM_SCENE_ID
+    let cam = three.cameras.Camera.new()
+    cam.object.id = PMREM_CAMERA_ID
+    cam.projectionMatrix.identity()
+    cam.matrixWorldInverse.identity()
+    let obj = three.core.Object3D.new_default()
+    obj.id = PMREM_OBJECT_ID
+    obj.frustumCulled = false
+    let material = match p.materialIndex(materialId) {
+        .Some(i) => three.renderers.copyMaterial(p.materialsById[i])
+        .None => three.materials.Material.new()
+    }
+    let face: u64 = 0u64
+    while face < 6u64 {
+        let fb = three.webgl.WebGLTextures.getFramebuffer(p.textures, target.renderTargetId, face, 0u64)
+        p.backgroundBlurFramebufferBinds += 1u64
+        r.drawFullscreenQuad(mut p, geo.clone(), material.clone(), cam.clone(), scene.clone(), obj.clone(), fb, target.width, target.width)
+        p.backgroundBlurDraws += 1u64
+        g.gpuFacesRendered += 1u64
+        face += 1u64
+    }
+    p.backgroundBlurPasses += 1u64
+    g.cubeMapGenerator.activeMipmapLevel = 0u64
+}
+
+/// Copy `texture` into the mipmapped source cube target (`CubeMapGenerator.fromTexture`).
+pub fn BackgroundBlurGenerator.copySourceGpu(
+    mut g: BackgroundBlurGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    sourceTarget: PMREMCubeTarget
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let mapping = texture.mapping
+    let flip = if texture.isRenderTargetTexture { 1.0 } else { -1.0 }
+    BackgroundBlurGenerator.ensureGpuMaterials(mut g, mut p, mapping, flip)
+    p.registerTextureRef(three.webgl.TextureRef.from_texture(three.renderers.copyTextureOwned(texture)))
+    g.envMapId = texture.id
+    g.cubeMapGenerator.envMapId = .Some(texture.id)
+    let mutMatId = 0u64
+    if three.webgl.isCubeMapping(mapping) {
+        mutMatId = g.cubemapMaterialId
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", blurUniformI("envMap", texture.id.to_i64()))
+        u.insert("flipEnvMap", blurUniformF("flipEnvMap", flip))
+        pmremUpdateMaterialUniforms(mut p, mutMatId, u)
+    } else {
+        mutMatId = g.equirectMaterialId
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", blurUniformI("envMap", texture.id.to_i64()))
+        pmremUpdateMaterialUniforms(mut p, mutMatId, u)
+    }
+    BackgroundBlurGenerator.drawCubePassGpu(mut g, mut r, mut p, sourceTarget, mutMatId)
+    // Mipmaps of the source target average the copied texels (generateMipmaps = true).
+    match p.renderTargetViewIndex(sourceTarget.renderTargetId) {
+        .Some(vi) => {
+            let view = p.renderTargetViews[vi].clone()
+            let textures = p.textures
+            textures.updateRenderTargetMipmap(view)
+            p.textures = textures
+        }
+        .None => {}
+    }
+}
+
+/// three.js `fromTexture(texture, blurriness, renderTarget)` (GPU): computes the blur
+/// parameters, reuses / allocates the blurred cube target, copies the source texture
+/// into the mipmapped source cube target and runs the angular-Gaussian blur into all
+/// six faces of the result. Returns the blurred cube target.
+pub fn BackgroundBlurGenerator.fromTextureGpu(
+    mut g: BackgroundBlurGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    blurriness: f64,
+    renderTarget: Option<PMREMCubeTarget>
+) -> PMREMCubeTarget needs { three.gl.Gl, three.webgl.TexGl } {
+    let prm = blurParams(blurriness)
+    g.sigma = prm.sigma
+    let mutBlur: Option<PMREMCubeTarget> = .None
+    match renderTarget {
+        .Some(old) => {
+            if old.width == prm.size && old.allocated {
+                mutBlur = .Some(pmremCopyCubeTarget(old))
+            }
+        }
+        .None => {}
+    }
+    if mutBlur is .None {
+        mutBlur = .Some(blurCreateCubeTargetGpu(mut p, prm.size, false, false, three.constants.LinearFilter))
+    }
+    let blurTarget = match mutBlur {
+        .Some(t) => t
+        .None => blurCreateCubeTargetGpu(mut p, prm.size, false, false, three.constants.LinearFilter)
+    }
+
+    // `_getSourceTarget`: detail = cube face width, or equirect image.width / 8.
+    let isCube = three.webgl.isCubeMapping(texture.mapping)
+    let mutDetail = 0.0
+    if isCube {
+        if texture.cubeImages.len() > 0u64 {
+            mutDetail = texture.cubeImages[0u64].width
+            if mutDetail <= 0.0 { mutDetail = texture.cubeImages[0u64].height }
+        }
+    } else {
+        mutDetail = texture.source.width / 8.0
+    }
+    let srcSize = blurDetailSize(mutDetail)
+    let mutNeedsSource = g.sourceGpu is .None
+    match g.sourceGpu {
+        .Some(st) => { if st.width != srcSize { mutNeedsSource = true } }
+        .None => {}
+    }
+    if mutNeedsSource {
+        match g.sourceGpu {
+            .Some(old) => {
+                let textures = p.textures
+                textures.deallocateRenderTarget(old.renderTargetId)
+                p.textures = textures
+            }
+            .None => {}
+        }
+        let source = blurCreateCubeTargetGpu(mut p, srcSize, true, false, three.constants.LinearMipmapLinearFilter)
+        g.sourceGpu = .Some(pmremCopyCubeTarget(source))
+        g.sourceTarget = .Some(createCubeRenderTarget(srcSize, true, false))
+    }
+    let sourceTarget = match g.sourceGpu {
+        .Some(st) => pmremCopyCubeTarget(st)
+        .None => blurCreateCubeTargetGpu(mut p, srcSize, true, false, three.constants.LinearMipmapLinearFilter)
+    }
+
+    BackgroundBlurGenerator.copySourceGpu(mut g, mut r, mut p, three.renderers.copyTextureOwned(texture), sourceTarget)
+
+    g.falloff = prm.falloff
+    g.level = std.f64.log2(srcSize / prm.sourceSize)
+    g.sourceSize = prm.sourceSize
+    g.radius = prm.radius
+    BackgroundBlurGenerator.ensureGpuMaterials(mut g, mut p, texture.mapping, -1.0)
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("envMap", blurUniformI("envMap", sourceTarget.textureId.to_i64()))
+    u.insert("falloff", blurUniformF("falloff", prm.falloff))
+    u.insert("level", blurUniformF("level", g.level))
+    u.insert("sourceSize", blurUniformI("sourceSize", prm.sourceSize.to_i64()))
+    u.insert("radius", blurUniformI("radius", prm.radius.to_i64()))
+    pmremUpdateMaterialUniforms(mut p, g.blurMaterialId, u)
+    BackgroundBlurGenerator.drawCubePassGpu(mut g, mut r, mut p, blurTarget, g.blurMaterialId)
+
+    g.blurGpu = .Some(pmremCopyCubeTarget(blurTarget))
+    return blurTarget
+}
+
+/// three.js `dispose()` (GPU): frees the source cube target, copy/blur materials.
+pub fn BackgroundBlurGenerator.disposeGpu(mut g: BackgroundBlurGenerator, mut p: three.renderers.WebGLPipeline) needs { three.webgl.TexGl } {
+    match g.sourceGpu {
+        .Some(st) => {
+            let textures = p.textures
+            textures.deallocateRenderTarget(st.renderTargetId)
+            p.textures = textures
+        }
+        .None => {}
+    }
+    g.sourceGpu = .None
+    g.blurGpu = .None
+    g.equirectMaterialId = 0u64
+    g.cubemapMaterialId = 0u64
+    g.blurMaterialId = 0u64
+    BackgroundBlurGenerator.dispose(mut g)
 }

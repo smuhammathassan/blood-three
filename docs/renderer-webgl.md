@@ -341,11 +341,11 @@ WebGL renderer layer is:
   sources only upload when registered with their real `TextureRef` subtype (the
   registered cube alias is flat). `registerMaterialSlot` also flattens material maps
   to a base `Texture`.
-- **`scene.environment` PMREM** — implemented for equirectangular and cube environments
-  (see the dedicated section below). Remaining PMREM limits: `fromScene` does not capture
-  arbitrary scene geometry into the source cube target (blur + convolution passes run on
-  the allocated targets only), and `backgroundBlurriness > 0` blur generation
-  (`BackgroundBlurGenerator`) is still not run by the renderer.
+- **`scene.environment` PMREM** — implemented for equirectangular, cube and scene
+  (`fromScene` CubeCamera capture) environments, plus `material.envMap` and
+  `backgroundBlurriness > 0` (`BackgroundBlurGenerator`) (see the dedicated section
+  below). Remaining background limit: non-blurred equirectangular `scene.background`
+  cube conversion (`CreateCube`).
 - **BatchedMesh** — `registerBatchedMesh` stores the batch ranges and textures, but
   batching matrix / indirect / color `DataArrayTexture` uploads are caller-supplied
   handles (`setBatchingTextures`); the port's `BatchedMesh` does not fill
@@ -413,12 +413,40 @@ What the Blood renderer does now:
   for future unsupported subtypes); the old "PMREMGenerator is not implemented"
   warning is gone.
 
+What the Blood renderer does now (w115):
+
+- `PMREMGenerator.fromSceneGpu(g, r, p, scene, sigma, near, far, size, depthBuffer,
+  position)` runs the real scene capture: a `CubeCamera(near, far, sourceTarget)` is
+  positioned at `position` and each of its six perspective cameras renders the scene
+  through `WebGLRenderer.renderPipeline` with the source cube target's face
+  framebuffer bound via `setRenderTargetInternal` (autoClear forced on, a null
+  background replaced by the renderer clear color, mipmaps frozen for faces 0-4 and
+  generated on face 5, caller render target / autoClear / scene.background restored
+  afterwards). `g.sceneCaptureFaces` counts captured faces. The optional spherical
+  Gaussian blur (`PMREMSphericalGaussianBlur`) and GGX convolution / integration
+  passes then run on the captured source target.
+- `src/extras/BackgroundBlurGenerator.blood` gained the GPU path
+  (`fromTextureGpu`, `copySourceGpu`, `drawCubePassGpu`, `ensureGpuMaterials`,
+  `disposeGpu`) with the embedded `BackgroundBlurEquirectangularToCubemap`,
+  `BackgroundBlurCubemapToCubemap` and `BackgroundBlur` GLSL. `renderBackground`
+  implements `WebGLBackground.getBlurred` for `scene.backgroundBlurriness > 0` on cube
+  and equirectangular backgrounds (not PMREM textures): it generates the blurred cube
+  render target (size from `blurParams`, source cube target from image detail), caches
+  the entry per source texture (`backgroundBlurEntries`: texture id, `pmremVersion`,
+  blurriness, target ids), reuses the target when the size matches, regenerates when
+  the blurriness or `pmremVersion` changes, and binds the blurred cube texture for the
+  background box draw (with `backgroundBlurriness` / `backgroundIntensity` /
+  `backgroundRotation` uniforms). `backgroundBlurGenerations` / `backgroundBlurReuses`
+  / `backgroundBlurDraws` / `backgroundBlurPasses` count the work; the blurred texture
+  id is also stored in `background.blurredMaps`.
+- `material.envMap` with an equirectangular / cube mapping on a Standard/Physical
+  material is converted through the PMREM generator and the generated PMREM cube is
+  bound as the material's `envMap` sampler (tested).
+
 Remaining gaps:
 
-- `PMREMGenerator.fromSceneGpu` performs the target allocation, optional blur and
-  convolution passes but does not capture arbitrary scene geometry through a CubeCamera
-  into the source cube target (the source target is not rendered with the scene).
-- `backgroundBlurriness > 0` blur generation (`BackgroundBlurGenerator`; the
-  `blurredMaps` cache is consulted but never populated by the renderer) is still not
-  run.
+- A non-blurred equirectangular `scene.background` (`environments.get(background)` ->
+  `CreateCube` / `WebGLCubeRenderTarget.fromEquirectangularTexture`) still falls back
+  to the source texture id (drawn as a plane) instead of generating a cube render
+  target; cube backgrounds (raw or PMREM) are drawn as cube boxes.
 - Only the recording GL stub (no real GL driver) has been exercised.
