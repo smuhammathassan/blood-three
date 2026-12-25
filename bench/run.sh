@@ -6,7 +6,8 @@
 #
 # renderorbit writes its 24 PPM frames to $BENCH_ORBIT_DIR when set, otherwise to
 # ${TMPDIR:-/tmp}/blood_bench_render_orbit (never into the repo checkout).
-# cpuframe still writes its four PPMs (three_cpuframe_<w>x<h>_sh<0|1>.ppm) into cwd.
+# cpuframe writes its four PPMs (three_cpuframe_<w>x<h>_sh<0|1>.ppm) to $BENCH_CPUFRAME_DIR
+# when set, otherwise to ${TMPDIR:-/tmp}/blood_bench_render_cpu_frame (never into the repo checkout).
 #
 # The bench files live in the `three_bench` workspace package (bench/package.blood)
 # and are run by entry symbol: `blood run --release <namespace>.main`.
@@ -46,6 +47,14 @@ for t in $targets; do
     fi
     mkdir -p "$BENCH_ORBIT_DIR"
     BENCH_ORBIT_DIR="$BENCH_ORBIT_DIR" blood run --release "$entry"
+  elif [ "$t" = cpuframe ]; then
+    if [ -z "${BENCH_CPUFRAME_DIR:-}" ]; then
+      BENCH_CPUFRAME_DIR=${TMPDIR:-/tmp}/blood_bench_render_cpu_frame
+      rm -f "$BENCH_CPUFRAME_DIR"/three_cpuframe_*.ppm
+      echo "    (PPM frames -> $BENCH_CPUFRAME_DIR; override with BENCH_CPUFRAME_DIR=DIR)"
+    fi
+    mkdir -p "$BENCH_CPUFRAME_DIR"
+    BENCH_CPUFRAME_DIR="$BENCH_CPUFRAME_DIR" blood run --release "$entry"
   else
     blood run --release "$entry"
   fi

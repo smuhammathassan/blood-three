@@ -69,7 +69,8 @@ measurable yet (GL is a recording stub).
     - `src/helpers/*` (Arrow, Axes, Box3, Box, Camera, DirectionalLight, Grid,
       HemisphereLight, Plane, PolarGrid, Skeleton, SpotLight) build position/color with
       `Float32BufferAttribute.new_default` (f64 accumulation, one f32 rounding at
-      construction, like three.js). PointLightHelper already used OctahedronGeometry.
+      construction, like three.js). PointLightHelper builds its light mesh from
+      `SphereGeometry(sphereSize, 4, 2)` (three.js 0.188), which is F32.
     - `InterleavedBuffer.array` is `Vec<f32>` (Float32Array): `new(Vec<f64>, stride)`
       rounds to f32, `new_f32(Vec<f32>, stride)` is conversion-free; `set`/`fromArray`
       narrow, `toArray` widens, `arrayBytes()` emits native LE f32 bytes for
@@ -128,6 +129,50 @@ measurable yet (GL is a recording stub).
          GridHelper:27, PolarGridHelper:29), `BufferGeometryUtils_tests` lines
          80/87/382/383, `ExtrudeGeometry_tests.blood:68`,
          `LatheGeometry_tests.blood:56`.
+  - **Status (w210-a54fix, 2026-12-26): AUDIT-54 P2/P3 follow-ups (Phase A remainder).**
+    - `LineSegmentsGeometry.new`: template `position` / `uv` attributes are now
+      `Float32BufferAttribute` (F32, `from_f64`) like three.js (they were F64;
+      values are small integers so numerics are unchanged, 4 B/elem instead of 8).
+      `lsg_mirror` packed mirrors of the interleaved instance attributes
+      (`instanceStart/End`, `instanceColorStart/End`, `instanceDistanceStart/End`)
+      are now F32 `BufferAttribute.from_f64` (the f32 interleaved buffer widens
+      exactly in `deinterleave` and rounds back to the same f32). Instance buffers
+      were already f32 (`lines_to_f32` / `InstancedInterleavedBuffer.new_f32`).
+    - `Line.computeLineDistances` / `LineSegments.computeLineDistances` were
+      already aligned with three.js: accumulation in f64 JS-number style, one f32
+      rounding when the `lineDistance` attribute is built (`from_f64` → `.F32`);
+      verified against the three.js r189dev sources (`Line.js:141-172`,
+      `LineSegments.js:39-70`). No change needed.
+    - `lines_compute_line_distances` (`LineSegments2.blood`, shared by
+      LineSegments2 / Line2 / Wireframe): each stored distance is now f32-rounded
+      before being used as the base of the next segment, matching three.js's
+      `new Float32Array(2 * count)` store (`lineDistances[j+1] = lineDistances[j]
+      + dist` with f32 rounding on store). Integer-length tests unchanged; long
+      polylines now match three.js bit-for-bit in the last f32 bit.
+    - `bench/render_cpu_frame_bench.blood`: PPMs go to `BENCH_CPUFRAME_DIR`, default
+      `${TMPDIR:-/tmp}/blood_bench_render_cpu_frame` (created if missing, printed
+      as `ppm_dir:`; `.` = cwd). `bench/run.sh cpuframe` defaults
+      `BENCH_CPUFRAME_DIR=${TMPDIR:-/tmp}/blood_bench_render_cpu_frame`, clears old
+      `three_cpuframe_*.ppm` there and prints the directory, so no run pollutes the
+      repo checkout. `docs/VPS.md` updated.
+    - Remaining gaps (documented, intentionally NOT in this change):
+      1. `bgu_tag_compat` (`BufferGeometryUtils.blood:51-53`) still collapses
+         `.F64` → F32 class, so `interleaveAttributes` / `mergeGeometries` accept
+         mixed F32+F64 float inputs where three.js returns `null`/throws on a
+         constructor mismatch; integer arrays interleaved become F32 (three.js
+         keeps e.g. Uint16Array). A w202 test ("mixes native F32 and F64 float
+         arrays") cements the mixing behaviour. Handled separately.
+      2. `BufferGeometryLoader`: non-float TypedArray interleaved kinds collapse to
+         F32 storage; `bgl_deinterleave` emits `.F64` for morph attributes.
+      3. `unwrapUVs.uw_remapAttribute`: non-float kinds become F64; `usage`/`gpuType`
+         not copied; `morphAttributes` not remapped.
+      4. `docs/VPS.md` P3 residuals: stub + empty frame range exits 0 in
+         `render_orbit_bench` (prints `error: empty frame range`); implicit
+         EGL→stub fallback still ends `rc=2` in `render_vps.sh`; `--encode` log
+         line prints the plain glob command while the executed ffmpeg uses the
+         staged symlink dir (cosmetic).
+      5. PLY `double` stays F64; DRACO non-float types F64; USDComposer skinIndex
+         F64 (see the Phase A gap list above).
 
 ## Phase B — real headless GL backend (`gl_egl.c`)
 - `src/renderers/gl/gl_stub.c` only records calls. Add an EGL surfaceless +

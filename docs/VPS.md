@@ -115,7 +115,9 @@ Behaviour notes:
   creation, and exits 0 once the binary exits 0). If EGL is simply missing
   and you did not ask for the stub, the binary falls back to the stub, exits 0
   and writes no frames; the script then reports missing frame files (`rc=2`)
-  — check the `backend:` line / install Mesa.
+  — check the `backend:` line / install Mesa. (That implicit EGL→stub fallback
+  ending in `rc=2` is a known residual, AUDIT-54 P3: only an explicit
+  `--stub` / `THREE_GL_BACKEND=stub` is treated as stub by the script.)
 - **Stale frames are cleaned before rendering.** Just before the run the
   script deletes `<out>/three_orbit_<iiii>.ppm` for exactly the frames this run
   will write (`[start, end)` stride `step`); other frames already in `<out>`
@@ -126,13 +128,17 @@ Behaviour notes:
   `three_orbit_*.ppm` files in `<out>` (older runs, other shards, 4-digit
   gaps) are never included in the video. The printed `--ffmpeg` command is the
   plain glob form for manual use (clean the directory first if it has
-  leftovers).
+  leftovers). The `--encode` log line prints that plain glob command even
+  though the executed ffmpeg uses the staged symlink directory (cosmetic,
+  AUDIT-54 P3).
 - **Exit codes.** The script exits 0 on success/stub, 2 on its own errors
   (bad arguments, missing binary, binary non-zero, missing frames) and passes
   the binary's failure through as `rc=2` with `render binary exited with
   status N`. The bench binaries themselves return 1 on fatal render errors
   (readback failure, empty frame range, PPM write failure) and 0 on success
-  including stub mode.
+  including stub mode. Residual (AUDIT-54 P3): in stub mode
+  `render_orbit_bench` returns 0 even for an empty frame range (it still
+  prints `error: empty frame range`; the real-EGL path returns 1).
 
 | flag | env equivalent | default | meaning |
 |---|---|---|---|
@@ -182,9 +188,18 @@ BENCH_ORBIT_DIR=frames BENCH_ORBIT_FRAMES=48 BENCH_ORBIT_SHADOWS=0 \
 `BENCH_ORBIT_DIR`, it removes old `three_orbit_*.ppm` files and renders into
 `${TMPDIR:-/tmp}/blood_bench_render_orbit` (it prints the directory it used).
 The orbit bench binary itself still defaults to `.` when run directly without
-`BENCH_ORBIT_DIR`. (`bench/run.sh cpuframe` / `bench_render_cpu_frame.main`
-still write their four `three_cpuframe_<w>x<h>_sh<0|1>.ppm` files into the
-current directory.)
+`BENCH_ORBIT_DIR`.
+
+`bench/run.sh cpuframe` likewise never writes into the repo checkout: it
+writes its four `three_cpuframe_<w>x<h>_sh<0|1>.ppm` files to
+`$BENCH_CPUFRAME_DIR` when set, otherwise to
+`${TMPDIR:-/tmp}/blood_bench_render_cpu_frame` (old
+`three_cpuframe_*.ppm` files there are removed first and the directory is
+printed). The bench binary itself also defaults to
+`${TMPDIR:-/tmp}/blood_bench_render_cpu_frame` when run directly without
+`BENCH_CPUFRAME_DIR`, creates that directory if missing (real EGL only; stub
+mode writes no PPMs), and prints `ppm_dir: …`; `BENCH_CPUFRAME_DIR=.` restores
+the old cwd behaviour.
 
 The binary prints per frame `frame=<iiii> angle_rad=… ms=… render_ms=… readback_ms=… pixels_lit=… checksum=… ppm_written=1`,
 then a `summary:` line (first/median/best/mean/total ms, pixels_lit min/max,
