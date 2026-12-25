@@ -1814,3 +1814,106 @@ blood test src/examples/jsm/loaders    346/346 passed
   `usdz_build_quaternion_time_samples`) and the material/texture property strings still
   use `"${...}"` interpolation; `usdz_node_to_string` clones each child node
   (`n.children[c].clone()`) and builds `usd_pad_str` per node.
+
+## Round 16 — WebGPU layer CPU perf (w166-perf16)
+
+New bench: `bench/webgpu_bench.blood` (entry `bench_webgpu.main`, wired into `bench/run.sh`
+as `webgpu`). It covers three areas:
+
+1. **WGSLNodeGraph traversal + `WGSLNodeBuilder.buildCode`** for (a) a textured MeshBasic
+   graph, (b) a MeshStandard node-material graph (`PhysicalLightingModel` default) with
+   2 directional lights + ambient + a `DFGLUT()` lookup (`DFG_LUT` texture), (c) a
+   MeshPhysical node-material graph (anisotropy) with 2 lights + ambient. Each prints
+   ns/op, allocs/op, bytes/op and a checksum over emitted WGSL lengths + hashes.
+2. **WebGPUFrame build with the mock device**: `buildTSLMaterialGraph`,
+   `buildTSLStandardMaterialGraph` (2 lights), `createProgramFromBuilder` (v+f),
+   bind-group creation (layout + bind group + uniform bind group),
+   `addWebGPUSceneObject` on a fresh mock device / `RendererPipeline`, and the cached
+   draw-token render loop (`Renderer.render` -> `WebGPUBackend.draw`).
+3. **WebGPUBackend descriptor assembly**: `assembleRenderPipelineDescriptor`,
+   `WebGPUPipelineUtils.createRenderPipelineForObject`,
+   `WebGPUBackend.createRenderPipelineForObject`, `createProgramFromBuildCode`.
+
+### What was changed (only `src/renderers/webgpu/nodes/WGSLNodeGraph.blood`)
+
+- **`nodeBuilder` clones removed from the traversal hot path.** `NodeBuilder` carries the
+  full `node_data` map (6 000+ entries on the standard graph); every `let nb = g.nodeBuilder`
+  / `g.nodeBuilder.clone()` that was later mutated deep-copied the whole map (≈ 0.4 ms /
+  4.5 MB per clone). `graphBuildNodeImpl` (id assignment + `node_setup`), `graphBuildVarying`,
+  `graphBuildVar`, `graphBuildAssign`, `graphBuildProperty`, `graphBuildRangeNode`, and the
+  graph entry points now move the builder out (`let nb = move g.nodeBuilder`) and move it
+  back; read-only uses (`graphBuildShadowNode`, `PMREM`, `Lights`, `Member`, `Array`,
+  `ArrayElement`, `Flip`, `Set`, `Bitcast`, `PackFloat`, `UnpackFloat`, `Loop`, `Environment`,
+  the post-stage `graphNodeType` calls) pass `g.nodeBuilder` directly without cloning.
+- **`graphCountUsage` rewrite.** Single lookup + insert on the stage key-count map (was
+  `contains` + `lookup` + `insert` with three key clones), `take_data_from_node` /
+  `set_data_from_node` instead of clone+write-back, no `stage.clone()` per child, and the
+  child recursion now walks `n.kind` directly (`graphCountUsageChildren`) instead of
+  calling `Node.children()` (which built a `Vec<Node>` and cloned every child per node).
+- **Top-level structural key cache** (`graphNodeKeyCached`) — keys are unchanged textually
+  (`graphNodeKeyDepth`), so emitted WGSL and all checksums are identical.
+- No changes to `WGSLNodeBuilder.blood`, `WebGPUFrame.blood`, `WebGPUBackend.blood`,
+  `WebGPUPipelineUtils.blood` or `src/nodes/*`.
+
+### webgpu_bench — before → after (paired runs; ns/op median / best, allocs/op, bytes/op)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| WGSLNodeGraph+buildCode basic textured | 253 210 / 246 738 | **167 574 / 165 357** | 1 325 → **1 062** | 907 160 → **514 832** |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 413 112 215 / 406 558 306 | **74 533 910 / 72 410 229** | 1 406 080 → **443 082** | 3 690 718 725 → **419 735 161** |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 514 460 781 / 470 378 688 | **94 424 583 / 92 891 917** | 1 668 551 → **507 505** | 4 764 160 881 → **476 411 797** |
+| WebGPUFrame buildTSLMaterialGraph | 264 534 / 257 033 | **197 116 / 195 284** | 1 478 → **1 197** | 927 408 → **534 504** |
+| WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 525 439 / 492 377 | **332 297 / 329 118** | 2 623 → **2 069** | 2 059 712 → **1 005 216** |
+| WebGPUFrame program creation (v+f) | 9 763 / 9 585 | 8 543 / 8 386 | 22.66 → 22.53 | 14 654 → 14 457 |
+| WebGPUFrame bind groups (layout+bindgroup+uniform) | 558 / 551 | 481 / 479 | 4.02 → 4.02 | 2 014 → 2 014 |
+| WebGPUFrame addWebGPUSceneObject (TSL textured, fresh mock device) | 328 294 / 296 671 | **244 204 / 242 542** | 1 846 → **1 565** | 1 025 616 → **632 712** |
+| WebGPUFrame render (draw token sequence, cached) | 5 780 / 5 704 | 5 031 / 5 024 | 73.4 → 72.0 | 9 977 → 8 012 |
+| WebGPUBackend assembleRenderPipelineDescriptor | 109.4 / 108.8 | 107.5 / 106.7 | 2.00 → 2.00 | 840 → 840 |
+| WebGPUPipelineUtils.createRenderPipelineForObject | 361.8 / 352.4 | 440.6 / 328.5* | 6.00 → 6.00 | 1 200 → 1 200 |
+| WebGPUBackend.createRenderPipelineForObject | 492.2 / 484.3 | 507.6 / 471.2* | 9.00 → 9.00 | 1 529 → 1 529 |
+| WebGPUBackend.createProgramFromBuildCode | 10 794 / 10 141 | 11 978 / 10 601* | 44.0 → 44.0 | 7 650 → 7 650 |
+
+\* untouched code paths; differences are machine-load noise (identical allocs/bytes).
+All 13 checksums were **identical before and after** (emitted WGSL byte-for-byte equal).
+The node-material graphs are now **5.5× faster** (standard) / **5.4× faster** (physical)
+with **3.2× fewer allocs** and **~9–10× fewer bytes**; the small textured graph is ~1.5×
+faster. The remaining standard-graph time is dominated by graph construction
+(`lights_graph_from_entries_with_model`, ~20 ms for 1 light / ~41 ms for physical 2 lights,
+6–9.5k nodes) in `src/nodes`, plus structural-key string building and `g.builder` clones.
+
+### Tests (fresh scratch copy with the Round 16 file)
+
+```
+blood test src/renderers/webgpu/nodes/WGSLNodeGraph_tests.blood        31/31 passed
+blood test src/renderers/webgpu/nodes/WGSLNodeFunction_tests.blood      8/8 passed
+blood test src/renderers/webgpu/nodes/NodeLibraries_tests.blood         3/3 passed
+blood test src/renderers/webgpu/nodes/WGSLNodeBuilder_graph_tests.blood 5/5 passed
+blood test src/renderers/webgpu/nodes/WGSLNodeBuilder_tests.blood      29/29 passed
+blood test src/renderers/webgpu/WebGPUFrame_tests.blood                 4/4 passed
+blood test src/renderers/webgpu/WebGPUFrame_tsl_tests.blood            10/10 passed
+blood test src/renderers/webgpu/WebGPUMockDevice_tests.blood            4/4 passed
+blood test src/renderers/webgpu/WebGPUBackend_tests.blood              39/39 passed
+blood test src/renderers/webgpu/WebGPUBackend_upload_tests.blood       12/12 passed
+blood test src/renderers/webgpu/utils                                   29/29 passed
+blood test src/renderers/webgpu/descriptors                             65/65 passed
+```
+
+### Remaining ideas
+- **Graph construction** (`lights_graph_from_entries_with_model` / `PhysicalLightingModel`
+  in `src/nodes`, w160 territory): 20 ms (standard 1 light) / 41 ms (physical 2 lights,
+  9 572 nodes, ~100–200k allocs) before traversal even starts; a MeshPhysical graph with
+  clearcoat + sheen + iridescence + anisotropy and 2 lights exceeded 4 GB during
+  construction (OOM) — worth investigating there.
+- **`WGSLNodeGraph` still clones `g.builder` (`WGSLNodeBuilder`) in ~30 places**
+  (`g.builder.clone()` / `let wb = g.builder`) and builds `OperatorNode` / `MathNode` /
+  `JoinNode` / `SplitNode` wrapper structs with `graphBaseNode(n)` + field clones per
+  node in `graphBuildNodeInner`; passing borrowed fields to `generate_fields`-style
+  helpers would remove most of the remaining ~170k fragment allocs.
+- **Structural keys** (`graphNodeKeyDepth`) still build nested interpolated strings
+  (2-level recursion) per node; a numeric hash / string-builder key would cut the
+  remaining ~22k key allocs in countUsage (keys must stay behaviourally identical).
+- **`graphCountUsageChildren` duplicates `Node.children()`**; if `Node.children()` in
+  `src/nodes/Node.blood` exposed a borrowed/callback iteration, the duplication could go.
+- **WebGPUFrame render** is ~5 µs/frame with ~72 allocs/frame (cached draw token path:
+  `Renderer.render` -> `beginRender` / `draw` / `finishRender`), the next target for
+  per-frame WebGPU CPU cost.
