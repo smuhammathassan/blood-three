@@ -248,7 +248,64 @@ WebGL renderer layer is:
   `WebGLRendererPipeline_tests.blood` 27/27; audit-35 measured the renderer area at
   703 picked / 702 passed / 1 failed (only the `WGSLNodeBuilder` test).
 
-**Remaining gaps (audit-35 P0/P1, some still open after `70c5de0`):**
+**Landed in w110 / renderer-gaps pass (`WebGLRendererPipeline.blood`,
+`WebGLRenderer.blood`, `webgl/WebGLMorphtargets.blood`, `gl/gl_stub.c`):**
+
+- **Unlit uniform colour space (A33-8)** — `unlitUniformColorSpace(renderer)` mirrors
+  `getUnlitUniformColorSpace` (UniformsUtils.js): no render target →
+  `renderer.outputColorSpace` (default sRGB); render target bound → working space
+  (linear-sRGB; the port's `WebGLRenderTarget` has no `isXRRenderTarget` flag).
+  `renderBackground` passes it as `BackgroundRenderParams.colorSpace`, and
+  `setProgram` passes it to `refreshFogUniforms` for both built-in and custom fog
+  materials. Built-in materials now compile with `USE_FOG` (three.js `Material.fog`
+  defaults to true; the port's base `Material` has no `fog` field).
+- **Id-0 geometry registry** — `geometryUid(geometry)` returns the explicit non-zero
+  `id`, else a content fingerprint (attributes + index + morph attributes) with the
+  high bit set (`GEOMETRY_SYNTHETIC_ID_BASE`). `upsertGeometry` and the
+  `registerMesh*` / `registerLine` / `registerPoints` / `registerSprite` helpers
+  normalize id-0 geometry copies, so distinct id-0 geometries get distinct
+  `geometryIndexById` / `geometriesById` slots and distinct `WebGLGeometries` entries.
+- **Facade mirrors** — `syncFromPipeline()` (called after `render()` and `compile()`)
+  refreshes `state`, `programCache` (`pipeline.programs`), `renderLists`,
+  `bindingStates`, `renderStates`, `properties`, `attributes`, `geometries`,
+  `objects`, `environments`, `extensions`, `clipping`, `morphtargets`, `background`
+  (plus the existing `info`, `textures`, `shadowMap`). `capabilities` is owned by the
+  facade and read by the pipeline, so it is always live. The mirrors are snapshots:
+  only `shadowMap.*` / `background.premultipliedAlpha` are pushed facade → pipeline
+  at the start of `render()`; other facade-side mutations between frames are not
+  forwarded.
+- **Animation loop host wiring** — `WebGLRenderer.setAnimationLoopHost(context,
+  requestFrame, cancelFrame)` installs the host rAF bridge on the owned
+  `WebGLAnimation` (the port replacement for `animation.setContext(self)`). With a
+  host installed, `setAnimationLoop(Some(cb))` starts the loop
+  (`animation.isAnimating`, `animation.requestId`) and `onAnimationFrame(time, frame)`
+  delegates to `WebGLAnimation.onAnimationFrame` (re-requests the next frame, then
+  invokes the callback). Without a host the loop stores the callback but stays idle.
+- **BatchedMesh non-extension loop** — when `WEBGL_multi_draw` is absent, each
+  per-range draw uploads the `_gl_DrawID` uniform (`UniformInput.i64(drawIndex)`) so
+  `gl_DrawID` selects the batching matrix / indirect entry, matching
+  `WebGLRenderer.js:1339-1343`.
+- **Morph texture registration** — `WebGLMorphtargets.update` now allocates a distinct
+  synthetic texture id per geometry entry (`MorphTextureData.texture_id`).
+  `setProgram` registers a `TextureRef` of kind `.DataArray` built by
+  `morphTextureRef` (`DataArrayTexture`-shaped RGBA/FLOAT 2D array, depth = morph
+  target count, f64 → f32 LE bytes) under that id, so `replayTextureUnits` uploads
+  it through `WebGLTextures` (`texImage3D` / `texStorage3D`) and binds a real handle
+  for `morphTargetsTexture`.
+- **Precision / ExtensionInfo** — `getProgram` fills `RendererInfo.precision` from
+  `capabilities.precision` (plus `maxPrecisionHighp/Mediump` and
+  `logarithmicDepthBuffer`) and `ExtensionInfo` from
+  `extensions.has('WEBGL_clip_cull_distance' | 'WEBGL_multi_draw' |
+  'KHR_parallel_shader_compile')`.
+- **Gl ops** — the 11 previously missing `gl.*` names (queries, transform feedback,
+  `getContextAttributes`, `makeXRCompatible`, `getSupportedExtensions`) are already
+  declared in `Gl.blood` (all 114 `gl.*` names used by three.js's WebGL renderer are
+  covered), implemented in `gl_stub.c`, and exercised by `Gl_tests.exercise_all`.
+- **Tests** — new `src/renderers/WebGLRendererGaps_tests.blood` (8/8); FramePath G4
+  updated to assert the sRGB-encoded clear colour (three.js
+  `WebGLBackground.setClear` → `getRGB(..., outputColorSpace)`).
+
+**Remaining gaps (audit-35 P0/P1, still open after w110):**
 
 - **Material sampler uniforms bind texture 0** — `refreshUniformsCommon` stores
   textures as `Uniform(.I64(textureId))`, but `UniformInput.from_uniform` maps `.I64`
@@ -256,33 +313,57 @@ WebGL renderer layer is:
   binds `EMPTY_TEXTURE` for `map`, `normalMap`, `envMap`, … Only `texvec` uniforms
   (shadow maps) carry real ids. `registerMesh` also does not derive `MaterialParams`
   from the material's maps (`materialParamsForBase` copies only opacity/side/alphaTest).
-- **`scene.environment`** — substituted for every material kind (three.js only
-  Standard/Lambert/Phong), no PMREM/intensity/environmentRotation, and the
-  `TextureRef` is built with `from_texture` (kind `.Regular`, no images), so cube /
-  data / compressed textures never upload (`registerMaterialSlot` also flattens to a
-  base `Texture`).
-- **Background clear colour space** (A33-8) — `rp.colorSpace` / fog use
-  `.LinearSrgb` instead of `getUnlitUniformColorSpace`; output/fog colour space not
-  matched.
-- **Id-0 geometry registry** — the scene-graph registry is keyed by `object.id`, which
-  defaults to `0`; unregistered `"Mesh"`/`"Line"`/`"Points"`/`"Sprite"` objects (and
-  objects sharing id 0) fall back to the empty geometry / base material.
-- **Facade mirrors** — `WebGLRenderer` keeps a copy of the pipeline subsystems and
-  syncs back via `syncFromPipeline` after `render()`; facade fields set between
-  frames (`shadowMap.*`, clear colour, textures) rely on that mirror.
-- **`setAnimationLoop` host wiring** — `WebGLAnimation` needs the host rAF bridge
-  (`setCallbacks` with `requestFrame`/`cancelFrame`) and a host tick calling
-  `onAnimationFrame(time, frame)`; there is no built-in loop driver.
-- **BatchedMesh** — registered (`registerBatchedMesh`) but `renderBufferDirectFull`
-  has no batched multiDraw/indirect branch; it draws once as a normal mesh.
-- **Morph targets** — `WebGLMorphtargets.update` returns a synthetic texture id that is
-  never uploaded; skin/batching texture handles default to 0 until registered.
-- **InstancedMesh public registration** — no `registerInstancedMesh`; callers must
-  register the mesh and rewrite the registry entry (pipeline supports it).
-- **Misc** — `getProgram` hard-codes `precision = "highp"` and an empty
-  `ExtensionInfo`; rect-area LTC tables are not in `UniformsLib`; material arrays /
-  groups, custom sort comparators, `Material.onBeforeRender` / `scene.onBeforeRender`,
-  and program variants (full re-selection) stay simplified; `Gl` still misses 11
-  three.js `gl.*` names (queries, transform feedback, `getContextAttributes`,
-  `makeXRCompatible`, `getSupportedExtensions`); only a recording stub (no real GL
-  driver) has been exercised.
+- **`scene.environment` uploads** — the `TextureRef` for `scene.environment` is built
+  with `from_texture` on a base `Texture`; cube / data / compressed environment
+  sources only upload when registered with their real `TextureRef` subtype (the
+  registered cube alias is flat). `registerMaterialSlot` also flattens material maps
+  to a base `Texture`.
+- **`scene.environment` PMREM** — see the dedicated section below: the renderer-side
+  PMREM generation step is not implemented and falls back to the source texture id.
+- **BatchedMesh** — `registerBatchedMesh` stores the batch ranges and textures, but
+  batching matrix / indirect / color `DataArrayTexture` uploads are caller-supplied
+  handles (`setBatchingTextures`); the port's `BatchedMesh` does not fill
+  `_multiDrawStarts/Counts/Count` itself (set them or `to_copy` a populated batch).
+  No instanced-batching indirect path.
+- **Morph targets** — `instanced` morph branch (`InstancedMesh.morphTexture`) only
+  returns the entry id; the instanced morph texture itself is not uploaded, and
+  `morphTargetsTextureSize` is not set from the entry. Morph entries are keyed by
+  `geometry.id`, so id-0 geometries still share one entry (register geometries with
+  explicit ids).
+- **InstancedMesh public registration** — no `registerInstancedMesh` on the facade
+  (the pipeline has `p.registerInstancedMesh`).
+- **Facade push-back** — only `shadowMap` settings and `background.premultipliedAlpha`
+  are pushed facade → pipeline before a frame; mutations to the other facade mirrors
+  (`r.state`, `r.programCache`, …) are not forwarded.
+- **Misc** — material arrays / groups, custom sort comparators,
+  `Material.onBeforeRender` / `scene.onBeforeRender`, and program variants (full
+  re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; only
+  the recording stub (no real GL driver) has been exercised.
+
+### `scene.environment` / PMREM — what is missing
+
+three.js `WebGLEnvironments.getPMREM(texture)` generates a `PMREMGenerator` cubeUV
+render target when the environment is an equirectangular or cube map that is not
+already a PMREM texture (or when a render-target texture's `pmremVersion` changed):
+it renders the source into a `WebGLCubeRenderTarget` (equirect → cube), then runs
+the PMREM blur/convolve passes into a `cubeUV` `WebGLRenderTarget` (half-float RGBA
+cube-UV 2D array texture with `CubeUVReflectionMapping`, mip chain and
+`isPMREMTexture = true`), and caches the target in `pmremMaps`.
+
+What the Blood renderer does instead:
+
+- `WebGLEnvironments.getPmrem` returns the plan (`.CreatePmremEquirect` /
+  `.CreatePmremCube` / `.ReusePmrem` / `.Source` / `.None`) without doing GPU work.
+- `resolveEnvironmentTextureId` returns the cached PMREM id when present, otherwise
+  falls back to the **source texture id** (`environmentTextureId == source.id`).
+- `renderBackground` counts that fallback in `WebGLPipeline.pmremFallbacks` and
+  pushes a `p.warnings` entry naming the missing step. The source texture is
+  uploaded and bound as-is (cube sampler for cube sources, 2D/equirect for
+  equirect sources) instead of a generated PMREM cubeUV array.
+- Not implemented: `PMREMGenerator` (its equirect→cube render, GGX/roughness blur
+  passes, cubeUV layout/mip packing, `fromScene`/`fromEquirectangular`/
+  `fromCubemap`), `WebGLRenderTarget` cube/array target allocation for PMREM,
+  `pmremVersion`-driven regeneration, `isPMREMTexture`/`CubeUVReflectionMapping`
+  tagging of the generated texture, `envMapMaxLod` / `envMapSize` for PMREM, and
+  `backgroundBlurriness > 0` blur generation (`BackgroundBlurGenerator`; the
+  `blurredMaps` cache is consulted but never populated by the renderer).

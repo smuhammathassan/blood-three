@@ -695,7 +695,11 @@ void gl_uniformBlockBinding(GlContext ctx, uint64_t program, int32_t block_index
 void gl_useProgram(GlContext ctx, uint64_t program) { (void)ctx; gl_rec_push(11, 0, 0, 0, 0, program); }
 void gl_uniform1f(GlContext ctx, uint64_t location, double x) {}
 void gl_uniform1fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
-void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {}
+void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {
+    (void)ctx;
+    double vals[1] = { (double)x };
+    gl_uniform_record(location, vals, 1);
+}
 void gl_uniform1iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
 void gl_uniform1ui(GlContext ctx, uint64_t location, uint32_t v) {}
 void gl_uniform1uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
