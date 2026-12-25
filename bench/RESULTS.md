@@ -29,46 +29,89 @@ root `workspace.blood` next to the `three` package.
 ## Machine and measurement conditions
 
 - Apple M1 (8 cores, arm64), 8 GB RAM, macOS 26.4.1 (Darwin 25.4.0), Blood 0.0.22 (#609f4152), `--release` build.
-- **The machine was heavily shared during the run** (other agents compiling/testing in
-  parallel: load average 22–150 on 8 cores). Wall-clock ns/op is therefore inflated
-  and noisy (medians swing 2–5× between samples); **use `best` for comparisons and
-  the allocs/bytes columns (deterministic) as the hard numbers**. Numbers below were
-  taken from the same session, before/after interleaved.
+- **The machine was shared with other agents' compiles/tests during the whole session**
+  (load average 22–150 on 8 cores). Wall-clock ns/op is inflated and noisy — medians
+  swing 2–5× between samples. Use `best` for comparisons and the allocs/bytes columns
+  (deterministic) as the hard numbers. The "final run" tables below are one
+  `bench/run.sh` pass at load ≈ 28; the before/after section uses paired runs taken
+  back-to-back under the same (higher) load.
 - Trig / `pow` heavy rows (`Quaternion.slerp`, `Color.*` sRGB conversions,
   `makeRotationFromEuler`) are dominated by `std.f64.acos/sin/pow` cost in this
-  environment (measured in a probe: `sqrt` ≈ 3 ns, `acos` ≈ 75 ns, `sin` ≈ 140 ns,
-  `pow` ≈ 180 ns with `--opt 3`); the port code around them is a handful of flops.
+  environment (probe with `--opt 3`: `sqrt` ≈ 3 ns, `acos` ≈ 75 ns, `sin` ≈ 140 ns,
+  `pow` ≈ 180 ns); the port code around them is a handful of flops.
 
-## math_bench (after optimization round; math files were already allocation-free)
+## math_bench — final run
 
 | benchmark | median ns/op | best ns/op | iters | checksum |
 |---|---:|---:|---:|---:|
-| Vector3.add | 6.889 | 2.981 | 20 000 000 | 38250036.0 |
-| Vector3.dot | 13.796 | 8.806 | 20 000 000 | 38250000.0 |
-| Vector3.cross | 36.500 | 28.624 | 20 000 000 | 0.0 |
-| Vector3.normalize | 18.116 | 14.074 | 10 000 000 | 35723278.038 |
-| Vector3.applyMatrix4 | 125.602 | 104.035 | 20 000 000 | 333001650.766 |
-| Vector3.applyQuaternion | 133.358 | 117.573 | 20 000 000 | 106163274.287 |
-| Matrix4.multiply | 127.157 | 104.184 | 5 000 000 | 2341839.469 |
-| Matrix4.compose | 10.097 | 7.168 | 10 000 000 | 63421643.359 |
-| Matrix4.decompose | 59.760 | 14.452 | 2 000 000 | 1378535.893 |
-| Matrix4.invert | 250.018 | 226.629 | 5 000 000 | 18335476.307 |
-| Matrix4.makeRotationFromEuler | 326.487 | 264.007 | 5 000 000 | 8846700.966 |
-| Quaternion.slerp | 1255.870 | 948.377 | 2 000 000 | 5622223.881 |
-| Quaternion.slerp (near, lerp+normalize) | 2050.166 | 1842.265 | 2 000 000 | 13327.0 |
-| Quaternion.multiply | 15.557 | 8.759 | 20 000 000 | 70128155.917 |
-| Quaternion.setFromRotationMatrix | 34.486 | 10.217 | 10 000 000 | 6774270.363 |
-| Color.setHex (sRGB) | 1053.888 | 880.811 | 5 000 000 | 856842.596 |
-| Color.getHex (sRGB) | 940.269 | 647.856 | 5 000 000 | 208339768500000.0 |
-| Color.convertSRGBToLinear+LinearToSRGB | 1837.774 | 1464.226 | 5 000 000 | 250883.0 |
-| Color.setHSL | 140.580 | 78.977 | 2 000 000 | 4080199.25 |
-| Color.getHSL | 44.367 | 36.579 | 5 000 000 | 15088008.337 |
-| Color.lerpHSL | 358.636 | 246.299 | 1 000 000 | 4079697.447 |
-| Color.setStyle (#rrggbb) | 870.424 | 770.324 | 1 000 000 | 168834.309 |
+| Vector3.add | 6.409 | 3.307 | 20 000 000 | 38250036.0 |
+| Vector3.dot | 7.974 | 2.740 | 20 000 000 | 38250000.0 |
+| Vector3.cross | 19.629 | 10.159 | 20 000 000 | 0.0 |
+| Vector3.normalize | 8.035 | 3.719 | 10 000 000 | 35723278.038 |
+| Vector3.applyMatrix4 | 82.693 | 70.674 | 20 000 000 | 333001650.766 |
+| Vector3.applyQuaternion | 84.663 | 76.023 | 20 000 000 | 106163274.287 |
+| Matrix4.multiply | 108.621 | 90.516 | 5 000 000 | 2341839.469 |
+| Matrix4.compose | 14.860 | 7.860 | 10 000 000 | 63421643.359 |
+| Matrix4.decompose | 44.659 | 25.368 | 2 000 000 | 1378535.893 |
+| Matrix4.invert | 284.727 | 240.006 | 5 000 000 | 18335476.307 |
+| Matrix4.makeRotationFromEuler | 170.614 | 124.489 | 5 000 000 | 8846700.966 |
+| Quaternion.slerp | 584.863 | 423.122 | 2 000 000 | 5622223.881 |
+| Quaternion.slerp (near, lerp+normalize) | 1391.734 | 1137.006 | 2 000 000 | 1332732.157 |
+| Quaternion.multiply | 4.931 | 3.635 | 20 000 000 | 70128155.917 |
+| Quaternion.setFromRotationMatrix | 15.908 | 10.206 | 10 000 000 | 6774270.363 |
+| Color.setHex (sRGB) | 939.093 | 796.633 | 5 000 000 | 856842.596 |
+| Color.getHex (sRGB) | 649.527 | 626.262 | 5 000 000 | 208339768500000.0 |
+| Color.convertSRGBToLinear+LinearToSRGB | 1401.958 | 1029.747 | 5 000 000 | 25088330.677 |
+| Color.setHSL | 59.630 | 46.908 | 2 000 000 | 4080199.25 |
+| Color.getHSL | 16.563 | 11.856 | 5 000 000 | 15088008.337 |
+| Color.lerpHSL | 213.740 | 157.489 | 1 000 000 | 4079697.447 |
+| Color.setStyle (#rrggbb) | 609.766 | 557.337 | 1 000 000 | 168834.309 |
 
-Note: `Matrix4.invert` (250 ns) and `Vector3.applyMatrix4` (125 ns) are pure flop/memcpy
-loops whose wall time here is inflated by CPU contention; `Matrix4.compose` (7 ns) and
-`Quaternion.multiply` (9 ns) show what an uncontended iteration looks like.
+Reading the rows: `Vector3.add` / `dot` / `normalize`, `Matrix4.compose`,
+`Quaternion.multiply` are a few ns (what an uncontended iteration costs);
+`applyMatrix4` / `applyQuaternion` / `Matrix4.multiply` / `invert` are pure flop loops
+that are inflated ~3–5× by CPU contention here; the `Color.*` and `slerp` rows are
+dominated by `std.f64.pow` / `acos` / `sin` as noted above.
+
+## geometry_bench — final run (after optimization round)
+
+| benchmark | median ns/op | best ns/op | iters | checksum |
+|---|---:|---:|---:|---:|
+| BoxGeometry.new(1,1,1,1,1,1) | 3 941 | 2 476 | 200 000 | 24990000.0 |
+| BoxGeometry.new(2,2,2,8,8,8) | 52 655 | 51 806 | 20 000 | 49674000.0 |
+| SphereGeometry.default() (32x16) | 170 339 | 135 990 | 20 000 | 57222000.0 |
+| SphereGeometry.new(64x32) | 821 165 | 674 728 | 5 000 | 54697500.0 |
+| BoxGeometry(8^3).computeVertexNormals | 658 797 | 555 571 | 5 000 | 25500.0 |
+| SphereGeometry(32x16).computeVertexNormals | 949 756 | 613 938 | 2 000 | -999.728 |
+| SphereGeometry(32x16).computeBoundingBox | 89 394 | 73 942 | 50 000 | 255000.0 |
+| SphereGeometry(32x16).computeBoundingSphere | 111 433 | 99 364 | 50 000 | 255000.0 |
+| mergeVertices(Box 4^3 non-indexed) | 404 283 | 374 137 | 2 000 | 1535100.0 |
+
+## raycast_bench — final run (after optimization round)
+
+| benchmark | median ns/op | best ns/op | iters | checksum |
+|---|---:|---:|---:|---:|
+| Mesh.raycast box(4^3) hit | 115 799 | 76 892 | 2 000 | 102000.0 |
+| Mesh.raycast box(4^3) miss (bounding sphere) | 86.7 | 35.7 | 200 000 | 1020000.0 |
+| Mesh.raycast box(4^3) near miss (bounding box) | 34.6 | 28.9 | 50 000 | 255000.0 |
+| Mesh.raycast box(4^3) 16-ray grid (per 16 rays) | 1 619 715 | 1 158 692 | 2 000 | 897600.0 |
+| Mesh.raycast sphere(32x16) hit | 417 541 | 88 606 | 500 | 12827.911 |
+| Raycaster.intersectObject (no hook) | 180.5 | 66.2 | 200 000 | 1020000.0 |
+
+## alloc_bench — final run (after optimization round)
+
+| benchmark | median ns/op | allocs/op | bytes/op | iters |
+|---|---:|---:|---:|---:|
+| Vector3 add/cross/normalize/applyMatrix4/applyQuaternion | 296 | 0 | 0 | 500 000 |
+| Matrix4 compose/multiply/decompose/invert + slerp | 2 041 | 0 | 0 | 200 000 |
+| Color setHex/getHex/getHSL/lerpHSL | 4 515 | 0 | 0 | 200 000 |
+| Vec<f64>.push (growing) | 0.57 | 0 | 20.97 | 100 000 |
+| BoxGeometry.new(4^3) build+getAttribute | 62 734 | 13.0 | 24 560 | 2 000 |
+| SphereGeometry.default() build+getAttribute | 348 145 | 12.0 | 86 856 | 2 000 |
+| SphereGeometry(32x16).computeVertexNormals | 1 078 339 | 2.02 | 27 091 | 500 |
+| SphereGeometry(32x16).computeBoundingSphere | 169 232 | 0.005 | 36.7 | 2 000 |
+| Mesh.raycast box(4^3) hit | 172 299 | 0.028 | 50.2 | 500 |
+| BufferGeometry.getAttribute(position) (1280 verts) | 3 498 | 1.001 | 13 476 | 20 000 |
 
 ## Optimization round: before → after
 
