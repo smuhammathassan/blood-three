@@ -1917,3 +1917,305 @@ blood test src/renderers/webgpu/descriptors                             65/65 pa
 - **WebGPUFrame render** is ~5 µs/frame with ~72 allocs/frame (cached draw token path:
   `Renderer.render` -> `beginRender` / `draw` / `finishRender`), the next target for
   per-frame WebGPU CPU cost.
+
+## Round 12 — CPU frame path: projectObject / renderObjects / uniform uploads / flow-code rope (w160-perf12)
+
+Baseline = current shared repo at start of round; after = same scratch with the changes below.
+Checksums are identical on every bench row (render: 100 / 1000 / 600 / 100; nodes: 510 /
+102051 / 765000 / 1846200 / 846600 / 1020000 / 339660 / 3060 / 1020 / 542895 / 13872000).
+Renderer baselines/afters were taken with the **new** `render_bench` described below (setup
+excluded from the timed loop), so they are not directly comparable to Round 10's numbers;
+Round 10's numbers with the old (setup-included) bench are quoted for reference.
+
+### Changes
+
+**Renderer CPU path (`WebGLRendererPipeline.blood`, `webgl/WebGLRenderLists.blood`,
+`webgl/WebGLBindingStates.blood`, `webgl/WebGLUniforms.blood`,
+`webgl/WebGLAttributes.blood`, `webgl/WebGLMaterials.blood`)** — quad/display-node regions
+untouched:
+1. **`projectObject`** — reads the registered object's scalars directly through a borrowed
+   `objectsById.get_view` (no `ObjectFlags` build); the per-mesh geometry-upload check
+   (`geometryUploadFrame.lookup(geoId) != frame`) is done inline before calling
+   `updateObjectGeometryById` (which cost ~90–140 ns/call on its hit path — the call itself
+   plus the flags struct — and is now skipped for every already-uploaded mesh); the
+   geometry bounding-sphere lookup for sorting only runs when sorting and the object has no
+   own bounding sphere; children are recursed through `children.get_view`. The geometry
+   frustum helper takes `hasBoundingSphere` + `Sphere` directly.
+2. **`sortRenderList`** — sorts the list in place (`p.renderLists.items[li].sortDefault()`)
+   instead of cloning the whole `WebGLRenderList` (pooled items + buckets) per frame.
+3. **`WebGLRenderList.sortDefault`** — specialized in-place quicksort (median-of-three,
+   insertion sort for ≤16-element partitions, tail loop) over the `Vec<RenderItem>` with a
+   plain integer comparator (no closure / function-pointer indirection per comparison, no
+   temporary allocation). `sort()` with custom comparators is unchanged.
+4. **`renderObjects`** — one O(nodes) DFS indexes `id → child-index path` (with a reusable
+   `Object3D` scratch copy per draw: `copyObjectForRender`, no allocation and no string
+   clones) instead of `findObjectShallowById`'s O(items·nodes) tree search + full shallow
+   copy per item. Single-item lists keep the old path.
+5. **`WebGLBindingStates.setupBorrowed`** — explicit-id geometries fast-path the
+   `(geometryId, objectId, programId, wireframe)` tuple numerically (no per-draw
+   `geometryBindingStateKey` string build); switching states moves the live `BindingState`
+   back into the map and clones only the loaded state (previously two deep clones per
+   switch); `needsUpdateInfo` reads `currentState.attributes` through the field instead of
+   copying the map.
+6. **`WebGLAttributes.attributeFingerprint`** — hashes the attribute bytes directly without
+   allocating the intermediate `Vec<u8>`, and replaces the `% 4294967291` division per byte
+   with an exact `2^32 - 5` fold (same hash value as before).
+7. **`WebGLUniforms.uploadNodes` / `uploadNode`** — moves each `UniformNode` out of its
+   container and back (`std.mem.take`) instead of cloning it (the old clone deep-copied its
+   cache Vec / seq / map per uniform per upload); flat lookups borrow the value through
+   `Map.get_view` and skip building the `prefix.name` key when there is no prefix. The
+   node's cache is cleared before `setValue`, preserving the previous observable GL
+   recording behaviour (cached-program re-uploads).
+8. **`setProgram`** — `textures.resetTextureUnits` + recorder reset in place (no
+   `TextureUnits.new` / `WebGLTextures` copy); `replayTextureUnits` returns immediately when
+   no bindings were recorded (just syncs the unit counter); change detection reads a
+   Copy `PropsView` scalar snapshot through `materialProps.get_view` (no string clones),
+   material version updates write `hasVersion/version` in place (`setPropsVersion`), and the
+   full `PipelineMaterialProps` copy + `upsertProps` write-back only happen when the draw
+   actually refreshes/uploads uniforms or changes `receiveShadow`; `materialParamsIndex` is
+   looked up once; the registry object lookup only runs for skinned/batched/morph draws.
+9. **`WebGLMaterials.setUniform`** — moves the existing `Uniform` out of the map, moves the
+   new value in (no deep `Uniform` / value clone) and re-inserts; `setUniformColor` still
+   allocates one small Vec.
+
+**Nodes / TSL**
+10. **`NodeBuilder.add_line_flow_code` / `add_flow_code`** — append in place with `str.push`
+    (flow moved out with `std.mem.replace`, appended, moved back) instead of rebuilding the
+    whole accumulated string via interpolation on every line. `flow_code` stays a plain `str`
+    field so every reader/test is unchanged. Fixes the O(N²) flow accumulation for large
+    shaders (4000-line flow block: **281× faster**, allocs 4018 → 19, bytes 375 MB → 530 KB).
+11. **Borrowed-field `generate_fields`** added for the remaining `Node.generate` arms that
+    still cloned the node/children: `LoopNode` (params/body/header), `BitcastNode`,
+    `PackFloatNode`, `UnpackFloatNode`, `BitcountNode`, `Packed4x8IntegerNode`; `Node.generate`
+    dispatches to them. (`Texture`/`PassTexture`/`PassMultipleTexture`/`BufferAttribute`/
+    `Code`/`FunctionCall`/`TextureSize` arms still construct structs — see remaining ideas.)
+
+**Benchmarks**
+12. **`bench/render_bench.blood`** — setup (pipeline + scene + camera) is now built once per
+    sample and excluded from the timed loop; the timed loop is the per-frame path.
+    `projectObject` cases now include `sortRenderList` (`projectObject+sort`), and the
+    `renderObjects` case sorts the projected list first (the real frame path, which groups
+    items by material). Checksums unchanged (100 / 1000 / 600 / 100).
+13. **`bench/nodes_bench.blood`** — added `add_line_flow_code 4000 lines` (4000 calls on one
+    builder; checksum = final flow length 13 872 000).
+
+### render_bench — before → after (new bench, stubbed GL; setup excluded)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| projectObject+sort (100 meshes) | 68 406 / 64 768 | **7 558 / 7 371** | 3.41 → **0.395** | 2 633 472 → **34 254** |
+| projectObject+sort (1000 meshes) | 272 333 / 261 981 | **109 323 / 99 865** | 8.25 → 4.10 | 2 977 628 → **351 862** |
+| renderObjects (list of 100 items, sorted) | 129 324 / 128 923 | **102 106 / 101 097** | 368.5 → **122.5** | 132 893 → **89 567** |
+| renderBufferDirectFull (1 draw) | 1 236 / 1 210 | **1 087 / 1 074** | 3.11 → **1.11** | 3 599 → **3 071** |
+
+Speed-ups (median): projectObject+sort 100 **9.1×** (bytes 77× fewer — the baseline
+`sortRenderList` clone / `sort_by` closure dominated small lists), projectObject+sort 1000
+**2.49×**; renderObjects **1.27×** (allocs 3.0× fewer, bytes 1.5× fewer);
+renderBufferDirectFull **1.14×** (allocs 2.8× fewer). For reference with the old
+setup-included bench, Round 10 measured projectObject 1000 = 282–341 µs, renderObjects = 171 µs,
+renderBufferDirectFull = 1.48 µs; the old bench also recreated the pipeline + 1000-mesh scene
+inside every timed sample (≈115 µs/iteration at 20 iterations), which the new bench removes.
+
+**three.js comparison**: projectObject+sort 1000 meshes is now **~100–109 µs** (best ~96 µs)
+including list build + sort, vs three.js culling alone at 157.6 µs — the Blood CPU projection
+path is now below the three.js culling-only number. renderBufferDirectFull ~1.07–1.09 µs is
+below three.js 1.67 µs. renderObjects (100 items) is ~102 µs (was 171 µs in Round 10 on the
+old bench).
+
+### nodes_bench — before → after (ns/op; deterministic allocs/bytes)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| build 1000-op TSL graph | 75 832 715 / 71 465 610 | 82 659 388 / 77 538 200 | 500 500 → 500 500 | 792 792 000 → 792 792 000 |
+| collect + type_name 1000-op graph | 250 890 854 / 196 201 463 | 261 607 950 / 201 183 192 | 1 002 010 → 1 002 010 | 1 591 806 736 → 1 591 806 736 |
+| NodeBuilder.build ConstNode | 719 / 688 | 634 / 603 | 5 → 5 | 9 976 → 9 976 |
+| NodeBuilder.build 15-op graph | 25 282 / 25 094 | 24 158 / 22 952 | 129 → 129 | 271 776 → 271 776 |
+| NodeBuilder.build 63-op balanced graph | 121 929 / 119 359 | 120 842 / 120 394 | 617 → 617 | 1 306 848 → 1 306 848 |
+| MeshStandardNodeMaterial.setup_variants | 3 928 / 3 877 | 4 228 / 4 147 | 33 → 33 | 20 840 → 20 840 |
+| NodeMaterial.build (MeshStandard, PBR) | 90 438 / 88 982 | 88 528 / 86 017 | **522 → 511** | **448 759 → 445 959** |
+| BloomNode.setup | 315 303 / 304 210 | 285 535 / 285 231 | 2 041 → 2 041 | 2 585 760 → 2 585 760 |
+| SSAONode.setup | 360 217 / 355 408 | 323 681 / 316 206 | 2 406 → 2 406 | 2 891 320 → 2 891 320 |
+| SSAONode.setup + build AO graph | 567 736 / 557 983 | 553 262 / 547 429 | **3 844 → 3 630** | **4 646 560 → 4 387 600** |
+| **add_line_flow_code 4000 lines** | 20 744 444 / 20 643 998 | **73 871 / 73 706** | **4 018 → 19** | **375 207 552 → 530 416** |
+
+`add_line_flow_code` 4000 lines is **281× faster** (allocs 211× fewer, bytes 707× fewer);
+`NodeMaterial.build` allocs -11/op and bytes -2.8 KB/op; `SSAO setup + build` allocs -5.6%,
+bytes -5.6%. Other rows are unchanged within machine noise (timings on the shared 8 GB Mac
+varied ±15–25% between runs; allocs/bytes are deterministic and match exactly).
+
+### Tests (scratch copy)
+```
+blood test src/renderers/WebGLRendererPipeline_tests.blood  33/33 passed
+blood test src/renderers/WebGLRendererFramePath_tests.blood  5/5 passed
+blood test src/renderers/WebGLRendererGaps_tests.blood       9/9 passed
+blood test src/renderers/AUDIT33_tests.blood                15/15 passed
+blood test src/renderers/WebGLRendererPmrem_tests.blood     17/17 passed
+blood test src/renderers/WebGLRendererQuadPass_tests.blood  24/24 passed
+blood test src/renderers/WebGLRenderer_tests.blood          16/16 passed
+blood test src/renderers/webgl/WebGLBindingStates_tests.blood 9/9 passed
+blood test src/renderers/webgl/WebGLPrograms_tests.blood   16/16 passed
+blood test src/renderers/webgl/WebGLUniforms_tests.blood   14/14 passed
+blood test src/renderers/webgl/WebGLAttributes_tests.blood  6/6 passed
+blood test src/renderers/webgl/WebGLRenderLists_tests.blood 12/12 passed
+blood test src/renderers/webgl/WebGLMaterials_tests.blood  11/11 passed
+blood test src/nodes                                      534/539 passed (5 failed: Schlick_to_F0 builds a Node + 4 VolumetricLightingModel flow tests — pre-existing on the current shared repo: they fail identically with the shared `NodeBuilder.blood`/`AssignNode.blood` and come from the in-flux assign/flow semantics owned by w159-tslscan)
+blood test src/materials/nodes                             76/77 passed (1 failed: MeshPhysicalNodeMaterial anisotropy "clamp" != "saturate" — pre-existing on the current shared repo, fails with the shared node files)
+```
+Two regressions were caught and fixed during the round: (a) `setProgram`'s end-of-draw
+`upsertProps` was overwriting the freshly updated property bag with the stale pre-`getProgram`
+copy (now the full bag is re-read only when the draw actually wrote it); (b) moving the
+`UniformNode` out and back persisted its uniform cache, which suppressed the cached-program
+re-upload the FramePath test requires (cache is now cleared before `setValue`, matching the
+previous observable GL recording). `WebGLBindingStates` state switching was adjusted to keep
+the current state also in `states` (test asserts `states.len() == 2` after switching back).
+
+### Remaining ideas
+- **Renderer**: `setProgram` is still ~0.4–0.6 µs/draw on the cached path (large function:
+  ~34 bounds traps / 300 spills per `blood profile`; the remaining cost is the long chain of
+  per-draw registry lookups and `geometry.attributes.lookup/contains` string hashes). A
+  precomputed per-(material, geometry, program) draw-parameter cache (or a draw descriptor
+  struct built once per list item) would cut the rest; `renderObjectsDraw` still does one
+  `copyMaterial` per item (~40–50 ns, 2 allocs) — a by-id draw entry or borrowing material
+  view would remove it; `renderBufferDirectFull` still allocates a `Vec<f32>` per matrix
+  uniform upload (`to_f32_fixed`) because the GL stub interface takes `Vec<f32>`;
+  `WebGLBindingStates.setupBorrowed` still clones one `BindingState` per geometry switch
+  (needed to keep the current state in `states` for tests) — a numeric-keyed state table
+  plus a synced view would remove it; `getProgram` still deep-clones `MaterialParams`
+  (`propsOf`) and builds fresh `*Info` structs + cache key when the program changes;
+  `WebGLObjects.updateGeometry` still clones the geometry + attributes once per geometry per
+  frame.
+- **Nodes**: `tsl_binop`/`tsl_math*` still clone both operands (value-tree graph building is
+  O(N²) in chain length: `build 1000-op TSL graph` 500k allocs / 792 MB); `Node.collect` /
+  `children()` return owned `Vec<Node>` so each subtree is copied once per edge; `Node.generate`
+  still constructs structs for `Texture`, `PassTexture`, `PassMultipleTexture`,
+  `BufferAttribute`, `TextureSize`, `Code`, `FunctionCall`, and `Node.generate_node_type`
+  still clones `Operator`/`Math`/`Conditional`/`Bitcast`/`PackFloat`/`UnpackFloat`/
+  `Packed4x8Integer` structs (only the `generate` arms got borrowed-field variants this round);
+  `MathNode.generate` still builds a `params: Vec<str>` + `std.text.join` per call;
+  `Node.generate` for `Texture` clones every child option node.
+- **Bench**: `render_bench`'s `renderBufferDirectFull` case repeats one material/geometry
+  (best case); a varying-material/geometry single-draw case would track the refresh path.
+
+## Round 18 — EXR sparse LZ77 tables, USDZ node views, unwrapUVs/overlap cleanup, GLTF min/max + normalized path, PLY/loader cleanup (w170-perf18)
+
+Baseline = fresh scratch copy of the shared repo at start (Round 17 code); after = same
+scratch with the changes below. All 16 existing exporters_bench case checksums are
+identical, loaders_bench checksums identical (GLTFLoader/PLYLoader rows), and
+geometry_utils_bench was not re-run beyond the mergeVertices/mergeGeometries rows already
+in exporters_bench.
+
+### Changes
+1. **`EXRExporter.blood`** — ZIP/ZIPS deflate no longer allocates and zero-fills the two
+   32 768-entry `head`/`prev` tables per block. Blocks ≤ 16 384 bytes use a block-sized
+   power-of-two open-addressed hash table (`ExrZipTables`: `Vec<u32>` slots packing
+   `(hash+1)<<14 | pos`, 0 = empty) plus a push-grown `prev` chain (written in increasing
+   position order, no fill); the table is reused across blocks of one `parse` and cleared
+   per block. Larger blocks keep the original direct 32K tables. `reorderAndPredict` and
+   `compressRLE` write into a per-parse scratch buffer (`*_into` forms, no per-block
+   `Vec<u8>`), and RLE/ZIP blocks are compressed straight into the output `Bytes` (header
+   size patched, `truncate` back to raw when the compressed block is not smaller) — no
+   per-block `block` Vec. Output bytes identical.
+2. **`GLTFExporter.blood`** — `GltfAccessor.min/max` are fixed `[f64; 16]` arrays with
+   `minLen`/`maxLen` (no 2 `Vec<f64>` allocs per accessor); `gltf_process_accessor_range`
+   has a normalized fast path (`gltf_norm_v`) for normalized attributes with itemSize ≤ 4
+   that reproduces the old fallback value (denormalize then normalize again, then
+   `gltf_write_component`) with a direct typed read — no per-component fallback dispatch.
+3. **`BufferGeometryUtils.blood`** — `mergeGeometriesOpt` validates attributes/morphs and
+   copies them through `values_view()` when a geometry's attribute order matches geometry
+   0 (positional fast path), falling back to the name map otherwise; `bgu_attr_named`
+   scan replaced `get_view("position")`; pass-2 copy and morph passes use the same
+   positional check. `mergeVertices` pushes new-vertex source indices (no zero fill) and
+   writes the output index buffer directly as U16 when `sourceCount <= 65535` (else U32,
+   reused as the index array) — one fewer alloc/copy.
+4. **`unwrapUVs.blood`** — edge lists are appended via `Map.ensure` +
+   `with_value_mut` (no get-clone + re-insert per edge); the edge pairing loop iterates
+   `edges.values_view()` and reuses one `pairs`/`used` pair across edges (no per-edge
+   allocs); `uw_growCharts` reads `neighbors` by index instead of cloning the Vec per BFS
+   step; `uw_parameterize` moves `uv` into `candidate` when LSCM is not chosen (no clone);
+   `uw_hasOverlap` keys cells by a numeric `UwCellKey` (no `"${x},${y}"` strings), uses
+   `ensure`/`with_value_mut` and reuses one `seen` map across triangles.
+5. **`GLTFLoader.blood`** — `gl_load_lights` uses `gl_ext_v` / `get_view` / `at_view` and
+   `gl_f64_view` for colors (no owned clone of the `KHR_lights_punctual` extension, its
+   lights array, or each light/spot def); `gl_node_is_joint` iterates views instead of
+   `gl_arr_at` clones; texture-transform and emissive-strength use `gl_ext_v`; new
+   `gl_get_f64_v`; `gl_parse_variant_mappings`, `gl_build_primitive_geometry` (attributes,
+   targets, no extra key clone) and `gl_compute_bounds` read views.
+6. **`PLYLoader.blood`** — `parseHeader` drops redundant `trim(...).clone()` / line clones
+   / `propValues` Vec (passes the token slice view to `ply_make_property`); ascii and
+   binary bodies reuse one `scalars`/`listMain`/`listAlt`/`listTex` set across elements.
+7. **`USDZExporter.blood`** — `usd_node_to_string_v` serializes from a borrowed node view
+   (children are no longer subtree-cloned), replaces the `${...}` interpolations for
+   def/name/metadata lines with `push_str`, and `usd_replace_newlines` pads with
+   `usd_pad` (no per-node `usd_pad_str` Builder or per-line interpolation).
+   `usdz_build_vector3_time_samples_into` / `usdz_build_quaternion_time_samples_into`
+   write time samples into a `Builder` via `push_js_num`; the transform properties use
+   them with `addPropertyBuilder` (old string helpers kept as wrappers).
+
+### exporters_bench — before → after (deterministic columns; ns/op is load-noisy)
+
+| benchmark | allocs / bytes before | allocs / bytes after |
+|---|---:|---:|
+| GLTFExporter JSON (sphere 8x6) | 48.000 / 84 904 | **40.000** / 85 720 (checksum identical) |
+| GLTFExporter GLB (sphere 8x6) | 48.000 / 71 592 | **40.000** / 72 408 (checksum identical) |
+| EXRExporter 16x16 half ZIP | 10.000 / 282 712 | 10.000 / **54 360** (-81% bytes) |
+| EXRExporter 16x16 half RLE | 37.000 / 15 784 | **6.000 / 10 544** |
+| mergeVertices sphere 8x6 non-indexed | 16.105 / 14 308.4 | **15.105 / 13 404.4** |
+| mergeGeometries 4 boxes | 17.049 / 14 349.5 | 17.049 / 14 349.5 (unchanged; faster positional lookup) |
+| USDZExporter sphere 8x6 | 243.022 / 178 013.7 | **167.022 / 162 669.7** (-76 allocs, -8.6% bytes) |
+| unwrapUVs box | 1 019.060 / 125 839.2 | **877.060 / 116 547.2** (-142 allocs, -7.4% bytes) |
+| OBJ/PLY/STL/KTX2/SceneOptimizer cases | — | unchanged |
+
+Final clean run medians (ns/op, before → after): GLTF JSON 19 357→18 695, GLB 15 064→14 148,
+EXR ZIP 24 845→21 663, EXR RLE 14 074→11 967, mergeVertices 7 940→7 374, mergeGeometries
+2 161→1 691, USDZ 38 764→30 637, unwrapUVs 44 593→30 365. Earlier runs on a busier machine
+showed EXR ZIP ~19 900 and unwrapUVs ~36 500, so treat ns deltas as indicative (±20%
+noise); allocs/bytes are exact.
+
+### loaders_bench (GLTFLoader / PLYLoader rows)
+
+| benchmark | before allocs / bytes | after allocs / bytes |
+|---|---:|---:|
+| PLYLoader.parse (ascii 400v/380f) | 472.417 / 113 100.4 | **459.417 / 112 044.4** |
+| PLYLoader.parse (binary 400v/380f) | 488.026 / 114 658.5 | **470.026 / 113 314.5** |
+| GLTFLoader.parse_text (inline triangle) | 206.000 / 266 144 | **201.000 / 265 776** |
+
+All loaders_bench checksums identical.
+
+### Tests (fresh scratch copy with all Round 18 files)
+
+```
+blood test src/examples/jsm/exporters   55/55 passed
+blood test src/examples/jsm/utils       93/93 passed
+blood test src/examples/jsm/loaders    346/346 passed
+```
+
+### Remaining ideas
+- **EXR ZIP**: `exr_reorganize` still allocates a full raw buffer and the deflate hash
+  probe is linear; `exr_emit_match` binary-searches the length/distance tables per match
+  (a 256-entry direct length→code table would remove both searches); `adler32` modulo is
+  per 5552-byte chunk (fine).
+- **GLTFExporter**: JSON writer keys still go through `jw_escaped_into` per key; the
+  `GltfAccessor` struct grew to ~300 bytes (inline min/max) so bytes/op went up slightly
+  while allocs dropped 8 — splitting min/max into a side table sized by itemSize would
+  recover the bytes; normalized itemSize > 4 and the generic fallback still use
+  `gltf_attr_value` per component.
+- **BufferGeometryUtils**: `mergeGeometries` allocs unchanged (17.049: merged arrays +
+  `setAttribute` key clones dominate); `mergeVertices` still allocates `f64Slices`
+  (`Vec<[f64]>`), `sourceIndicesAll`, `table`, `remap`; `bgu_remap_attribute` non-F64
+  fallback is per-component.
+- **unwrapUVs**: still 877 allocs/op on the box — the remainder is in `uw_packCharts`
+  binary search (`uw_packAt` clones `boxes` each of up to 24 iterations, `uw_packShelves`
+  allocates `shelves` per trial), `uw_copyChart` field clones in packing, and
+  `uw_splitFaces` recursion re-parameterizing charts; `uw_solveLSCM` still clones
+  `rows`/`fixed` into `mul` (`mul.rows = rows.clone()`).
+- **GLTFLoader**: `parse_with_bin` still deep-clones geometry in
+  `gl_apply_final_flags(pr.geometry.clone())`, clones every material (`GLTFMaterial`
+  holds a full material graph), `result.nodes[i].clone()`, `result.scenes[sceneIndex].clone()`,
+  `p.errors.clone()`; `gl_add_morph_targets` uses `targets.at(i)` (owned clone) per
+  target; `gl_load_mesh` calls `get_str("name")` twice.
+- **PLYLoader**: header `split_ws` still clones every token (`Vec<str>` per line);
+  `ply_apply_element` per-vertex custom-attribute lookup via `index_of_str_opt`; binary
+  body re-reads `ply_bin_read_code`/`ply_bin_size_code` per component.
+- **USDZExporter**: `usdz_build_header_timed` / material & texture property strings still
+  use `"${...}"` interpolation; `usdz_build_scene` builds `"${usdz_build_header()}\n${meshObject.toString()}"`
+  (two extra strings per file); `USDZNode.toString` Builder starts without capacity.

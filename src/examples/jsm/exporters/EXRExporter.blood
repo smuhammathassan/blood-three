@@ -152,10 +152,9 @@ fn exr_reorganize(inBuf: [u8], width: u64, height: u64, inputIsFloat: bool, data
 }
 
 /// `reorderAndPredict`: byte shuffle (even bytes first, odd bytes second) + delta predictor.
-fn exr_reorder_and_predict(data: [u8]) -> Vec<u8> {
+fn exr_reorder_and_predict_into(data: [u8], mut tmp: [u8]) {
     let len = data.len()
-    let tmp = Vec.filled<u8>(len, 0u8)
-    if len == 0u64 { return tmp }
+    if len == 0u64 { return }
     let stop = len - 1u64
     let t1: u64 = 0u64
     let t2: u64 = (len + 1u64) / 2u64
@@ -179,14 +178,18 @@ fn exr_reorder_and_predict(data: [u8]) -> Vec<u8> {
         tmp[t] = d.to_u8()
         t += 1u64
     }
+}
+
+fn exr_reorder_and_predict(data: [u8]) -> Vec<u8> {
+    let tmp = Vec.filled<u8>(data.len(), 0u8)
+    exr_reorder_and_predict_into(data, tmp.view_of_mut())
     return tmp
 }
 
-/// `compressRLE`.
-fn exr_compress_rle(data: [u8]) -> Vec<u8> {
-    let tmp = exr_reorder_and_predict(data)
-    let out = Vec.with_capacity_u8(data.len() + data.len() / 64u64 + 16u64)
-    let end = tmp.len()
+/// `compressRLE`, appending to `out` and using `tmp` as the predict scratch buffer.
+fn exr_compress_rle_into(data: [u8], mut tmp: [u8], mut out: std.bytes.Bytes) {
+    exr_reorder_and_predict_into(data, mut tmp)
+    let end = data.len()
     let runs: u64 = 0u64
     let rune: u64 = 1u64
     while runs < end {
@@ -196,8 +199,8 @@ fn exr_compress_rle(data: [u8]) -> Vec<u8> {
             count += 1u64
         }
         if count >= 2u64 {
-            out.push(count.to_u8())
-            out.push(tmp[runs])
+            out.push_byte(count.to_u8())
+            out.push_byte(tmp[runs])
             runs = rune
         } else {
             count += 1u64
@@ -205,15 +208,22 @@ fn exr_compress_rle(data: [u8]) -> Vec<u8> {
                 count += 1u64
                 rune += 1u64
             }
-            out.push((256u64 - count).to_u8())
+            out.push_byte((256u64 - count).to_u8())
             while runs < rune {
-                out.push(tmp[runs])
+                out.push_byte(tmp[runs])
                 runs += 1u64
             }
         }
         rune += 1u64
     }
-    return out
+}
+
+fn exr_compress_rle(data: [u8]) -> Vec<u8> {
+    let tmp = Vec.filled<u8>(data.len(), 0u8)
+    let out = std.bytes.Bytes.new()
+    out.grow(data.len() + data.len() / 64u64 + 16u64)
+    exr_compress_rle_into(data, tmp.view_of_mut(), out)
+    return out.into_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -309,23 +319,131 @@ fn exr_emit_match(mut w: ExrBitWriter, len: u64, dist: u64) {
     }
 }
 
-/// Raw deflate stream: one final fixed-Huffman block with greedy LZ77 matches.
-fn exr_deflate_fixed(data: [u8]) -> Vec<u8> {
-    let w = ExrBitWriter {}
-    exr_deflate_fixed_into(mut w, data)
-    return w.out.into_vec()
+/// Reusable LZ77 tables for small blocks: a power-of-two open-addressed hash table
+/// (key = 15-bit hash + 1, value = last position; 0 = empty) sized to the block
+/// instead of the fixed 2 x 32 768-entry `head`/`prev` arrays (256 KB zero fill), plus
+/// a block-sized clear between blocks. The chain
+/// `prev` is written in increasing position order, so it is grown by push (no fill).
+struct ExrZipTables {
+    sparse: bool = false,
+    cap: u64 = 0u64,
+    slots: Vec<u32> = Vec.new(),
+    prev: Vec<i32> = Vec.new(),
 }
 
-/// Same, appending the deflate stream to `w.out` (no intermediate Vec + copy).
-fn exr_deflate_fixed_into(mut w: ExrBitWriter, data: [u8]) {
+const EXR_SPARSE_MAX: u64 = 16384u64
+
+fn exr_deflate_fixed_into_tables(mut w: ExrBitWriter, data: [u8], mut st: ExrZipTables) {
     exr_bits_push(mut w, 1u64, 1u64) // BFINAL = 1
     exr_bits_push(mut w, 1u64, 2u64) // BTYPE = 01 (fixed Huffman)
 
     let n = data.len()
     w.out.grow(n + n / 8u64 + 64u64)
+
+    if n <= EXR_SPARSE_MAX {
+        let cap: u64 = exr_zip_cap(n)
+        if !st.sparse || st.cap < cap {
+            st.sparse = true
+            st.cap = cap
+            st.slots = Vec.filled<u32>(cap, 0u32)
+            st.prev = Vec.with_capacity<i32>(cap / 2u64)
+        } else {
+            // clear only the (block-sized) table, not the 256 KB head/prev pair
+            let ti: u64 = 0u64
+            while ti < cap {
+                st.slots[ti] = 0u32
+                ti += 1u64
+            }
+            st.prev.clear()
+        }
+        let mask = cap - 1u64
+        let pos: u64 = 0u64
+        while pos < n {
+            let bestLen: u64 = 0u64
+            let bestDist: u64 = 0u64
+            if pos + 3u64 <= n {
+                let h = ((data[pos].to_u64() << 10u64) ^ (data[pos + 1u64].to_u64() << 5u64) ^ data[pos + 2u64].to_u64()) & 0x7fffu64
+                let slot = h & mask
+                let old: i32 = -1i32
+                while true {
+                    let v = st.slots[slot]
+                    if v == 0u32 { break }
+                    if (v >> 14u32).to_u64() == h + 1u64 {
+                        old = (v & 0x3fffu32).to_i32()
+                        break
+                    }
+                    slot = (slot + 1u64) & mask
+                }
+                let cur: i32 = old
+                let chain: u64 = 0u64
+                let maxLen = exr_umin(258u64, n - pos)
+                while cur >= 0i32 && chain < 48u64 {
+                    let cpos = cur.to_u64()
+                    let dist = pos - cpos
+                    if dist > 32768u64 { break }
+                    if bestLen < maxLen && data[cpos + bestLen] == data[pos + bestLen] {
+                        let l: u64 = 0u64
+                        while l + 4u64 <= maxLen && cpos + l + 4u64 <= n
+                            && data[cpos + l] == data[pos + l]
+                            && data[cpos + l + 1u64] == data[pos + l + 1u64]
+                            && data[cpos + l + 2u64] == data[pos + l + 2u64]
+                            && data[cpos + l + 3u64] == data[pos + l + 3u64] {
+                            l += 4u64
+                        }
+                        while l < maxLen && data[cpos + l] == data[pos + l] {
+                            l += 1u64
+                        }
+                        if l > bestLen {
+                            bestLen = l
+                            bestDist = dist
+                            if l >= 258u64 { break }
+                        }
+                    }
+                    cur = st.prev[cpos]
+                    chain += 1u64
+                }
+                st.slots[slot] = (((h + 1u64) << 14u64) | pos).to_u32()
+                st.prev.push(old)
+            }
+            if bestLen >= 3u64 {
+                exr_emit_match(mut w, bestLen, bestDist)
+                // Insert the skipped positions into the hash chains.
+                let k: u64 = 1u64
+                while k < bestLen {
+                    let p2 = pos + k
+                    if p2 + 3u64 <= n {
+                        let h2 = ((data[p2].to_u64() << 10u64) ^ (data[p2 + 1u64].to_u64() << 5u64) ^ data[p2 + 2u64].to_u64()) & 0x7fffu64
+                        let slot2 = h2 & mask
+                        let old2: i32 = -1i32
+                        while true {
+                            let v = st.slots[slot2]
+                            if v == 0u32 { break }
+                            if (v >> 14u32).to_u64() == h2 + 1u64 {
+                                old2 = (v & 0x3fffu32).to_i32()
+                                break
+                            }
+                            slot2 = (slot2 + 1u64) & mask
+                        }
+                        st.slots[slot2] = (((h2 + 1u64) << 14u64) | p2).to_u32()
+                        st.prev.push(old2)
+                    }
+                    k += 1u64
+                }
+                pos += bestLen
+            } else {
+                exr_fixed_lit(mut w, data[pos].to_u64())
+                pos += 1u64
+            }
+        }
+        exr_fixed_lit(mut w, 256u64) // end-of-block
+        if w.bitcnt > 0u64 {
+            w.out.push_byte((w.bitbuf & 0xffu64).to_u8())
+        }
+        return
+    }
+
     let head = Vec.filled<i32>(32768u64, -1i32)
     let prev = Vec.filled<i32>(32768u64, -1i32)
-
     let pos: u64 = 0u64
     while pos < n {
         let bestLen: u64 = 0u64
@@ -365,7 +483,6 @@ fn exr_deflate_fixed_into(mut w: ExrBitWriter, data: [u8]) {
         }
         if bestLen >= 3u64 {
             exr_emit_match(mut w, bestLen, bestDist)
-            // Insert the skipped positions into the hash chains.
             let k: u64 = 1u64
             while k < bestLen {
                 let p2 = pos + k
@@ -388,6 +505,25 @@ fn exr_deflate_fixed_into(mut w: ExrBitWriter, data: [u8]) {
     }
 }
 
+fn exr_zip_cap(n: u64) -> u64 {
+    let cap: u64 = 16u64
+    while cap < n * 2u64 && cap < 32768u64 { cap *= 2u64 }
+    return cap
+}
+
+/// Raw deflate stream: one final fixed-Huffman block with greedy LZ77 matches.
+fn exr_deflate_fixed(data: [u8]) -> Vec<u8> {
+    let w = ExrBitWriter {}
+    exr_deflate_fixed_into(mut w, data)
+    return w.out.into_vec()
+}
+
+/// Same, appending the deflate stream to `w.out` (no intermediate Vec + copy).
+fn exr_deflate_fixed_into(mut w: ExrBitWriter, data: [u8]) {
+    let st = ExrZipTables {}
+    exr_deflate_fixed_into_tables(mut w, data, mut st)
+}
+
 fn exr_adler32(data: [u8]) -> u64 {
     let a: u64 = 1u64
     let b: u64 = 0u64
@@ -407,20 +543,25 @@ fn exr_adler32(data: [u8]) -> u64 {
 }
 
 /// `fflate.zlibSync( data )` replacement: zlib wrapper (0x78 0x01) + fixed-Huffman deflate.
-fn exr_zlib_sync(data: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
+fn exr_zlib_sync_into(mut out: std.bytes.Bytes, data: [u8], mut st: ExrZipTables) {
     out.grow(data.len() + data.len() / 8u64 + 64u64)
     out.push_byte(0x78u8)
     out.push_byte(0x01u8)
     let w = ExrBitWriter {}
     w.out = out
-    exr_deflate_fixed_into(mut w, data)
+    exr_deflate_fixed_into_tables(mut w, data, mut st)
     out = w.out
     let ad = exr_adler32(data)
     out.push_byte(((ad >> 24u64) & 0xffu64).to_u8())
     out.push_byte(((ad >> 16u64) & 0xffu64).to_u8())
     out.push_byte(((ad >> 8u64) & 0xffu64).to_u8())
     out.push_byte((ad & 0xffu64).to_u8())
+}
+
+fn exr_zlib_sync(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let st = ExrZipTables {}
+    exr_zlib_sync_into(out, data, st)
     return out.into_vec()
 }
 
@@ -538,29 +679,37 @@ pub fn EXRExporter.parse(texture: three.textures.DataTexture, options: EXRExport
     }
 
     let offsets = Vec.filled<u64>(numBlocks, 0u64)
+    // scratch reused across blocks: reorder/predict buffer + LZ77 tables
+    let tmp = Vec.filled<u8>(blockSize, 0u8)
+    let zt = ExrZipTables {}
     let bi: u64 = 0u64
     while bi < numBlocks {
         let start = blockSize * bi
         let endRaw = blockSize * (bi + 1u64)
         let end = exr_umin(endRaw, raw.len())
         let arr = raw[start..end]
-        let block: Vec<u8> = Vec.new()
-        let compressed = false
-        if compression == EXR_RLE_COMPRESSION {
-            block = exr_compress_rle(arr)
-            compressed = true
-        } else if compression == EXR_ZIPS_COMPRESSION || compression == EXR_ZIP_COMPRESSION {
-            block = exr_compress_zip(arr)
-            compressed = true
-        }
         offsets[bi] = out.len()
         exr_push_u32(mut out, bi * blockLines)
-        if !compressed || block.len() >= arr.len() {
-            exr_push_u32(mut out, arr.len())
+        let sizePos = out.len()
+        exr_push_u32(mut out, 0u64)
+        let payloadStart = out.len()
+        let compressed = compression == EXR_RLE_COMPRESSION || compression == EXR_ZIPS_COMPRESSION || compression == EXR_ZIP_COMPRESSION
+        if compression == EXR_RLE_COMPRESSION {
+            let tv = tmp.view_of_mut()
+            exr_compress_rle_into(arr, mut tv[0u64..arr.len()], mut out)
+        } else if compression == EXR_ZIPS_COMPRESSION || compression == EXR_ZIP_COMPRESSION {
+            let tv = tmp.view_of_mut()
+            exr_reorder_and_predict_into(arr, mut tv[0u64..arr.len()])
+            exr_zlib_sync_into(mut out, tmp.view_of()[0u64..arr.len()], mut zt)
+        }
+        let clen = out.len() - payloadStart
+        if !compressed || clen >= arr.len() {
+            // stored raw: drop the compressed bytes and write the block as-is
+            if compressed { out.truncate(payloadStart) }
             out.push_bytes(arr)
+            out.put_u32_le(sizePos, arr.len().to_u32())
         } else {
-            exr_push_u32(mut out, block.len())
-            out.push_bytes(block.view_of())
+            out.put_u32_le(sizePos, clen.to_u32())
         }
         bi += 1u64
     }
