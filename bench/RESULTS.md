@@ -2544,3 +2544,31 @@ blood test src/nodes/PMREMNode_tests.blood BitcastNode_tests.blood \
 - **WebGPUBackend**: `drawInto` still builds a fresh `WebGPURenderObject` (Vecs) per
   draw via `resolveRenderObject`; `buildDrawRequest`'s `attrs` Vec is built even on the
   WebGPU path that only reads `valid` / `record`.
+
+## Round 20 audit-47 fixes (w182-a47render)
+
+- **`WebGLRenderList.sortDefault` stability** (`src/renderers/webgl/WebGLRenderLists.blood`):
+  `RenderItem` gains `rank` (bucket insertion index, maintained by `push`/`unshift`);
+  `cmp_item` uses it as the final tie-break after the painter keys, so the existing
+  in-place quicksort keeps equal keys in original bucket order (matches three.js stable
+  `Array.prototype.sort`). No allocation; one extra compare only on full ties.
+  `render_bench` checksums unchanged (100 / 1000 / 600 / 100), allocs/op identical to the
+  pre-change baseline (0.395 / 4.100 / 74.280 / 1.104); `RenderItem` is 8 B larger so the
+  pooled `renderItems` bytes/op at pipeline setup grow slightly (34.3 → 36.9 KB at 100).
+- **`WebGLBindingStates.setupBorrowed`** (`src/renderers/webgl/WebGLBindingStates.blood`):
+  numeric fast path now also requires `currentKey != ""`, and the live-state move-back only
+  runs for a non-empty key, so after `releaseStatesOfGeometry/Program/Object` the next draw
+  creates a fresh VAO/BindingState instead of reusing the deleted one.
+- **`renderObjects` duplicate ids** (`src/renderers/WebGLRendererPipeline.blood`):
+  `indexObjectPaths` only inserts the first pre-order slot for an id (matches old
+  `findObjectShallowById`); path offsets were already stored (audit-47 #6 was fixed in w175).
+- **AUDIT-49 P1 cached `setProgram` uniform wipe** (`src/renderers/WebGLRendererPipeline.blood`):
+  the `receiveShadow` change check compares the registry snapshot (`pv.receiveShadow`) instead
+  of the placeholder props copy, and `writePropsBack` only writes `uniforms` back when
+  `spRefreshMaterial` owned/refilled the map (`mutRefreshMaterial`), so a cached draw or a
+  receiveShadow-only change no longer empties the material's uniform bag.
+- Tests added: 3 stable-sort tests (`WebGLRenderLists_tests`), 2 release-then-draw tests
+  (`WebGLBindingStates_tests`), duplicate-id resolution + cached setProgram uniform-map tests
+  (`WebGLRendererPipeline_tests`). Suites: `src/renderers/webgl` 244/244, `src/renderers/common`
+  169/169, `WebGLRendererPipeline_tests` 35/35, `WebGLRenderer_tests` 16/16, `AUDIT33_tests`
+  15/15, FramePath 5/5, Gaps 9/9, QuadPass 24/24, ShadowGpu 3/3, TargetShadow 2/2.
