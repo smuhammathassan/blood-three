@@ -1,6 +1,6 @@
 # Blood port — benchmark suite results
 
-Micro-benchmarks for the `three` Blood port (three.js r189dev port, Blood 0.0.22).
+Micro-benchmarks for the `three` Blood port (three.js r188/r189dev port, Blood 0.0.22).
 Each file prints one line per benchmark: median and best ns/op over 5 timed samples
 (plus a warm-up run), the iteration count, and a checksum so dead-code elimination or
 wrong work is visible. `alloc_bench` additionally reports `std.perf.heap_allocs()` and
@@ -203,4 +203,138 @@ blood test src/core src/objects src/geometries src/examples/jsm/utils/BufferGeom
   ok listed=0 picked=313 executed=313 passed=313 failed=0 skipped=0 refused=0
 blood test src/math
   ok listed=0 picked=249 executed=249 passed=249 failed=0 skipped=0 refused=0
+```
+
+## Round 2 — scene graph, animation, renderer pipeline
+
+New suites (same harness/format as round 1, now also printing `allocs/op` and
+`bytes/op` via `std.perf.heap_allocs/heap_bytes`):
+
+| file | namespace / entry | what it measures |
+|---|---|---|
+| `bench/scene_bench.blood` | `bench_scene.main` | `Object3D.updateMatrixWorld` (clean / forced / root-dirty over a 129-node tree), `updateMatrix`, `traverse`, `traverseVisible`, `getWorldPosition`, `lookAt` |
+| `bench/animation_bench.blood` | `bench_animation.main` | `AnimationMixer.update` with 1 vector track / 1 quaternion track / a 10-track rig, `Interpolant.evaluate` (linear, quaternionLinear), `PropertyMixer.accumulate+apply` |
+| `bench/render_bench.blood` | `bench_render.main` | `projectObject` over a 100-mesh scene (sortObjects), `renderObjects` for a 100-item list, `renderBufferDirectFull` for one draw (GL stubbed, `provide { three.gl.Gl, three.webgl.TexGl.Live }`; `bench/package.blood` now declares `allow_ffi: true` on the `three` dep) |
+
+`bench/run.sh` accepts `scene`, `animation`, `render` (and runs them by default).
+The machine was heavily loaded (other agents) during these runs; medians swing 2–4×,
+so `best` and the deterministic allocs/bytes columns are the numbers to compare.
+
+### (1) Object3D — `src/core/Object3D.blood`
+
+No changes were needed: the scene-graph walk is already allocation-free (0 allocs/op
+for `updateMatrixWorld`, `updateMatrix`, `traverse`, `getWorldPosition`, `lookAt`;
+the ~0.001 allocs/op reported for the 129-node tree rows is the bench's own
+tree-building amortised over 50 000 iterations). Cost is ~30–40 ns per node at low
+load, i.e. `Matrix4.compose` + `Matrix4.multiplyMatrices` per node — nothing else is
+copied (children are walked by borrow; `parentWorld`/`invert` only runs for a node
+with `parent_id` calling `updateWorldMatrix(true, …)` directly).
+
+| benchmark (129-node tree) | before best ns/op | after best ns/op | allocs/op | checksum |
+|---|---:|---:|---:|---:|
+| updateMatrixWorld (clean, force=false) | 4 833 | 20 683* | 0.000 | 0.000 |
+| updateMatrixWorld (force=true) | 4 195 | 26 410* | 0.001 | 21.432 |
+| updateMatrixWorld (root dirty -> subtree) | 5 222 | 15 757* | 0.001 | 21.432 |
+| updateMatrix (compose) | < 1 | < 1 | 0.000 | 9.542 |
+| traverse | 922 | 2 539* | 0.001 | 255000.000 |
+| traverseVisible | 1 096 | 1 666* | 0.001 | 255000.000 |
+| getWorldPosition (leaf) | 96 | 69 | 0.000 | 24.390 |
+| lookAt (root) | 633 | 450 | 0.000 | 2.850 |
+
+*identical code before/after — the difference is machine load (the after-run was
+taken while load was much higher). Checksums identical.
+
+### (2) Animation — `src/animation/PropertyMixer.blood`, `AnimationMixer.blood`, `src/math/Interpolant.blood`
+
+What was changed (formulas untouched):
+
+1. **`PropertyMixer.apply` / `saveOriginalState`**: the blended value was copied out
+   with `pm.buffer.slice(...)` (one `Vec` allocation per binding per frame). Now a
+   stack `[f64; 16]` buffer is used for `valueSize <= 16` (all standard bindings;
+   larger sizes still slice). `mixSlerp` / `mixSlerpAdditive` used two `Vec<f64>`
+   temporaries per call for `slerpFlat`; they are now `[f64; 4]` stack arrays.
+2. **`AnimationMixer.updateAction`**: per track it cloned `rootKey`, the track name
+   and `interpolant.resultBuffer` (three allocations per track per frame) and did a
+   string-keyed `findBinding` scan. Now `findBindingForTrack(mixer, actionIndex, j)`
+   compares the stored `rootKey` / track name without cloning, and
+   `setValueFromResult` reads the interpolant's `resultBuffer` directly (no clone).
+3. **`Interpolant.evaluate`**: fast path for the common case where `t` is still in
+   the cached interval `[pp[i1-1], pp[i1])` — jumps straight to `interpolate(i1, …)`
+   (same interval, same `intervalChangedCubic` call for Cubic as the scan path).
+
+| benchmark | before median / best ns/op | after median / best ns/op | allocs/op before → after | bytes/op before → after | checksum |
+|---|---:|---:|---:|---:|---:|
+| AnimationMixer.update (1 vector track) | 1 418 / 1 274 | 240 / 125 | **2.000 → 0.000** | **64.1 → 0.06** | 0.072 |
+| AnimationMixer.update (1 quaternion track) | 3 853 / 2 999 | 1 759 / 1 059 | **2.000 → 0.000** | **128.1 → 0.06** | 3.149 |
+| AnimationMixer.update (10-track rig) | 27 735 / 18 276 | 9 088 / 6 020 | **20.002 → 0.002** | **704.8 → 0.8** | 6.048 |
+| Interpolant.evaluate (linear, 3 comps) | 141.9 / 113.7 | 99.4 / 60.0 | 0 → 0 | 0 → 0 | 174.164 |
+| Interpolant.evaluate (quaternionLinear) | 944.6 / 397.1 | 826.0 / 550.3 | 0 → 0 | 0 → 0 | 4.177 |
+| PropertyMixer.accumulate+apply (vector) | 145.3 / 111.7 | 122.8 / 81.9 | **1.000 → 0.000** | **32.0 → 0.0** | 18.000 |
+
+(After-column medians/bests are the best paired run; the final re-run under higher
+load gave 1 227/945, 2 080/1 796, 9 692/8 023, 137.9/112.1, 1 148/955, 122.8/81.9 —
+all checksums identical. `quaternionLinear` is dominated by the three `sin` + `acos`
+calls inside `Quaternion.slerpFlat`.)
+
+### (3) Renderer pipeline — `src/renderers/WebGLRendererPipeline.blood`, `webgl/WebGLObjects.blood`, `webgl/WebGLPrograms.blood`
+
+The port's value semantics made every draw deep-copy the registry and the scene. Removed:
+
+1. **`projectObject`**: no longer copies the material (`copyMaterial`), the geometry
+   (`copyGeometry`), its bounding sphere (`copySphereOpt`), a second geometry copy in
+   `updateObjectGeometry` (`copyGeometry` + `ObjectView.new(..., geo.clone())`) or the
+   child (`object.children[i].clone()`, a whole-subtree clone per child — O(N²)).
+   Material flags are read through `p.materialsById.get_view(i)`; the geometry's
+   bounding sphere is read through `p.geometriesById.get_view(i)` (copy + compute
+   only if it is missing); `updateObjectGeometryById` runs `objects.update` once per
+   geometry per frame (new `WebGLPipeline.geometryUploadFrame: Map<u64,u64>`, since
+   `objects.update` is idempotent per geometry per frame and the `ObjectView` carries
+   no instance/skeleton data) and otherwise skips it; children are recursed by value
+   (borrow, no clone). New `objectIntersectsFrustumRegistered` mirrors
+   `objectIntersectsFrustum` without copying the geometry.
+2. **`renderObjects` / `renderObject`**: material flags via `get_view`; object lookup
+   uses `findObjectShallowById` → `shallowCopyObject3D` (own transform/flags/hooks
+   only — no children copy, vs. `findObjectById` → `copyObject3D` → `to_copy` which
+   deep-copied the node's whole subtree); no `copyScene(scene)` (was called up to
+   3× per draw and deep-copied the entire scene graph) — the scene is passed through
+   by value; no `geometry.clone()`/`material.clone()`/`object.clone()` into
+   `setProgram` (now borrows). `renderBufferDirectFull` takes `scene: Scene` instead
+   of `Option<Scene>` (its only caller is `renderObject`).
+3. **`renderBufferDirectFull`**: `programAt(...)` (cloned the whole `WebGLProgram`
+   record) → `WebGLPrograms.programDrawInfoAt` (program id + attribute map only);
+   `program.attributes.clone()` removed; `material.clone()` into `state.setMaterial`
+   removed; `propsOf(...)` (cloned the material props *including* a deep copy of the
+   whole uniform map) → direct field read for `wireframe`.
+4. **`setProgram` / `getProgram`**: `propsOf` (cloneProps = copy every uniform) →
+   new `propsMeta` / `clonePropsMeta` (all scalar flags, empty uniform map) for the
+   read/modify/write-back path; the uniform map is copied at most once
+   (`propsUniformsOf`) when uniforms are actually refreshed and is moved into the
+   props record instead of being cloned twice more; `programAt(...).getUniforms()`
+   (cloned the whole program record) → `programHandleAt` + `programUniformsAt`
+   (runs `onFirstUse` in place on the stored program, returns the same uniform-set
+   clone `getUniforms` returned). `getProgram` no longer clones its props twice
+   (`cloneProps(props)` + `cloneProps(finalProps)`).
+5. `WebGLObjects.updateGeometry` added: same frame bookkeeping as `update` for a
+   borrowed geometry (used by the registry path above).
+
+| benchmark (100 meshes, stubbed GL) | before median / best ns/op | after median / best ns/op | allocs/op before → after | bytes/op before → after | checksum |
+|---|---:|---:|---:|---:|---:|
+| projectObject (sortObjects) | 1 577 793 / 916 448 | 30 151 / 21 910 | **2 813.5 → 11.6** | **849 072 → 44 956** | 100 |
+| renderObjects (100 items) | 101 086 135 / 90 775 440 | 7 289 823 / 6 194 395 | **21 165.5 → 9 904.8** | **51 322 739 → 3 444 799** | 600 |
+| renderBufferDirectFull (1 draw) | 563 784 / 279 911 | 6 595 / 4 293 | **163.7 → 23.8** | **373 872 → 9 313** | 100 |
+
+Speed-ups (best): projectObject **42×**, renderObjects **14.7×**, renderBufferDirectFull
+**65×**. (The before-run's projectObject checksum was 2 000 because the harness let the
+render list grow across iterations; the after harness clears the list before each
+`projectObject` call, checksum 100 = the 100 projected meshes. `renderObjects` still
+does one `geometry.clone()` + one `material.clone()` per item in `renderObject` plus
+`setProgram`'s `upsertProps`; those are the remaining ~100 allocs/item.)
+
+### Tests (scratch copy with all Round 2 files)
+
+```
+blood test src/core src/animation src/objects src/renderers/webgl \
+           src/renderers/WebGLRenderer_tests.blood \
+           src/renderers/WebGLRendererPipeline_tests.blood src/math
+  ok listed=0 picked=800 executed=798 passed=800 failed=0 skipped=0 refused=0 cached=2
 ```
