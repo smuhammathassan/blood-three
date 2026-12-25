@@ -17,18 +17,13 @@
 ///   gates an error message in three.js and does not change the returned format.
 ///   Unsupported combinations return `None` (three.js logs `error(...)` and returns
 ///   `undefined`).
-/// - The stateful `WebGPUTextureUtils` class methods (`updateSampler`,
-///   `createTexture`, `updateTexture`, `copyTextureToBuffer`, `generateMipmaps`,
-///   `getColorBuffer`, `getDepthBuffer`, `_copyBufferToTexture`,
-///   `_copyCompressedBufferToTexture`, `_copyImageToTexture`,
-///   `_copyCubeMapToTexture`, `_generateMipmaps`, `_flipY`, `_getPassUtils`,
-///   `_getDefaultTextureGPU`, `_getDefaultCubeTextureGPU`, `_releaseSampler`,
-///   `_getBytesPerTexel`, `_getTypedArrayType`, `_getBlockData`, `_getDimension`,
-///   `_convertAddressMode`, `_convertFilterMode`, `_convertMipmapFilterMode`) talk
-///   to `GPUDevice` / `GPUQueue` / `GPUTexture` and read `backend.get(texture)`
-///   records. They are **not** ported as device calls; only the struct shell (fields
-///   and constructor/dispose bookkeeping) is declared here and the device-facing
-///   behaviour is specified in docs/renderer-webgpu.md as part of the glue contract.
+/// - Device-facing methods implemented through the hook table: `createTexture`,
+///   `createTextureView`, `destroyTextureGPU`, `createSampler` / `updateSampler` /
+///   `createDefaultSampler` / `destroySampler` (sampler cache + refcounts),
+///   `samplerKey`. Image/cube/compressed uploads, mipmap render passes, the canvas
+///   color/depth buffers and `copyTextureToBuffer` are implemented on
+///   `WebGPUBackend` where the hooks allow; the rest is glue-side
+///   (docs/renderer-webgpu.md).
 /// - `GPUTextureUsage_*` bit flags used by `createTexture` / `getColorBuffer` are the
 ///   WebGPU spec values, declared below.
 namespace three.renderers.webgpu
@@ -455,16 +450,74 @@ pub fn getFormat(info: TextureFormatInfo, textureFormatsTier1: bool) -> Option<s
     return formatGPU
 }
 
-/// `WebGPUTextureUtils` — struct shell for the stateful texture manager.
+/// `GPUSamplerDescriptor` fields read by `updateSampler`.
+@derive(Copy)
+pub struct WebGPUSamplerDesc {
+    pub address_mode_u: str = "clamp-to-edge"
+    pub address_mode_v: str = "clamp-to-edge"
+    pub address_mode_w: str = "clamp-to-edge"
+    pub mag_filter: str = "linear"
+    pub min_filter: str = "linear"
+    pub mipmap_filter: str = "linear"
+    pub max_anisotropy: f64 = 1.0
+    pub compare: str = ""
+}
+
+/// `GPUTextureDescriptor` fields read by `createTexture`.
+pub struct WebGPUTextureDesc {
+    pub label: str = ""
+    pub width: u32 = 1
+    pub height: u32 = 1
+    pub depth: u32 = 1
+    pub mip_levels: u32 = 1
+    pub samples: u32 = 1
+    pub dimension: str = "2d"
+    pub format: str = "rgba8unorm"
+    pub usage: u32 = 0
+    pub view_dimension: str = ""
+}
+
+/// Per-texture record (`backend.get(texture)` in three.js): GPU handle, cached
+/// default view, MSAA handle(s), default sampler and the descriptor fields.
+pub struct WebGPUTextureData {
+    pub texture: u64 = 0
+    pub format: str = ""
+    pub initialized: bool = false
+    pub externalTexture: bool = false
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub depth: u32 = 1
+    pub mipLevelCount: u32 = 1
+    pub sampleCount: u32 = 1
+    pub dimension: str = "2d"
+    pub usage: u32 = 0
+    pub view: u64 = 0
+    pub msaaTexture: u64 = 0
+    pub msaaTextures: Vec<u64> = Vec.new()
+    pub sampler: u64 = 0
+    pub samplerKey: str = ""
+    pub version: u64 = 0
+}
+
+/// `WebGPUTextureUtils` — texture/sampler manager.
 ///
 /// Port notes: three.js holds `_samplerCache: Map<samplerKey, { sampler, usedTimes }>`,
 /// `defaultTexture` / `defaultCubeTexture` maps keyed by format string (values are
 /// Texture objects), `_passUtils` and `defaultVideoFrame`. Here the maps hold
 /// `u64` handles/ids: `defaultTexture` / `defaultCubeTexture` map format -> texture
-/// id; `samplerCache` maps sampler key -> sampler handle id. Device-facing methods
-/// are specified in docs/renderer-webgpu.md and are not implemented as device calls.
+/// id; `samplerCache` maps sampler key -> sampler handle id.
+///
+/// Device-facing methods implemented through the hook table (`ops`, `device`):
+/// `createTexture` (device.createTexture), `createTextureView` (texture.createView),
+/// `createSampler` / `updateSampler` / `createDefaultSampler` (device.createSampler
+/// with a `createSamplerDescriptor` hook and the `_samplerCache` refcounts),
+/// `destroyTexture`. Uploads (`writeTexture` / `copyExternalImageToTexture`),
+/// mipmap generation (render passes), image/cube/compressed copies and
+/// `copyTextureToBuffer` are on `WebGPUBackend` / the glue (docs/renderer-webgpu.md).
 pub struct WebGPUTextureUtils {
     pub backend: u64 = 0
+    pub device: u64 = 0
+    pub ops: WebGPUDeviceOps = WebGPUDeviceOps {}
     pub _passUtils: Option<u64> = .None
     pub defaultTexture: std.Map<str, u64> = std.Map.new()
     pub defaultCubeTexture: std.Map<str, u64> = std.Map.new()
@@ -476,8 +529,99 @@ pub fn WebGPUTextureUtils.new(backend: u64) -> WebGPUTextureUtils {
     return WebGPUTextureUtils { backend: backend }
 }
 
+pub fn WebGPUTextureUtils.newWithDevice(backend: u64, device: u64, ops: WebGPUDeviceOps) -> WebGPUTextureUtils {
+    return WebGPUTextureUtils { backend: backend, device: device, ops: ops }
+}
+
 pub fn WebGPUTextureUtils.default() -> WebGPUTextureUtils {
     return WebGPUTextureUtils {}
+}
+
+/// `createTexture(texture, options)` device call: `device.createTexture(descriptor)`.
+pub fn WebGPUTextureUtils.createTexture(u: WebGPUTextureUtils, desc: WebGPUTextureDesc) -> u64 {
+    match u.ops.createTexture {
+        .Some(f) => return f(u.device, desc.label, desc.width, desc.height, desc.depth, desc.mip_levels, desc.samples, desc.dimension, desc.format, desc.usage, desc.view_dimension)
+        .None => return 0
+    }
+}
+
+/// `texture.createView(descriptor)`.
+pub fn WebGPUTextureUtils.createTextureView(u: WebGPUTextureUtils, texture: u64, label: str, dimension: str, baseMipLevel: u32, mipLevelCount: u32, baseArrayLayer: u32, arrayLayerCount: u32) -> u64 {
+    match u.ops.createTextureView {
+        .Some(f) => return f(texture, label, "", dimension, 0u32, "", baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount, "")
+        .None => return 0
+    }
+}
+
+/// `texture.destroy()`.
+pub fn WebGPUTextureUtils.destroyTextureGPU(u: WebGPUTextureUtils, texture: u64) {
+    if texture == 0 { return }
+    match u.ops.textureDestroy {
+        .Some(f) => f(texture)
+        .None => {}
+    }
+}
+
+/// Sampler cache key: `minFilter-magFilter-wrapS-wrapT-wrapR-anisotropy-isDepth-compare`.
+pub fn samplerKey(desc: WebGPUSamplerDesc) -> str {
+    let isDepth: u64 = if desc.compare != "" { 1u64 } else { 0u64 }
+    return "${desc.min_filter}-${desc.mag_filter}-${desc.address_mode_u}-${desc.address_mode_v}-${desc.address_mode_w}-${desc.max_anisotropy}-${isDepth}-${desc.compare}"
+}
+
+/// `updateSampler(binding)` device path: look up the sampler cache by key, else
+/// build the descriptor (through `createSamplerDescriptor` when installed) and call
+/// `device.createSampler`. Returns the sampler handle and bumps `usedTimes`.
+pub fn WebGPUTextureUtils.createSampler(mut u: WebGPUTextureUtils, desc: WebGPUSamplerDesc) -> u64 {
+    let key = samplerKey(desc)
+    match u._samplerCache.lookup(key) {
+        .Some(sampler) => {
+            let used = (u.samplerCacheUsedTimes.get(key) ?? 0u64) + 1u64
+            u.samplerCacheUsedTimes.insert(key, used)
+            return sampler
+        }
+        .None => {}
+    }
+    let descHandle: u64 = match u.ops.createSamplerDescriptor {
+        .Some(f) => f(desc.address_mode_u, desc.address_mode_v, desc.address_mode_w, desc.mag_filter, desc.min_filter, desc.mipmap_filter, desc.max_anisotropy, desc.compare)
+        .None => 0
+    }
+    let sampler: u64 = match u.ops.createSampler {
+        .Some(f) => f(u.device, descHandle)
+        .None => 0
+    }
+    if sampler != 0 {
+        u._samplerCache.insert(key, sampler)
+        u.samplerCacheUsedTimes.insert(key, 1u64)
+    }
+    return sampler
+}
+
+/// `updateSampler` (three.js name) -> cached `createSampler`.
+pub fn WebGPUTextureUtils.updateSampler(mut u: WebGPUTextureUtils, desc: WebGPUSamplerDesc) -> u64 {
+    return WebGPUTextureUtils.createSampler(mut u, desc)
+}
+
+/// Default linear/clamp sampler used by textures without an explicit sampler.
+pub fn WebGPUTextureUtils.createDefaultSampler(mut u: WebGPUTextureUtils) -> u64 {
+    return WebGPUTextureUtils.createSampler(mut u, WebGPUSamplerDesc {})
+}
+
+/// `destroySampler(binding)` — release one refcount; drop the cache entry at 0.
+pub fn WebGPUTextureUtils.destroySampler(mut u: WebGPUTextureUtils, desc: WebGPUSamplerDesc) -> bool {
+    let key = samplerKey(desc)
+    match u._samplerCache.lookup(key) {
+        .Some(_) => {
+            let used = u.samplerCacheUsedTimes.get(key) ?? 0u64
+            if used > 1u64 {
+                u.samplerCacheUsedTimes.insert(key, used - 1u64)
+                return false
+            }
+            u._samplerCache.remove(key)
+            u.samplerCacheUsedTimes.remove(key)
+            return true
+        }
+        .None => return false
+    }
 }
 
 /// `dispose()` — clears the sampler cache.
