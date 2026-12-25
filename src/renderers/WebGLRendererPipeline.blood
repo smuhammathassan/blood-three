@@ -285,6 +285,14 @@ pub struct WebGLPipeline {
     /// (`setRenderTargetFramebuffer(renderTarget, defaultFramebuffer)`).
     pub rtDefaultFramebuffers: std.Map<u64, u64> = std.Map.new<u64, u64>()
     pub materialProps: Vec<PipelineMaterialProps> = Vec.new()
+    /// Registered custom `ShaderMaterial` / `RawShaderMaterial` values keyed by
+    /// `material.id` (the base `Material` fields live in `materialsById`; the custom
+    /// GLSL source, defines and uniforms live here).
+    pub shaderMaterials: Vec<three.materials.ShaderMaterial> = Vec.new()
+    pub shaderMaterialIndexById: std.Map<u64, u64> = std.Map.new()
+    /// Shared fullscreen-triangle geometry for VSM blur / background / output draws.
+    pub fullscreenQuadGeometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub fullscreenQuadReady: bool = false
     // id -> index hash maps (kept in sync by the upsert* helpers; O(1) lookups)
     pub objectIndexById: std.Map<u64, u64> = std.Map.new()
     pub materialIndexById: std.Map<u64, u64> = std.Map.new()
@@ -344,6 +352,13 @@ pub struct WebGLPipeline {
     pub outputQuadDraws: u64 = 0
     pub outputUniformUploads: u64 = 0
     pub outputTargetBindings: u64 = 0
+    /// Real draw counters for custom ShaderMaterial, background quads and output
+    /// composite passes.
+    pub shaderDraws: u64 = 0
+    pub shaderUniformUploads: u64 = 0
+    pub backgroundQuadDraws: u64 = 0
+    pub outputCompositeDraws: u64 = 0
+    pub outputFramebufferBinds: u64 = 0
 }
 
 /// `WebGLPipeline` constructor: creates the ported `three.webgl.*` subsystems.
@@ -396,6 +411,10 @@ pub fn WebGLPipeline.newWithContext(move ctx: three.gl.GlContext) -> WebGLPipeli
         renderTargetViews: Vec.new(),
         rtDefaultFramebuffers: std.Map.new<u64, u64>(),
         materialProps: Vec.new(),
+        shaderMaterials: Vec.new(),
+        shaderMaterialIndexById: std.Map.new<u64, u64>(),
+        fullscreenQuadGeometry: three.core.BufferGeometry.new(),
+        fullscreenQuadReady: false,
         objectIndexById: std.Map.new<u64, u64>(),
         materialIndexById: std.Map.new<u64, u64>(),
         geometryIndexById: std.Map.new<u64, u64>(),
@@ -755,6 +774,58 @@ pub fn WebGLPipeline.upsertMaterialParams(mut p: WebGLPipeline, material_id: u64
 }
 
 /// Insert or replace a material property bag.
+/// Index into `shaderMaterials` for a material id.
+pub fn WebGLPipeline.shaderMaterialIndex(p: WebGLPipeline, id: u64) -> Option<u64> {
+    return p.shaderMaterialIndexById.lookup(id)
+}
+
+/// Owned copy of a registered custom shader material.
+pub fn WebGLPipeline.shaderMaterialOf(p: WebGLPipeline, id: u64) -> Option<three.materials.ShaderMaterial> {
+    match p.shaderMaterialIndex(id) {
+        .Some(i) => {
+            if i < p.shaderMaterials.len() { return .Some(p.shaderMaterials[i].clone()) }
+        }
+        .None => {}
+    }
+    return .None
+}
+
+/// Insert or replace a custom `ShaderMaterial` / `RawShaderMaterial` (keyed by
+/// `sm.material.id`). Also registers its base `Material` and `MaterialParams`.
+pub fn WebGLPipeline.upsertShaderMaterial(mut p: WebGLPipeline, move sm: three.materials.ShaderMaterial) {
+    let mid = sm.material.id
+    let base = sm.material.clone()
+    p.upsertMaterial(move base)
+    let mp = three.webgl.MaterialParams.fromShader(sm.clone())
+    p.upsertMaterialParams(mid, move mp)
+    match p.shaderMaterialIndex(mid) {
+        .Some(i) => { p.shaderMaterials[i] = move sm }
+        .None => {
+            let i = p.shaderMaterials.len()
+            p.shaderMaterials.push(move sm)
+            p.shaderMaterialIndexById.insert(mid, i)
+        }
+    }
+}
+
+/// Register a custom `ShaderMaterial` for a draw (alias of `upsertShaderMaterial`).
+pub fn WebGLPipeline.registerShaderMaterial(mut p: WebGLPipeline, move sm: three.materials.ShaderMaterial) {
+    p.upsertShaderMaterial(move sm)
+}
+
+/// Register a `RawShaderMaterial` (its base `Material.type` must be
+/// `"RawShaderMaterial"`; `sm.material.type` is set here as a convenience).
+pub fn WebGLPipeline.registerRawShaderMaterial(mut p: WebGLPipeline, move sm: three.materials.ShaderMaterial) {
+    sm.material.type = "RawShaderMaterial"
+    p.upsertShaderMaterial(move sm)
+}
+
+/// Register a mesh together with its custom `ShaderMaterial`.
+pub fn WebGLPipeline.registerMeshShader(mut p: WebGLPipeline, mesh: three.objects.Mesh, move sm: three.materials.ShaderMaterial) {
+    p.registerMesh(mesh)
+    p.upsertShaderMaterial(move sm)
+}
+
 pub fn WebGLPipeline.upsertProps(mut p: WebGLPipeline, move props: PipelineMaterialProps) {
     let pid = props.id
     match p.materialPropsIndex(pid) {
@@ -1167,6 +1238,29 @@ priv fn propsUniformsOf(p: WebGLPipeline, id: u64) -> std.Map<str, three.core.Un
 }
 
 /// Owned copy of a `Map<str, Uniform>`.
+/// Deep copy of a string map (ShaderMaterial defines).
+pub fn copyStringMap(m: std.Map<str, str>) -> std.Map<str, str> {
+    let out = std.Map.new<str, str>()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = m.get(k.clone()) ?? ""
+        out.insert(k, v.clone())
+    }
+    return out
+}
+
+/// Copy the current custom uniforms of a ShaderMaterial into a material-property
+/// uniform map (deep copy of each value).
+pub fn syncShaderUniforms(mut dst: std.Map<str, three.core.Uniform>, sm: three.materials.ShaderMaterial) {
+    let keys = sm.uniforms.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let u = sm.uniforms.get(k.clone()) ?? three.core.Uniform.new(k.clone(), .F64(0.0))
+        dst.insert(k, three.core.Uniform.to_copy(u))
+    }
+}
+
 pub fn copyUniformMap(m: std.Map<str, three.core.Uniform>) -> std.Map<str, three.core.Uniform> {
     let out = std.Map.new<str, three.core.Uniform>()
     let keys = m.keys_view()
@@ -1959,6 +2053,42 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
     view.retroreflectivity = mpf.retroreflectivity
     view.diffuseRoughness = mpf.diffuseRoughness
 
+    // Custom ShaderMaterial / RawShaderMaterial: use the material's own GLSL source,
+    // defines, glslVersion and custom uniforms instead of a built-in ShaderLib entry.
+    let customUniforms = std.Map.new<str, three.core.Uniform>()
+    match p.shaderMaterialIndex(material.id) {
+        .Some(si) => {
+            let sm = p.shaderMaterials[si]
+            view.vertexShader = sm.vertexShader.clone()
+            view.fragmentShader = sm.fragmentShader.clone()
+            view.glslVersion = .None
+            match sm.glslVersion {
+                .Some(v) => { view.glslVersion = .Some(v.clone()) }
+                .None => {}
+            }
+            view.defines = copyStringMap(sm.defines)
+            view.isRawShaderMaterial = material.type == "RawShaderMaterial"
+            view.fog = sm.fog
+            view.wireframe = sm.wireframe
+            view.depthPacking = -1
+            view.extensions = sm.extensions.clipCullDistance || sm.extensions.multiDraw
+            view.extensionClipCullDistance = sm.extensions.clipCullDistance
+            view.extensionMultiDraw = sm.extensions.multiDraw
+            view.index0AttributeName = .None
+            match sm.index0AttributeName {
+                .Some(n) => { view.index0AttributeName = .Some(n.clone()) }
+                .None => {}
+            }
+            let ckeys = sm.uniforms.keys_view()
+            for ui in 0..ckeys.len() {
+                let uname = ckeys[ui].clone()
+                let u = sm.uniforms.get(uname.clone()) ?? three.core.Uniform.new(uname.clone(), .F64(0.0))
+                customUniforms.insert(uname, three.core.Uniform.to_copy(u))
+            }
+        }
+        .None => {}
+    }
+
     let env = three.webgl.EnvInfo.new()
     let lights = lightCountsOf(p.lights.state)
     let sceneInfo = three.webgl.SceneInfo.new()
@@ -2009,8 +2139,7 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
     let mutIndex = props.programIndex
     let mutProps = props
     if !mutProps.hasProgram || mutProps.cacheKey != key {
-        let custom = std.Map.new<str, three.core.Uniform>()
-        let uniforms = three.webgl.WebGLPrograms.getUniforms(view, custom)
+        let uniforms = three.webgl.WebGLPrograms.getUniforms(view, customUniforms.clone())
         mutIndex = p.programs.acquireProgram(move r.gl, parameters, key.clone())
         mutProps.uniforms = uniforms
         mutProps.cacheKey = key
@@ -2585,39 +2714,85 @@ pub fn WebGLRenderer.setProgram(
         mutProps.receiveShadow = object.receiveShadow
         p_uniforms.setValue(move ctx, "receiveShadow", three.webgl.UniformInput.bool(object.receiveShadow), mut p.textureUnits)
     }
+    let shaderIdx = p.shaderMaterialIndex(material.id)
     if mutRefreshMaterial {
         p_uniforms.setValue(move ctx, "toneMappingExposure", three.webgl.UniformInput.f64(r.toneMappingExposure), mut p.textureUnits)
         let mutUniforms = propsUniformsOf(p, material.id)
-        match scene.fog {
-            .Some(fog) => {
-                three.webgl.refreshFogUniforms(mut mutUniforms, fog, .LinearSrgb)
+        let mutIsShader = false
+        let mutShaderNeedsUpdate = false
+        match shaderIdx {
+            .Some(si) => {
+                mutIsShader = true
+                let sm = p.shaderMaterials[si]
+                syncShaderUniforms(mut mutUniforms, sm)
+                if sm.uniformsNeedUpdate {
+                    mutShaderNeedsUpdate = true
+                    let sm2 = p.shaderMaterials[si]
+                    sm2.uniformsNeedUpdate = false
+                    p.shaderMaterials[si] = sm2
+                }
+                if sm.fog {
+                    match scene.fog {
+                        .Some(fog) => { three.webgl.refreshFogUniforms(mut mutUniforms, fog, .LinearSrgb) }
+                        .None => {}
+                    }
+                }
             }
             .None => {}
         }
-        let transmissionRT: Option<three.webgl.TransmissionTarget> = .None
-        match p.transmissionTargetOf(camera.object.id) {
-            .Some(rt) => {
-                transmissionRT = .Some(three.webgl.TransmissionTarget {
-                    width: rt.target.width,
-                    height: rt.target.height,
-                    textureId: rt.target.texture(),
-                })
+        if !mutIsShader {
+            match scene.fog {
+                .Some(fog) => {
+                    three.webgl.refreshFogUniforms(mut mutUniforms, fog, .LinearSrgb)
+                }
+                .None => {}
             }
-            .None => {}
-        }
-        match p.materialParamsIndex(material.id) {
-            .Some(i) => { three.webgl.refreshMaterialUniforms(mut mutUniforms, p.materialParamsById[i], r._pixelRatio, r._height, transmissionRT) }
-            .None => {
-                let mpDefault = materialParamsForBase(material)
-                three.webgl.refreshMaterialUniforms(mut mutUniforms, mpDefault, r._pixelRatio, r._height, transmissionRT)
+            let transmissionRT: Option<three.webgl.TransmissionTarget> = .None
+            match p.transmissionTargetOf(camera.object.id) {
+                .Some(rt) => {
+                    transmissionRT = .Some(three.webgl.TransmissionTarget {
+                        width: rt.target.width,
+                        height: rt.target.height,
+                        textureId: rt.target.texture(),
+                    })
+                }
+                .None => {}
+            }
+            match p.materialParamsIndex(material.id) {
+                .Some(i) => { three.webgl.refreshMaterialUniforms(mut mutUniforms, p.materialParamsById[i], r._pixelRatio, r._height, transmissionRT) }
+                .None => {
+                    let mpDefault = materialParamsForBase(material)
+                    three.webgl.refreshMaterialUniforms(mut mutUniforms, mpDefault, r._pixelRatio, r._height, transmissionRT)
+                }
             }
         }
         p_uniforms.upload(move ctx, mutUniforms, mut p.textureUnits)
+        if mutIsShader {
+            p.shaderUniformUploads += 1u64
+        }
         if mutProps.needsLights {
             markUniformsLightsNeedsUpdate(mut p, true)
             uploadLightUniforms(mut p_uniforms, move ctx, p.lights.state.clone(), mut p.textureUnits)
         }
         mutProps.uniforms = move mutUniforms
+        let _ = mutShaderNeedsUpdate
+    } else {
+        // material.uniformsNeedUpdate === true re-uploads the custom uniforms
+        match shaderIdx {
+            .Some(si) => {
+                let sm = p.shaderMaterials[si]
+                if sm.uniformsNeedUpdate {
+                    let mutUniforms = propsUniformsOf(p, material.id)
+                    syncShaderUniforms(mut mutUniforms, sm)
+                    p_uniforms.upload(move ctx, mutUniforms, mut p.textureUnits)
+                    p.shaderUniformUploads += 1u64
+                    let sm2 = p.shaderMaterials[si]
+                    sm2.uniformsNeedUpdate = false
+                    p.shaderMaterials[si] = sm2
+                }
+            }
+            .None => {}
+        }
     }
     p_uniforms.setValue(move ctx, "modelViewMatrix", mat4Input(object.modelViewMatrix), mut p.textureUnits)
     p_uniforms.setValue(move ctx, "normalMatrix", mat3Input(object.normalMatrix), mut p.textureUnits)
@@ -2830,6 +3005,252 @@ pub fn resolveEnvironmentTextureId(p: WebGLPipeline, move env: three.textures.Te
     }
 }
 
+// ---------------------------------------------------------------------------
+// fullscreen draw helpers (VSM blur, background quad, output pass)
+// ---------------------------------------------------------------------------
+
+pub const FULLSCREEN_OBJECT_ID: u64 = 0x0F5C000000000001
+pub const FULLSCREEN_QUAD_GEOMETRY_ID: u64 = 0x0F5C000000000002
+pub const VSM_VERTICAL_MATERIAL_ID: u64 = 0x5653000000000001
+pub const VSM_HORIZONTAL_MATERIAL_ID: u64 = 0x5653000000000002
+pub const BACKGROUND_PLANE_MATERIAL_ID: u64 = 0x4247000000000001
+pub const BACKGROUND_CUBE_MATERIAL_ID: u64 = 0x4247000000000002
+pub const OUTPUT_QUAD_MATERIAL_ID: u64 = 0x4F55000000000000
+pub const OUTPUT_COMPOSITE_MATERIAL_ID: u64 = 0x4F550000000000FF
+pub const OUTPUT_TARGET_KEY_BASE: u64 = 0x0A00000000000000
+
+priv fn pl_uniform_f64(name: str, v: f64) -> three.core.Uniform {
+    return three.core.Uniform.new(name, .F64(v))
+}
+
+priv fn pl_uniform_i64(name: str, v: i64) -> three.core.Uniform {
+    return three.core.Uniform.new(name, .I64(v))
+}
+
+priv fn pl_uniform_tex(name: str, id: u64) -> three.core.Uniform {
+    return three.core.Uniform.new(name, .I64(id.to_i64()))
+}
+
+priv fn pl_uniform_vec2(name: str, x: f64, y: f64) -> three.core.Uniform {
+    let xs = Vec.new<f64>()
+    xs.push(x)
+    xs.push(y)
+    return three.core.Uniform.new(name, .F64Vec(xs))
+}
+
+priv fn pl_uniform_mat3(name: str, elements: [f64; 9]) -> three.core.Uniform {
+    let xs = Vec.new<f64>()
+    for i in 0..9u64 { xs.push(elements[i]) }
+    return three.core.Uniform.new(name, .F64Vec(xs))
+}
+
+/// Build a `ShaderMaterial` for an internal fullscreen / background / output draw.
+pub fn makePipelineShaderMaterial(
+    id: u64,
+    name: str,
+    vertex: str,
+    fragment: str,
+    defines: std.Map<str, str>,
+    uniforms: std.Map<str, three.core.Uniform>,
+    side: i64,
+    depthTest: bool,
+    depthWrite: bool,
+    toneMapped: bool
+) -> three.materials.ShaderMaterial {
+    let sm = three.materials.ShaderMaterial.new()
+    sm.material.id = id
+    sm.material.name = name.clone()
+    sm.material.type = "ShaderMaterial"
+    sm.material.side = side
+    sm.material.depthTest = depthTest
+    sm.material.depthWrite = depthWrite
+    sm.material.toneMapped = toneMapped
+    sm.vertexShader = vertex
+    sm.fragmentShader = fragment
+    sm.defines = defines
+    sm.uniforms = uniforms
+    return sm
+}
+
+/// Shared fullscreen triangle (position clip-space [-1..3], uv [0..2]).
+pub fn ensureFullscreenQuadGeometry(mut p: WebGLPipeline) -> three.core.BufferGeometry {
+    if !p.fullscreenQuadReady {
+        let geo = three.core.BufferGeometry.new()
+        geo.id = FULLSCREEN_QUAD_GEOMETRY_ID
+        let pos = three.core.BufferAttribute.new(.F64([-1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0]), 3u64, false)
+        geo.setAttribute("position", pos)
+        let uv = three.core.BufferAttribute.new(.F64([0.0, 0.0, 2.0, 0.0, 0.0, 2.0]), 2u64, false)
+        geo.setAttribute("uv", uv)
+        p.fullscreenQuadGeometry = geo.clone()
+        p.fullscreenQuadReady = true
+    }
+    return p.fullscreenQuadGeometry.clone()
+}
+
+/// Unit cube geometry for the cube background draw (positions only; the
+/// backgroundCube vertex shader derives its direction from `position`).
+pub fn ensureBackgroundCubeGeometry() -> three.core.BufferGeometry {
+    let geo = three.core.BufferGeometry.new()
+    geo.id = FULLSCREEN_QUAD_GEOMETRY_ID + 1u64
+    let s: f64 = 0.5
+    let coords: Vec<f64> = Vec.new()
+    // six faces, two triangles each (36 vertices)
+    let faces: [f64; 18] = [
+        // +x
+        s, -s, -s, s, s, -s, s, s, s,
+        s, -s, -s, s, s, s, s, -s, s,
+    ]
+    for i in 0..18u64 { coords.push(faces[i]) }
+    // -x
+    let negx: [f64; 18] = [
+        -s, -s, s, -s, s, s, -s, s, -s,
+        -s, -s, s, -s, -s, -s, -s, s, -s,
+    ]
+    for i in 0..18u64 { coords.push(negx[i]) }
+    // +y
+    let posy: [f64; 18] = [
+        -s, s, -s, -s, s, s, s, s, s,
+        -s, s, -s, s, s, s, s, s, -s,
+    ]
+    for i in 0..18u64 { coords.push(posy[i]) }
+    // -y
+    let negy: [f64; 18] = [
+        -s, -s, s, -s, -s, -s, s, -s, -s,
+        -s, -s, s, s, -s, -s, s, -s, s,
+    ]
+    for i in 0..18u64 { coords.push(negy[i]) }
+    // +z
+    let posz: [f64; 18] = [
+        -s, -s, s, s, -s, s, s, s, s,
+        -s, -s, s, s, s, s, -s, s, s,
+    ]
+    for i in 0..18u64 { coords.push(posz[i]) }
+    // -z
+    let negz: [f64; 18] = [
+        s, -s, -s, -s, -s, -s, -s, s, -s,
+        s, -s, -s, -s, s, -s, s, s, -s,
+    ]
+    for i in 0..18u64 { coords.push(negz[i]) }
+    let pos = three.core.BufferAttribute.new(.F64(coords), 3u64, false)
+    geo.setAttribute("position", pos)
+    return geo
+}
+
+/// Bind `framebuffer` + viewport, run `renderBufferDirectFull` for one fullscreen
+/// quad, then restore the previous framebuffer / viewport / material+camera caches.
+pub fn WebGLRenderer.drawFullscreenQuad(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    geometry: three.core.BufferGeometry,
+    material: three.materials.Material,
+    camera: three.cameras.Camera,
+    scene: three.scenes.Scene,
+    object: three.core.Object3D,
+    framebuffer: u64,
+    width: f64,
+    height: f64
+) needs { three.gl.Gl } {
+    let prevFb = p.state.currentBoundFramebuffers.lookup(three.webgl.StateGL.DRAW_FRAMEBUFFER) ?? 0u64
+    let prevVp = p.state.currentViewport.clone()
+    let prevMatId = p.currentMaterialId
+    let prevCamId = p.currentCameraId
+    p.currentMaterialId = -1
+    p.state.bindFramebuffer(move r.gl, three.webgl.StateGL.FRAMEBUFFER, framebuffer)
+    if width > 0.0 && height > 0.0 {
+        p.state.viewport(move r.gl, three.math.Vector4.new(0.0, 0.0, width, height))
+    }
+    r.renderBufferDirectFull(mut p, camera, scene, geometry, material, object, .None)
+    p.state.bindFramebuffer(move r.gl, three.webgl.StateGL.FRAMEBUFFER, prevFb)
+    p.state.viewport(move r.gl, prevVp)
+    p.currentMaterialId = prevMatId
+    p.currentCameraId = prevCamId
+}
+
+/// Build the VSM blur shader material (`ShaderLib.vsm` + VSM_SAMPLES /
+/// HORIZONTAL_PASS defines and shadow_pass / resolution / radius uniforms).
+pub fn buildVsmBlurMaterial(
+    id: u64,
+    horizontal: bool,
+    samples: u64,
+    shadowPassTex: u64,
+    width: f64,
+    height: f64,
+    radius: f64
+) -> three.materials.ShaderMaterial {
+    let def = three.shaders.ShaderLib.vsm()
+    let defines = std.Map.new<str, str>()
+    defines.insert("VSM_SAMPLES", "${samples}")
+    if horizontal { defines.insert("HORIZONTAL_PASS", "") }
+    let uniforms = std.Map.new<str, three.core.Uniform>()
+    uniforms.insert("shadow_pass", pl_uniform_tex("shadow_pass", shadowPassTex))
+    uniforms.insert("resolution", pl_uniform_vec2("resolution", width, height))
+    uniforms.insert("radius", pl_uniform_f64("radius", radius))
+    return makePipelineShaderMaterial(
+        id, if horizontal { "VSMHorizontalBlur" } else { "VSMVerticalBlur" },
+        def.vertexShader, def.fragmentShader, defines, uniforms,
+        three.constants.FrontSide, false, false, false
+    )
+}
+
+/// Build the plane background shader material (`ShaderLib.background`).
+pub fn buildBackgroundPlaneMaterial(draw: three.webgl.BackgroundDraw) -> three.materials.ShaderMaterial {
+    let def = three.shaders.ShaderLib.background()
+    let defines = std.Map.new<str, str>()
+    let uniforms = std.Map.new<str, three.core.Uniform>()
+    uniforms.insert("t2D", pl_uniform_tex("t2D", draw.textureId))
+    uniforms.insert("backgroundIntensity", pl_uniform_f64("backgroundIntensity", draw.backgroundIntensity))
+    uniforms.insert("uvTransform", pl_uniform_mat3("uvTransform", draw.uvTransform.elements))
+    return makePipelineShaderMaterial(
+        BACKGROUND_PLANE_MATERIAL_ID, "BackgroundMaterial",
+        def.vertexShader, def.fragmentShader, defines, uniforms,
+        three.constants.FrontSide, false, false, draw.toneMapped
+    )
+}
+
+/// Build the cube background shader material (`ShaderLib.backgroundCube`).
+pub fn buildBackgroundCubeMaterial(draw: three.webgl.BackgroundDraw) -> three.materials.ShaderMaterial {
+    let def = three.shaders.ShaderLib.backgroundCube()
+    let defines = std.Map.new<str, str>()
+    let uniforms = std.Map.new<str, three.core.Uniform>()
+    uniforms.insert("envMap", pl_uniform_tex("envMap", draw.textureId))
+    uniforms.insert("backgroundBlurriness", pl_uniform_f64("backgroundBlurriness", draw.backgroundBlurriness))
+    uniforms.insert("backgroundIntensity", pl_uniform_f64("backgroundIntensity", draw.backgroundIntensity))
+    uniforms.insert("backgroundRotation", pl_uniform_mat3("backgroundRotation", draw.rotation.elements))
+    return makePipelineShaderMaterial(
+        BACKGROUND_CUBE_MATERIAL_ID, "BackgroundCubeMaterial",
+        def.vertexShader, def.fragmentShader, defines, uniforms,
+        three.constants.BackSide, false, false, draw.toneMapped
+    )
+}
+
+pub const OUTPUT_QUAD_VERTEX: str = "varying vec2 vUv;\nvoid main() {\n\tvUv = uv;\n\tgl_Position = vec4( position.xy, 0.0, 1.0 );\n}\n"
+
+pub const OUTPUT_QUAD_FRAGMENT: str = "uniform sampler2D tDiffuse;\nuniform float deltaTime;\nvarying vec2 vUv;\nvoid main() {\n\tvec4 texColor = texture2D( tDiffuse, vUv );\n\tgl_FragColor = texColor;\n\t#include <tonemapping_fragment>\n\t#include <colorspace_fragment>\n}\n"
+
+/// Build an output-pass fullscreen shader material (effect pass or final composite).
+pub fn buildOutputQuadMaterial(
+    id: u64,
+    tDiffuseId: u64,
+    deltaTime: f64,
+    extra: std.Map<str, three.core.Uniform>
+) -> three.materials.ShaderMaterial {
+    let defines = std.Map.new<str, str>()
+    let uniforms = std.Map.new<str, three.core.Uniform>()
+    uniforms.insert("tDiffuse", pl_uniform_tex("tDiffuse", tDiffuseId))
+    uniforms.insert("deltaTime", pl_uniform_f64("deltaTime", deltaTime))
+    let keys = extra.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let u = extra.get(k.clone()) ?? three.core.Uniform.new(k.clone(), .F64(0.0))
+        uniforms.insert(k, three.core.Uniform.to_copy(u))
+    }
+    return makePipelineShaderMaterial(
+        id, "OutputQuadMaterial",
+        OUTPUT_QUAD_VERTEX, OUTPUT_QUAD_FRAGMENT, defines, uniforms,
+        three.constants.FrontSide, false, false, false
+    )
+}
+
 /// JS `background.addToRenderList( currentRenderList, scene )` + `background.render( scene )`.
 /// `scene.backgroundTexture` (texture background) takes precedence over the Color in
 /// `scene.background`: it is resolved via `WebGLEnvironments` into
@@ -2891,6 +3312,31 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
         p.backgroundDraw = draw
         if draw.kind != .None {
             p.backgroundDraws += 1u64
+            // Issue the real background mesh draw through the pipeline: fullscreen
+            // quad for the plane background, unit cube for the cube background.
+            let bgCam = three.cameras.Camera.new()
+            bgCam.object.id = FULLSCREEN_OBJECT_ID + 10u64
+            bgCam.projectionMatrix.identity()
+            bgCam.matrixWorldInverse.identity()
+            let bgObj = three.core.Object3D.new_default()
+            bgObj.id = FULLSCREEN_OBJECT_ID
+            bgObj.frustumCulled = false
+            let fb = p.state.currentBoundFramebuffers.lookup(three.webgl.StateGL.DRAW_FRAMEBUFFER) ?? 0u64
+            if draw.kind == .Plane {
+                let sm = buildBackgroundPlaneMaterial(draw)
+                let mat = sm.material.clone()
+                p.upsertShaderMaterial(move sm)
+                let geo = ensureFullscreenQuadGeometry(mut p)
+                r.drawFullscreenQuad(mut p, geo, mat, bgCam, scene, bgObj, fb, 0.0, 0.0)
+                p.backgroundQuadDraws += 1u64
+            } else if draw.kind == .Box {
+                let sm = buildBackgroundCubeMaterial(draw)
+                let mat = sm.material.clone()
+                p.upsertShaderMaterial(move sm)
+                let geo = ensureBackgroundCubeGeometry()
+                r.drawFullscreenQuad(mut p, geo, mat, bgCam, scene, bgObj, fb, 0.0, 0.0)
+                p.backgroundQuadDraws += 1u64
+            }
         }
     }
 }
@@ -3532,12 +3978,39 @@ pub fn WebGLRenderer.renderShadowMap(mut r: WebGLRenderer, mut p: WebGLPipeline,
                 }
             }
         }
-        // VSM blur pass: the mapPass target is allocated above, but the two
-        // full-screen blur draws need a custom GLSL ShaderMaterial program which the
-        // Blood ShaderMaterial port cannot link yet (documented gap).
+        // VSM blur pass: vertical blur reads the native depth texture and writes
+        // shadow.mapPass; horizontal blur reads shadow.mapPass and writes shadow.map.
         if kind != .Point && result.type == three.constants.VSMShadowMap {
             if target.mapPassAllocated {
-                p.warnings.push("WebGLShadowMap: VSM blur pass not executed (ShaderMaterial program link unavailable)")
+                let vsmGeo = ensureFullscreenQuadGeometry(mut p)
+                let vsmObj = three.core.Object3D.new_default()
+                vsmObj.id = FULLSCREEN_OBJECT_ID
+                vsmObj.frustumCulled = false
+                let samples = if st.blurSamples > 0u64 { st.blurSamples } else { 8u64 }
+                let mapW = target.width
+                let mapH = target.height
+                // vertical pass -> mapPass framebuffer (reads the depth texture)
+                let vSm = buildVsmBlurMaterial(VSM_VERTICAL_MATERIAL_ID, false, samples, target.depthTextureId, mapW, mapH, st.radius)
+                let vMat = vSm.material.clone()
+                p.upsertShaderMaterial(move vSm)
+                let vpFb = target.mapPassFramebuffer
+                p.state.bindFramebuffer(move r.gl, three.webgl.StateGL.FRAMEBUFFER, vpFb)
+                p.state.viewport(move r.gl, three.math.Vector4.new(0.0, 0.0, mapW, mapH))
+                p.state.buffers.color.setMask(move r.gl, true)
+                three.gl.Gl.clear(move r.gl, 0x00004000i32)
+                r.drawFullscreenQuad(mut p, vsmGeo.clone(), vMat, camera, scene, vsmObj.clone(), vpFb, mapW, mapH)
+                p.shadowVsmBlurPasses += 1u64
+                // horizontal pass -> shadow map framebuffer (reads mapPass texture)
+                let hSm = buildVsmBlurMaterial(VSM_HORIZONTAL_MATERIAL_ID, true, samples, target.mapPassTextureId, mapW, mapH, st.radius)
+                let hMat = hSm.material.clone()
+                p.upsertShaderMaterial(move hSm)
+                let hFb = target.framebuffer
+                p.state.bindFramebuffer(move r.gl, three.webgl.StateGL.FRAMEBUFFER, hFb)
+                p.state.viewport(move r.gl, three.math.Vector4.new(0.0, 0.0, mapW, mapH))
+                p.state.buffers.color.setMask(move r.gl, true)
+                three.gl.Gl.clear(move r.gl, 0x00004000i32)
+                r.drawFullscreenQuad(mut p, vsmGeo, hMat, camera, scene, vsmObj, hFb, mapW, mapH)
+                p.shadowVsmBlurPasses += 1u64
             }
         }
     }
@@ -3630,33 +4103,182 @@ pub fn WebGLRenderer.renderOutputBegin(mut r: WebGLRenderer, mut p: WebGLPipelin
     return started
 }
 
+/// Texture id sampled for an output buffer: the target's own texture id when set,
+/// else the synthetic id of the `TextureRenderTarget` view allocated for it.
+pub fn outputBufferSampleTextureId(o: three.webgl.WebGLOutput, buf: three.webgl.OutputBuffer) -> u64 {
+    match buf {
+        .TargetScene => {
+            let own = o.targetScene.texture()
+            if own != 0u64 { return own }
+            return (OUTPUT_TARGET_KEY_BASE + 1u64) * 16u64 + 1u64
+        }
+        .TargetA => {
+            match o.targetA.clone() {
+                .Some(a) => {
+                    let own = a.texture()
+                    if own != 0u64 { return own }
+                    return (OUTPUT_TARGET_KEY_BASE + 2u64) * 16u64 + 1u64
+                }
+                .None => return 0u64
+            }
+        }
+        .TargetB => {
+            match o.targetB.clone() {
+                .Some(b) => {
+                    let own = b.texture()
+                    if own != 0u64 { return own }
+                    return (OUTPUT_TARGET_KEY_BASE + 3u64) * 16u64 + 1u64
+                }
+                .None => return 0u64
+            }
+        }
+    }
+}
+
+/// Allocate (once) and return the framebuffer of an output render target.
+pub fn ensureOutputTargetFramebuffer(
+    mut p: WebGLPipeline,
+    target: three.core.RenderTarget,
+    keyId: u64
+) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
+    let key = OUTPUT_TARGET_KEY_BASE + keyId
+    let mutNeedSetup = true
+    match p.renderTargetViewIndex(key) {
+        .Some(i) => {
+            let v = p.renderTargetViews[i]
+            if v.width == target.width && v.height == target.height && three.webgl.WebGLTextures.hasRenderTarget(p.textures, key) {
+                mutNeedSetup = false
+            }
+        }
+        .None => {}
+    }
+    if mutNeedSetup {
+        let view = three.webgl.TextureRenderTarget {}
+        view.id = key
+        view.width = target.width
+        view.height = target.height
+        view.depth = 1.0
+        view.depthBuffer = target.depthBuffer
+        view.stencilBuffer = target.stencilBuffer
+        view.samples = target.samples
+        let texId = key * 16u64 + 1u64
+        let tex = three.textures.Texture.default()
+        tex.id = texId
+        tex.name = "outputTarget"
+        tex.format = target.texture_options.format
+        tex.type = target.texture_options.type
+        tex.minFilter = target.texture_options.minFilter
+        tex.magFilter = target.texture_options.magFilter
+        tex.generateMipmaps = false
+        tex.flipY = false
+        tex.source.width = target.width
+        tex.source.height = target.height
+        tex.isRenderTargetTexture = true
+        view.textures.push(three.webgl.TextureRef.from_texture(move tex))
+        p.registerRenderTargetView(view.clone())
+        let textures = p.textures
+        textures.setupRenderTarget(view)
+        p.textures = textures
+    }
+    return three.webgl.WebGLTextures.getFramebuffer(p.textures, key, 0u64, 0u64)
+}
+
+pub fn outputRenderTargetOf(o: three.webgl.WebGLOutput, buf: three.webgl.OutputBuffer) -> three.core.RenderTarget {
+    match buf {
+        .TargetScene => return o.targetScene.clone(),
+        .TargetA => {
+            match o.targetA.clone() {
+                .Some(a) => return a,
+                .None => return o.targetScene.clone()
+            }
+        }
+        .TargetB => {
+            match o.targetB.clone() {
+                .Some(b) => return b,
+                .None => return o.targetScene.clone()
+            }
+        }
+    }
+}
+
 /// `output.end`: `WebGLOutput.end` executes each enabled effect pass (bind write
 /// target, bind quad material, upload uniforms, call the effect's `render_fn`, draw
 /// the pass quad) and composites the final output. The pipeline records the passes
 /// and their quad/material/uniform/target-binding counts (`p.outputPasses`,
 /// `p.outputPassesRun`, `p.outputQuadDraws`, `p.outputUniformUploads`,
-/// `p.outputTargetBindings`) — effect passes are run, no longer "pending".
-pub fn WebGLRenderer.renderOutputEnd(mut r: WebGLRenderer, mut p: WebGLPipeline, time: f64) -> Vec<three.webgl.OutputPass> {
+/// `p.outputTargetBindings`) and issues real fullscreen quad draws for each effect
+/// pass (into its ping-pong target framebuffer) and for the final composite (to the
+/// saved framebuffer).
+pub fn WebGLRenderer.renderOutputEnd(mut r: WebGLRenderer, mut p: WebGLPipeline, time: f64) -> Vec<three.webgl.OutputPass> needs { three.gl.Gl, three.webgl.TexGl } {
     if p.hasOutput == false { return Vec.new() }
     let or = p.outputRenderer
     let passes = p.output.end(mut or, time)
     p.outputRenderer = or
     p.outputPasses = passes.clone()
+    let outCam = three.cameras.Camera.new()
+    outCam.object.id = FULLSCREEN_OBJECT_ID + 20u64
+    outCam.projectionMatrix.identity()
+    outCam.matrixWorldInverse.identity()
+    let outScene = three.scenes.Scene.new_default()
+    let outObj = three.core.Object3D.new_default()
+    outObj.id = FULLSCREEN_OBJECT_ID
+    outObj.frustumCulled = false
+    let quadGeo = ensureFullscreenQuadGeometry(mut p)
+    let mutLastRead: three.webgl.OutputBuffer = .TargetScene
     for i in 0..passes.len() {
         let pass = passes[i]
         let mutUniformCount = 2u64
+        let extra = std.Map.new<str, three.core.Uniform>()
+        let mutMatId = OUTPUT_QUAD_MATERIAL_ID + i + 1u64
         match p.output.effectMaterialIndex(pass.effectIndex) {
             .Some(mi) => {
                 let em = p.output.effectMaterials[mi].clone()
                 mutUniformCount = 2u64 + em.uniforms.keys_view().len()
+                if em.materialId != 0u64 { mutMatId = em.materialId }
+                let keys = em.uniforms.keys_view()
+                for k in 0..keys.len() {
+                    let name = keys[k].clone()
+                    let u = em.uniforms.get(name.clone()) ?? three.core.Uniform.new(name.clone(), .F64(0.0))
+                    extra.insert(name, three.core.Uniform.to_copy(u))
+                }
             }
             .None => {}
+        }
+        // read texture of this pass
+        let readTex = outputBufferSampleTextureId(p.output, pass.readBuffer)
+        let sm = buildOutputQuadMaterial(mutMatId, readTex, pass.deltaTime, extra)
+        let mat = sm.material.clone()
+        p.upsertShaderMaterial(move sm)
+        // bind the write target framebuffer and draw the pass quad
+        let writeTarget = outputRenderTargetOf(p.output, pass.writeBuffer)
+        let mutWriteKey = 1u64
+        if pass.writeBuffer == .TargetA { mutWriteKey = 2u64 }
+        if pass.writeBuffer == .TargetB { mutWriteKey = 3u64 }
+        let fb = ensureOutputTargetFramebuffer(mut p, writeTarget.clone(), mutWriteKey)
+        p.outputFramebufferBinds += 1u64
+        r.drawFullscreenQuad(mut p, quadGeo.clone(), mat, outCam.clone(), outScene.clone(), outObj.clone(), fb, writeTarget.width, writeTarget.height)
+        // track the buffer the final composite will read (end() swaps on needsSwap)
+        if pass.effectIndex < p.output.effects.len() {
+            let eff = p.output.effects[pass.effectIndex]
+            if eff.needsSwap { mutLastRead = pass.writeBuffer }
+        } else {
+            mutLastRead = pass.readBuffer
         }
         p.outputTargetBindings += 1u64
         p.outputUniformUploads += mutUniformCount
         p.outputQuadDraws += 1u64
         p.outputPassesRun += 1u64
     }
+    // final composite: sample the last read buffer and draw to the saved target (canvas)
+    let finalTex = if p.output.tDiffuse != 0u64 { p.output.tDiffuse } else { outputBufferSampleTextureId(p.output, mutLastRead) }
+    let emptyExtra = std.Map.new<str, three.core.Uniform>()
+    let cSm = buildOutputQuadMaterial(OUTPUT_COMPOSITE_MATERIAL_ID, finalTex, 0.0, emptyExtra)
+    let cMat = cSm.material.clone()
+    p.upsertShaderMaterial(move cSm)
+    let savedFb = p.state.currentBoundFramebuffers.lookup(three.webgl.StateGL.DRAW_FRAMEBUFFER) ?? 0u64
+    // the final output renders to the saved render target (default framebuffer 0)
+    r.drawFullscreenQuad(mut p, quadGeo, cMat, outCam, outScene, outObj, savedFb, 0.0, 0.0)
+    p.outputCompositeDraws += 1u64
     return passes
 }
 

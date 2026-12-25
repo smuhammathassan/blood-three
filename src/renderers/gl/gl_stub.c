@@ -7,11 +7,17 @@
 // ---- recording facility for tests (all symbols match the gl_* ffi pattern) ----
 // Event kinds: 1 bindFramebuffer, 2 bindTexture, 3 clear, 4 viewport,
 // 5 drawArrays, 6 drawElements, 7 drawArraysInstanced, 8 drawElementsInstanced,
-// 9 framebufferTexture2D, 10 drawBuffers, 11 useProgram, 12 clearDepth.
+// 9 framebufferTexture2D, 10 drawBuffers, 11 useProgram, 12 clearDepth,
+// 13 shaderSource (a = source len, d = offset into source buffer, obj = shader),
+// 14 compileShader (obj = shader).
 typedef struct { int32_t kind; int32_t a, b, c; int64_t d; uint64_t obj; } GlRecEvent;
 #define GL_REC_MAX 8192
+#define GL_REC_SRC_MAX 262144
 static GlRecEvent gl_rec_events[GL_REC_MAX];
 static int32_t gl_rec_len = 0;
+static char gl_rec_source_buf[GL_REC_SRC_MAX];
+static int32_t gl_rec_source_used = 0;
+static int32_t gl_rec_source_events = 0;
 static uint64_t gl_rec_next_fbo = 1;
 static uint64_t gl_rec_next_rbo = 1;
 static uint64_t gl_rec_next_tex = 1;
@@ -23,7 +29,7 @@ static void gl_rec_push(int32_t kind, int32_t a, int32_t b, int32_t c, int64_t d
         e->kind = kind; e->a = a; e->b = b; e->c = c; e->d = d; e->obj = obj;
     }
 }
-void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; }
+void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_source_used = 0; gl_rec_source_events = 0; }
 int32_t gl_rec_count(void) { return gl_rec_len; }
 int32_t gl_rec_kind(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].kind : 0; }
 int32_t gl_rec_a(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].a : 0; }
@@ -31,6 +37,38 @@ int32_t gl_rec_b(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[
 int32_t gl_rec_c(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].c : 0; }
 int64_t gl_rec_d(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].d : 0; }
 uint64_t gl_rec_obj(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].obj : 0; }
+int32_t gl_rec_source_events(void) { return gl_rec_source_events; }
+int32_t gl_rec_source_len(int32_t i) {
+    if (i < 0 || i >= gl_rec_len || gl_rec_events[i].kind != 13) return 0;
+    return gl_rec_events[i].a;
+}
+static int32_t gl_rec_mem_contains(const char* hay, int32_t hay_len, const uint8_t* needle, int32_t needle_len) {
+    if (needle_len <= 0) return 1;
+    if (needle_len > hay_len) return 0;
+    for (int32_t i = 0; i + needle_len <= hay_len; i++) {
+        int32_t ok = 1;
+        for (int32_t j = 0; j < needle_len; j++) {
+            if (hay[i + j] != (const char)needle[j]) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+int32_t gl_rec_source_contains(int32_t i, const uint8_t* needle, size_t needle_len) {
+    if (i < 0 || i >= gl_rec_len || gl_rec_events[i].kind != 13) return 0;
+    int64_t off = gl_rec_events[i].d;
+    int32_t len = gl_rec_events[i].a;
+    if (off < 0 || off + len > GL_REC_SRC_MAX) return 0;
+    return gl_rec_mem_contains(gl_rec_source_buf + off, len, needle, (int32_t)needle_len);
+}
+int32_t gl_rec_any_source_contains(const uint8_t* needle, size_t needle_len) {
+    for (int32_t i = 0; i < gl_rec_len; i++) {
+        if (gl_rec_events[i].kind == 13) {
+            if (gl_rec_source_contains(i, needle, needle_len)) return 1;
+        }
+    }
+    return 0;
+}
 
 typedef struct _GlContext { uint64_t handle; } GlContext;
 typedef struct { int32_t range_min, range_max, precision; } PrecisionFormat;
@@ -83,7 +121,7 @@ void gl_bufferSubData(GlContext ctx, int32_t target, int64_t dst_byte_offset, ui
 void gl_bufferSubDataRange(GlContext ctx, int32_t target, int64_t dst_byte_offset, uint8_t* src_data, size_t src_data_len, int64_t src_offset, int64_t length) {}
 void gl_attachShader(GlContext ctx, uint64_t program, uint64_t shader) {}
 void gl_bindAttribLocation(GlContext ctx, uint64_t program, int32_t index, uint8_t* name, size_t name_len) {}
-void gl_compileShader(GlContext ctx, uint64_t shader) {}
+void gl_compileShader(GlContext ctx, uint64_t shader) { (void)ctx; gl_rec_push(14, 0, 0, 0, 0, shader); }
 uint64_t gl_createProgram(GlContext ctx) { return 0; }
 uint64_t gl_createShader(GlContext ctx, int32_t kind) { return 0; }
 void gl_deleteProgram(GlContext ctx, uint64_t program) {}
@@ -101,7 +139,18 @@ ActiveInfo gl_getActiveUniform(GlContext ctx, uint64_t program, int32_t index, u
 uint64_t gl_getUniformLocation(GlContext ctx, uint64_t program, uint8_t* name, size_t name_len) { return 0; }
 int32_t gl_getUniformBlockIndex(GlContext ctx, uint64_t program, uint8_t* name, size_t name_len) { return 0; }
 void gl_linkProgram(GlContext ctx, uint64_t program) {}
-void gl_shaderSource(GlContext ctx, uint64_t shader, uint8_t* source, size_t source_len) {}
+void gl_shaderSource(GlContext ctx, uint64_t shader, uint8_t* source, size_t source_len) {
+    (void)ctx;
+    int32_t off = gl_rec_source_used;
+    int32_t len = (int32_t)source_len;
+    if (len < 0) len = 0;
+    if (off + len > GL_REC_SRC_MAX) len = GL_REC_SRC_MAX - off;
+    if (len < 0) len = 0;
+    if (len > 0 && source) memcpy(gl_rec_source_buf + off, source, (size_t)len);
+    gl_rec_source_used = off + len;
+    gl_rec_source_events++;
+    gl_rec_push(13, len, 0, 0, (int64_t)off, shader);
+}
 void gl_uniformBlockBinding(GlContext ctx, uint64_t program, int32_t block_index, int32_t block_binding) {}
 void gl_useProgram(GlContext ctx, uint64_t program) { (void)ctx; gl_rec_push(11, 0, 0, 0, 0, program); }
 void gl_uniform1f(GlContext ctx, uint64_t location, double x) {}
