@@ -364,6 +364,38 @@ WebGL renderer layer is:
 - **Facade push-back** — only `shadowMap` settings and `background.premultipliedAlpha`
   are pushed facade → pipeline before a frame; mutations to the other facade mirrors
   (`r.state`, `r.programCache`, …) are not forwarded.
+- **Display-node quad passes (TSL display nodes)** — `TemporalReprojectNode` and
+  `DenoiseNode` produce complete ordered pass plans from their `updateBefore` state
+  machines (`TemporalReprojectPassPlan.passes` / `.copies`, `DenoisePassPlan.passes`
+  with material names, target kinds and texture ids), but the renderer cannot execute
+  them yet: `NodeFrame` never dispatches display nodes' `updateBefore`, `QuadMesh.render`
+  is a no-op stub, and `WebGLRendererPipeline` has no `NodeMaterial` path (no
+  fragment-graph → GLSL assembly, no `NodeUniform` upload, no multi-attachment render
+  target framebuffer for `count > 1`). Exact API needed:
+  1. `renderNodeMaterialQuad( material: NodeMaterial, target: RenderTarget, width, height )`
+     — assemble the material's `fragmentNode` via `NodeBuilder` into a fullscreen-triangle
+     fragment program (precision/defines/uniform declarations, `screenCoordinate` →
+     `gl_FragCoord`, `uv()` varying, `outputStruct` → MRT `layout(location = N) out vec4`),
+     bind the target framebuffer with all `count` colour attachments (and the depth
+     texture when present), upload the graph's `NodeUniform`s, draw one quad and restore
+     the previous target/viewport/material cache (the existing `drawFullscreenQuad` helper
+     and `ensureOutputTargetFramebuffer` only cover single-texture `ShaderMaterial`s).
+  2. `copyTextureToTexture( srcTextureId, dstTextureId )` for `accumulate` resolve→history
+     and previous-depth/normal copies (a `copyTexSubImage2D` / `blitFramebuffer` path;
+     only the WebGL-fallback backend has `copyTextureToTexture`, the recording pipeline
+     has none). Until then the previous normal/depth nodes stay bound to the current
+     textures and the host must copy.
+  3. Renderer-state save/restore (`RendererUtils.resetRendererState` /
+     `restoreRendererState`) and per-pass `setRenderTarget` / viewport around the plan.
+  Adding this is a new renderer feature (not a minimal hook), so the pipeline was left
+  untouched and the plans are the node-side contract.
+- **PMREM background** — covered by the recording-stub test `PMREM background:
+  ENVMAP_TYPE_PMREM define, PMREM handle bound at box draw, lod uniforms`
+  (`WebGLRendererPmrem_tests.blood`): a PMREM cube `scene.backgroundTexture` is bound
+  directly (no generation), the `backgroundCube` program emits `ENVMAP_TYPE_PMREM`,
+  `ENVMAP_MAX_LOD 5.0`, `ENVMAP_SIZE 128.0`, `backgroundIntensity` /
+  `backgroundRotation` uniforms upload, and the PMREM cube handle is bound as
+  `samplerCube` at the box draw.
 - **Misc** — material arrays / groups, custom sort comparators,
   `Material.onBeforeRender` / `scene.onBeforeRender`, and program variants (full
   re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; only

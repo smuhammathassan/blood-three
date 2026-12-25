@@ -918,7 +918,8 @@ Status by area, with the remaining partial ports called out:
   invokes `LightsNode.setup`; real shadow/light graphs (`ShadowNode`,
   `ShadowFilterNode`, `IESSpotLightNode`, `ProjectorLightNode`, `RectAreaLightNode`,
   `PointShadowNode`, `Hash`/`RangeNode`, `PMREMNode.setup`, `ClippingNode`),
-  Denoise/TemporalReproject/ReprojectedBeauty full, perf round 6 landed (w108).
+  Denoise/TemporalReproject/ReprojectedBeauty full (w124: ordered quad-pass/copy
+  plans from `updateBefore`; host still executes the quads/copies), perf round 6 landed (w108).
   Open: `DynamicLightsNode` batching inverted / data nodes never given lights,
   `PMREMNode` 2D texture + placeholder uv, `LightsNode` `.RectArea`
   `float32_filterable`, `build_node` does not call `LightsNode.setup`, `TSLCore`
@@ -930,6 +931,23 @@ Status by area, with the remaining partial ports called out:
   TSL node graph omitted (CPU state only), `RecurrentDenoiseNode` neighbourhood
   stats/specular skew, SMAA lookup textures `None`, `OutlineNode` sprite variants,
   `OITPassNode` MRT, `boxBlur`/`hashBlur`/`depthAware*` loop graphs.
+  **Display host passes (w124)** — `TemporalReprojectNode.updateBefore` and
+  `DenoiseNode.updateBeforeWithCamera` now run the full JS state machines
+  (`setSize`, restart/seed, `_historyTargets` swap + history/current/guide texture
+  rebinding, `_renderTemporal` jitter/view-height/footprint/camera uniforms, the
+  prepare → filter ping-pong → resolve chain, `_step` / `_blurDeviation` / `_input` /
+  `_inputAlpha` / `_textureNode` updates) and return ordered host command lists:
+  `TemporalReprojectPassPlan.passes` (`TemporalReprojectQuadPass`: kind, material
+  name/ready, target kind, colour/frame-weight texture ids, size) +
+  `.copies` (`TemporalReprojectTextureCopy`: resolve→history colour/frame-weight,
+  normal→previous, depth→previous), and `DenoisePassPlan.passes`
+  (`DenoiseQuadPass`: temporal/prepare/filter/resolve, target kind, colour/aux
+  texture ids, `step`, `final`, `direct`, `blurDeviation`) with `lastPlan` and
+  pass counters. Render-target texture ids are now unique per target (ping-pong and
+  history swaps are observable). The quad draws / texture copies themselves remain
+  host-driven: Blood has no working display quad-pass executor (see
+  [renderer-webgl.md](renderer-webgl.md) "Display-node quad passes" for the exact
+  renderer API needed).
 - **Loaders / exporters** — 73/73 loader files, 309/309 tests; w106/w118 upgraded
   VRML (tokenizer/parser/node builders, Billboard/Fog/Sensors/Sound/Script,
   VRML1.0 basics), 3MF (beam-lattice/implicit/textures), KTX2 (Zstd hook), DRACO
