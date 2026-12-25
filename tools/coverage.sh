@@ -64,8 +64,8 @@ DIRS=$( (cd "$THREE_DIR" && find src examples/jsm -type d) | LC_ALL=C sort)
 
 for three_rel in $DIRS; do
     case "$three_rel" in
-        src/*) blood_rel="$three_rel"; names="$TMP_SRC_NAMES" ;;
-        examples/jsm*) blood_rel="src/$three_rel"; names="$TMP_JSM_NAMES" ;;
+        src|src/*) blood_rel="$three_rel"; names="$TMP_SRC_NAMES" ;;
+        examples/jsm|examples/jsm/*) blood_rel="src/$three_rel"; names="$TMP_JSM_NAMES" ;;
         *) continue ;;
     esac
 
@@ -87,7 +87,9 @@ for three_rel in $DIRS; do
     for js in $js_list; do
         n_three=$((n_three + 1))
         base=${js%.js}
-        if grep -Fxq "$base.blood" "$names"; then
+        # Entry bundles are ported under a dot-free name: Three.Core.js -> ThreeCore.blood.
+        alt=$(printf '%s' "$base" | tr -d '.')
+        if grep -Fxq "$base.blood" "$names" || { [ "$three_rel" = "src" ] && grep -Fxq "$alt.blood" "$names"; }; then
             n_matched=$((n_matched + 1))
         else
             n_missing=$((n_missing + 1))

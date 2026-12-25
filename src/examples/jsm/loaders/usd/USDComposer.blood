@@ -1,0 +1,1812 @@
+/// Port of three/examples/jsm/loaders/usd/USDComposer.js (three.js r189dev).
+/// Composes a flattened USD document (`UsdaDocument { specsByPath }`, from
+/// `USDAParser.parseData` or `USDCParser.parseData`) into a three.js scene: an
+/// `Object3D` tree plus the meshes (geometry + material), cameras and lights.
+///
+/// Port notes / deviations:
+/// - No inheritance: the scene is `UsdScene { group: Group, meshes: Vec<UsdMesh>,
+///   cameras: Vec<UsdCamera>, lights: Vec<UsdLight>, ... }`. The `Object3D` tree keeps
+///   one node per prim (type string / name / transform); mesh geometry and material
+///   live in `UsdScene.meshes` (keyed by `path` / `name`) because a Blood `Mesh` is not
+///   an `Object3D`. `UsdMesh.to_mesh()` builds a `three.objects.Mesh`.
+/// - Materials are `MeshPhysicalMaterial`; `UsdMesh.physical` is the material and
+///   `UsdMesh.material()` returns the base `three.materials.Material` for a Mesh.
+/// - Attribute bags are `std.Map<str, UsdaAttrValue>` (no dynamic JS objects).
+///   `primvars:*:elementSize` is stored as `.Numbers([n])`, `primvars:*:typeName` as
+///   `.Str`. Relationship specs contribute no attribute value.
+/// - Geometry: `points`, `faceVertexIndices`, `faceVertexCounts` (fan triangulation —
+///   the three.js `ShapeUtils.triangulateShape` earcut + `primvars:arnold:polygon_holes`
+///   hole handling are NOT ported), `normals` / `primvars:normals` (+ `:indices`),
+///   generated vertex normals when no normals and subdivisionScheme is not
+///   `none`/`bilinear`, `primvars:st` / `primvars:UVMap` / `primvars:*` with a
+///   `texCoord` typeName, and `primvars:st1` -> `uv1`.
+/// - Not ported (documented gaps): GeomSubset multi-material splitting
+///   (`_buildGeometryWithSubsets` / groups), skinning (`SkinnedMesh`, Skeleton, Bone,
+///   `primvars:skel:*`), animations / time-sampled transforms (`_buildAnimations`,
+///   `_buildTransformAnimations`, `AnimationClip`), external references / payloads
+///   (`_resolveReference`; `assets` holds sibling documents and `compose_external`
+///   accepts them), variant selection overrides (`_getVariantPaths` /
+///   `{variant=sel}` paths), `_triangulateNGon` earcut.
+/// - Textures: no DOM `ImageLoader`/`Blob` in Blood. `Texture` objects are created as
+///   placeholders with `name` = resolved image path and the wrap / transform settings
+///   applied; `UsdMesh` also records the image paths (`mapPath`, `normalMapPath`, ...)
+///   and `UsdScene.texturePromises` lists every image path a host should load.
+///   `texture.userData.scale/bias` have no Blood counterpart (no `userData`).
+/// - `UsdComposer` has no `manager`/`imageLoader` (no loader layer here); `compose`
+///   takes `(data, basePath)`.
+namespace three.examples.loaders.usd
+
+pub struct UsdChildEntry {
+    pub name: str = ""
+    pub path: str = ""
+}
+
+pub struct UsdAttrEntry {
+    pub name: str = ""
+    pub spec: UsdaSpec = UsdaSpec {}
+}
+
+pub struct UsdMesh {
+    pub path: str = ""
+    pub name: str = ""
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub physical: three.materials.MeshPhysicalMaterial = three.materials.MeshPhysicalMaterial.new()
+    pub flatShading: bool = false
+    pub mapPath: str = ""
+    pub normalMapPath: str = ""
+    pub emissiveMapPath: str = ""
+    pub roughnessMapPath: str = ""
+    pub metalnessMapPath: str = ""
+    pub aoMapPath: str = ""
+    pub specularColorMapPath: str = ""
+}
+
+/// `UsdMesh.material()`: the base `Material` to hand to `Mesh.new`.
+pub fn UsdMesh.material(m: UsdMesh) -> three.materials.Material {
+    return m.physical.standard.material
+}
+
+/// `new Mesh(geometry, material)` for this composed mesh.
+pub fn UsdMesh.to_mesh(m: UsdMesh) -> three.objects.Mesh {
+    let g = three.core.BufferGeometry.new()
+    g.to_copy(m.geometry)
+    return three.objects.Mesh.new(g, m.material())
+}
+
+pub struct UsdCamera {
+    pub path: str = ""
+    pub name: str = ""
+    pub projection: str = "perspective"
+    pub perspective: Option<three.cameras.PerspectiveCamera> = .None
+    pub orthographic: Option<three.cameras.OrthographicCamera> = .None
+    pub near: f64 = 0.1
+    pub far: f64 = 1000.0
+}
+
+pub struct UsdLight {
+    pub path: str = ""
+    pub name: str = ""
+    pub typeName: str = ""
+    pub kind: str = "point"
+    pub light: three.lights.Light = three.lights.Light {}
+    pub direction: Option<three.math.Vector3> = .None
+}
+
+pub struct UsdScene {
+    pub group: three.objects.Group = three.objects.Group.new()
+    pub meshes: Vec<UsdMesh> = Vec.new()
+    pub cameras: Vec<UsdCamera> = Vec.new()
+    pub lights: Vec<UsdLight> = Vec.new()
+    pub fps: f64 = 24.0
+    pub upAxis: str = "Y"
+    pub metersPerUnit: f64 = 1.0
+    pub defaultPrim: str = ""
+    pub texturePromises: Vec<str> = Vec.new()
+    pub skeletonPaths: Vec<str> = Vec.new()
+    pub animations: Vec<str> = Vec.new()
+    pub errors: Vec<str> = Vec.new()
+}
+
+pub struct USDComposer {
+    pub specsByPath: std.Map<str, UsdaSpec> = std.Map.new()
+    pub childrenByPath: std.Map<str, Vec<UsdChildEntry>> = std.Map.new()
+    pub attributesByPrimPath: std.Map<str, Vec<UsdAttrEntry>> = std.Map.new()
+    pub materialsByRoot: std.Map<str, Vec<str>> = std.Map.new()
+    pub shadersByMaterialPath: std.Map<str, Vec<str>> = std.Map.new()
+    pub geomSubsetsByMeshPath: std.Map<str, Vec<str>> = std.Map.new()
+    pub assets: std.Map<str, UsdaDocument> = std.Map.new()
+    pub externalVariantSelections: std.Map<str, str> = std.Map.new()
+    pub basePath: str = ""
+    pub fps: f64 = 24.0
+    pub texturePromises: Vec<str> = Vec.new()
+    pub skeletonPaths: Vec<str> = Vec.new()
+    pub errors: Vec<str> = Vec.new()
+    pub meshes: Vec<UsdMesh> = Vec.new()
+    pub cameras: Vec<UsdCamera> = Vec.new()
+    pub lights: Vec<UsdLight> = Vec.new()
+}
+
+pub fn USDComposer.new() -> USDComposer {
+    return USDComposer {}
+}
+
+pub fn USDComposer.default() -> USDComposer {
+    return USDComposer {}
+}
+
+// ---------------------------------------------------------------------------
+// String helpers
+// ---------------------------------------------------------------------------
+
+fn usd_starts_with(s: str, p: str) -> bool {
+    if p.len() > s.len() { return false }
+    return s[0u64..p.len()] == p
+}
+
+fn usd_ends_with(s: str, p: str) -> bool {
+    if p.len() > s.len() { return false }
+    return s[s.len() - p.len()..s.len()] == p
+}
+
+fn usd_find(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 { return .Some(0u64) }
+    if m > n { return .None }
+    let i: u64 = 0u64
+    while i + m <= n {
+        if s[i..i + m] == needle { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn usd_contains(s: str, needle: str) -> bool {
+    return usd_find(s, needle) is .Some(_)
+}
+
+fn usd_last_index_of(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 { return .Some(n) }
+    if m > n { return .None }
+    let mut_i = n - m
+    while true {
+        if s[mut_i..mut_i + m] == needle { return .Some(mut_i) }
+        if mut_i == 0u64 { break }
+        mut_i -= 1u64
+    }
+    return .None
+}
+
+fn usd_split(s: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let mut_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + sep.len() <= s.len() {
+        if s[i..i + sep.len()] == sep {
+            out.push(s[mut_start..i].clone())
+            i += sep.len()
+            mut_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(s[mut_start..s.len()].clone())
+    return out
+}
+
+fn usd_split_path(path: str) -> Vec<str> {
+    let raw = usd_split(path, "/")
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] != "" { out.push(raw[i].clone()) }
+        i += 1u64
+    }
+    return out
+}
+
+fn usd_strip_angle(s: str) -> str {
+    let mut_start: u64 = 0u64
+    let mut_end = s.len()
+    while mut_start < mut_end && s.byte(mut_start) == 60u8 { mut_start += 1u64 }
+    while mut_end > mut_start && s.byte(mut_end - 1u64) == 62u8 { mut_end -= 1u64 }
+    return s[mut_start..mut_end].clone()
+}
+
+fn usd_parse_float_str(s: str, fallback: f64) -> f64 {
+    let v = usda_parse_float(s)
+    if std.f64.is_nan(v) { return fallback }
+    return v
+}
+
+fn usd_path_join(parts: Vec<str>, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < count && i < parts.len() {
+        out.push("/")
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    if out == "" { return "/" }
+    return out
+}
+
+fn usd_join(parts: Vec<str>, start: u64) -> str {
+    let out = ""
+    let i: u64 = start
+    while i < parts.len() {
+        if out != "" { out.push("/") }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    return out
+}
+
+fn usd_last_segment(path: str) -> str {
+    let idxOpt = usd_last_index_of(path, "/")
+    if idxOpt is .Some(idx) { return path[idx + 1u64..path.len()].clone() }
+    return path.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Attribute helpers
+// ---------------------------------------------------------------------------
+
+fn usd_attr_nums(attrs: std.Map<str, UsdaAttrValue>, name: str) -> Option<Vec<f64>> {
+    let vOpt = attrs.get_cloned(name)
+    if vOpt is .None { return .None }
+    let v = vOpt ?? .None
+    match v {
+        .Numbers(a) => return .Some(a)
+        .Number(n) => {
+            let out = Vec.new<f64>()
+            out.push(n)
+            return .Some(out)
+        }
+        _ => return .None
+    }
+}
+
+fn usd_attr_str(attrs: std.Map<str, UsdaAttrValue>, name: str) -> Option<str> {
+    let vOpt = attrs.get_cloned(name)
+    if vOpt is .None { return .None }
+    let v = vOpt ?? .None
+    match v {
+        .Str(s) => return .Some(s)
+        _ => return .None
+    }
+}
+
+fn usd_attr_num(attrs: std.Map<str, UsdaAttrValue>, name: str, fallback: f64) -> f64 {
+    let vOpt = attrs.get_cloned(name)
+    if vOpt is .None { return fallback }
+    let v = vOpt ?? .None
+    match v {
+        .Number(n) => return n,
+        .Numbers(a) => {
+            if a.len() > 0u64 { return a[0u64] }
+            return fallback
+        }
+        .Str(s) => return usd_parse_float_str(s, fallback),
+        _ => return fallback
+    }
+}
+
+fn usd_vec_or_nums(attrs: std.Map<str, UsdaAttrValue>, name: str, fallback: Vec<f64>) -> Vec<f64> {
+    let v = usd_attr_nums(attrs, name)
+    if v is .Some(a) { return a }
+    return fallback
+}
+
+// ---------------------------------------------------------------------------
+// Index building
+// ---------------------------------------------------------------------------
+
+fn usd_map_push_child(mut m: std.Map<str, Vec<UsdChildEntry>>, key: str, entry: UsdChildEntry) {
+    let list = m.get_cloned(key) ?? Vec.new<UsdChildEntry>()
+    list.push(entry)
+    m.insert(key, list)
+}
+
+fn usd_map_push_str(mut m: std.Map<str, Vec<str>>, key: str, value: str) {
+    let list = m.get_cloned(key) ?? Vec.new<str>()
+    list.push(value)
+    m.insert(key, list)
+}
+
+fn usd_map_push_attr(mut m: std.Map<str, Vec<UsdAttrEntry>>, key: str, entry: UsdAttrEntry) {
+    let list = m.get_cloned(key) ?? Vec.new<UsdAttrEntry>()
+    list.push(entry)
+    m.insert(key, list)
+}
+
+/// `_buildIndexes()`.
+pub fn USDComposer._buildIndexes(mut c: USDComposer) {
+    c.childrenByPath = std.Map.new()
+    c.attributesByPrimPath = std.Map.new()
+    c.materialsByRoot = std.Map.new()
+    c.shadersByMaterialPath = std.Map.new()
+    c.geomSubsetsByMeshPath = std.Map.new()
+    let entries = c.specsByPath.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let path = entries[i].0.clone()
+        let spec = entries[i].1.clone()
+        i += 1u64
+        if spec.specType == USDA_SPEC_PRIM {
+            let lastSlashOpt = usd_last_index_of(path, "/")
+            if lastSlashOpt is .Some(lastSlash) {
+                if lastSlash > 0u64 {
+                    let parentPath = path[0u64..lastSlash].clone()
+                    let childName = path[lastSlash + 1u64..path.len()].clone()
+                    usd_map_push_child(mut c.childrenByPath, parentPath, UsdChildEntry { name: childName, path: path.clone() })
+                } else if path.len() > 1u64 {
+                    let childName = path[1u64..path.len()].clone()
+                    usd_map_push_child(mut c.childrenByPath, "/", UsdChildEntry { name: childName, path: path.clone() })
+                }
+            }
+            let typeName = spec.typeName.clone()
+            if typeName == "Material" {
+                let parts = usd_split_path(path)
+                let rootPath = if parts.len() > 0u64 { "/${parts[0u64]}" } else { "/" }
+                usd_map_push_str(mut c.materialsByRoot, rootPath, path.clone())
+            }
+            if typeName == "Shader" {
+                if lastSlashOpt is .Some(lastSlash) {
+                    let mut_ancestor = if lastSlash > 0u64 { path[0u64..lastSlash].clone() } else { "" }
+                    while mut_ancestor.len() > 0u64 {
+                        let ancOpt = c.specsByPath.get_cloned(mut_ancestor)
+                        if ancOpt is .Some(anc) {
+                            if anc.specType == USDA_SPEC_PRIM && anc.typeName == "Material" {
+                                usd_map_push_str(mut c.shadersByMaterialPath, mut_ancestor.clone(), path.clone())
+                                break
+                            }
+                        }
+                        let slashOpt = usd_last_index_of(mut_ancestor, "/")
+                        if slashOpt is .None { break }
+                        let slash = slashOpt ?? 0u64
+                        if slash == 0u64 { break }
+                        mut_ancestor = mut_ancestor[0u64..slash].clone()
+                    }
+                }
+            }
+            if typeName == "GeomSubset" {
+                if lastSlashOpt is .Some(lastSlash) && lastSlash > 0u64 {
+                    let meshPath = path[0u64..lastSlash].clone()
+                    usd_map_push_str(mut c.geomSubsetsByMeshPath, meshPath, path.clone())
+                }
+            }
+        } else if spec.specType == USDA_SPEC_ATTRIBUTE || spec.specType == USDA_SPEC_RELATIONSHIP {
+            let dotOpt = usd_last_index_of(path, ".")
+            if dotOpt is .Some(dotIndex) {
+                if dotIndex > 0u64 {
+                    let primPath = path[0u64..dotIndex].clone()
+                    let attrName = path[dotIndex + 1u64..path.len()].clone()
+                    usd_map_push_attr(mut c.attributesByPrimPath, primPath, UsdAttrEntry { name: attrName, spec })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attribute resolution
+// ---------------------------------------------------------------------------
+
+fn usd_vec_contains(v: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == s { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn usd_resolve_attribute_value(c: USDComposer, pathIn: str, visited: Vec<str>, depth: u64) -> Option<UsdaAttrValue> {
+    if depth > 16u64 { return .None }
+    let cleanPath = usd_strip_angle(pathIn)
+    if usd_vec_contains(visited, cleanPath) { return .None }
+    let specOpt = c.specsByPath.get_cloned(cleanPath)
+    if specOpt is .None { return .None }
+    let spec = specOpt ?? UsdaSpec {}
+    let nextVisited = visited.clone()
+    nextVisited.push(cleanPath.clone())
+    let i: u64 = 0u64
+    while i < spec.connectionPaths.len() {
+        let v = usd_resolve_attribute_value(c, spec.connectionPaths[i], nextVisited.clone(), depth + 1u64)
+        if v is .Some(_) { return v }
+        i += 1u64
+    }
+    if spec.default_value.is_none() == false { return .Some(spec.default_value.clone()) }
+    let tsOpt = spec.timeSamples
+    if tsOpt is .Some(ts) {
+        if ts.times.len() > 0u64 && ts.values.len() > 0u64 {
+            let mut_index: u64 = 0u64
+            let j: u64 = 0u64
+            while j < ts.times.len() {
+                if ts.times[j] == 0.0 { mut_index = j; break }
+                j += 1u64
+            }
+            if mut_index < ts.values.len() { return .Some(ts.values[mut_index].clone()) }
+        }
+    }
+    return .None
+}
+
+fn usd_collect_attributes(c: USDComposer, path: str, mut attrs: std.Map<str, UsdaAttrValue>) {
+    let listOpt = c.attributesByPrimPath.get_cloned(path)
+    if listOpt is .None { return }
+    let list = listOpt ?? Vec.new<UsdAttrEntry>()
+    let i: u64 = 0u64
+    while i < list.len() {
+        let attrName = list[i].name.clone()
+        let attrSpec = list[i].spec.clone()
+        i += 1u64
+        let vOpt = usd_resolve_attribute_value(c, "${path}.${attrName}", Vec.new<str>(), 0u64)
+        if vOpt is .Some(v) { attrs.insert(attrName.clone(), v) }
+        if attrSpec.elementSize is .Some(es) {
+            let nums = Vec.new<f64>()
+            nums.push(es)
+            attrs.insert("${attrName}:elementSize", .Numbers(nums))
+        }
+        if usd_starts_with(attrName, "primvars:") && attrSpec.typeName != "" {
+            attrs.insert("${attrName}:typeName", .Str(attrSpec.typeName.clone()))
+        }
+    }
+}
+
+/// `_getAttributes(path)` (variant overrides are a documented gap).
+pub fn USDComposer._getAttributes(c: USDComposer, path: str) -> std.Map<str, UsdaAttrValue> {
+    let attrs = std.Map.new<str, UsdaAttrValue>()
+    usd_collect_attributes(c, path, mut attrs)
+    return attrs
+}
+
+// ---------------------------------------------------------------------------
+// Transforms
+// ---------------------------------------------------------------------------
+
+fn usd_xform_numbers(attrs: std.Map<str, UsdaAttrValue>, name: str) -> Option<Vec<f64>> {
+    return usd_attr_nums(attrs, name)
+}
+
+/// `applyTransform(obj, fields, attrs)`.
+pub fn USDComposer.applyTransform(
+    c: USDComposer,
+    mut obj: three.core.Object3D,
+    fields: UsdaSpec,
+    attrs: std.Map<str, UsdaAttrValue>
+) {
+    let order = usd_attr_nums(attrs, "xformOpOrder") ?? Vec.new<f64>()
+    let mut_order = Vec.new<str>()
+    if order.len() > 0u64 {
+        // xformOpOrder is a token array stored as .Strings when parsed from USDA/USDC.
+        let rawOpt = attrs.get_cloned("xformOpOrder")
+        if rawOpt is .Some(raw) {
+            match raw {
+                .Strings(s) => { mut_order = s }
+                _ => {}
+            }
+        }
+    }
+    if mut_order.len() == 0u64 && fields.xformOpOrder.len() > 0u64 {
+        mut_order = fields.xformOpOrder.clone()
+    }
+    if mut_order.len() > 0u64 {
+        let mut_matrix = three.math.Matrix4.IDENTITY
+        let mut_temp = three.math.Matrix4.IDENTITY
+        let mut_scaleValues = Vec.new<f64>()
+        let mut_hasScale = false
+        let mut_i: u64 = 0u64
+        while mut_i < mut_order.len() {
+            let op = mut_order[mut_i].clone()
+            mut_i += 1u64
+            let isInverse = usd_starts_with(op, "!invert!")
+            let opName = if isInverse { op[8u64..op.len()].clone() } else { op.clone() }
+            if opName == "xformOp:transform" {
+                let mOpt = usd_xform_numbers(attrs, "xformOp:transform")
+                if mOpt is .Some(m) {
+                    if m.len() == 16u64 {
+                        mut_temp.set(
+                            m[0u64], m[4u64], m[8u64], m[12u64],
+                            m[1u64], m[5u64], m[9u64], m[13u64],
+                            m[2u64], m[6u64], m[10u64], m[14u64],
+                            m[3u64], m[7u64], m[11u64], m[15u64]
+                        )
+                        if isInverse { mut_temp.invert() }
+                        mut_matrix.multiply(mut_temp)
+                    }
+                }
+            } else if opName == "xformOp:translate" || opName == "xformOp:translate:pivot" {
+                let tOpt = usd_xform_numbers(attrs, opName.clone())
+                if tOpt is .Some(t) {
+                    if t.len() >= 3u64 {
+                        mut_temp.makeTranslation(t[0u64], t[1u64], t[2u64])
+                        if isInverse { mut_temp.invert() }
+                        mut_matrix.multiply(mut_temp)
+                    }
+                }
+            } else if opName == "xformOp:scale" {
+                let sOpt = usd_xform_numbers(attrs, "xformOp:scale")
+                if sOpt is .Some(s) {
+                    if s.len() >= 3u64 {
+                        mut_temp.makeScale(s[0u64], s[1u64], s[2u64])
+                        mut_scaleValues = Vec.new<f64>()
+                        mut_scaleValues.push(s[0u64])
+                        mut_scaleValues.push(s[1u64])
+                        mut_scaleValues.push(s[2u64])
+                    } else if s.len() == 1u64 {
+                        mut_temp.makeScale(s[0u64], s[0u64], s[0u64])
+                        mut_scaleValues = Vec.new<f64>()
+                        mut_scaleValues.push(s[0u64])
+                        mut_scaleValues.push(s[0u64])
+                        mut_scaleValues.push(s[0u64])
+                    }
+                    mut_hasScale = true
+                    if isInverse { mut_temp.invert() }
+                    mut_matrix.multiply(mut_temp)
+                }
+            } else if opName == "xformOp:rotateXYZ" || opName == "xformOp:rotateXZY" || opName == "xformOp:rotateYXZ" || opName == "xformOp:rotateYZX" || opName == "xformOp:rotateZXY" || opName == "xformOp:rotateZYX" {
+                let rOpt = usd_xform_numbers(attrs, opName.clone())
+                if rOpt is .Some(r) {
+                    if r.len() >= 3u64 {
+                        let suffix = opName[opName.len() - 3u64..opName.len()].clone()
+                        let mut_orderStr = ""
+                        let k: u64 = 0u64
+                        while k < 3u64 {
+                            let ch = suffix[3u64 - 1u64 - k..3u64 - k].clone()
+                            mut_orderStr.push(ch)
+                            k += 1u64
+                        }
+                        let euler = three.math.Euler.new(r[0u64] * std.f64.PI / 180.0, r[1u64] * std.f64.PI / 180.0, r[2u64] * std.f64.PI / 180.0, mut_orderStr)
+                        mut_temp.makeRotationFromEuler(euler)
+                        if isInverse { mut_temp.invert() }
+                        mut_matrix.multiply(mut_temp)
+                    }
+                }
+            } else if opName == "xformOp:rotateX" || opName == "xformOp:rotateY" || opName == "xformOp:rotateZ" {
+                let rOpt = usd_xform_numbers(attrs, opName.clone())
+                if rOpt is .Some(r) {
+                    if r.len() >= 1u64 {
+                        let angle = r[0u64] * std.f64.PI / 180.0
+                        if opName == "xformOp:rotateX" { mut_temp.makeRotationX(angle) }
+                        else if opName == "xformOp:rotateY" { mut_temp.makeRotationY(angle) }
+                        else { mut_temp.makeRotationZ(angle) }
+                        if isInverse { mut_temp.invert() }
+                        mut_matrix.multiply(mut_temp)
+                    }
+                }
+            } else if opName == "xformOp:orient" {
+                let qOpt = usd_xform_numbers(attrs, "xformOp:orient")
+                if qOpt is .Some(q) {
+                    if q.len() == 4u64 {
+                        let quat = three.math.Quaternion.new(q[0u64], q[1u64], q[2u64], q[3u64])
+                        mut_temp.makeRotationFromQuaternion(quat)
+                        if isInverse { mut_temp.invert() }
+                        mut_matrix.multiply(mut_temp)
+                    }
+                }
+            }
+        }
+        obj.matrix.to_copy(mut_matrix)
+        mut_matrix.decompose(mut obj.position, mut obj.quaternion, mut obj.scale)
+        three.core.syncEulerFromQuaternion(mut obj)
+        if mut_hasScale && mut_scaleValues.len() == 3u64 {
+            let negCount = (if mut_scaleValues[0u64] < 0.0 { 1u64 } else { 0u64 }) + (if mut_scaleValues[1u64] < 0.0 { 1u64 } else { 0u64 }) + (if mut_scaleValues[2u64] < 0.0 { 1u64 } else { 0u64 })
+            if negCount == 3u64 {
+                obj.scale.set(mut_scaleValues[0u64], mut_scaleValues[1u64], mut_scaleValues[2u64])
+                obj.quaternion.set(obj.quaternion.x, -obj.quaternion.y, obj.quaternion.z, -obj.quaternion.w)
+                three.core.syncEulerFromQuaternion(mut obj)
+            }
+        }
+        return
+    }
+    let tOpt = usd_xform_numbers(attrs, "xformOp:translate")
+    if tOpt is .Some(t) {
+        if t.len() >= 3u64 { obj.position.set(t[0u64], t[1u64], t[2u64]) }
+    }
+    let sOpt = usd_xform_numbers(attrs, "xformOp:scale")
+    if sOpt is .Some(s) {
+        if s.len() >= 3u64 {
+            obj.scale.set(s[0u64], s[1u64], s[2u64])
+        } else if s.len() == 1u64 {
+            obj.scale.set(s[0u64], s[0u64], s[0u64])
+        }
+    }
+    let rOpt = usd_xform_numbers(attrs, "xformOp:rotateXYZ")
+    if rOpt is .Some(r) {
+        if r.len() >= 3u64 {
+            obj.rotation.set(r[0u64] * std.f64.PI / 180.0, r[1u64] * std.f64.PI / 180.0, r[2u64] * std.f64.PI / 180.0, "XYZ")
+            three.core.syncQuaternionFromEuler(mut obj)
+        }
+    }
+    let qOpt = usd_xform_numbers(attrs, "xformOp:orient")
+    if qOpt is .Some(q) {
+        if q.len() == 4u64 {
+            obj.quaternion.set(q[0u64], q[1u64], q[2u64], q[3u64])
+            three.core.syncEulerFromQuaternion(mut obj)
+        }
+    }
+    let _ = c
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+fn usd_expand_attribute(data: Vec<f64>, indices: Vec<f64>, itemSize: u64) -> Vec<f64> {
+    let expanded = Vec.with_capacity<f64>(indices.len() * itemSize)
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let srcIdx = indices[i]
+        if srcIdx >= 0.0 {
+            let base = srcIdx.to_u64() * itemSize
+            let j: u64 = 0u64
+            while j < itemSize {
+                if base + j < data.len() { expanded.push(data[base + j]) } else { expanded.push(0.0) }
+                j += 1u64
+            }
+        } else {
+            let j: u64 = 0u64
+            while j < itemSize { expanded.push(0.0); j += 1u64 }
+        }
+        i += 1u64
+    }
+    return expanded
+}
+
+fn usd_identity_pattern(count: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(count)
+    let i: u64 = 0u64
+    while i < count { out.push(i.to_f64()); i += 1u64 }
+    return out
+}
+
+fn usd_apply_pattern(indices: Vec<f64>, pattern: Vec<f64>) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(pattern.len())
+    let i: u64 = 0u64
+    while i < pattern.len() {
+        let pi = pattern[i]
+        if pi >= 0.0 && pi.to_u64() < indices.len() { out.push(indices[pi.to_u64()]) } else { out.push(0.0) }
+        i += 1u64
+    }
+    return out
+}
+
+/// Fan triangulation of `faceVertexIndices` by `faceVertexCounts`.
+/// Returns `(indices, pattern)` where `pattern[i]` is the index into the original
+/// face-vertex list for triangulated vertex `i`.
+fn usd_triangulate(indices: Vec<f64>, counts: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    let tri = Vec.new<f64>()
+    let pattern = Vec.new<f64>()
+    let mut_offset: u64 = 0u64
+    let f: u64 = 0u64
+    while f < counts.len() {
+        let count = counts[f].to_u64()
+        if count == 3u64 {
+            let j: u64 = 0u64
+            while j < 3u64 {
+                let src = mut_offset + j
+                tri.push(if src < indices.len() { indices[src] } else { 0.0 })
+                pattern.push(src.to_f64())
+                j += 1u64
+            }
+        } else if count == 4u64 {
+            let a = mut_offset
+            let b = mut_offset + 1u64
+            let cc = mut_offset + 2u64
+            let d = mut_offset + 3u64
+            tri.push(if a < indices.len() { indices[a] } else { 0.0 })
+            tri.push(if b < indices.len() { indices[b] } else { 0.0 })
+            tri.push(if cc < indices.len() { indices[cc] } else { 0.0 })
+            tri.push(if a < indices.len() { indices[a] } else { 0.0 })
+            tri.push(if cc < indices.len() { indices[cc] } else { 0.0 })
+            tri.push(if d < indices.len() { indices[d] } else { 0.0 })
+            pattern.push(a.to_f64())
+            pattern.push(b.to_f64())
+            pattern.push(cc.to_f64())
+            pattern.push(a.to_f64())
+            pattern.push(cc.to_f64())
+            pattern.push(d.to_f64())
+        } else if count > 4u64 {
+            let j: u64 = 1u64
+            while j < count - 1u64 {
+                let a = mut_offset
+                let b = mut_offset + j
+                let cc = mut_offset + j + 1u64
+                tri.push(if a < indices.len() { indices[a] } else { 0.0 })
+                tri.push(if b < indices.len() { indices[b] } else { 0.0 })
+                tri.push(if cc < indices.len() { indices[cc] } else { 0.0 })
+                pattern.push(a.to_f64())
+                pattern.push(b.to_f64())
+                pattern.push(cc.to_f64())
+                j += 1u64
+            }
+        }
+        mut_offset += count
+        f += 1u64
+    }
+    return (tri, pattern)
+}
+
+fn usd_compute_vertex_normals(points: Vec<f64>, indices: Vec<f64>) -> Vec<f64> {
+    let numVertices = points.len() / 3u64
+    let normals = Vec.with_capacity<f64>(numVertices * 3u64)
+    let k: u64 = 0u64
+    while k < numVertices * 3u64 { normals.push(0.0); k += 1u64 }
+    let mut_i: u64 = 0u64
+    while mut_i + 2u64 < indices.len() {
+        let a = indices[mut_i].to_u64()
+        let b = indices[mut_i + 1u64].to_u64()
+        let c = indices[mut_i + 2u64].to_u64()
+        mut_i += 3u64
+        if a * 3u64 + 2u64 >= points.len() || b * 3u64 + 2u64 >= points.len() || c * 3u64 + 2u64 >= points.len() { continue }
+        let ax = points[a * 3u64]
+        let ay = points[a * 3u64 + 1u64]
+        let az = points[a * 3u64 + 2u64]
+        let bx = points[b * 3u64]
+        let by = points[b * 3u64 + 1u64]
+        let bz = points[b * 3u64 + 2u64]
+        let cx = points[c * 3u64]
+        let cy = points[c * 3u64 + 1u64]
+        let cz = points[c * 3u64 + 2u64]
+        let e1x = bx - ax
+        let e1y = by - ay
+        let e1z = bz - az
+        let e2x = cx - ax
+        let e2y = cy - ay
+        let e2z = cz - az
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        normals[a * 3u64] += nx
+        normals[a * 3u64 + 1u64] += ny
+        normals[a * 3u64 + 2u64] += nz
+        normals[b * 3u64] += nx
+        normals[b * 3u64 + 1u64] += ny
+        normals[b * 3u64 + 2u64] += nz
+        normals[c * 3u64] += nx
+        normals[c * 3u64 + 1u64] += ny
+        normals[c * 3u64 + 2u64] += nz
+    }
+    let i: u64 = 0u64
+    while i < numVertices {
+        let x = normals[i * 3u64]
+        let y = normals[i * 3u64 + 1u64]
+        let z = normals[i * 3u64 + 2u64]
+        let len = std.f64.sqrt(x * x + y * y + z * z)
+        if len > 0.0 {
+            normals[i * 3u64] = x / len
+            normals[i * 3u64 + 1u64] = y / len
+            normals[i * 3u64 + 2u64] = z / len
+        }
+        i += 1u64
+    }
+    return normals
+}
+
+fn usd_find_uv_primvar(attrs: std.Map<str, UsdaAttrValue>, keys: Vec<str>) -> (Option<Vec<f64>>, Option<Vec<f64>>) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        i += 1u64
+        if !usd_starts_with(key, "primvars:") { continue }
+        if usd_ends_with(key, ":typeName") || usd_ends_with(key, ":elementSize") || usd_ends_with(key, ":indices") { continue }
+        if usd_contains(key, "skel:") { continue }
+        let typeNameOpt = usd_attr_str(attrs, "${key}:typeName")
+        if typeNameOpt is .Some(tn) {
+            if usd_contains(tn, "texCoord") {
+                return (usd_attr_nums(attrs, key), usd_attr_nums(attrs, "${key}:indices"))
+            }
+        }
+    }
+    let uvsOpt = usd_attr_nums(attrs, "primvars:st")
+    if uvsOpt is .Some(_) { return (uvsOpt, usd_attr_nums(attrs, "primvars:st:indices")) }
+    return (usd_attr_nums(attrs, "primvars:UVMap"), .None)
+}
+
+/// `_buildGeometry(path, attrs)` (skin/subset variants are documented gaps).
+pub fn USDComposer._buildGeometry(c: USDComposer, attrs: std.Map<str, UsdaAttrValue>) -> three.core.BufferGeometry {
+    let geometry = three.core.BufferGeometry.new()
+    let pointsOpt = usd_attr_nums(attrs, "points")
+    if pointsOpt is .None { return geometry }
+    let points = pointsOpt ?? Vec.new<f64>()
+    if points.len() == 0u64 { return geometry }
+    let faceVertexIndices = usd_attr_nums(attrs, "faceVertexIndices") ?? Vec.new<f64>()
+    let faceVertexCounts = usd_attr_nums(attrs, "faceVertexCounts") ?? Vec.new<f64>()
+    let mut_indices = faceVertexIndices.clone()
+    let mut_pattern = usd_identity_pattern(faceVertexIndices.len())
+    let mut_hasPattern = false
+    if faceVertexCounts.len() > 0u64 {
+        let r = usd_triangulate(faceVertexIndices, faceVertexCounts)
+        mut_indices = r.0
+        mut_pattern = r.1
+        mut_hasPattern = true
+    }
+    let mut_positions = points.clone()
+    if mut_indices.len() > 0u64 {
+        mut_positions = usd_expand_attribute(points, mut_indices, 3u64)
+    }
+    geometry.setAttribute("position", three.core.BufferAttribute.new_default(.F64(mut_positions.clone()), 3u64))
+    // Normals
+    let mut_normalsOpt = usd_attr_nums(attrs, "normals")
+    if mut_normalsOpt is .None { mut_normalsOpt = usd_attr_nums(attrs, "primvars:normals") }
+    let mut_normalIndicesOpt = usd_attr_nums(attrs, "normals:indices")
+    if mut_normalIndicesOpt is .None { mut_normalIndicesOpt = usd_attr_nums(attrs, "primvars:normals:indices") }
+    let subdivisionScheme = usd_attr_str(attrs, "subdivisionScheme") ?? ""
+    if mut_normalsOpt is .Some(normals) {
+        if normals.len() > 0u64 {
+            let mut_normalData = normals.clone()
+            if mut_normalIndicesOpt is .Some(ni) {
+                if ni.len() > 0u64 && mut_hasPattern {
+                    mut_normalData = usd_expand_attribute(normals, usd_apply_pattern(ni, mut_pattern), 3u64)
+                }
+            } else if normals.len() == points.len() {
+                if mut_indices.len() > 0u64 {
+                    mut_normalData = usd_expand_attribute(normals, mut_indices, 3u64)
+                }
+            } else if mut_hasPattern {
+                mut_normalData = usd_expand_attribute(normals, mut_pattern, 3u64)
+            }
+            geometry.setAttribute("normal", three.core.BufferAttribute.new_default(.F64(mut_normalData), 3u64))
+        }
+    } else if subdivisionScheme != "none" && subdivisionScheme != "bilinear" {
+        let vertexNormals = usd_compute_vertex_normals(points, mut_indices)
+        let expanded = if mut_indices.len() > 0u64 {
+            usd_expand_attribute(vertexNormals, mut_indices, 3u64)
+        } else {
+            vertexNormals
+        }
+        geometry.setAttribute("normal", three.core.BufferAttribute.new_default(.F64(expanded), 3u64))
+    }
+    // UVs
+    let keys = attrs.keys_view()
+    let uvRes = usd_find_uv_primvar(attrs, keys)
+    let uvsOpt = uvRes.0
+    let uvIndicesOpt = uvRes.1
+    let numFaceVertices = faceVertexIndices.len()
+    if uvsOpt is .Some(uvs) {
+        if uvs.len() > 0u64 {
+            let mut_uvData = uvs.clone()
+            if uvIndicesOpt is .Some(ui) {
+                if ui.len() > 0u64 && mut_hasPattern {
+                    mut_uvData = usd_expand_attribute(uvs, usd_apply_pattern(ui, mut_pattern), 2u64)
+                }
+            } else if mut_indices.len() > 0u64 && uvs.len() / 2u64 == points.len() / 3u64 {
+                mut_uvData = usd_expand_attribute(uvs, mut_indices, 2u64)
+            } else if mut_hasPattern && uvs.len() / 2u64 == numFaceVertices {
+                mut_uvData = usd_expand_attribute(uvs, mut_pattern, 2u64)
+            }
+            geometry.setAttribute("uv", three.core.BufferAttribute.new_default(.F64(mut_uvData), 2u64))
+        }
+    }
+    let uvs2Opt = usd_attr_nums(attrs, "primvars:st1")
+    let uv2IndicesOpt = usd_attr_nums(attrs, "primvars:st1:indices")
+    if uvs2Opt is .Some(uvs2) {
+        if uvs2.len() > 0u64 {
+            let mut_uv2Data = uvs2.clone()
+            if uv2IndicesOpt is .Some(ui2) {
+                if ui2.len() > 0u64 && mut_hasPattern {
+                    mut_uv2Data = usd_expand_attribute(uvs2, usd_apply_pattern(ui2, mut_pattern), 2u64)
+                }
+            } else if mut_indices.len() > 0u64 && uvs2.len() / 2u64 == points.len() / 3u64 {
+                mut_uv2Data = usd_expand_attribute(uvs2, mut_indices, 2u64)
+            } else if mut_hasPattern && uvs2.len() / 2u64 == numFaceVertices {
+                mut_uv2Data = usd_expand_attribute(uvs2, mut_pattern, 2u64)
+            }
+            geometry.setAttribute("uv1", three.core.BufferAttribute.new_default(.F64(mut_uv2Data), 2u64))
+        }
+    }
+    let _ = c
+    return geometry
+}
+
+// ---------------------------------------------------------------------------
+// Materials / textures
+// ---------------------------------------------------------------------------
+
+fn usd_wrap_mode(wrapValue: str) -> i64 {
+    if wrapValue == "mirror" { return three.constants.MirroredRepeatWrapping }
+    if wrapValue == "clamp" { return three.constants.ClampToEdgeWrapping }
+    return three.constants.RepeatWrapping
+}
+
+fn usd_resolve_file_path(c: USDComposer, refPath: str) -> str {
+    let mut_clean = refPath.clone()
+    if usd_starts_with(mut_clean, "./") { mut_clean = mut_clean[2u64..mut_clean.len()].clone() }
+    if c.basePath == "" { return mut_clean }
+    let base = if usd_ends_with(c.basePath, "/") { c.basePath.clone() } else { "${c.basePath}/" }
+    return "${base}${mut_clean}"
+}
+
+fn usd_create_texture(
+    mut c: USDComposer,
+    filePath: str,
+    textureAttrs: Option<std.Map<str, UsdaAttrValue>>,
+    transformAttrs: Option<std.Map<str, UsdaAttrValue>>
+) -> Option<three.textures.Texture> {
+    let mut_clean = filePath.clone()
+    if usd_starts_with(mut_clean, "@") { mut_clean = mut_clean[1u64..mut_clean.len()].clone() }
+    if usd_ends_with(mut_clean, "@") { mut_clean = mut_clean[0u64..mut_clean.len() - 1u64].clone() }
+    if mut_clean == "" { return .None }
+    let resolvedPath = usd_resolve_file_path(c, mut_clean)
+    let texture = three.textures.Texture.default()
+    texture.name = resolvedPath.clone()
+    c.texturePromises.push(resolvedPath.clone())
+    if textureAttrs is .Some(ta) {
+        let attrs = ta ?? std.Map.new<str, UsdaAttrValue>()
+        let ws = usd_attr_str(attrs, "inputs:wrapS") ?? ""
+        let wt = usd_attr_str(attrs, "inputs:wrapT") ?? ""
+        texture.wrapS = usd_wrap_mode(ws)
+        texture.wrapT = usd_wrap_mode(wt)
+    }
+    if transformAttrs is .Some(tr) {
+        let attrs = tr ?? std.Map.new<str, UsdaAttrValue>()
+        let scaleOpt = usd_attr_nums(attrs, "inputs:scale")
+        if scaleOpt is .Some(s) {
+            if s.len() >= 2u64 { texture.repeat.set(s[0u64], s[1u64]) }
+        }
+        let translationOpt = usd_attr_nums(attrs, "inputs:translation")
+        if translationOpt is .Some(t) {
+            if t.len() >= 2u64 { texture.offset.set(t[0u64], t[1u64]) }
+        }
+        let rotOpt = usd_attr_nums(attrs, "inputs:rotation")
+        if rotOpt is .Some(r) {
+            if r.len() >= 1u64 { texture.rotation = r[0u64] * std.f64.PI / 180.0 }
+        }
+    }
+    return .Some(texture)
+}
+
+/// `_getTextureFromConnection(connPath)`.
+pub fn USDComposer._getTextureFromConnection(c: USDComposer, connPath: str) -> Option<three.textures.Texture> {
+    let clean = usd_strip_angle(connPath)
+    let shaderPath = match usd_find(clean, ".") {
+        .Some(i) => clean[0u64..i].clone(),
+        .None => clean.clone()
+    }
+    let shaderSpecOpt = c.specsByPath.get_cloned(shaderPath)
+    if shaderSpecOpt is .None { return .None }
+    let attrs = c._getAttributes(shaderPath)
+    let infoId = usd_attr_str(attrs, "info:id") ?? ""
+    if infoId != "UsdUVTexture" { return .None }
+    let filePathOpt = usd_attr_str(attrs, "inputs:file")
+    if filePathOpt is .None { return .None }
+    let filePath = filePathOpt ?? ""
+    let mut_transformAttrs: Option<std.Map<str, UsdaAttrValue>> = .None
+    let mut_uvChannel: u64 = 0u64
+    let stAttrPath = "${shaderPath}.inputs:st"
+    let stAttrSpecOpt = c.specsByPath.get_cloned(stAttrPath)
+    if stAttrSpecOpt is .Some(stAttrSpec) {
+        if stAttrSpec.connectionPaths.len() > 0u64 {
+            let stConnPath = stAttrSpec.connectionPaths[0u64].clone()
+            let stClean = usd_strip_angle(stConnPath)
+            let stPath = match usd_find(stClean, ".") {
+                .Some(i) => stClean[0u64..i].clone(),
+                .None => stClean.clone()
+            }
+            let stSpecOpt = c.specsByPath.get_cloned(stPath)
+            if stSpecOpt is .Some(_) {
+                let stAttrs = c._getAttributes(stPath)
+                let stInfoId = usd_attr_str(stAttrs, "info:id") ?? ""
+                if stInfoId == "UsdTransform2d" {
+                    mut_transformAttrs = .Some(stAttrs)
+                    let inAttrPath = "${stPath}.inputs:in"
+                    let inAttrSpecOpt = c.specsByPath.get_cloned(inAttrPath)
+                    if inAttrSpecOpt is .Some(inAttrSpec) {
+                        if inAttrSpec.connectionPaths.len() > 0u64 {
+                            let inConn = usd_strip_angle(inAttrSpec.connectionPaths[0u64])
+                            let primvarPath = match usd_find(inConn, ".") {
+                                .Some(i) => inConn[0u64..i].clone(),
+                                .None => inConn.clone()
+                            }
+                            let primvarAttrs = c._getAttributes(primvarPath)
+                            let varname = usd_attr_str(primvarAttrs, "inputs:varname") ?? ""
+                            if varname == "st1" { mut_uvChannel = 1u64 }
+                            else if varname == "st2" { mut_uvChannel = 2u64 }
+                        }
+                    }
+                } else if stInfoId == "UsdPrimvarReader_float2" {
+                    let varname = usd_attr_str(stAttrs, "inputs:varname") ?? ""
+                    if varname == "st1" { mut_uvChannel = 1u64 }
+                    else if varname == "st2" { mut_uvChannel = 2u64 }
+                }
+            }
+        }
+    }
+    let mut_cc = c
+    let texOpt = usd_create_texture(mut mut_cc, filePath, .Some(attrs), mut_transformAttrs)
+    if texOpt is .Some(tex) {
+        if mut_uvChannel != 0u64 { tex.channel = mut_uvChannel }
+        return .Some(tex)
+    }
+    return .None
+}
+
+/// `_getTextureFromOpenPBRConnection(connPath)` (recursive walk of NodeGraph / image /
+/// convert / color_correct / bump nodes).
+pub fn USDComposer._getTextureFromOpenPBRConnection(c: USDComposer, connPath: str) -> Option<three.textures.Texture> {
+    return usd_openpbr_texture(c, connPath, 0u64)
+}
+
+fn usd_openpbr_texture(c: USDComposer, connPath: str, depth: u64) -> Option<three.textures.Texture> {
+    if depth > 16u64 { return .None }
+    let clean = usd_strip_angle(connPath)
+    let dotOpt = usd_find(clean, ".")
+    let shaderPath = match dotOpt {
+        .Some(i) => clean[0u64..i].clone(),
+        .None => clean.clone()
+    }
+    let shaderSpecOpt = c.specsByPath.get_cloned(shaderPath)
+    if shaderSpecOpt is .None { return .None }
+    let shaderSpec = shaderSpecOpt ?? UsdaSpec {}
+    let attrs = c._getAttributes(shaderPath)
+    let infoId = usd_attr_str(attrs, "info:id") ?? ""
+    let typeName = shaderSpec.typeName.clone()
+    if typeName == "NodeGraph" {
+        let outputName = match dotOpt {
+            .Some(i) => clean[i + 1u64..clean.len()].clone(),
+            .None => "".clone()
+        }
+        let outputSpecOpt = c.specsByPath.get_cloned("${shaderPath}.${outputName}")
+        if outputSpecOpt is .Some(outputSpec) {
+            if outputSpec.connectionPaths.len() > 0u64 {
+                return usd_openpbr_texture(c, outputSpec.connectionPaths[0u64].clone(), depth + 1u64)
+            }
+        }
+        return .None
+    }
+    if infoId == "arnold:image" || usd_starts_with(infoId, "ND_image_") {
+        let fp = usd_attr_str(attrs, "inputs:filename") ?? usd_attr_str(attrs, "inputs:file") ?? ""
+        if fp == "" { return .None }
+        let mut_cc = c
+        return usd_create_texture(mut mut_cc, fp, .Some(attrs), .None)
+    }
+    if infoId == "MayaND_fileTexture_color4" {
+        let specOpt = c.specsByPath.get_cloned("${shaderPath}.inputs:inColor")
+        if specOpt is .Some(sp) {
+            if sp.connectionPaths.len() > 0u64 { return usd_openpbr_texture(c, sp.connectionPaths[0u64].clone(), depth + 1u64) }
+        }
+        return .None
+    }
+    if usd_starts_with(infoId, "ND_convert_") {
+        let specOpt = c.specsByPath.get_cloned("${shaderPath}.inputs:in")
+        if specOpt is .Some(sp) {
+            if sp.connectionPaths.len() > 0u64 { return usd_openpbr_texture(c, sp.connectionPaths[0u64].clone(), depth + 1u64) }
+        }
+        return .None
+    }
+    if infoId == "arnold:bump2d" {
+        let specOpt = c.specsByPath.get_cloned("${shaderPath}.inputs:bump_map")
+        if specOpt is .Some(sp) {
+            if sp.connectionPaths.len() > 0u64 { return usd_openpbr_texture(c, sp.connectionPaths[0u64].clone(), depth + 1u64) }
+        }
+        return .None
+    }
+    if infoId == "arnold:color_correct" {
+        let specOpt = c.specsByPath.get_cloned("${shaderPath}.inputs:input")
+        if specOpt is .Some(sp) {
+            if sp.connectionPaths.len() > 0u64 { return usd_openpbr_texture(c, sp.connectionPaths[0u64].clone(), depth + 1u64) }
+        }
+        return .None
+    }
+    let parentPathOpt = usd_last_index_of(shaderPath, "/")
+    if parentPathOpt is .Some(pp) {
+        if pp > 0u64 {
+            let parentPath = shaderPath[0u64..pp].clone()
+            let parentSpecOpt = c.specsByPath.get_cloned(parentPath)
+            if parentSpecOpt is .Some(parentSpec) {
+                let parentAttrs = c._getAttributes(parentPath)
+                let parentInfoId = usd_attr_str(parentAttrs, "info:id") ?? ""
+                if parentInfoId == "arnold:image" {
+                    let fp = usd_attr_str(parentAttrs, "inputs:filename") ?? ""
+                    if fp != "" {
+                        let mut_cc = c
+                        return usd_create_texture(mut mut_cc, fp, .Some(parentAttrs), .None)
+                    }
+                }
+                let _ = parentSpec
+            }
+        }
+    }
+    return .None
+}
+
+fn usd_set_color_from_nums(mut col: three.math.Color, nums: Vec<f64>) {
+    if nums.len() >= 3u64 {
+        col.setRGB(nums[0u64], nums[1u64], nums[2u64], three.constants.LinearSRGBColorSpace)
+    }
+}
+
+fn usd_attr_has_connection(c: USDComposer, shaderPath: str, attrName: str) -> bool {
+    let specOpt = c.specsByPath.get_cloned("${shaderPath}.${attrName}")
+    if specOpt is .Some(sp) { return sp.connectionPaths.len() > 0u64 }
+    return false
+}
+
+/// `_applyTextureOrValue`: returns true when a texture was attached.
+fn usd_apply_tex(
+    mut material: three.materials.MeshPhysicalMaterial,
+    c: USDComposer,
+    shaderPath: str,
+    attrs: std.Map<str, UsdaAttrValue>,
+    attrName: str,
+    textureProperty: str,
+    colorSpace: str,
+    openPbr: bool
+) -> bool {
+    let mut_found = false
+    if usd_attr_has_connection(c, shaderPath, attrName) {
+        let attrSpec = c.specsByPath.get_cloned("${shaderPath}.${attrName}") ?? UsdaSpec {}
+        let paths = if openPbr { attrSpec.connectionPaths.clone() } else { Vec.new<str>() }
+        let mut_list = paths
+        if !openPbr { mut_list.push(attrSpec.connectionPaths[0u64].clone()) }
+        let i: u64 = 0u64
+        while i < mut_list.len() {
+            let texOpt = if openPbr { c._getTextureFromOpenPBRConnection(mut_list[i].clone()) } else { c._getTextureFromConnection(mut_list[i].clone()) }
+            if texOpt is .Some(tex) {
+                tex.colorSpace = colorSpace.clone()
+                if textureProperty == "map" { material.standard.map = .Some(tex) }
+                else if textureProperty == "emissiveMap" { material.standard.emissiveMap = .Some(tex) }
+                else if textureProperty == "normalMap" { material.standard.normalMap = .Some(tex) }
+                else if textureProperty == "roughnessMap" { material.standard.roughnessMap = .Some(tex) }
+                else if textureProperty == "metalnessMap" { material.standard.metalnessMap = .Some(tex) }
+                else if textureProperty == "aoMap" { material.standard.aoMap = .Some(tex) }
+                else if textureProperty == "specularColorMap" { material.specularColorMap = .Some(tex) }
+                mut_found = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if mut_found { return true }
+    let vOpt = attrs.get_cloned(attrName)
+    if vOpt is .Some(v) {
+        let numsOpt = usd_attr_nums(attrs, attrName)
+        if attrName == "inputs:diffuseColor" || attrName == "inputs:base_color" {
+            if numsOpt is .Some(nums) { usd_set_color_from_nums(mut material.standard.color, nums) }
+        } else if attrName == "inputs:emissiveColor" || attrName == "inputs:emission_color" {
+            if numsOpt is .Some(nums) { usd_set_color_from_nums(mut material.standard.emissive, nums) }
+        } else if attrName == "inputs:specularColor" || attrName == "inputs:specular_color" {
+            if numsOpt is .Some(nums) { usd_set_color_from_nums(mut material.specularColor, nums) }
+        } else if attrName == "inputs:roughness" || attrName == "inputs:specular_roughness" {
+            material.standard.roughness = usd_attr_num(attrs, attrName.clone(), material.standard.roughness)
+        } else if attrName == "inputs:metallic" || attrName == "inputs:base_metalness" {
+            material.standard.metalness = usd_attr_num(attrs, attrName.clone(), material.standard.metalness)
+        }
+        let _ = v
+    }
+    return false
+}
+
+/// `_applyPreviewSurface(material, shaderPath)`.
+pub fn USDComposer._applyPreviewSurface(mut c: USDComposer, mut material: three.materials.MeshPhysicalMaterial, shaderPath: str) {
+    let attrs = c._getAttributes(shaderPath)
+    material.standard.roughness = 0.5
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:diffuseColor", "map", three.constants.SRGBColorSpace, false)
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:emissiveColor", "emissiveMap", three.constants.SRGBColorSpace, false)
+    if material.standard.emissiveMap is .Some(_) {
+        material.standard.emissive.set(1.0, 1.0, 1.0)
+    }
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:normal", "normalMap", three.constants.NoColorSpace, false)
+    let hasRough = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:roughness", "roughnessMap", three.constants.NoColorSpace, false)
+    if hasRough { material.standard.roughness = 1.0 }
+    let hasMetal = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:metallic", "metalnessMap", three.constants.NoColorSpace, false)
+    if hasMetal { material.standard.metalness = 1.0 }
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:occlusion", "aoMap", three.constants.NoColorSpace, false)
+    if usd_attr_num(attrs, "inputs:ior", 0.0) > 0.0 {
+        material.ior = usd_attr_num(attrs, "inputs:ior", 1.5)
+    }
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:specularColor", "specularColorMap", three.constants.SRGBColorSpace, false)
+    if usd_attr_num(attrs, "inputs:clearcoat", 0.0) > 0.0 {
+        material.clearcoat = usd_attr_num(attrs, "inputs:clearcoat", 0.0)
+    }
+    if usd_attr_num(attrs, "inputs:clearcoatRoughness", 0.0) > 0.0 {
+        material.clearcoatRoughness = usd_attr_num(attrs, "inputs:clearcoatRoughness", 0.0)
+    }
+    let opacityThreshold = usd_attr_num(attrs, "inputs:opacityThreshold", 0.0)
+    let hasOpacityConnection = usd_attr_has_connection(c, shaderPath, "inputs:opacity")
+    if hasOpacityConnection {
+        if opacityThreshold > 0.0 {
+            material.standard.material.alphaTest = opacityThreshold
+            material.standard.material.transparent = false
+        } else {
+            material.standard.material.transparent = true
+        }
+    } else {
+        let opacity = usd_attr_num(attrs, "inputs:opacity", 1.0)
+        if opacity < 1.0 {
+            material.standard.material.transparent = true
+            material.standard.material.opacity = opacity
+        }
+    }
+    let _ = c
+}
+
+/// `_applyOpenPBRSurface(material, shaderPath)`.
+pub fn USDComposer._applyOpenPBRSurface(mut c: USDComposer, mut material: three.materials.MeshPhysicalMaterial, shaderPath: str) {
+    let attrs = c._getAttributes(shaderPath)
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:base_color", "map", three.constants.SRGBColorSpace, true)
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:base_metalness", "metalnessMap", three.constants.NoColorSpace, true)
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:specular_roughness", "roughnessMap", three.constants.NoColorSpace, true)
+    let hasEmissionMap = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:emission_color", "emissiveMap", three.constants.SRGBColorSpace, true)
+    let emissionLuminance = usd_attr_num(attrs, "inputs:emission_luminance", 0.0)
+    if emissionLuminance > 0.0 {
+        if hasEmissionMap {
+            material.standard.emissiveIntensity = emissionLuminance
+        } else {
+            material.standard.emissive.multiplyScalar(emissionLuminance)
+        }
+    }
+    let transmissionWeight = usd_attr_num(attrs, "inputs:transmission_weight", 0.0)
+    if transmissionWeight > 0.0 {
+        material.transmission = transmissionWeight
+        let depthOpt = usd_attr_nums(attrs, "inputs:transmission_depth")
+        if depthOpt is .Some(d) {
+            if d.len() > 0u64 {
+                material.thickness = d[0u64]
+                let tcOpt = usd_attr_nums(attrs, "inputs:transmission_color")
+                if tcOpt is .Some(tc) {
+                    if tc.len() >= 3u64 {
+                        material.attenuationColor.setRGB(tc[0u64], tc[1u64], tc[2u64], three.constants.LinearSRGBColorSpace)
+                        material.attenuationDistance = if d[0u64] != 0.0 { d[0u64] } else { 1.0 }
+                    }
+                }
+            }
+        }
+    }
+    let geometryOpacity = usd_attr_num(attrs, "inputs:geometry_opacity", 1.0)
+    if geometryOpacity < 1.0 {
+        material.standard.material.opacity = geometryOpacity
+        material.standard.material.transparent = true
+    }
+    if usd_attr_num(attrs, "inputs:specular_ior", 0.0) > 0.0 {
+        material.ior = usd_attr_num(attrs, "inputs:specular_ior", 1.5)
+    }
+    let coatWeight = usd_attr_num(attrs, "inputs:coat_weight", 0.0)
+    if coatWeight > 0.0 {
+        material.clearcoat = coatWeight
+        let coatRoughness = usd_attr_num(attrs, "inputs:coat_roughness", 0.0)
+        if coatRoughness > 0.0 { material.clearcoatRoughness = coatRoughness }
+    }
+    let thinFilmWeight = usd_attr_num(attrs, "inputs:thin_film_weight", 0.0)
+    if thinFilmWeight > 0.0 {
+        material.iridescence = thinFilmWeight
+        let thinFilmIOR = usd_attr_num(attrs, "inputs:thin_film_ior", 0.0)
+        if thinFilmIOR > 0.0 { material.iridescenceIOR = thinFilmIOR }
+        let tftOpt = usd_attr_nums(attrs, "inputs:thin_film_thickness")
+        if tftOpt is .Some(tft) {
+            if tft.len() > 0u64 {
+                let thicknessNm = tft[0u64] * 1000.0
+                material.iridescenceThicknessMinimum = thicknessNm
+                material.iridescenceThicknessMaximum = thicknessNm
+            }
+        }
+    }
+    if usd_attr_num(attrs, "inputs:specular_weight", -1.0) >= 0.0 {
+        material.specularIntensity = usd_attr_num(attrs, "inputs:specular_weight", 1.0)
+    }
+    let scOpt = usd_attr_nums(attrs, "inputs:specular_color")
+    if scOpt is .Some(sc) { usd_set_color_from_nums(mut material.specularColor, sc) }
+    let aniso = usd_attr_num(attrs, "inputs:specular_roughness_anisotropy", 0.0)
+    if aniso > 0.0 { material.anisotropy = aniso }
+    let _ = usd_apply_tex(mut material, c, shaderPath, attrs, "inputs:geometry_normal", "normalMap", three.constants.NoColorSpace, true)
+    let _ = c
+}
+
+/// `_applyMaterial(material, materialPath)`.
+pub fn USDComposer._applyMaterial(mut c: USDComposer, mut material: three.materials.MeshPhysicalMaterial, materialPath: str) {
+    let materialSpecOpt = c.specsByPath.get_cloned(materialPath)
+    if materialSpecOpt is .None { return }
+    let shaderPathsOpt = c.shadersByMaterialPath.get_cloned(materialPath)
+    if shaderPathsOpt is .None { return }
+    let shaderPaths = shaderPathsOpt ?? Vec.new<str>()
+    let i: u64 = 0u64
+    while i < shaderPaths.len() {
+        let path = shaderPaths[i].clone()
+        i += 1u64
+        let shaderAttrs = c._getAttributes(path)
+        let infoId = usd_attr_str(shaderAttrs, "info:id") ?? ""
+        if infoId == "UsdPreviewSurface" || infoId == "ND_UsdPreviewSurface_surfaceshader" {
+            c._applyPreviewSurface(mut material, path)
+        } else if infoId == "arnold:openpbr_surface" {
+            c._applyOpenPBRSurface(mut material, path)
+        }
+    }
+}
+
+fn usd_get_material_binding_spec(c: USDComposer, primPath: str) -> Option<UsdaSpec> {
+    let directPath = "${primPath}.material:binding"
+    let bindingOpt = c.specsByPath.get_cloned(directPath)
+    let mut_binding: Option<UsdaSpec> = if bindingOpt is .Some(_) { bindingOpt } else { .None }
+    // Variant overrides on ancestors are a documented gap.
+    let _ = &mut_binding
+    return mut_binding
+}
+
+/// `_getMaterialBindingTarget(primPath)`.
+pub fn USDComposer._getMaterialBindingTarget(c: USDComposer, primPath: str) -> Option<str> {
+    let parts = usd_split_path(primPath)
+    let mut_resolved: Option<UsdaSpec> = .None
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let ancestorPath = usd_path_join(parts, i + 1u64)
+        let bindingOpt = usd_get_material_binding_spec(c, ancestorPath)
+        if bindingOpt is .Some(binding) {
+            if binding.targetPaths.len() > 0u64 {
+                let mut_replace = true
+                if mut_resolved is .Some(res) {
+                    if res.bindMaterialAs == "strongerThanDescendants" { mut_replace = false }
+                }
+                if mut_replace { mut_resolved = .Some(binding) }
+            }
+        }
+        i += 1u64
+    }
+    if mut_resolved is .Some(res) {
+        if res.targetPaths.len() > 0u64 { return .Some(res.targetPaths[0u64].clone()) }
+    }
+    return .None
+}
+
+/// `_buildMaterial(meshPath, fields)`.
+pub fn USDComposer._buildMaterial(mut c: USDComposer, meshPath: str, attrs: std.Map<str, UsdaAttrValue>) -> three.materials.MeshPhysicalMaterial {
+    let material = three.materials.MeshPhysicalMaterial.new()
+    let mut_materialPath: Option<str> = .None
+    let bindingOpt = usd_attr_str(attrs, "material:binding")
+    if bindingOpt is .Some(b) { mut_materialPath = .Some(usd_strip_angle(b)) }
+    if mut_materialPath is .None {
+        mut_materialPath = c._getMaterialBindingTarget(meshPath)
+    }
+    if mut_materialPath is .None {
+        let prefix = "${meshPath}/"
+        let entries = c.specsByPath.entries()
+        let mut_paths = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let path = entries[i].0.clone()
+            let spec = entries[i].1.clone()
+            i += 1u64
+            if !usd_starts_with(path, prefix) { continue }
+            if !usd_ends_with(path, ".material:binding") { continue }
+            if spec.targetPaths.len() > 0u64 { mut_paths.push(spec.targetPaths[0u64].clone()) }
+        }
+        if mut_paths.len() > 0u64 {
+            let picked = usd_pick_best_material(c, mut_paths)
+            if picked is .Some(p) { mut_materialPath = .Some(p) }
+        }
+    }
+    if mut_materialPath is .None {
+        let meshParts = usd_split_path(meshPath)
+        if meshParts.len() > 0u64 {
+            let rootPath = "/${meshParts[0u64]}"
+            let matsOpt = c.materialsByRoot.get_cloned(rootPath)
+            if matsOpt is .Some(mats) {
+                let j: u64 = 0u64
+                while j < mats.len() {
+                    let path = mats[j].clone()
+                    if usd_starts_with(path, "${rootPath}/Looks/") || usd_starts_with(path, "${rootPath}/Materials/") {
+                        mut_materialPath = .Some(path)
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+        }
+    }
+    if mut_materialPath is .Some(mp) {
+        c._applyMaterial(mut material, mp)
+    }
+    return material
+}
+
+fn usd_pick_best_material(c: USDComposer, materialPaths: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    while i < materialPaths.len() {
+        let materialPath = materialPaths[i].clone()
+        i += 1u64
+        let shaderPathsOpt = c.shadersByMaterialPath.get_cloned(materialPath.clone())
+        if shaderPathsOpt is .Some(shaderPaths) {
+            let j: u64 = 0u64
+            while j < shaderPaths.len() {
+                let attrs = c._getAttributes(shaderPaths[j].clone())
+                j += 1u64
+                if (usd_attr_str(attrs, "info:id") ?? "") == "UsdUVTexture" {
+                    if usd_attr_str(attrs, "inputs:file") is .Some(_) { return .Some(materialPath) }
+                }
+            }
+        }
+    }
+    if materialPaths.len() > 0u64 { return .Some(materialPaths[0u64].clone()) }
+    return .None
+}
+
+/// `_buildMaterialForPath(materialPath)`.
+pub fn USDComposer._buildMaterialForPath(mut c: USDComposer, materialPath: Option<str>) -> three.materials.MeshPhysicalMaterial {
+    let material = three.materials.MeshPhysicalMaterial.new()
+    if materialPath is .Some(mp) { c._applyMaterial(mut material, mp) }
+    return material
+}
+
+// ---------------------------------------------------------------------------
+// Cameras / lights
+// ---------------------------------------------------------------------------
+
+fn usd_color_temperature(kelvin: f64) -> three.math.Color {
+    let temp = kelvin / 100.0
+    let mut_r: f64 = 1.0
+    let mut_g: f64 = 1.0
+    if temp <= 66.0 {
+        mut_g = 0.39008157876901960784 * std.f64.log(temp) - 0.63184144378862745098
+    } else {
+        mut_r = 1.29293618606274509804 * std.f64.pow(temp - 60.0, -0.1332047592)
+        mut_g = 1.12989086089529411765 * std.f64.pow(temp - 60.0, -0.0755148492)
+    }
+    let mut_b: f64 = 1.0
+    if temp >= 66.0 {
+        mut_b = 1.0
+    } else if temp <= 19.0 {
+        mut_b = 0.0
+    } else {
+        mut_b = 0.54320678911019607843 * std.f64.log(temp - 10.0) - 1.19625408914
+    }
+    let r = std.f64.min(std.f64.max(mut_r, 0.0), 1.0)
+    let g = std.f64.min(std.f64.max(mut_g, 0.0), 1.0)
+    let b = std.f64.min(std.f64.max(mut_b, 0.0), 1.0)
+    return three.math.Color.new(r, g, b)
+}
+
+/// `_buildCamera(path)` -> `UsdCamera` with the composed Perspective/Orthographic camera.
+pub fn USDComposer._buildCamera(c: USDComposer, path: str) -> UsdCamera {
+    let attrs = c._getAttributes(path)
+    let projection = usd_attr_str(attrs, "projection") ?? "perspective"
+    let clippingRange = usd_attr_nums(attrs, "clippingRange") ?? Vec.new<f64>()
+    let nearDefault = if clippingRange.len() >= 1u64 { clippingRange[0u64] } else { 1.0 }
+    let farDefault = if clippingRange.len() >= 2u64 { clippingRange[1u64] } else { 1000000.0 }
+    let near = std.f64.max(std.f64.EPSILON, nearDefault)
+    let far = std.f64.max(near + std.f64.EPSILON, farDefault)
+    let horizontalAperture = usd_attr_num(attrs, "horizontalAperture", 20.955)
+    let verticalAperture = usd_attr_num(attrs, "verticalAperture", 15.2908)
+    let horizontalApertureOffset = usd_attr_num(attrs, "horizontalApertureOffset", 0.0)
+    let verticalApertureOffset = usd_attr_num(attrs, "verticalApertureOffset", 0.0)
+    let focalLength = usd_attr_num(attrs, "focalLength", 50.0)
+    let focusDistance = usd_attr_num(attrs, "focusDistance", 0.0)
+    let mut_cam = UsdCamera { path: path.clone(), name: usd_last_segment(path), projection: projection.clone(), near, far }
+    if projection == "orthographic" {
+        let width = horizontalAperture / 10.0
+        let height = verticalAperture / 10.0
+        let offsetX = horizontalApertureOffset / 10.0
+        let offsetY = verticalApertureOffset / 10.0
+        let cam = three.cameras.OrthographicCamera.new(offsetX - width * 0.5, offsetX + width * 0.5, offsetY + height * 0.5, offsetY - height * 0.5, near, far)
+        mut_cam.orthographic = .Some(cam)
+    } else {
+        let safeVerticalAperture = std.f64.max(std.f64.EPSILON, verticalAperture)
+        let safeFocalLength = std.f64.max(std.f64.EPSILON, focalLength)
+        let aspect = horizontalAperture / safeVerticalAperture
+        let fov = 2.0 * std.f64.atan(safeVerticalAperture / (2.0 * safeFocalLength)) * 180.0 / std.f64.PI
+        let cam = three.cameras.PerspectiveCamera.new(fov, aspect, near, far)
+        cam.filmGauge = std.f64.max(horizontalAperture, verticalAperture)
+        cam.filmOffset = horizontalApertureOffset
+        cam.focus = focusDistance
+        cam.setFocalLength(safeFocalLength)
+        mut_cam.perspective = .Some(cam)
+    }
+    return mut_cam
+}
+
+/// `_buildLight(path, typeName)`.
+pub fn USDComposer._buildLight(c: USDComposer, path: str, typeName: str) -> UsdLight {
+    let attrs = c._getAttributes(path)
+    let intensity = usd_attr_num(attrs, "inputs:intensity", 1.0)
+    let baseColor = usd_attr_nums(attrs, "inputs:color") ?? Vec.new<f64>()
+    let mut_cr = 1.0
+    let mut_cg = 1.0
+    let mut_cb = 1.0
+    if baseColor.len() >= 3u64 {
+        mut_cr = baseColor[0u64]
+        mut_cg = baseColor[1u64]
+        mut_cb = baseColor[2u64]
+    }
+    let enableColorTemperature = usd_attr_num(attrs, "inputs:enableColorTemperature", 0.0) != 0.0
+    let colorTemperature = usd_attr_num(attrs, "inputs:colorTemperature", 6500.0)
+    let color = three.math.Color.new(mut_cr, mut_cg, mut_cb)
+    if enableColorTemperature {
+        let temp = usd_color_temperature(colorTemperature)
+        color.multiply(temp)
+    }
+    let mut_light = three.lights.Light.new(color.clone(), intensity)
+    let mut_kind = "point"
+    let mut_direction: Option<three.math.Vector3> = .None
+    if typeName == "DistantLight" {
+        mut_light.object.type = "DirectionalLight"
+        mut_kind = "directional"
+        mut_direction = .Some(three.math.Vector3.new(0.0, 0.0, -1.0))
+    } else if typeName == "SphereLight" {
+        let coneAngle = usd_attr_num(attrs, "inputs:shaping:cone:angle", 0.0)
+        if coneAngle > 0.0 {
+            mut_light.object.type = "SpotLight"
+            mut_kind = "spot"
+            mut_direction = .Some(three.math.Vector3.new(0.0, 0.0, -1.0))
+        } else {
+            mut_light.object.type = "PointLight"
+            mut_kind = "point"
+        }
+    } else if typeName == "RectLight" {
+        mut_light.object.type = "RectAreaLight"
+        mut_kind = "rect"
+    } else if typeName == "DiskLight" {
+        mut_light.object.type = "RectAreaLight"
+        mut_kind = "rect"
+    }
+    return UsdLight { path: path.clone(), name: usd_last_segment(path), typeName, kind: mut_kind, light: mut_light, direction: mut_direction }
+}
+
+// ---------------------------------------------------------------------------
+// Primitives
+// ---------------------------------------------------------------------------
+
+fn usd_build_geom_primitive(mut c: USDComposer, path: str, attrs: std.Map<str, UsdaAttrValue>, typeName: str) -> three.core.BufferGeometry {
+    let mut_geometry = three.core.BufferGeometry.new()
+    if typeName == "Cube" {
+        let size = usd_attr_num(attrs, "size", 2.0)
+        let bg = three.geometries.BoxGeometry.new(size, size, size, 1.0, 1.0, 1.0)
+        mut_geometry = bg.geometry
+    } else if typeName == "Sphere" {
+        let radius = usd_attr_num(attrs, "radius", 1.0)
+        let sg = three.geometries.SphereGeometry.new(radius, 32.0, 16.0, 0.0, 2.0 * std.f64.PI, 0.0, std.f64.PI)
+        mut_geometry = sg.geometry
+    } else if typeName == "Cylinder" {
+        let height = usd_attr_num(attrs, "height", 2.0)
+        let radius = usd_attr_num(attrs, "radius", 1.0)
+        let cg = three.geometries.CylinderGeometry.new(radius, radius, height, 32.0, 1.0, false, 0.0, 2.0 * std.f64.PI)
+        mut_geometry = cg.geometry
+    } else if typeName == "Cone" {
+        let height = usd_attr_num(attrs, "height", 2.0)
+        let radius = usd_attr_num(attrs, "radius", 1.0)
+        let cg = three.geometries.ConeGeometry.new(radius, height, 32.0, 1.0, false, 0.0, 2.0 * std.f64.PI)
+        mut_geometry = cg.geometry
+    } else if typeName == "Capsule" {
+        let height = usd_attr_num(attrs, "height", 1.0)
+        let radius = usd_attr_num(attrs, "radius", 0.5)
+        let cg = three.geometries.CapsuleGeometry.new(radius, height, 16.0, 32.0, 1.0)
+        mut_geometry = cg.geometry
+    }
+    let axis = usd_attr_str(attrs, "axis") ?? "Z"
+    if axis == "X" {
+        mut_geometry.rotateZ(-std.f64.PI / 2.0)
+    } else if axis == "Z" {
+        mut_geometry.rotateX(std.f64.PI / 2.0)
+    }
+    let _ = c
+    return mut_geometry
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchy
+// ---------------------------------------------------------------------------
+
+fn usd_apply_display_primvars(mut material: three.materials.MeshPhysicalMaterial, attrs: std.Map<str, UsdaAttrValue>, applyOpacity: bool) {
+    let displayColorOpt = usd_attr_nums(attrs, "primvars:displayColor")
+    if displayColorOpt is .Some(dc) {
+        if dc.len() >= 3u64 {
+            let col = material.standard.color
+            if col.r == 1.0 && col.g == 1.0 && col.b == 1.0 && material.standard.map is .None {
+                material.standard.color.setRGB(dc[0u64], dc[1u64], dc[2u64], three.constants.LinearSRGBColorSpace)
+            }
+        }
+    }
+    let displayOpacityOpt = usd_attr_nums(attrs, "primvars:displayOpacity")
+    if applyOpacity && displayOpacityOpt is .Some(dop) {
+        if dop.len() == 1u64 {
+            let opacity = dop[0u64]
+            if opacity < 1.0 && material.standard.material.opacity == 1.0 && material.standard.material.transparent == false {
+                material.standard.material.opacity = opacity
+                material.standard.material.transparent = true
+            }
+        }
+    }
+}
+
+fn usd_material_paths_to_strings(m: three.materials.MeshPhysicalMaterial) -> (str, str, str, str, str, str, str) {
+    let mut_map = ""
+    if m.standard.map is .Some(t) { mut_map = t.name.clone() }
+    let mut_norm = ""
+    if m.standard.normalMap is .Some(t) { mut_norm = t.name.clone() }
+    let mut_em = ""
+    if m.standard.emissiveMap is .Some(t) { mut_em = t.name.clone() }
+    let mut_rough = ""
+    if m.standard.roughnessMap is .Some(t) { mut_rough = t.name.clone() }
+    let mut_metal = ""
+    if m.standard.metalnessMap is .Some(t) { mut_metal = t.name.clone() }
+    let mut_ao = ""
+    if m.standard.aoMap is .Some(t) { mut_ao = t.name.clone() }
+    let mut_spec = ""
+    if m.specularColorMap is .Some(t) { mut_spec = t.name.clone() }
+    return (mut_map, mut_norm, mut_em, mut_rough, mut_metal, mut_ao, mut_spec)
+}
+
+fn usd_build_hierarchy(mut c: USDComposer, parentPath: str, depth: u64) -> Vec<three.core.Object3D> {
+    let out = Vec.new<three.core.Object3D>()
+    if depth > 64u64 { return out }
+    let entriesOpt = c.childrenByPath.get_cloned(parentPath)
+    if entriesOpt is .None { return out }
+    let entries = entriesOpt ?? Vec.new<UsdChildEntry>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let path = entries[i].path.clone()
+        i += 1u64
+        let specOpt = c.specsByPath.get_cloned(path.clone())
+        if specOpt is .None { continue }
+        let spec = specOpt ?? UsdaSpec {}
+        if spec.specType != USDA_SPEC_PRIM { continue }
+        let typeName = spec.typeName.clone()
+        let attrs = c._getAttributes(path.clone())
+        if typeName == "SkelRoot" {
+            let obj = three.core.Object3D.new_default()
+            obj.name = name.clone()
+            c.applyTransform(mut obj, spec.clone(), attrs)
+            obj.children = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            out.push(obj)
+        } else if typeName == "Skeleton" {
+            c.skeletonPaths.push(path.clone())
+            let kids = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            let k: u64 = 0u64
+            while k < kids.len() { out.push(kids[k]); k += 1u64 }
+        } else if typeName == "SkelAnimation" {
+        } else if typeName == "Mesh" || typeName == "GeomMesh" {
+            let geometry = c._buildGeometry(attrs)
+            let mut_material = c._buildMaterial(path.clone(), attrs)
+            usd_apply_display_primvars(mut mut_material, attrs, true)
+            let mut_flat = false
+            if geometry.hasAttribute("normal") == false {
+                mut_material.standard.flatShading = true
+                mut_flat = true
+            }
+            let paths = usd_material_paths_to_strings(mut_material)
+            let usdMesh = UsdMesh {
+                path: path.clone(),
+                name: name.clone(),
+                geometry,
+                physical: mut_material,
+                flatShading: mut_flat,
+                mapPath: paths.0,
+                normalMapPath: paths.1,
+                emissiveMapPath: paths.2,
+                roughnessMapPath: paths.3,
+                metalnessMapPath: paths.4,
+                aoMapPath: paths.5,
+                specularColorMapPath: paths.6
+            }
+            c.meshes.push(usdMesh)
+            let obj = three.core.Object3D.new_default()
+            obj.name = name.clone()
+            obj.type = "Mesh"
+            c.applyTransform(mut obj, spec.clone(), attrs)
+            obj.children = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            out.push(obj)
+        } else if typeName == "Camera" {
+            let mut_cam = c._buildCamera(path.clone())
+            mut_cam.name = name.clone()
+            c.cameras.push(mut_cam)
+            let obj = three.core.Object3D.new_default()
+            obj.name = name.clone()
+            obj.type = "Camera"
+            obj.isCamera = true
+            c.applyTransform(mut obj, spec.clone(), attrs)
+            obj.children = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            out.push(obj)
+        } else if typeName == "DistantLight" || typeName == "SphereLight" || typeName == "RectLight" || typeName == "DiskLight" {
+            let mut_light = c._buildLight(path.clone(), typeName.clone())
+            mut_light.name = name.clone()
+            c.lights.push(mut_light)
+            let obj = three.core.Object3D.new_default()
+            obj.name = name.clone()
+            obj.type = typeName.clone()
+            obj.isLight = true
+            c.applyTransform(mut obj, spec.clone(), attrs)
+            obj.children = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            out.push(obj)
+        } else if typeName == "Cube" || typeName == "Sphere" || typeName == "Cylinder" || typeName == "Cone" || typeName == "Capsule" {
+            let geometry = usd_build_geom_primitive(mut c, path.clone(), attrs, typeName.clone())
+            let mut_material = c._buildMaterial(path.clone(), attrs)
+            usd_apply_display_primvars(mut mut_material, attrs, true)
+            let paths = usd_material_paths_to_strings(mut_material)
+            let usdMesh = UsdMesh {
+                path: path.clone(),
+                name: name.clone(),
+                geometry,
+                physical: mut_material,
+                flatShading: false,
+                mapPath: paths.0,
+                normalMapPath: paths.1,
+                emissiveMapPath: paths.2,
+                roughnessMapPath: paths.3,
+                metalnessMapPath: paths.4,
+                aoMapPath: paths.5,
+                specularColorMapPath: paths.6
+            }
+            c.meshes.push(usdMesh)
+            let obj = three.core.Object3D.new_default()
+            obj.name = name.clone()
+            obj.type = "Mesh"
+            c.applyTransform(mut obj, spec.clone(), attrs)
+            obj.children = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            out.push(obj)
+        } else if typeName == "Material" || typeName == "Shader" || typeName == "GeomSubset" {
+        } else {
+            let obj = three.core.Object3D.new_default()
+            obj.name = name.clone()
+            c.applyTransform(mut obj, spec.clone(), attrs)
+            obj.children = usd_build_hierarchy(mut c, path.clone(), depth + 1u64)
+            out.push(obj)
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Compose
+// ---------------------------------------------------------------------------
+
+/// `compose(parsedData, basePath)`.
+pub fn USDComposer.compose(mut c: USDComposer, data: UsdaDocument, basePath: str) -> UsdScene {
+    c.specsByPath = data.specsByPath
+    c.basePath = basePath
+    c.meshes = Vec.new<UsdMesh>()
+    c.cameras = Vec.new<UsdCamera>()
+    c.lights = Vec.new<UsdLight>()
+    c.texturePromises = Vec.new<str>()
+    c.skeletonPaths = Vec.new<str>()
+    c.errors = Vec.new<str>()
+    c._buildIndexes()
+    let rootSpec = c.specsByPath.get_cloned("/") ?? UsdaSpec {}
+    let mut_fps = 24.0
+    if rootSpec.timeCodesPerSecond is .Some(t) { mut_fps = t }
+    else if rootSpec.framesPerSecond is .Some(f) { mut_fps = f }
+    c.fps = mut_fps
+    let group = three.objects.Group.new()
+    group.object.children = usd_build_hierarchy(mut c, "/", 0u64)
+    let mut_metersPerUnit = 1.0
+    if rootSpec.metersPerUnit is .Some(mpu) {
+        mut_metersPerUnit = mpu
+        if mpu != 1.0 { group.object.scale.setScalar(mpu) }
+    }
+    let mut_upAxis = rootSpec.upAxis.clone()
+    if mut_upAxis == "" { mut_upAxis = "Y" }
+    if rootSpec.upAxis == "Z" {
+        group.object.rotation.x = -std.f64.PI / 2.0
+        three.core.syncQuaternionFromEuler(mut group.object)
+    }
+    return UsdScene {
+        group,
+        meshes: c.meshes,
+        cameras: c.cameras,
+        lights: c.lights,
+        fps: mut_fps,
+        upAxis: mut_upAxis,
+        metersPerUnit: mut_metersPerUnit,
+        defaultPrim: rootSpec.defaultPrim.clone(),
+        texturePromises: c.texturePromises,
+        skeletonPaths: c.skeletonPaths,
+        animations: Vec.new<str>(),
+        errors: c.errors
+    }
+}
+
+/// `compose` with sibling documents available for external references
+/// (`assets[resolvedPath] = UsdaDocument`). External references are a documented gap:
+/// the asset map is stored but `@file@<prim>` arcs are not resolved yet.
+pub fn USDComposer.compose_external(
+    mut c: USDComposer,
+    data: UsdaDocument,
+    assets: std.Map<str, UsdaDocument>,
+    variantSelections: std.Map<str, str>,
+    basePath: str
+) -> UsdScene {
+    c.assets = assets
+    c.externalVariantSelections = variantSelections
+    return c.compose(data, basePath)
+}

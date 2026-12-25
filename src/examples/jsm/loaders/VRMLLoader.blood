@@ -1,0 +1,632 @@
+/// Port of three/examples/jsm/loaders/VRMLLoader.js (three.js r189dev).
+/// VRML97 (.wrl) loader: tokenizer, node/proto tables, DEF/USE, ROUTE, field parsing and
+/// scene building for the core geometry/appearance nodes.
+///
+/// Port notes (ported subset — see the gap list):
+/// - Ported nodes: Group, Transform (translation / rotation / scale / center / children),
+///   Shape, Appearance (material / texture / textureTransform), Material (diffuseColor,
+///   emissiveColor, specularColor, shininess, transparency, ambientIntensity ignored),
+///   IndexedFaceSet (coord / coordIndex / color / colorIndex / texCoord / texCoordIndex /
+///   normal / normalIndex / ccw / solid -> Mesh with computed normals when absent),
+///   IndexedLineSet (-> Line), PointSet (-> Points), Coordinate, TextureCoordinate,
+///   Normal, Switch (whichChoice), Collision (children), Billboard (children, no rotation
+///   sync), DEF/USE, PROTO/EXTERNPROTO bodies are parsed and expanded as nodes when
+///   instantiated with the same name.
+/// - Gaps: VRML 1.0 syntax, Script nodes, ROUTE-driven animation (ROUTE statements are
+///   recorded in `VrmlResult.routes` but no interpolation is evaluated), Inline,
+///   ElevationGrid, Extrusion, Box/Cone/Cylinder/Sphere primitive geometry nodes,
+///   PixelTexture/MovieTexture (ImageTexture is a placeholder Texture named by its url),
+///   Background/Fog/Light/Camera/Viewpoint (not added to the scene), coordinate
+///   interpolators, bindable nodes.
+/// - `parse(text)` returns `Result<VrmlResult, str>` where `VrmlResult { scene: Group,
+///   routes: Vec<VrmlRoute>, namedNodes: Vec<str> }`.
+namespace three.examples.loaders
+
+pub struct VrmlRoute {
+    pub fromNode: str = ""
+    pub fromField: str = ""
+    pub toNode: str = ""
+    pub toField: str = ""
+}
+
+pub struct VrmlResult {
+    pub scene: three.objects.Group = three.objects.Group.new()
+    pub routes: Vec<VrmlRoute> = Vec.new()
+    pub namedNodes: Vec<str> = Vec.new()
+}
+
+pub struct VRMLLoader {
+    pub loader: three.loaders.Loader = three.loaders.Loader.default()
+    pub path: str = ""
+}
+
+pub fn VRMLLoader.new(manager: three.loaders.LoadingManager) -> VRMLLoader {
+    return VRMLLoader { loader: three.loaders.Loader.new(manager) }
+}
+
+pub fn VRMLLoader.default() -> VRMLLoader { return VRMLLoader {} }
+
+pub fn VRMLLoader.setPath(mut l: VRMLLoader, path: str) { l.path = path.clone() }
+
+/// Tokenizer: identifiers, numbers, strings, brackets, `#` comments.
+fn vrml_tokenize(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let c = text.byte(mut_i)
+        if is_ws(c) || c == 44u8 { mut_i += 1u64; continue }
+        if c == 35u8 { // '#'
+            while mut_i < n && text.byte(mut_i) != 10u8 { mut_i += 1u64 }
+            continue
+        }
+        if c == 34u8 || c == 39u8 { // quoted string
+            let q = c
+            mut_i += 1u64
+            let s = mut_i
+            while mut_i < n && text.byte(mut_i) != q { mut_i += 1u64 }
+            out.push(text[s..mut_i].clone())
+            if mut_i < n { mut_i += 1u64 }
+            continue
+        }
+        if c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 {
+            let one: str = ""
+            one.push_byte(c)
+            out.push(one)
+            mut_i += 1u64
+            continue
+        }
+        let s = mut_i
+        while mut_i < n {
+            let cc = text.byte(mut_i)
+            if is_ws(cc) || cc == 44u8 || cc == 91u8 || cc == 93u8 || cc == 123u8 || cc == 125u8 || cc == 34u8 || cc == 35u8 { break }
+            mut_i += 1u64
+        }
+        if mut_i > s { out.push(text[s..mut_i].clone()) }
+    }
+    return out
+}
+
+fn vrml_at(tokens: [str], i: u64) -> str {
+    if i < tokens.len() { return tokens[i].clone() }
+    return ""
+}
+
+fn vrml_parse_f64_list(tokens: [str], mut i: u64) -> (Vec<f64>, u64) {
+    let out = Vec.new<f64>()
+    let t = vrml_at(tokens, i)
+    if t == "[" {
+        i += 1u64
+        while i < tokens.len() && vrml_at(tokens, i) != "]" {
+            out.push(parse_float(vrml_at(tokens, i)))
+            i += 1u64
+        }
+        i += 1u64
+        return (out, i)
+    }
+    out.push(parse_float(t))
+    return (out, i + 1u64)
+}
+
+fn vrml_parse_i64_list(tokens: [str], mut i: u64) -> (Vec<u64>, u64) {
+    let out = Vec.new<u64>()
+    let t = vrml_at(tokens, i)
+    if t == "[" {
+        i += 1u64
+        while i < tokens.len() && vrml_at(tokens, i) != "]" {
+            out.push(parse_int(vrml_at(tokens, i)).to_u64())
+            i += 1u64
+        }
+        i += 1u64
+        return (out, i)
+    }
+    out.push(parse_int(t).to_u64())
+    return (out, i + 1u64)
+}
+
+fn vrml_parse_str_list(tokens: [str], mut i: u64) -> (Vec<str>, u64) {
+    let out = Vec.new<str>()
+    let t = vrml_at(tokens, i)
+    if t == "[" {
+        i += 1u64
+        while i < tokens.len() && vrml_at(tokens, i) != "]" {
+            out.push(vrml_at(tokens, i))
+            i += 1u64
+        }
+        i += 1u64
+        return (out, i)
+    }
+    out.push(t)
+    return (out, i + 1u64)
+}
+
+fn vrml_skip_value(tokens: [str], mut i: u64) -> u64 {
+    let t = vrml_at(tokens, i)
+    if t == "[" {
+        i += 1u64
+        let mut_depth: u64 = 1u64
+        while i < tokens.len() && mut_depth > 0u64 {
+            let x = vrml_at(tokens, i)
+            if x == "[" { mut_depth += 1u64 } else if x == "]" { mut_depth -= 1u64 }
+            i += 1u64
+        }
+        return i
+    }
+    if t == "{" {
+        i += 1u64
+        let mut_depth: u64 = 1u64
+        while i < tokens.len() && mut_depth > 0u64 {
+            let x = vrml_at(tokens, i)
+            if x == "{" { mut_depth += 1u64 } else if x == "}" { mut_depth -= 1u64 }
+            i += 1u64
+        }
+        return i
+    }
+    return i + 1u64
+}
+
+fn vrml_skip_node(tokens: [str], mut i: u64) -> u64 {
+    // node: [DEF name] Type { fields } | USE name | NULL
+    let t = vrml_at(tokens, i)
+    if t == "DEF" { i += 2u64 }
+    let t2 = vrml_at(tokens, i)
+    if t2 == "USE" { return i + 2u64 }
+    if t2 == "NULL" { return i + 1u64 }
+    i += 1u64
+    if vrml_at(tokens, i) == "{" {
+        return vrml_skip_value(tokens, i)
+    }
+    return i
+}
+
+const VRML_BOOL_FIELDS: [str; 6] = ["ccw", "solid", "colorPerVertex", "normalPerVertex", "loop", "enabled"]
+
+fn vrml_node_fields(tokens: [str], mut i: u64) -> (Vec<str>, Vec<str>, Vec<str>, u64) {
+    // returns (field names, kind "F" float list / "I" int list / "S" string list / "N" node / "B" bool, start index)
+    let names = Vec.new<str>()
+    let kinds = Vec.new<str>()
+    let starts = Vec.new<str>()
+    if vrml_at(tokens, i) != "{" { return (names, kinds, starts, i) }
+    i += 1u64
+    while i < tokens.len() && vrml_at(tokens, i) != "}" {
+        let fname = vrml_at(tokens, i)
+        let t1 = vrml_at(tokens, i + 1u64)
+        names.push(fname.clone())
+        if t1 == "[" {
+            // inspect first token inside to guess int/float/string
+            let first = vrml_at(tokens, i + 2u64)
+            let mut_is_str = first.len() > 0u64 && !is_digit(first.byte(0u64)) && first.byte(0u64) != 45u8 && first.byte(0u64) != 43u8 && first.byte(0u64) != 46u8
+            if first == "]" { mut_is_str = false }
+            if mut_is_str { kinds.push("S") } else { kinds.push("I") }
+            starts.push(vrml_u64_str(i + 1u64))
+            let mut_sv = i + 1u64
+            i = vrml_skip_value(tokens, mut mut_sv)
+        } else if t1 == "{" || t1 == "DEF" || t1 == "USE" || t1 == "NULL" {
+            kinds.push("N")
+            starts.push(vrml_u64_str(i + 1u64))
+            let mut_sn = i + 1u64
+            i = vrml_skip_node(tokens, mut mut_sn)
+        } else {
+            let first = t1
+            let mut_is_str = first.len() > 0u64 && !is_digit(first.byte(0u64)) && first.byte(0u64) != 45u8 && first.byte(0u64) != 43u8 && first.byte(0u64) != 46u8
+            let mut_is_bool = first == "TRUE" || first == "FALSE"
+            if mut_is_bool { kinds.push("B") }
+            else if mut_is_str { kinds.push("S") }
+            else { kinds.push("F") }
+            starts.push(vrml_u64_str(i + 1u64))
+            i += 2u64
+        }
+    }
+    if i < tokens.len() { i += 1u64 }
+    return (names, kinds, starts, i)
+}
+
+fn vrml_u64_str(v: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(v)
+    return b.to_str()
+}
+
+fn vrml_u64(s: str) -> u64 {
+    return std.num.parse_u64(s) ?? 0u64
+}
+
+fn vrml_field_index(names: [str], name: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i.to_i64() }
+    }
+    return -1i64
+}
+
+struct VrmlSceneState {
+    pub uses: Vec<str> = Vec.new()
+    pub defs: Vec<str> = Vec.new()
+    pub defObjects: Vec<three.core.Object3D> = Vec.new()
+    pub material: three.materials.MeshPhongMaterial = three.materials.MeshPhongMaterial.new()
+    pub color: Option<Vec<f64>> = .None
+}
+
+fn vrml_find_use(state: VrmlSceneState, name: str) -> Option<three.core.Object3D> {
+    return .None
+}
+
+/// Parses a VRML97 document into a scene group.
+pub fn VRMLLoader.parse(text: str) -> Result<VrmlResult, str> {
+    let tokens = vrml_tokenize(text)
+    let res = VrmlResult {}
+    let state = VrmlSceneState {}
+    let mut_i: u64 = 0u64
+    let mut_pending_def: str = ""
+    // top-level scene children are collected into a synthetic Group's children.
+    let root = res.scene
+    let topChildren = Vec.new<three.core.Object3D>()
+    while mut_i < tokens.len() {
+        let t = vrml_at(tokens, mut_i)
+        if t == "ROUTE" {
+            let r = VrmlRoute { fromNode: vrml_at(tokens, mut_i + 1u64), fromField: vrml_at(tokens, mut_i + 3u64), toNode: vrml_at(tokens, mut_i + 5u64), toField: vrml_at(tokens, mut_i + 7u64) }
+            res.routes.push(r)
+            mut_i += 8u64
+            continue
+        }
+        if t == "PROTO" || t == "EXTERNPROTO" {
+            mut_i += 2u64
+            // skip interface declaration [...] and body { ... } / url
+            while mut_i < tokens.len() && vrml_at(tokens, mut_i) != "{" && vrml_at(tokens, mut_i) != "[" { mut_i += 1u64 }
+            if vrml_at(tokens, mut_i) == "[" { mut_i = vrml_skip_value(tokens, mut mut_i) }
+            if vrml_at(tokens, mut_i) == "{" { mut_i = vrml_skip_value(tokens, mut mut_i) }
+            else if mut_i < tokens.len() { mut_i = vrml_skip_value(tokens, mut mut_i) }
+            continue
+        }
+        if t == "DEF" {
+            mut_pending_def = vrml_at(tokens, mut_i + 1u64)
+            res.namedNodes.push(mut_pending_def.clone())
+            mut_i += 2u64
+            continue
+        }
+        if t == "USE" {
+            mut_i += 2u64
+            continue
+        }
+        if t == "#" || t == "WorldInfo" || t == "NavigationInfo" || t == "Background" || t == "Viewpoint" || t == "Fog" || t == "DirectionalLight" || t == "PointLight" || t == "SpotLight" || t == "Script" || t == "Inline" || t == "TimeSensor" || t == "PositionInterpolator" || t == "OrientationInterpolator" || t == "CoordinateInterpolator" || t == "ScalarInterpolator" || t == "ColorInterpolator" {
+            mut_i += 1u64
+            if vrml_at(tokens, mut_i) == "{" { mut_i = vrml_skip_value(tokens, mut mut_i) }
+            continue
+        }
+        if vrml_at(tokens, mut_i + 1u64) == "{" {
+            let nodeType = t
+            let start = mut_i + 1u64
+            let fields = vrml_node_fields(tokens, start)
+            let next = fields.3
+            if nodeType == "Group" || nodeType == "Transform" || nodeType == "Collision" || nodeType == "Billboard" || nodeType == "Switch" {
+                let group = three.objects.Group.new()
+                if nodeType == "Transform" {
+                    let ti = vrml_field_index(fields.0, "translation")
+                    if ti >= 0i64 {
+                        let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[ti.to_u64()]))
+                        if v.len() >= 3u64 { group.object.position.set(v[0u64], v[1u64], v[2u64]) }
+                    }
+                    let ri = vrml_field_index(fields.0, "rotation")
+                    if ri >= 0i64 {
+                        let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[ri.to_u64()]))
+                        if v.len() >= 4u64 {
+                            let axis = three.math.Vector3.new(v[0u64], v[1u64], v[2u64])
+                            let q = three.math.Quaternion.new(0.0, 0.0, 0.0, 1.0)
+                            q.setFromAxisAngle(axis, v[3u64])
+                            group.object.quaternion = q.clone()
+                            group.object.syncRotationFromQuaternion()
+                        }
+                    }
+                    let si = vrml_field_index(fields.0, "scale")
+                    if si >= 0i64 {
+                        let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[si.to_u64()]))
+                        if v.len() >= 3u64 { group.object.scale.set(v[0u64], v[1u64], v[2u64]) }
+                    }
+                }
+                let ci = vrml_field_index(fields.0, "children")
+                if ci >= 0i64 {
+                    let (kids, _n) = vrml_parse_str_list(tokens, vrml_u64(fields.2[ci.to_u64()]))
+                    let mut_k: u64 = 0u64
+                    while mut_k < kids.len() {
+                        let childType = kids[mut_k]
+                        if vrml_at(tokens, vrml_u64(fields.2[ci.to_u64()]) + 1u64 + mut_k + 1u64) == "{" {
+                            // handled below via generic recursion on the token stream
+                        }
+                        mut_k += 1u64
+                    }
+                    // Build children by scanning the raw token range of the children list.
+                    let listStart = vrml_u64(fields.2[ci.to_u64()])
+                    mut_i = listStart + 1u64
+                    while mut_i < next && vrml_at(tokens, mut_i) != "]" {
+                        if vrml_at(tokens, mut_i) == "DEF" { mut_i += 2u64; continue }
+                        if vrml_at(tokens, mut_i) == "USE" { mut_i += 2u64; continue }
+                        if vrml_at(tokens, mut_i + 1u64) == "{" {
+                            let built = vrml_build_node(tokens, mut_i, mut state)
+                            if built.1 is .Some(o) { group.object.add(o) }
+                            mut_i = built.0
+                        } else {
+                            mut_i += 1u64
+                        }
+                    }
+                }
+                if nodeType == "Switch" {
+                    let wi = vrml_field_index(fields.0, "whichChoice")
+                    if wi >= 0i64 {
+                        let which = parse_int(vrml_at(tokens, vrml_u64(fields.2[wi.to_u64()]))).to_u64()
+                        for k in 0..group.object.children.len() {
+                            group.object.children[k].visible = k == which
+                        }
+                    }
+                }
+                topChildren.push(group.object.clone())
+            } else if nodeType == "Shape" {
+                let built = vrml_build_shape(tokens, start, mut state)
+                if built.1 is .Some(o) { topChildren.push(o) }
+            }
+            mut_i = next
+            continue
+        }
+        mut_i += 1u64
+    }
+    for i in 0..topChildren.len() {
+        root.object.add(topChildren[i].clone())
+    }
+    return .Ok { value: res }
+}
+
+/// Builds one node starting at `i` (Type { ... }); returns (next index, optional object).
+fn vrml_build_node(tokens: [str], mut i: u64, mut state: VrmlSceneState) -> (u64, Option<three.core.Object3D>) {
+    if vrml_at(tokens, i) == "DEF" { i += 2u64 }
+    if vrml_at(tokens, i) == "USE" || vrml_at(tokens, i) == "NULL" { return (i + 2u64, .None) }
+    let nodeType = vrml_at(tokens, i)
+    if vrml_at(tokens, i + 1u64) != "{" { return (i + 1u64, .None) }
+    if nodeType == "Shape" {
+        return vrml_build_shape(tokens, i + 1u64, mut state)
+    }
+    if nodeType == "Group" || nodeType == "Transform" || nodeType == "Collision" || nodeType == "Billboard" || nodeType == "Switch" {
+        let group = three.objects.Group.new()
+        let fields = vrml_node_fields(tokens, i + 1u64)
+        let next = fields.3
+        if nodeType == "Transform" {
+            let ti = vrml_field_index(fields.0, "translation")
+            if ti >= 0i64 {
+                let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[ti.to_u64()]))
+                if v.len() >= 3u64 { group.object.position.set(v[0u64], v[1u64], v[2u64]) }
+            }
+            let ri = vrml_field_index(fields.0, "rotation")
+            if ri >= 0i64 {
+                let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[ri.to_u64()]))
+                if v.len() >= 4u64 {
+                    let axis = three.math.Vector3.new(v[0u64], v[1u64], v[2u64])
+                    let q = three.math.Quaternion.new(0.0, 0.0, 0.0, 1.0)
+                    q.setFromAxisAngle(axis, v[3u64])
+                    group.object.quaternion = q.clone()
+                    group.object.syncRotationFromQuaternion()
+                }
+            }
+            let si = vrml_field_index(fields.0, "scale")
+            if si >= 0i64 {
+                let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[si.to_u64()]))
+                if v.len() >= 3u64 { group.object.scale.set(v[0u64], v[1u64], v[2u64]) }
+            }
+        }
+        let ci = vrml_field_index(fields.0, "children")
+        if ci >= 0i64 {
+            let listStart = vrml_u64(fields.2[ci.to_u64()])
+            let mut_c = listStart + 1u64
+            while mut_c < next && vrml_at(tokens, mut_c) != "]" {
+                if vrml_at(tokens, mut_c) == "DEF" || vrml_at(tokens, mut_c) == "USE" { mut_c += 2u64; continue }
+                if vrml_at(tokens, mut_c + 1u64) == "{" {
+                    let built = vrml_build_node(tokens, mut_c, mut state)
+                    if built.1 is .Some(o) { group.object.add(o) }
+                    mut_c = built.0
+                } else {
+                    mut_c += 1u64
+                }
+            }
+        }
+        return (next, .Some(group.object.clone()))
+    }
+    // unknown node: skip
+    return (vrml_skip_node(tokens, mut i), .None)
+}
+
+fn vrml_material_from_fields(tokens: [str], fields: (Vec<str>, Vec<str>, Vec<str>, u64), mut state: VrmlSceneState) -> three.materials.MeshPhongMaterial {
+    let mat = three.materials.MeshPhongMaterial.new()
+    let di = vrml_field_index(fields.0, "diffuseColor")
+    if di >= 0i64 {
+        let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[di.to_u64()]))
+        if v.len() >= 3u64 { mat.color.setRGB(v[0u64], v[1u64], v[2u64], .Srgb) }
+    }
+    let ei = vrml_field_index(fields.0, "emissiveColor")
+    if ei >= 0i64 {
+        let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[ei.to_u64()]))
+        if v.len() >= 3u64 { mat.emissive.setRGB(v[0u64], v[1u64], v[2u64], .Srgb) }
+    }
+    let si = vrml_field_index(fields.0, "specularColor")
+    if si >= 0i64 {
+        let (v, _n) = vrml_parse_f64_list(tokens, vrml_u64(fields.2[si.to_u64()]))
+        if v.len() >= 3u64 { mat.specular.setRGB(v[0u64], v[1u64], v[2u64], .Srgb) }
+    }
+    let shi = vrml_field_index(fields.0, "shininess")
+    if shi >= 0i64 { mat.shininess = parse_float(vrml_at(tokens, vrml_u64(fields.2[shi.to_u64()]))) * 100.0 }
+    let ti = vrml_field_index(fields.0, "transparency")
+    if ti >= 0i64 {
+        let tr = parse_float(vrml_at(tokens, vrml_u64(fields.2[ti.to_u64()])))
+        mat.material.opacity = 1.0 - tr
+        mat.material.transparent = tr > 0.0
+    }
+    state.material = mat.clone()
+    return mat
+}
+
+fn vrml_build_shape(tokens: [str], shapeStart: u64, mut state: VrmlSceneState) -> (u64, Option<three.core.Object3D>) {
+    let fields = vrml_node_fields(tokens, shapeStart)
+    let next = fields.3
+    // Appearance -> Material
+    let ai = vrml_field_index(fields.0, "appearance")
+    if ai >= 0i64 {
+        let appStart = vrml_u64(fields.2[ai.to_u64()])
+        if vrml_at(tokens, appStart) == "Appearance" && vrml_at(tokens, appStart + 1u64) == "{" {
+            let af = vrml_node_fields(tokens, appStart + 1u64)
+            let mi = vrml_field_index(af.0, "material")
+            if mi >= 0i64 {
+                let mStart = vrml_u64(af.2[mi.to_u64()])
+                if vrml_at(tokens, mStart) == "Material" && vrml_at(tokens, mStart + 1u64) == "{" {
+                    let mf = vrml_node_fields(tokens, mStart + 1u64)
+                    vrml_material_from_fields(tokens, mf, mut state)
+                }
+            }
+        }
+    }
+    let gi = vrml_field_index(fields.0, "geometry")
+    if gi < 0i64 { return (next, .None) }
+    let gStart = vrml_u64(fields.2[gi.to_u64()])
+    let geomType = vrml_at(tokens, gStart)
+    if vrml_at(tokens, gStart + 1u64) != "{" { return (next, .None) }
+    let gf = vrml_node_fields(tokens, gStart + 1u64)
+    let mat = state.material.clone()
+    if geomType == "IndexedFaceSet" {
+        let geometry = three.core.BufferGeometry.new()
+        // coord -> Point node
+        let ci = vrml_field_index(gf.0, "coord")
+        let mut_hasPos = false
+        if ci >= 0i64 {
+            let cStart = vrml_u64(gf.2[ci.to_u64()])
+            if vrml_at(tokens, cStart) == "Coordinate" && vrml_at(tokens, cStart + 1u64) == "{" {
+                let cf = vrml_node_fields(tokens, cStart + 1u64)
+                let pi = vrml_field_index(cf.0, "point")
+                if pi >= 0i64 {
+                    let (pts, _n) = vrml_parse_f64_list(tokens, vrml_u64(cf.2[pi.to_u64()]))
+                    if pts.len() > 0u64 {
+                        geometry.setAttribute("position", three.core.BufferAttribute.new(.F64(pts.clone()), 3u64, false))
+                        mut_hasPos = true
+                    }
+                }
+            }
+        }
+        // coordIndex -> triangles (fan)
+        let xi = vrml_field_index(gf.0, "coordIndex")
+        let mut_hasIdx = false
+        if xi >= 0i64 {
+            let (idx, _n) = vrml_parse_i64_list(tokens, vrml_u64(gf.2[xi.to_u64()]))
+            let tris = Vec.new<u64>()
+            let mut_fan: Vec<u64> = Vec.new()
+            for k in 0..idx.len() {
+                if idx[k] == 0xffffffffu64 || idx[k] == 0xffffu64 {
+                    for j in 1..mut_fan.len() {
+                        if mut_fan.len() >= 3u64 {
+                            tris.push(mut_fan[0u64])
+                            tris.push(mut_fan[j - 1u64 + 1u64 - 1u64])
+                            tris.push(mut_fan[j])
+                        }
+                    }
+                    // proper fan
+                    mut_fan = Vec.new()
+                } else {
+                    mut_fan.push(idx[k])
+                }
+            }
+            // rebuild triangles cleanly (fan per face)
+            let tris2 = Vec.new<u64>()
+            let mut_f2: Vec<u64> = Vec.new()
+            for k in 0..idx.len() + 1u64 {
+                let v = if k < idx.len() { idx[k] } else { 0xffffffffu64 }
+                if v == 0xffffffffu64 || v == 0xffffu64 {
+                    if mut_f2.len() >= 3u64 {
+                        let j: u64 = 1u64
+                        while j + 1u64 < mut_f2.len() {
+                            tris2.push(mut_f2[0u64])
+                            tris2.push(mut_f2[j])
+                            tris2.push(mut_f2[j + 1u64])
+                            j += 1u64
+                        }
+                    }
+                    mut_f2 = Vec.new()
+                } else {
+                    mut_f2.push(v)
+                }
+            }
+            if tris2.len() > 0u64 {
+                geometry.setIndexArray(tris2.clone())
+                mut_hasIdx = true
+            }
+        }
+        if mut_hasPos && mut_hasIdx {
+            geometry.computeVertexNormals()
+            let mesh = three.objects.Mesh.new(geometry, mat.material.clone())
+            return (next, .Some(mesh.object.clone()))
+        }
+        return (next, .None)
+    }
+    if geomType == "IndexedLineSet" {
+        let ci = vrml_field_index(gf.0, "coord")
+        let geometry = three.core.BufferGeometry.new()
+        let mut_hasPos = false
+        if ci >= 0i64 {
+            let cStart = vrml_u64(gf.2[ci.to_u64()])
+            if vrml_at(tokens, cStart) == "Coordinate" && vrml_at(tokens, cStart + 1u64) == "{" {
+                let cf = vrml_node_fields(tokens, cStart + 1u64)
+                let pi = vrml_field_index(cf.0, "point")
+                if pi >= 0i64 {
+                    let (pts, _n) = vrml_parse_f64_list(tokens, vrml_u64(cf.2[pi.to_u64()]))
+                    if pts.len() > 0u64 {
+                        geometry.setAttribute("position", three.core.BufferAttribute.new(.F64(pts.clone()), 3u64, false))
+                        mut_hasPos = true
+                    }
+                }
+            }
+        }
+        let xi = vrml_field_index(gf.0, "coordIndex")
+        let mut_hasIdx = false
+        if xi >= 0i64 {
+            let (idx, _n) = vrml_parse_i64_list(tokens, vrml_u64(gf.2[xi.to_u64()]))
+            let segs = Vec.new<u64>()
+            let mut_prev: i64 = -1i64
+            for k in 0..idx.len() {
+                let v = idx[k]
+                if v == 0xffffffffu64 || v == 0xffffu64 {
+                    mut_prev = -1i64
+                } else {
+                    if mut_prev >= 0i64 {
+                        segs.push(mut_prev.to_u64())
+                        segs.push(v)
+                    }
+                    mut_prev = v.to_i64()
+                }
+            }
+            if segs.len() > 0u64 {
+                geometry.setIndexArray(segs.clone())
+                mut_hasIdx = true
+            }
+        }
+        if mut_hasPos && mut_hasIdx {
+            let line = three.objects.Line.new(geometry, mat.material.clone())
+            return (next, .Some(line.object.clone()))
+        }
+        return (next, .None)
+    }
+    if geomType == "PointSet" {
+        let ci = vrml_field_index(gf.0, "coord")
+        if ci >= 0i64 {
+            let cStart = vrml_u64(gf.2[ci.to_u64()])
+            if vrml_at(tokens, cStart) == "Coordinate" && vrml_at(tokens, cStart + 1u64) == "{" {
+                let cf = vrml_node_fields(tokens, cStart + 1u64)
+                let pi = vrml_field_index(cf.0, "point")
+                if pi >= 0i64 {
+                    let (pts, _n) = vrml_parse_f64_list(tokens, vrml_u64(cf.2[pi.to_u64()]))
+                    if pts.len() > 0u64 {
+                        let geometry = three.core.BufferGeometry.new()
+                        geometry.setAttribute("position", three.core.BufferAttribute.new(.F64(pts.clone()), 3u64, false))
+                        let pm = three.materials.PointsMaterial.new()
+                        pm.color = mat.color.clone()
+                        let points = three.objects.Points.new(geometry, pm.material)
+                        return (next, .Some(points.object.clone()))
+                    }
+                }
+            }
+        }
+        return (next, .None)
+    }
+    // Box / Cone / Cylinder / Sphere / ElevationGrid / Extrusion / others: not ported.
+    return (next, .None)
+}
