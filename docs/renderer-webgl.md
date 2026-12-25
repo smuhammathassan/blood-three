@@ -318,8 +318,11 @@ WebGL renderer layer is:
   sources only upload when registered with their real `TextureRef` subtype (the
   registered cube alias is flat). `registerMaterialSlot` also flattens material maps
   to a base `Texture`.
-- **`scene.environment` PMREM** — see the dedicated section below: the renderer-side
-  PMREM generation step is not implemented and falls back to the source texture id.
+- **`scene.environment` PMREM** — implemented for equirectangular and cube environments
+  (see the dedicated section below). Remaining PMREM limits: `fromScene` does not capture
+  arbitrary scene geometry into the source cube target (blur + convolution passes run on
+  the allocated targets only), and `backgroundBlurriness > 0` blur generation
+  (`BackgroundBlurGenerator`) is still not run by the renderer.
 - **BatchedMesh** — `registerBatchedMesh` stores the batch ranges and textures, but
   batching matrix / indirect / color `DataArrayTexture` uploads are caller-supplied
   handles (`setBatchingTextures`); the port's `BatchedMesh` does not fill
@@ -340,30 +343,56 @@ WebGL renderer layer is:
   re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; only
   the recording stub (no real GL driver) has been exercised.
 
-### `scene.environment` / PMREM — what is missing
+### `scene.environment` / PMREM — implemented (w111)
 
-three.js `WebGLEnvironments.getPMREM(texture)` generates a `PMREMGenerator` cubeUV
-render target when the environment is an equirectangular or cube map that is not
-already a PMREM texture (or when a render-target texture's `pmremVersion` changed):
-it renders the source into a `WebGLCubeRenderTarget` (equirect → cube), then runs
-the PMREM blur/convolve passes into a `cubeUV` `WebGLRenderTarget` (half-float RGBA
-cube-UV 2D array texture with `CubeUVReflectionMapping`, mip chain and
-`isPMREMTexture = true`), and caches the target in `pmremMaps`.
+three.js `WebGLEnvironments.getPMREM(texture)` generates a PMREM cube render target
+when the environment is an equirectangular or cube map that is not already a PMREM
+texture (or when a render-target texture's `pmremVersion` changed): it renders the
+source into a `WebGLCubeRenderTarget` (equirect/cubemap copy pass), then runs the
+PMREM convolution passes into a cube render target with only the prefiltered mip
+levels (`maxLod = log2(size) - LOD_MIN`, `isPMREMTexture = true`, half-float RGBA,
+`CubeReflectionMapping`; note r189dev uses a cube render target with a mip chain
+sampled as `ENVMAP_TYPE_PMREM` (`envMapMaxLod` / `envMapSize`), not the older cubeUV
+2D-array layout), and caches the target in `pmremMaps`.
 
-What the Blood renderer does instead:
+What the Blood renderer does now:
 
-- `WebGLEnvironments.getPmrem` returns the plan (`.CreatePmremEquirect` /
-  `.CreatePmremCube` / `.ReusePmrem` / `.Source` / `.None`) without doing GPU work.
-- `resolveEnvironmentTextureId` returns the cached PMREM id when present, otherwise
-  falls back to the **source texture id** (`environmentTextureId == source.id`).
-- `renderBackground` counts that fallback in `WebGLPipeline.pmremFallbacks` and
-  pushes a `p.warnings` entry naming the missing step. The source texture is
-  uploaded and bound as-is (cube sampler for cube sources, 2D/equirect for
-  equirect sources) instead of a generated PMREM cubeUV array.
-- Not implemented: `PMREMGenerator` (its equirect→cube render, GGX/roughness blur
-  passes, cubeUV layout/mip packing, `fromScene`/`fromEquirectangular`/
-  `fromCubemap`), `WebGLRenderTarget` cube/array target allocation for PMREM,
-  `pmremVersion`-driven regeneration, `isPMREMTexture`/`CubeUVReflectionMapping`
-  tagging of the generated texture, `envMapMaxLod` / `envMapSize` for PMREM, and
-  `backgroundBlurriness > 0` blur generation (`BackgroundBlurGenerator`; the
-  `blurredMaps` cache is consulted but never populated by the renderer).
+- `src/extras/PMREMGenerator.blood` implements the real GPU pipeline on top of the
+  renderer pipeline / recording GL stub: `allocateTargetGpu`, `getSourceTargetGpu`,
+  `fromEquirectangularGpu`, `fromCubemapGpu`, `fromSceneGpu`, `applyPmremGpu`
+  (`PMREMGGXConvolution` for sharp levels, `PMREMGGXIntegration` for the last
+  `INTEGRATION_LEVELS` levels), `blurGpu` (`PMREMSphericalGaussianBlur`, two golden-angle
+  passes), `compileEquirectangularShaderGpu` / `compileCubemapShaderGpu`,
+  `disposeGpu`, plus the embedded GLSL for all five PMREM shaders and `cube_vert`.
+  Cube targets are allocated through `WebGLTextures.setupRenderTarget` (6 faces × mip
+  levels framebuffers); every pass draws the cube geometry into each face framebuffer
+  via `WebGLRenderer.drawFullscreenQuad`, so the GL stub records the shader sources,
+  framebuffer binds and draws.
+- `WebGLPipeline` owns `pmremGenerator`, `pmremTargets` (generated target descriptors),
+  `environmentTexture` (resolved sampler descriptor) and counters
+  `pmremGenerations` / `pmremDraws` / `pmremFramebufferBinds` / `pmremPasses`.
+- PMREM generation is **lazy**: `renderBackground` only generates when the current
+  render list has an environment-consuming material (Standard/Physical/Lambert/Phong
+  with no own `envMap`), matching three.js `environments.get(material.envMap ||
+  environment, usePMREM)`. `material.envMap` with an equirect/cube mapping on a
+  Standard/Physical material is also routed through the PMREM generator and cached in
+  `environments.pmremMaps`.
+- `getProgram` / `setProgram` sample the resolved PMREM texture (`isPMREMTexture = true`,
+  `isRenderTargetTexture = true`, `CubeReflectionMapping`, `envMapIsCube = false`,
+  `envMapMaxLod` = mip count − 1, `envMapSize` = face size), register its `TextureRef`
+  and bind the generated cube handle; the raw source id is never bound directly.
+- `pmremVersion`-driven regeneration reuses the cached PMREM target (same texture id)
+  when the source is a render-target texture whose `pmremVersion` changed.
+- `pmremFallbacks` stays 0 for equirectangular and cube sources (the counter remains
+  for future unsupported subtypes); the old "PMREMGenerator is not implemented"
+  warning is gone.
+
+Remaining gaps:
+
+- `PMREMGenerator.fromSceneGpu` performs the target allocation, optional blur and
+  convolution passes but does not capture arbitrary scene geometry through a CubeCamera
+  into the source cube target (the source target is not rendered with the scene).
+- `backgroundBlurriness > 0` blur generation (`BackgroundBlurGenerator`; the
+  `blurredMaps` cache is consulted but never populated by the renderer) is still not
+  run.
+- Only the recording GL stub (no real GL driver) has been exercised.

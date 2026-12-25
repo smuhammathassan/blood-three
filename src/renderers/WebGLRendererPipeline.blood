@@ -370,10 +370,25 @@ pub struct WebGLPipeline {
     pub backgroundDraw: three.webgl.BackgroundDraw = three.webgl.BackgroundDraw {}
     pub backgroundDraws: u64 = 0
     pub environmentTextureId: u64 = 0
+    /// Resolved `scene.environment` texture (generated PMREM cube texture, or the
+    /// source texture when no PMREM conversion applies). Used by `getProgram` /
+    /// `setProgram` so the material sampler binds the generated PMREM texture.
+    pub environmentTexture: Option<three.textures.Texture> = .None
+    /// Per-renderer PMREMGenerator (three.js `environments.pmremGenerator`).
+    pub pmremGenerator: Option<three.extras.PMREMGenerator> = .None
+    /// Synthetic id counter for PMREM render targets / materials.
+    pub pmremNextId: u64 = 0
+    /// Number of real PMREM generations performed (fromEquirectangular / fromCubemap).
+    pub pmremGenerations: u64 = 0
+    /// PMREM cube-face draws / framebuffer binds / pass count (recording stub counters).
+    pub pmremDraws: u64 = 0
+    pub pmremFramebufferBinds: u64 = 0
+    pub pmremPasses: u64 = 0
+    /// Generated PMREM targets keyed by generated texture id.
+    pub pmremTargets: std.Map<u64, three.extras.PMREMCubeTarget> = std.Map.new()
     /// Count of `scene.environment` resolutions that needed a PMREM generation step
     /// (`CreatePmremEquirect` / `CreatePmremCube`) and fell back to the source
-    /// texture id because the PMREM generator is not implemented (see
-    /// docs/renderer-webgl.md "scene.environment / PMREM").
+    /// texture id because the source subtype cannot be converted (cube DataTexture).
     pub pmremFallbacks: u64 = 0
     pub outputPasses: Vec<three.webgl.OutputPass> = Vec.new()
     pub outputPassesRun: u64 = 0
@@ -2564,25 +2579,33 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
         envMP.kind == .Lambert || envMP.kind == .Phong
     match envMP.envMap.clone() {
         .Some(me) => {
+            let resolved = pmremResolvedEnvTexture(p, me)
             view.envMap = true
             env.present = true
-            env.mapping = me.mapping
-            env.isPMREM = me.isPMREMTexture
-            env.maxLod = 0.0
-            env.size = me.source.width
-            p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(me)))
+            env.mapping = resolved.mapping
+            env.isPMREM = resolved.isPMREMTexture
+            env.maxLod = if resolved.isPMREMTexture && resolved.mipmaps.len() > 0u64 { (resolved.mipmaps.len() - 1u64).to_f64() } else { 0.0 }
+            env.size = resolved.source.width
+            p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(resolved)))
         }
         .None => {
             if envKindAllowed {
                 match scene.environment.clone() {
                     .Some(e) => {
+                        let resolved = pmremResolvedEnvTexture(p, copyTextureOwned(e))
+                        match p.environmentTexture.clone() {
+                            .Some(et) => {
+                                if p.environmentTextureId != 0u64 && et.id == p.environmentTextureId { resolved = copyTextureOwned(et) }
+                            }
+                            .None => {}
+                        }
                         view.envMap = true
                         env.present = true
-                        env.mapping = e.mapping
-                        env.isPMREM = e.isPMREMTexture
-                        env.maxLod = 0.0
-                        env.size = e.source.width
-                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(e)))
+                        env.mapping = resolved.mapping
+                        env.isPMREM = resolved.isPMREMTexture
+                        env.maxLod = if resolved.isPMREMTexture && resolved.mipmaps.len() > 0u64 { (resolved.mipmaps.len() - 1u64).to_f64() } else { 0.0 }
+                        env.size = resolved.source.width
+                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(resolved)))
                     }
                     .None => {}
                 }
@@ -3548,16 +3571,25 @@ pub fn WebGLRenderer.setProgram(
                 match scene.environment.clone() {
                     .Some(e) => {
                         let eOwned = copyTextureOwned(e)
-                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(eOwned)))
-                        mutMP.envMapIsCube = three.webgl.isCubeMapping(eOwned.mapping) && eOwned.isRenderTargetTexture == false
-                        mutMP.envMap = .Some(eOwned)
+                        let envTex = pmremResolvedEnvTexture(p, copyTextureOwned(eOwned))
+                        match p.environmentTexture.clone() {
+                            .Some(et) => {
+                                if p.environmentTextureId != 0u64 && et.id == p.environmentTextureId { envTex = copyTextureOwned(et) }
+                            }
+                            .None => {}
+                        }
+                        p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(envTex)))
+                        mutMP.envMapIsCube = three.webgl.isCubeMapping(envTex.mapping) && envTex.isRenderTargetTexture == false
+                        mutMP.envMap = .Some(envTex)
                         mutMP.envMapRotation = scene.environmentRotation.clone()
                         mutMP.envMapIntensity = scene.environmentIntensity
                     }
                     .None => {}
                 }
             } else if mutMP.envMap is .Some(me) {
-                mutMP.envMapIsCube = three.webgl.isCubeMapping(me.mapping) && me.isRenderTargetTexture == false
+                let envTex = pmremResolvedEnvTexture(p, copyTextureOwned(me))
+                mutMP.envMapIsCube = three.webgl.isCubeMapping(envTex.mapping) && envTex.isRenderTargetTexture == false
+                mutMP.envMap = .Some(envTex)
             }
             three.webgl.refreshMaterialUniforms(mut mutUniforms, mutMP, r._pixelRatio, r._height, transmissionRT)
         }
@@ -3799,6 +3831,198 @@ pub fn resolveEnvironmentTextureId(p: WebGLPipeline, move env: three.textures.Te
         .None => return 0u64,
     }
 }
+
+// ---------------------------------------------------------------------------
+// PMREM environment resolution / generation
+// ---------------------------------------------------------------------------
+
+/// True when the current render list contains a material that samples
+/// `scene.environment` (Standard / Physical / Lambert / Phong without its own envMap).
+pub fn pipelineHasEnvConsumer(p: WebGLPipeline) -> bool {
+    let listIdx = match p.currentRenderList {
+        .Some(i) => i
+        .None => return false
+    }
+    if listIdx >= p.renderLists.items.len() { return false }
+    let list = p.renderLists.items[listIdx]
+    let buckets = [list.opaque, list.transmissive, list.transparent]
+    for b in 0..3u64 {
+        let items = buckets[b]
+        for k in 0..items.len() {
+            let mid = items[k].material_id
+            match p.materialParamsIndex(mid) {
+                .Some(mi) => {
+                    let mp = p.materialParamsById[mi]
+                    let allowed = mp.kind == .Standard || mp.kind == .Physical || mp.kind == .Lambert || mp.kind == .Phong
+                    if allowed && mp.envMap is .None { return true }
+                }
+                .None => {}
+            }
+        }
+    }
+    return false
+}
+
+/// True when the current render list contains a Standard/Physical material with its own
+/// equirectangular / cube `envMap` (which three.js also converts through the PMREM generator).
+pub fn pipelineEnvMapSources(p: WebGLPipeline) -> Vec<three.textures.Texture> {
+    let out = Vec.new<three.textures.Texture>()
+    let listIdx = match p.currentRenderList {
+        .Some(i) => i
+        .None => return out
+    }
+    if listIdx >= p.renderLists.items.len() { return out }
+    let list = p.renderLists.items[listIdx]
+    let buckets = [list.opaque, list.transmissive, list.transparent]
+    for b in 0..3u64 {
+        let items = buckets[b]
+        for k in 0..items.len() {
+            let mid = items[k].material_id
+            match p.materialParamsIndex(mid) {
+                .Some(mi) => {
+                    let mp = p.materialParamsById[mi]
+                    let allowed = mp.kind == .Standard || mp.kind == .Physical
+                    if allowed {
+                        match mp.envMap.clone() {
+                            .Some(me) => {
+                                if three.webgl.isEquirectangularMapping(me.mapping) || three.webgl.isCubeMapping(me.mapping) {
+                                    let mutDup = false
+                                    for j in 0..out.len() {
+                                        if out[j].id == me.id { mutDup = true }
+                                    }
+                                    if !mutDup { out.push(copyTextureOwned(me)) }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    return out
+}
+
+/// Generate a PMREM target for `texture` when the environment plan asks for one and
+/// register it in `environments.pmremMaps` / `p.pmremTargets`. Returns the target when
+/// one was created or reused; `None` for Source / None / unsupported subtype.
+pub fn ensurePmremTarget(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    texture: three.textures.Texture
+) -> Option<three.extras.PMREMCubeTarget> needs { three.gl.Gl, three.webgl.TexGl } {
+    let src = copyTextureOwned(texture)
+    let plan = p.environments.getPmrem(.Some(copyTextureOwned(src)))
+    match plan {
+        .CreatePmremEquirect => {
+            let g = match p.pmremGenerator.clone() {
+                .Some(x) => x
+                .None => three.extras.PMREMGenerator.new("webgl-renderer")
+            }
+            let mutReuse: Option<three.extras.PMREMCubeTarget> = .None
+            match p.environments.pmremMaps.lookup(src.id) {
+                .Some(e) => {
+                    match p.pmremTargets.lookup(e.textureId) {
+                        .Some(t) => { mutReuse = .Some(three.extras.pmremCopyCubeTarget(t)) }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let target = three.extras.PMREMGenerator.fromEquirectangularGpu(mut g, mut r, mut p, copyTextureOwned(src), mutReuse)
+            p.pmremGenerator = .Some(g)
+            p.pmremTargets.insert(target.textureId, three.extras.pmremCopyCubeTarget(target))
+            p.environments.registerPmrem(src.id, target.textureId, src.pmremVersion)
+            p.pmremGenerations += 1u64
+            return .Some(target)
+        }
+        .CreatePmremCube => {
+            let g = match p.pmremGenerator.clone() {
+                .Some(x) => x
+                .None => three.extras.PMREMGenerator.new("webgl-renderer")
+            }
+            let mutReuse: Option<three.extras.PMREMCubeTarget> = .None
+            match p.environments.pmremMaps.lookup(src.id) {
+                .Some(e) => {
+                    match p.pmremTargets.lookup(e.textureId) {
+                        .Some(t) => { mutReuse = .Some(three.extras.pmremCopyCubeTarget(t)) }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let target = three.extras.PMREMGenerator.fromCubemapGpu(mut g, mut r, mut p, copyTextureOwned(src), mutReuse)
+            p.pmremGenerator = .Some(g)
+            p.pmremTargets.insert(target.textureId, three.extras.pmremCopyCubeTarget(target))
+            p.environments.registerPmrem(src.id, target.textureId, src.pmremVersion)
+            p.pmremGenerations += 1u64
+            return .Some(target)
+        }
+        .ReusePmrem(id) => {
+            match p.pmremTargets.lookup(id) {
+                .Some(t) => return .Some(three.extras.pmremCopyCubeTarget(t))
+                .None => return .None
+            }
+        }
+        _ => return .None
+    }
+}
+
+/// Texture descriptor for a cached PMREM texture id: the generated cube target's
+/// descriptor when known, otherwise a minimal PMREM cube alias (for callers that
+/// registered a PMREM id manually with `environments.registerPmrem`).
+pub fn pmremTextureAlias(p: WebGLPipeline, textureId: u64, source: three.textures.Texture) -> three.textures.Texture {
+    match p.pmremTargets.lookup(textureId) {
+        .Some(t) => return copyTextureOwned(t.texture)
+        .None => {}
+    }
+    let size = if source.source.width > 0.0 { source.source.width } else { 256.0 }
+    let alias = three.textures.Texture.default()
+    alias.id = textureId
+    alias.name = "PMREM"
+    alias.isPMREMTexture = true
+    alias.isRenderTargetTexture = true
+    alias.isCubeTexture = true
+    alias.mapping = three.constants.CubeReflectionMapping
+    alias.minFilter = three.constants.LinearMipmapLinearFilter
+    alias.generateMipmaps = false
+    alias.type = three.constants.HalfFloatType
+    alias.format = three.constants.RGBAFormat
+    alias.colorSpace = three.constants.LinearSRGBColorSpace.clone()
+    alias.flipY = false
+    alias.source.width = size
+    alias.source.height = size
+    alias.source.depth = 6.0
+    let imgs = Vec.new<three.textures.TextureSource>()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let s = three.textures.TextureSource.empty()
+        s.width = size
+        s.height = size
+        s.depth = 1.0
+        imgs.push(s)
+        i += 1u64
+    }
+    alias.cubeImages = imgs
+    return alias
+}
+
+/// Resolve a material / scene environment texture through the PMREM cache: returns the
+/// generated PMREM cube texture when `texture.id` has a `pmremMaps` entry, otherwise
+/// an owned copy of the source texture.
+pub fn pmremResolvedEnvTexture(p: WebGLPipeline, texture: three.textures.Texture) -> three.textures.Texture {
+    let owned = copyTextureOwned(texture)
+    match p.environments.pmremMaps.lookup(owned.id) {
+        .Some(e) => {
+            let alias = pmremTextureAlias(p, e.textureId, owned)
+            return alias
+        }
+        .None => {}
+    }
+    return owned
+}
+
 
 // ---------------------------------------------------------------------------
 // fullscreen draw helpers (VSM blur, background quad, output pass)
@@ -4095,36 +4319,69 @@ pub fn WebGLRenderer.renderBackground(mut r: WebGLRenderer, mut p: WebGLPipeline
         }
     }
     p.backgroundTextureId = mutResolvedId
-    // scene.environment -> PMREM resolution (three.js environments.get(environment, true))
+    // scene.environment -> PMREM resolution (three.js environments.get(environment, true)).
+    // PMREM generation is lazy: only when a material in the render list samples the
+    // environment (Standard / Physical / Lambert / Phong without its own envMap), matching
+    // three.js `environments.get(material.envMap || environment, usePMREM)`.
     p.environmentTextureId = 0u64
+    p.environmentTexture = .None
     match scene.environment.clone() {
         .Some(e) => {
             let envSourceId = e.id
             let envOwned = copyTextureOwned(e)
             p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(envOwned)))
             let envPlan = p.environments.getPmrem(.Some(copyTextureOwned(envOwned)))
-            p.environmentTextureId = resolveEnvironmentTextureId(p, envOwned)
             match envPlan {
-                .CreatePmremEquirect => {
-                    p.pmremFallbacks += 1u64
-                    p.warnings.push("WebGLRenderer: PMREMGenerator is not implemented; scene.environment equirectangular texture bound as source id ${p.environmentTextureId} instead of a generated PMREM cube render target")
+                .CreatePmremEquirect | .CreatePmremCube => {
+                    if pipelineHasEnvConsumer(p) {
+                        match ensurePmremTarget(mut r, mut p, copyTextureOwned(envOwned)) {
+                            .Some(target) => {
+                                p.environmentTextureId = target.textureId
+                                p.environmentTexture = .Some(copyTextureOwned(target.texture))
+                                p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(target.texture)))
+                            }
+                            .None => {
+                                // unsupported subtype: fall back to the source texture id
+                                p.environmentTextureId = envSourceId
+                                p.environmentTexture = .Some(copyTextureOwned(envOwned))
+                            }
+                        }
+                    } else {
+                        // No material consumes scene.environment: keep the source id as
+                        // the resolved environment (no PMREM passes are rendered).
+                        p.environmentTextureId = envSourceId
+                        p.environmentTexture = .Some(copyTextureOwned(envOwned))
+                    }
                 }
-                .CreatePmremCube => {
-                    p.pmremFallbacks += 1u64
-                    p.warnings.push("WebGLRenderer: PMREMGenerator is not implemented; scene.environment cube texture bound as source id ${p.environmentTextureId} instead of a generated PMREM cubeUV render target")
+                .ReusePmrem(id) => {
+                    p.environmentTextureId = id
+                    let alias = pmremTextureAlias(p, id, copyTextureOwned(envOwned))
+                    p.environmentTexture = .Some(copyTextureOwned(alias))
+                    p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(alias)))
                 }
-                _ => {}
-            }
-            if p.environmentTextureId != 0u64 && p.environmentTextureId != envSourceId {
-                let envAlias = three.textures.Texture.default()
-                envAlias.id = p.environmentTextureId
-                envAlias.name = "environment"
-                envAlias.mapping = three.constants.CubeReflectionMapping
-                envAlias.isRenderTargetTexture = true
-                p.registerTextureRef(three.webgl.TextureRef.from_texture(move envAlias))
+                .ReuseCube(id) => {
+                    p.environmentTextureId = id
+                }
+                .Source => {
+                    p.environmentTextureId = envSourceId
+                    p.environmentTexture = .Some(copyTextureOwned(envOwned))
+                }
+                .CreateCube => {
+                    p.environmentTextureId = envSourceId
+                    p.environmentTexture = .Some(copyTextureOwned(envOwned))
+                }
+                .None => {
+                    p.environmentTextureId = 0u64
+                }
             }
         }
         .None => {}
+    }
+    // material.envMap with an equirectangular / cube mapping: three.js also routes
+    // Standard/Physical material env maps through the PMREM generator.
+    let envMapSources = pipelineEnvMapSources(p)
+    for i in 0..envMapSources.len() {
+        let _ = ensurePmremTarget(mut r, mut p, copyTextureOwned(envMapSources[i]))
     }
     if mutHasTexture && mutResolvedId != 0u64 {
         match scene.backgroundTexture.clone() {

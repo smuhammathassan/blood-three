@@ -1,24 +1,22 @@
 /// Port of three/src/extras/PMREMGenerator.js (three.js r189dev).
 /// Prefiltered mipmapped radiance environment map generator (GGX + spherical Gaussian blur).
 ///
-/// Port notes (no WebGLRenderer yet):
-/// - The renderer, CubeCamera capture, shader materials and GLSL programs are GPU objects
-///   that do not exist in Blood yet. `PMREMGenerator` keeps the full public surface and the
-///   pure math of the three.js source, and represents GPU state with placeholders:
-///   `renderer: Option<str>` (renderer id), `CubeMaterial` descriptors, and the uniform
-///   values of the last pass (`ggxRoughness`, `ggxLodBias`, `integrationRoughness`,
-///   `integrationSourceLod`, `blurSigma`).
-/// - `fromScene(size, sigma, depthBuffer)` performs the size/source-target bookkeeping and
-///   returns a newly allocated `three.core.RenderTarget` of the right cube size; the scene
-///   capture (`CubeCamera.update`), the blur pass and `_applyPMREM` GPU renders are not
-///   executed (no renderer). `fromEquirectangular(width, height)` / `fromCubemap(width)`
-///   derive the cube size exactly as `_fromTexture` does and return the allocated target.
-/// - `_applyPMREM` runs its lod loop purely to compute the per-lod uniforms through
-///   `lodParams`; `_blur` records `blurSigma = min(sigma, PI) / sqrt(2)`.
-/// - `_allocateTarget`'s texture fields (`name = "PMREM"`, `isPMREMTexture`, mipmaps) belong
-///   to `three.textures.Texture`, which `RenderTarget` does not own yet; they are omitted.
-/// - GLSL sources for PMREMGGXConvolution / PMREMGGXIntegration / PMREMSphericalGaussianBlur
-///   are not embedded here.
+/// Port notes:
+/// - The pure methods (`fromScene`, `fromEquirectangular`, `fromCubemap`, `applyPMREM`,
+///   `blur`, `compile*Shader`, `dispose`) keep the original placeholder/bookkeeping
+///   surface (used by unit tests without a renderer).
+/// - The GPU methods (`fromEquirectangularGpu`, `fromCubemapGpu`, `fromSceneGpu`,
+///   `applyPmremGpu`, `blurGpu`, `allocateTargetGpu`, `getSourceTargetGpu`,
+///   `compileEquirectangularShaderGpu`, `compileCubemapShaderGpu`, `disposeGpu`) run the
+///   real PMREM passes through the WebGLRenderer pipeline: cube render targets allocated
+///   with `WebGLTextures.setupRenderTarget` (6 faces x mip levels), shader materials
+///   registered in the pipeline with the embedded PMREM GLSL, and cube-face draws into
+///   the per-face framebuffers via `drawFullscreenQuad` (recorded by the GL stub).
+/// - The PMREM result is an r189dev cube render target with only the prefiltered mip
+///   levels (`maxLod = log2(size) - LOD_MIN`, `isPMREMTexture = true`,
+///   `CubeReflectionMapping`), matching `WebGLCubeRenderTarget` semantics.
+/// - `fromSceneGpu` runs target allocation + optional blur + convolution, but the
+///   six-face capture of arbitrary scene geometry (CubeCamera.update) is not executed.
 namespace three.extras
 
 pub const PMREM_MIN_SIZE: f64 = 256.0
@@ -41,6 +39,46 @@ pub fn LodParams.new(roughness: f64, lodBias: f64, useIntegration: bool) -> LodP
     LodParams { roughness: roughness, lodBias: lodBias, useIntegration: useIntegration }
 }
 
+/// GPU allocation of a cube render target used by the PMREM pipeline.
+/// `renderTargetId` / `textureId` are synthetic pipeline ids; `texture` is the
+/// cube texture descriptor registered with `WebGLTextures` (isPMREMTexture + mip chain
+/// for the PMREM target, generateMipmaps for the source target).
+pub struct PMREMCubeTarget {
+    pub renderTargetId: u64 = 0
+    pub textureId: u64 = 0
+    pub width: f64 = 0.0
+    pub maxLod: u64 = 0
+    pub mipCount: u64 = 0
+    pub glTexture: u64 = 0
+    pub depthBuffer: bool = false
+    pub allocated: bool = false
+    pub isPMREM: bool = false
+    pub texture: three.textures.Texture = three.textures.Texture.default()
+}
+
+/// Owned deep copy of a PMREM cube target descriptor.
+pub fn pmremCopyCubeTarget(t: PMREMCubeTarget) -> PMREMCubeTarget {
+    let out = PMREMCubeTarget {}
+    out.renderTargetId = t.renderTargetId
+    out.textureId = t.textureId
+    out.width = t.width
+    out.maxLod = t.maxLod
+    out.mipCount = t.mipCount
+    out.glTexture = t.glTexture
+    out.depthBuffer = t.depthBuffer
+    out.allocated = t.allocated
+    out.isPMREM = t.isPMREM
+    out.texture = three.renderers.copyTextureOwned(t.texture)
+    return out
+}
+
+pub const PMREM_ID_BASE: u64 = 0x504D000000000000
+pub const PMREM_ID_KIND_TARGET: u64 = 1u64
+pub const PMREM_ID_KIND_MATERIAL: u64 = 2u64
+pub const PMREM_OBJECT_ID: u64 = 0x504D00000000F001
+pub const PMREM_CAMERA_ID: u64 = 0x504D00000000F002
+pub const PMREM_SCENE_ID: u64 = 0x504D00000000F003
+
 pub struct PMREMGenerator {
     pub renderer: Option<str> = .None
     pub cubeSize: f64 = 0.0
@@ -54,6 +92,19 @@ pub struct PMREMGenerator {
     pub integrationRoughness: f64 = 0.0
     pub integrationSourceLod: f64 = 0.0
     pub blurSigma: f64 = 0.0
+    // GPU state (three.js renderer-side fields)
+    pub sourceGpu: Option<PMREMCubeTarget> = .None
+    pub pmremGpu: Option<PMREMCubeTarget> = .None
+    pub ggxMaterialId: u64 = 0
+    pub integrationMaterialId: u64 = 0
+    pub blurMaterialId: u64 = 0
+    pub cubemapMaterialId: u64 = 0
+    pub equirectMaterialId: u64 = 0
+    pub sourceMapping: i64 = 0
+    pub sourceTextureId: u64 = 0
+    pub lastPassMaterialId: u64 = 0
+    pub lastPassLod: u64 = 0
+    pub lastPassTargetId: u64 = 0
 }
 
 /// three.js `new PMREMGenerator(renderer)`.
@@ -225,4 +276,739 @@ pub fn PMREMGenerator.dispose(mut g: PMREMGenerator) {
     g.ggxMaterial = .None
     g.integrationMaterial = .None
     CubeMapGenerator.dispose(mut g.cubeMapGenerator)
+}
+
+// ---------------------------------------------------------------------------
+// GPU implementation (WebGLRenderer pipeline / recording GL stub)
+// ---------------------------------------------------------------------------
+
+pub const PMREM_CUBE_VERTEX: str = r#"varying vec3 vWorldDirection;
+
+#include <common>
+
+void main() {
+
+	vWorldDirection = transformDirection( position, modelMatrix );
+
+	#include <begin_vertex>
+	#include <project_vertex>
+
+	gl_Position.z = gl_Position.w; // set z to camera.far
+
+}
+"#
+
+pub const PMREM_EQUIRECT_FRAGMENT: str = r#"
+// PMREMEquirectangularToCubemap
+varying vec3 vWorldDirection;
+
+uniform sampler2D envMap;
+
+#include <common>
+
+void main() {
+
+	// Average four subpixel samples to preserve small, bright features.
+	vec3 direction = normalize( vWorldDirection );
+	vec3 dx = dFdx( direction ) * 0.25;
+	vec3 dy = dFdy( direction ) * 0.25;
+
+	vec3 color = textureLod( envMap, equirectUv( normalize( direction - dx - dy ) ), 0.0 ).rgb;
+	color += textureLod( envMap, equirectUv( normalize( direction + dx - dy ) ), 0.0 ).rgb;
+	color += textureLod( envMap, equirectUv( normalize( direction - dx + dy ) ), 0.0 ).rgb;
+	color += textureLod( envMap, equirectUv( normalize( direction + dx + dy ) ), 0.0 ).rgb;
+	gl_FragColor = vec4( color * 0.25, 1.0 );
+
+}
+"#
+
+pub const PMREM_CUBEMAP_FRAGMENT: str = r#"
+// PMREMCubemapToCubemap
+varying vec3 vWorldDirection;
+
+uniform samplerCube envMap;
+uniform float flipEnvMap;
+
+void main() {
+
+	gl_FragColor = vec4( textureLod( envMap, vec3( flipEnvMap * vWorldDirection.x, vWorldDirection.yz ), 0.0 ).rgb, 1.0 );
+
+}
+"#
+
+pub const PMREM_GGX_FRAGMENT: str = r#"
+// PMREMGGXConvolution
+#define GGX_SAMPLES 256u
+
+varying vec3 vWorldDirection;
+
+uniform samplerCube envMap;
+uniform float roughness;
+uniform float lodBias;
+
+#include <common>
+
+// Van der Corput radical inverse
+float radicalInverse_VdC( uint bits ) {
+
+	bits = ( bits << 16u ) | ( bits >> 16u );
+	bits = ( ( bits & 0x55555555u ) << 1u ) | ( ( bits & 0xAAAAAAAAu ) >> 1u );
+	bits = ( ( bits & 0x33333333u ) << 2u ) | ( ( bits & 0xCCCCCCCCu ) >> 2u );
+	bits = ( ( bits & 0x0F0F0F0Fu ) << 4u ) | ( ( bits & 0xF0F0F0F0u ) >> 4u );
+	bits = ( ( bits & 0x00FF00FFu ) << 8u ) | ( ( bits & 0xFF00FF00u ) >> 8u );
+	return float( bits ) * 2.3283064365386963e-10;
+
+}
+
+// Hammersley sequence
+vec2 hammersley( uint i, uint N ) {
+
+	return vec2( float( i ) / float( N ), radicalInverse_VdC( i ) );
+
+}
+
+void main() {
+
+	vec3 N = normalize( vWorldDirection );
+
+	if ( roughness < 0.001 ) {
+
+		gl_FragColor = vec4( textureLod( envMap, N, 0.0 ).rgb, 1.0 );
+		return;
+
+	}
+
+	float alpha = roughness * roughness;
+	float alpha2 = alpha * alpha;
+
+	vec3 up = abs( N.z ) < 0.999 ? vec3( 0.0, 0.0, 1.0 ) : vec3( 1.0, 0.0, 0.0 );
+	vec3 tangent = normalize( cross( up, N ) );
+	vec3 bitangent = cross( N, tangent );
+
+	vec3 prefilteredColor = vec3( 0.0 );
+	float totalWeight = 0.0;
+
+	for ( uint i = 0u; i < GGX_SAMPLES; i ++ ) {
+
+		vec2 Xi = hammersley( i, GGX_SAMPLES );
+
+		float invQ = 1.0 / ( 1.0 - Xi.x + alpha2 * Xi.x );
+		float NdotL = ( 1.0 - Xi.x - alpha2 * Xi.x ) * invQ;
+
+		if ( NdotL > 0.0 ) {
+
+			float phi = 2.0 * PI * Xi.y;
+			float sinTheta = 2.0 * alpha * sqrt( Xi.x * ( 1.0 - Xi.x ) ) * invQ;
+			vec3 L = N * NdotL + ( tangent * cos( phi ) + bitangent * sin( phi ) ) * sinTheta;
+
+			float d = alpha2 * invQ;
+			float lod = max( log2( d ) + lodBias, 0.0 );
+
+			prefilteredColor += textureLod( envMap, L, lod ).rgb * NdotL;
+			totalWeight += NdotL;
+
+		}
+
+	}
+
+	gl_FragColor = vec4( prefilteredColor / totalWeight, 1.0 );
+
+}
+"#
+
+pub const PMREM_INTEGRATION_FRAGMENT: str = r#"
+// PMREMGGXIntegration
+varying vec3 vWorldDirection;
+
+uniform samplerCube envMap;
+uniform float roughness;
+uniform float sourceLod;
+uniform int sourceSize;
+
+void main() {
+
+	vec3 N = normalize( vWorldDirection );
+
+	float alpha = roughness * roughness;
+	float alpha2 = alpha * alpha;
+
+	float texelSize = 2.0 / float( sourceSize );
+
+	vec3 prefilteredColor = vec3( 0.0 );
+	float totalWeight = 0.0;
+
+	for ( int face = 0; face < 3; face ++ ) {
+
+		for ( int y = 0; y < sourceSize; y ++ ) {
+
+			for ( int x = 0; x < sourceSize; x ++ ) {
+
+				vec2 uv = ( vec2( x, y ) + 0.5 ) * texelSize - 1.0;
+				vec3 texelDirection = face == 0 ? vec3( 1.0, uv ) : ( face == 1 ? vec3( uv.x, 1.0, uv.y ) : vec3( uv, 1.0 ) );
+
+				float invDistance = inversesqrt( 1.0 + dot( uv, uv ) );
+				float NdotL = dot( N, texelDirection );
+				texelDirection *= NdotL < 0.0 ? - 1.0 : 1.0;
+				NdotL = abs( NdotL ) * invDistance;
+
+				float d = 1.0 + alpha2 + ( alpha2 - 1.0 ) * NdotL;
+				float weight = NdotL * invDistance * invDistance * invDistance / ( d * d );
+
+				prefilteredColor += textureLod( envMap, texelDirection, sourceLod ).rgb * weight;
+				totalWeight += weight;
+
+			}
+
+		}
+
+	}
+
+	gl_FragColor = vec4( prefilteredColor / totalWeight, 1.0 );
+
+}
+"#
+
+pub const PMREM_BLUR_FRAGMENT: str = r#"
+// PMREMSphericalGaussianBlur
+#define SAMPLES 20
+#define GOLDEN_ANGLE 2.39996322973
+
+varying vec3 vWorldDirection;
+
+uniform samplerCube envMap;
+uniform float sigma;
+
+#include <common>
+
+void main() {
+
+	vec3 outputDirection = normalize( vWorldDirection );
+
+	vec3 up = abs( outputDirection.z ) < 0.999 ? vec3( 0.0, 0.0, 1.0 ) : vec3( 1.0, 0.0, 0.0 );
+	vec3 tangent = normalize( cross( up, outputDirection ) );
+	vec3 bitangent = cross( outputDirection, tangent );
+
+	float thetaMax = min( 3.0 * sigma, PI );
+	float truncation = 1.0 - exp( - 0.5 * thetaMax * thetaMax / ( sigma * sigma ) );
+
+	vec3 accumColor = vec3( 0.0 );
+	float accumWeight = 0.0;
+
+	for ( int i = 0; i < SAMPLES; i ++ ) {
+
+		float stratum = ( float( i ) + 0.5 ) / float( SAMPLES );
+		float theta = sigma * sqrt( - 2.0 * log( 1.0 - stratum * truncation ) );
+		float phi = float( i ) * GOLDEN_ANGLE;
+
+		vec3 offset = cos( phi ) * tangent + sin( phi ) * bitangent;
+		vec3 sampleDirection = cos( theta ) * outputDirection + sin( theta ) * offset;
+
+		float weight = sin( theta ) / theta;
+
+		accumColor += weight * textureLod( envMap, sampleDirection, 0.0 ).rgb;
+		accumWeight += weight;
+
+	}
+
+	gl_FragColor = vec4( accumColor / accumWeight, 1.0 );
+
+}
+"#
+
+/// Allocate a synthetic pipeline id (targets / materials) from the pipeline counter.
+pub fn pmremAllocId(mut p: three.renderers.WebGLPipeline, kind: u64) -> u64 {
+    p.pmremNextId += 1u64
+    return PMREM_ID_BASE + kind * 0x1000000u64 + p.pmremNextId
+}
+
+/// Build the cube texture descriptor for a PMREM / source render target.
+pub fn pmremMakeCubeTexture(id: u64, name: str, size: f64, mipCount: u64, isPMREM: bool) -> three.textures.Texture {
+    let t = three.textures.Texture.default()
+    t.id = id
+    t.name = name.clone()
+    t.isCubeTexture = true
+    t.isRenderTargetTexture = true
+    t.isPMREMTexture = isPMREM
+    t.mapping = three.constants.CubeReflectionMapping
+    t.minFilter = three.constants.LinearMipmapLinearFilter
+    t.magFilter = three.constants.LinearFilter
+    t.generateMipmaps = !isPMREM
+    t.mipmapsAutoUpdate = true
+    t.type = three.constants.HalfFloatType
+    t.format = three.constants.RGBAFormat
+    t.colorSpace = three.constants.LinearSRGBColorSpace.clone()
+    t.flipY = false
+    t.source.width = size
+    t.source.height = size
+    t.source.depth = 6.0
+    let imgs = Vec.new<three.textures.TextureSource>()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let s = three.textures.TextureSource.empty()
+        s.width = size
+        s.height = size
+        s.depth = 1.0
+        imgs.push(s)
+        i += 1u64
+    }
+    t.cubeImages = imgs
+    if mipCount > 0u64 {
+        let lod: u64 = 0u64
+        while lod < mipCount {
+            let m = three.textures.CompressedTextureMipmap {}
+            m.width = size / std.f64.pow(2.0, lod.to_f64())
+            m.height = m.width
+            t.mipmaps.push(m)
+            lod += 1u64
+        }
+    }
+    return t
+}
+
+/// Allocate + register a cube render target view and run `WebGLTextures.setupRenderTarget`.
+pub fn pmremCreateCubeTargetGpu(mut p: three.renderers.WebGLPipeline, size: f64, mipCount: u64, isPMREM: bool, depthBuffer: bool) -> PMREMCubeTarget needs { three.webgl.TexGl } {
+    let rtId = pmremAllocId(mut p, PMREM_ID_KIND_TARGET)
+    let texId = pmremAllocId(mut p, PMREM_ID_KIND_TARGET)
+    let tex = pmremMakeCubeTexture(texId, if isPMREM { "PMREM" } else { "PMREM_SOURCE" }, size, mipCount, isPMREM)
+    let view = three.webgl.TextureRenderTarget {}
+    view.id = rtId
+    view.width = size
+    view.height = size
+    view.depth = 1.0
+    view.isCube = true
+    view.depthBuffer = depthBuffer
+    view.stencilBuffer = false
+    view.samples = 0u64
+    view.textures.push(three.webgl.TextureRef.from_texture(tex.clone()))
+    p.registerRenderTargetView(view.clone())
+    let textures = p.textures
+    textures.setupRenderTarget(view)
+    p.textures = textures
+    let mutGl = 0u64
+    match p.textures.properties.lookup(texId) {
+        .Some(tp) => { mutGl = tp.webglTexture }
+        .None => {}
+    }
+    let maxLod = if mipCount > 0u64 { mipCount - 1u64 } else { 0u64 }
+    return PMREMCubeTarget {
+        renderTargetId: rtId,
+        textureId: texId,
+        width: size,
+        maxLod: maxLod,
+        mipCount: mipCount,
+        glTexture: mutGl,
+        depthBuffer: depthBuffer,
+        allocated: true,
+        isPMREM: isPMREM,
+        texture: tex
+    }
+}
+
+/// three.js `_allocateTarget()`: cube target with only the prefiltered mip levels
+/// (`maxLod = log2(size) - LOD_MIN`), `isPMREMTexture = true`, `name = "PMREM"`.
+pub fn PMREMGenerator.allocateTargetGpu(mut g: PMREMGenerator, mut p: three.renderers.WebGLPipeline) -> PMREMCubeTarget needs { three.webgl.TexGl } {
+    let size = g.cubeSize
+    let mipCount = PMREMGenerator.mipLevelCount(g)
+    let target = pmremCreateCubeTargetGpu(mut p, size, mipCount, true, false)
+    g.pmremGpu = .Some(pmremCopyCubeTarget(target))
+    return target
+}
+
+/// three.js `_getSourceTarget(depthBuffer)`: shared source cube target (generateMipmaps,
+/// optional depth buffer), recreated when size / depthBuffer no longer match.
+pub fn PMREMGenerator.getSourceTargetGpu(mut g: PMREMGenerator, mut p: three.renderers.WebGLPipeline, depthBuffer: bool) -> PMREMCubeTarget needs { three.webgl.TexGl } {
+    let size = g.cubeSize
+    let mutNeeds = g.sourceGpu.is_none()
+    match g.sourceGpu {
+        .Some(st) => {
+            if st.width != size || (depthBuffer && !st.depthBuffer) { mutNeeds = true }
+        }
+        .None => {}
+    }
+    if mutNeeds {
+        match g.sourceGpu {
+            .Some(old) => {
+                let textures = p.textures
+                textures.deallocateRenderTarget(old.renderTargetId)
+                p.textures = textures
+            }
+            .None => {}
+        }
+        let target = pmremCreateCubeTargetGpu(mut p, size, 0u64, false, depthBuffer)
+        g.sourceGpu = .Some(pmremCopyCubeTarget(target))
+        let base = createCubeRenderTarget(size, true, depthBuffer)
+        g.sourceTarget = .Some(base)
+        return target
+    }
+    match g.sourceGpu {
+        .Some(st) => return pmremCopyCubeTarget(st)
+        .None => return pmremCreateCubeTargetGpu(mut p, size, 0u64, false, depthBuffer)
+    }
+}
+
+/// Update the uniforms of a registered pipeline shader material and request an upload.
+pub fn pmremUpdateMaterialUniforms(mut p: three.renderers.WebGLPipeline, id: u64, uniforms: std.Map<str, three.core.Uniform>) {
+    match p.shaderMaterialOf(id) {
+        .Some(sm) => {
+            let keys = uniforms.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let u = uniforms.get(k.clone()) ?? three.core.Uniform.new(k.clone(), .F64(0.0))
+                sm.uniforms.insert(k, three.core.Uniform.to_copy(u))
+            }
+            sm.uniformsNeedUpdate = true
+            p.upsertShaderMaterial(move sm)
+        }
+        .None => {}
+    }
+}
+
+priv fn pmremUniformF(name: str, v: f64) -> three.core.Uniform {
+    return three.core.Uniform.new(name.clone(), .F64(v))
+}
+
+priv fn pmremUniformI(name: str, v: i64) -> three.core.Uniform {
+    return three.core.Uniform.new(name.clone(), .I64(v))
+}
+
+priv fn pmremNewMaterial(mut p: three.renderers.WebGLPipeline, kind: u64, name: str, fragment: str, uniforms: std.Map<str, three.core.Uniform>) -> u64 {
+    let id = pmremAllocId(mut p, PMREM_ID_KIND_MATERIAL) + kind
+    let defines = std.Map.new<str, str>()
+    let sm = three.renderers.makePipelineShaderMaterial(
+        id, name, PMREM_CUBE_VERTEX, fragment, defines, uniforms,
+        three.constants.BackSide, false, false, false
+    )
+    p.upsertShaderMaterial(move sm)
+    return id
+}
+
+/// Create the equirectangular / cubemap copy materials if absent.
+pub fn PMREMGenerator.ensureCopyMaterials(mut g: PMREMGenerator, mut p: three.renderers.WebGLPipeline, mapping: i64, flipEnvMap: f64) {
+    if three.webgl.isCubeMapping(mapping) {
+        if g.cubemapMaterialId == 0u64 {
+            let u = std.Map.new<str, three.core.Uniform>()
+            u.insert("envMap", pmremUniformI("envMap", 0i64))
+            u.insert("flipEnvMap", pmremUniformF("flipEnvMap", flipEnvMap))
+            g.cubemapMaterialId = pmremNewMaterial(mut p, 2u64, "PMREMCubemapToCubemap", PMREM_CUBEMAP_FRAGMENT, u)
+        }
+        g.cubeMapGenerator.cubemapMaterial = .Some(three.extras.getCubemapMaterial(g.cubeMapGenerator.name))
+        g.cubeMapGenerator.flipEnvMap = flipEnvMap
+        g.cubeMapGenerator.lastMaterialKind = "cubemap"
+    } else {
+        if g.equirectMaterialId == 0u64 {
+            let u = std.Map.new<str, three.core.Uniform>()
+            u.insert("envMap", pmremUniformI("envMap", 0i64))
+            g.equirectMaterialId = pmremNewMaterial(mut p, 3u64, "PMREMEquirectangularToCubemap", PMREM_EQUIRECT_FRAGMENT, u)
+        }
+        g.cubeMapGenerator.equirectMaterial = .Some(three.extras.getEquirectMaterial(g.cubeMapGenerator.name))
+        g.cubeMapGenerator.lastMaterialKind = "equirect"
+    }
+}
+
+/// Create the GGX convolution + integration materials if absent.
+pub fn PMREMGenerator.ensurePmremMaterials(mut g: PMREMGenerator, mut p: three.renderers.WebGLPipeline) {
+    if g.ggxMaterialId == 0u64 {
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", pmremUniformI("envMap", 0i64))
+        u.insert("roughness", pmremUniformF("roughness", 0.0))
+        u.insert("lodBias", pmremUniformF("lodBias", 0.0))
+        g.ggxMaterialId = pmremNewMaterial(mut p, 4u64, "PMREMGGXConvolution", PMREM_GGX_FRAGMENT, u)
+        let ui = std.Map.new<str, three.core.Uniform>()
+        ui.insert("envMap", pmremUniformI("envMap", 0i64))
+        ui.insert("roughness", pmremUniformF("roughness", 0.0))
+        ui.insert("sourceLod", pmremUniformF("sourceLod", 0.0))
+        ui.insert("sourceSize", pmremUniformI("sourceSize", PMREM_INTEGRATION_SIZE.to_i64()))
+        g.integrationMaterialId = pmremNewMaterial(mut p, 5u64, "PMREMGGXIntegration", PMREM_INTEGRATION_FRAGMENT, ui)
+        g.ggxMaterial = .Some(createCubeMaterial("PMREMGGXConvolution", "pmrem_ggx"))
+        g.integrationMaterial = .Some(createCubeMaterial("PMREMGGXIntegration", "pmrem_ggx_integration"))
+    }
+}
+
+/// Create the spherical Gaussian blur material if absent.
+pub fn PMREMGenerator.ensureBlurMaterialGpu(mut g: PMREMGenerator, mut p: three.renderers.WebGLPipeline) {
+    if g.blurMaterialId == 0u64 {
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", pmremUniformI("envMap", 0i64))
+        u.insert("sigma", pmremUniformF("sigma", 0.0))
+        g.blurMaterialId = pmremNewMaterial(mut p, 6u64, "PMREMSphericalGaussianBlur", PMREM_BLUR_FRAGMENT, u)
+        g.blurMaterial = .Some(createCubeMaterial("PMREMSphericalGaussianBlur", "pmrem_blur"))
+    }
+}
+
+/// Render `materialId` into all six faces of `target` at mip level `lod`
+/// (three.js `_cubeMapGenerator.render(target, lod, material)` → CubeCamera update).
+pub fn PMREMGenerator.drawCubePass(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    target: PMREMCubeTarget,
+    lod: u64,
+    materialId: u64
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let geo = three.renderers.ensureBackgroundCubeGeometry()
+    let scene = three.scenes.Scene.new_default()
+    scene.object.id = PMREM_SCENE_ID
+    let cam = three.cameras.Camera.new()
+    cam.object.id = PMREM_CAMERA_ID
+    cam.projectionMatrix.identity()
+    cam.matrixWorldInverse.identity()
+    let obj = three.core.Object3D.new_default()
+    obj.id = PMREM_OBJECT_ID
+    obj.frustumCulled = false
+    let size = target.width / std.f64.pow(2.0, lod.to_f64())
+    let material = match p.materialIndex(materialId) {
+        .Some(i) => three.renderers.copyMaterial(p.materialsById[i])
+        .None => three.materials.Material.new()
+    }
+    let face: u64 = 0u64
+    while face < 6u64 {
+        let fb = three.webgl.WebGLTextures.getFramebuffer(p.textures, target.renderTargetId, face, lod)
+        p.pmremFramebufferBinds += 1u64
+        r.drawFullscreenQuad(mut p, geo.clone(), material.clone(), cam.clone(), scene.clone(), obj.clone(), fb, size, size)
+        p.pmremDraws += 1u64
+        face += 1u64
+    }
+    p.pmremPasses += 1u64
+    g.lastPassMaterialId = materialId
+    g.lastPassLod = lod
+    g.lastPassTargetId = target.renderTargetId
+    g.cubeMapGenerator.activeMipmapLevel = lod
+}
+
+/// Copy the source equirectangular / cubemap texture into the source cube target
+/// (`_cubeMapGenerator.fromTexture(texture, sourceTarget)`).
+pub fn PMREMGenerator.renderSourcePass(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    sourceTarget: PMREMCubeTarget
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let mapping = texture.mapping
+    let flip = if texture.isRenderTargetTexture { 1.0 } else { -1.0 }
+    PMREMGenerator.ensureCopyMaterials(mut g, mut p, mapping, flip)
+    // Register the source texture so the copy pass binds its real uploaded handle.
+    p.registerTextureRef(three.webgl.TextureRef.from_texture(three.renderers.copyTextureOwned(texture)))
+    g.sourceMapping = mapping
+    g.sourceTextureId = texture.id
+    g.cubeMapGenerator.envMapId = .Some(texture.id)
+    let mutMatId = 0u64
+    if three.webgl.isCubeMapping(mapping) {
+        mutMatId = g.cubemapMaterialId
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", pmremUniformI("envMap", texture.id.to_i64()))
+        u.insert("flipEnvMap", pmremUniformF("flipEnvMap", flip))
+        pmremUpdateMaterialUniforms(mut p, mutMatId, u)
+    } else {
+        mutMatId = g.equirectMaterialId
+        let u = std.Map.new<str, three.core.Uniform>()
+        u.insert("envMap", pmremUniformI("envMap", texture.id.to_i64()))
+        pmremUpdateMaterialUniforms(mut p, mutMatId, u)
+    }
+    PMREMGenerator.drawCubePass(mut g, mut r, mut p, sourceTarget, 0u64, mutMatId)
+}
+
+/// three.js `_applyPMREM(pmremTarget)`: walk every mip level of the PMREM target,
+/// selecting the GGX convolution material for the sharp levels and the integration
+/// material for the last INTEGRATION_LEVELS levels.
+pub fn PMREMGenerator.applyPmremGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    pmremTarget: PMREMCubeTarget
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    PMREMGenerator.ensurePmremMaterials(mut g, mut p)
+    let sourceTarget = match g.sourceGpu {
+        .Some(st) => pmremCopyCubeTarget(st)
+        .None => PMREMGenerator.getSourceTargetGpu(mut g, mut p, false)
+    }
+    g.integrationSourceLod = PMREMGenerator.integrationSourceLod(g)
+    let count = pmremTarget.mipCount
+    if count == 0u64 { return }
+    let maxLod = count - 1u64
+    let lod: u64 = 0u64
+    while lod <= maxLod {
+        let pr = PMREMGenerator.lodParams(g, lod, maxLod)
+        if pr.useIntegration {
+            g.integrationRoughness = pr.roughness
+            let u = std.Map.new<str, three.core.Uniform>()
+            u.insert("envMap", pmremUniformI("envMap", sourceTarget.textureId.to_i64()))
+            u.insert("roughness", pmremUniformF("roughness", pr.roughness))
+            u.insert("sourceLod", pmremUniformF("sourceLod", g.integrationSourceLod))
+            u.insert("sourceSize", pmremUniformI("sourceSize", PMREM_INTEGRATION_SIZE.to_i64()))
+            pmremUpdateMaterialUniforms(mut p, g.integrationMaterialId, u)
+            PMREMGenerator.drawCubePass(mut g, mut r, mut p, pmremTarget, lod, g.integrationMaterialId)
+        } else {
+            g.ggxRoughness = pr.roughness
+            g.ggxLodBias = pr.lodBias
+            let u = std.Map.new<str, three.core.Uniform>()
+            u.insert("envMap", pmremUniformI("envMap", sourceTarget.textureId.to_i64()))
+            u.insert("roughness", pmremUniformF("roughness", pr.roughness))
+            u.insert("lodBias", pmremUniformF("lodBias", pr.lodBias))
+            pmremUpdateMaterialUniforms(mut p, g.ggxMaterialId, u)
+            PMREMGenerator.drawCubePass(mut g, mut r, mut p, pmremTarget, lod, g.ggxMaterialId)
+        }
+        lod += 1u64
+    }
+}
+
+/// three.js `_blur(pmremTarget, sigma)`: two golden-angle spiral passes, level 0 of the
+/// PMREM target as the intermediate.
+pub fn PMREMGenerator.blurGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    pmremTarget: PMREMCubeTarget,
+    sigma: f64
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    PMREMGenerator.ensureBlurMaterialGpu(mut g, mut p)
+    let sourceTarget = match g.sourceGpu {
+        .Some(st) => pmremCopyCubeTarget(st)
+        .None => PMREMGenerator.getSourceTargetGpu(mut g, mut p, false)
+    }
+    g.blurSigma = PMREMGenerator.blurSigmaFor(sigma)
+    let u1 = std.Map.new<str, three.core.Uniform>()
+    u1.insert("sigma", pmremUniformF("sigma", g.blurSigma))
+    u1.insert("envMap", pmremUniformI("envMap", sourceTarget.textureId.to_i64()))
+    pmremUpdateMaterialUniforms(mut p, g.blurMaterialId, u1)
+    PMREMGenerator.drawCubePass(mut g, mut r, mut p, pmremTarget, 0u64, g.blurMaterialId)
+    let u2 = std.Map.new<str, three.core.Uniform>()
+    u2.insert("sigma", pmremUniformF("sigma", g.blurSigma))
+    u2.insert("envMap", pmremUniformI("envMap", pmremTarget.textureId.to_i64()))
+    pmremUpdateMaterialUniforms(mut p, g.blurMaterialId, u2)
+    PMREMGenerator.drawCubePass(mut g, mut r, mut p, sourceTarget, 0u64, g.blurMaterialId)
+}
+
+/// three.js `_fromTexture(texture, renderTarget)`: size from the texture mapping,
+/// allocate/reuse the PMREM target, copy the source into the source cube target and
+/// run the PMREM convolution passes.
+pub fn PMREMGenerator.fromTextureGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    reuseTarget: Option<PMREMCubeTarget>
+) -> PMREMCubeTarget needs { three.gl.Gl, three.webgl.TexGl } {
+    if three.webgl.isCubeMapping(texture.mapping) {
+        let faceWidth = if texture.cubeImages.len() == 0u64 { 0.0 } else { texture.cubeImages[0u64].width }
+        let w = if texture.cubeImages.len() == 0u64 { PMREM_MIN_SIZE } else { faceWidth }
+        PMREMGenerator.setSize(mut g, w)
+    } else {
+        PMREMGenerator.setSize(mut g, texture.source.width / 4.0)
+    }
+    let pmremTarget = PMREMCubeTarget {}
+    let mutReused = false
+    match reuseTarget {
+        .Some(old) => {
+            if old.width == g.cubeSize && old.allocated {
+                pmremTarget = pmremCopyCubeTarget(old)
+                g.pmremGpu = .Some(pmremCopyCubeTarget(pmremTarget))
+                mutReused = true
+            }
+        }
+        .None => {}
+    }
+    if !mutReused {
+        pmremTarget = PMREMGenerator.allocateTargetGpu(mut g, mut p)
+    }
+    let sourceTarget = PMREMGenerator.getSourceTargetGpu(mut g, mut p, false)
+    PMREMGenerator.renderSourcePass(mut g, mut r, mut p, texture, sourceTarget)
+    PMREMGenerator.applyPmremGpu(mut g, mut r, mut p, pmremTarget)
+    return pmremCopyCubeTarget(pmremTarget)
+}
+
+/// three.js `fromEquirectangular(equirectangular, renderTarget)` (GPU).
+pub fn PMREMGenerator.fromEquirectangularGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    reuseTarget: Option<PMREMCubeTarget>
+) -> PMREMCubeTarget needs { three.gl.Gl, three.webgl.TexGl } {
+    return PMREMGenerator.fromTextureGpu(mut g, mut r, mut p, texture, reuseTarget)
+}
+
+/// three.js `fromCubemap(cubemap, renderTarget)` (GPU).
+pub fn PMREMGenerator.fromCubemapGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    reuseTarget: Option<PMREMCubeTarget>
+) -> PMREMCubeTarget needs { three.gl.Gl, three.webgl.TexGl } {
+    return PMREMGenerator.fromTextureGpu(mut g, mut r, mut p, texture, reuseTarget)
+}
+
+/// three.js `fromScene(scene, sigma, near, far, options)` (GPU): allocates the PMREM +
+/// source targets, runs the optional spherical Gaussian blur and the PMREM convolution.
+/// The six-face capture of arbitrary scene geometry through a CubeCamera is not
+/// executed by the recording pipeline (the source target is cleared by the caller's
+/// render target state); equirectangular / cubemap environments use
+/// `fromEquirectangularGpu` / `fromCubemapGpu`.
+pub fn PMREMGenerator.fromSceneGpu(
+    mut g: PMREMGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    sigma: f64,
+    size: f64,
+    depthBuffer: bool
+) -> PMREMCubeTarget needs { three.gl.Gl, three.webgl.TexGl } {
+    PMREMGenerator.setSize(mut g, size)
+    let pmremTarget = PMREMGenerator.allocateTargetGpu(mut g, mut p)
+    let _sourceTarget = PMREMGenerator.getSourceTargetGpu(mut g, mut p, true)
+    if sigma > 0.0 {
+        PMREMGenerator.blurGpu(mut g, mut r, mut p, pmremTarget, sigma)
+    }
+    PMREMGenerator.applyPmremGpu(mut g, mut r, mut p, pmremTarget)
+    return pmremCopyCubeTarget(pmremTarget)
+}
+
+/// three.js `compileCubemapShader()` (GPU): creates + registers the cubemap copy
+/// material and compiles its program through `getProgram` (records shader sources).
+pub fn PMREMGenerator.compileCubemapShaderGpu(mut g: PMREMGenerator, mut r: three.renderers.WebGLRenderer, mut p: three.renderers.WebGLPipeline) needs { three.gl.Gl, three.webgl.TexGl } {
+    PMREMGenerator.ensureCopyMaterials(mut g, mut p, three.constants.CubeReflectionMapping, -1.0)
+    PMREMGenerator.compileMaterialGpu(mut r, mut p, g.cubemapMaterialId)
+}
+
+/// three.js `compileEquirectangularShader()` (GPU).
+pub fn PMREMGenerator.compileEquirectangularShaderGpu(mut g: PMREMGenerator, mut r: three.renderers.WebGLRenderer, mut p: three.renderers.WebGLPipeline) needs { three.gl.Gl, three.webgl.TexGl } {
+    PMREMGenerator.ensureCopyMaterials(mut g, mut p, three.constants.EquirectangularReflectionMapping, -1.0)
+    PMREMGenerator.compileMaterialGpu(mut r, mut p, g.equirectMaterialId)
+}
+
+priv fn PMREMGenerator.compileMaterialGpu(mut r: three.renderers.WebGLRenderer, mut p: three.renderers.WebGLPipeline, materialId: u64) needs { three.gl.Gl, three.webgl.TexGl } {
+    let material = match p.materialIndex(materialId) {
+        .Some(i) => three.renderers.copyMaterial(p.materialsById[i])
+        .None => three.materials.Material.new()
+    }
+    let geo = three.renderers.ensureBackgroundCubeGeometry()
+    let scene = three.scenes.Scene.new_default()
+    scene.object.id = PMREM_SCENE_ID
+    let obj = three.core.Object3D.new_default()
+    obj.id = PMREM_OBJECT_ID
+    obj.frustumCulled = false
+    let _ = r.getProgram(mut p, material, scene, obj, geo, p.flagsOfId(obj.id))
+}
+
+/// three.js `dispose()` (GPU): frees the source cube target, copy/PMREM/blur
+/// materials and the CubeMapGenerator materials.
+pub fn PMREMGenerator.disposeGpu(mut g: PMREMGenerator, mut p: three.renderers.WebGLPipeline) needs { three.gl.Gl, three.webgl.TexGl } {
+    match g.sourceGpu {
+        .Some(st) => {
+            let textures = p.textures
+            textures.deallocateRenderTarget(st.renderTargetId)
+            p.textures = textures
+        }
+        .None => {}
+    }
+    if g.sourceTarget is .Some(_) {
+        g.sourceTarget = .None
+    }
+    g.sourceGpu = .None
+    g.blurMaterialId = 0u64
+    g.ggxMaterialId = 0u64
+    g.integrationMaterialId = 0u64
+    g.cubemapMaterialId = 0u64
+    g.equirectMaterialId = 0u64
+    PMREMGenerator.dispose(mut g)
 }
