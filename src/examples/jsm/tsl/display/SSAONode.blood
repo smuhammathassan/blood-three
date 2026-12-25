@@ -105,18 +105,120 @@ pub fn SSAONode.update_camera(mut n: SSAONode, near: f64, far: f64, projection: 
     let _ = projectionInverse
 }
 
-/// `setup( builder )` — builds the AO and blur fragment graphs into `_aoMaterial` /
-/// `_blurMaterial` (renderer-owned materials) and returns `_textureNode`. The AO graph
-/// samples `depthNode` / `normalNode` over a 16-sample (uniform `samples`) hemisphere
-/// kernel with `radius`, `bias`, `intensity`, reconstructed view positions from the
-/// projection matrix inverse, and compares against the depth buffer; the blur graph is
-/// a separable blur of `_blurInput` along `_blurDirection` with `blurSharpness`.
+priv fn ssao_sample_depth(depth_tex: three.nodes.TextureNode, uv_node: three.nodes.Node, near: three.nodes.Node, far: three.nodes.Node) -> three.nodes.Node {
+    return three.nodes.projectionDepth(depth_tex.sample(uv_node).node.r(), near, far, false)
+}
+
+/// `setup( builder )` — builds the real TSL AO and blur fragment graphs into
+/// `_aoMaterial` / `_blurMaterial` and returns `_textureNode`:
+///   ao = Fn( () => {
+///     depth = sampleDepth( uv() ).toVar(); isBackgroundDepth( depth ).discard();
+///     viewPosition = getViewPosition( uv(), depth, projectionMatrixInverse ).toVar();
+///     viewNormal = normalNode.sample( uv() ).rgb.normalize().toVar();
+///     phi = interleavedGradientNoise( screenCoordinate ) * PI2;
+///     clipPosition = projectionMatrix * vec4( viewPosition, 1 );
+///     occlusion = 0;
+///     Loop( i = 0 .. samples ): offset = vogelDiskSample( i, samples, phi ) * radius;
+///       clipOffset = projectionMatrix * vec4( offset, 0, 0 );
+///       sampleUv = getScreenPositionFromClip( clipPosition + clipOffset );
+///       sampleViewPosition = getViewPosition( sampleUv, sampleDepth( sampleUv ), projectionMatrixInverse );
+///       v = sampleViewPosition - viewPosition; dist = length( v );
+///       cosAngle = dot( v, viewNormal ) / max( dist, 0.0001 );
+///       falloff = radius / ( radius + dist );
+///       occlusion += max( cosAngle - bias, 0 ) * falloff;
+///     return clamp( occlusion / samples * intensity, oneMinus, 0, 1 );
+///   } )
+///   blur = depthAwareBlurNode( _blurInput, depthNode, _blurDirection, cameraNear, cameraFar,
+///                              blurSharpness, radius )
+///
+/// Port notes: the JS `Loop` closure becomes a `NodeKind.Loop` whose `body` stack uses
+/// `expression_typed( "i", "int" )` as the loop index; the loop bound is the named
+/// uniform `ssaoSamples` (`int( ssaoSamples )`) because `LoopParam.end` is a plain GLSL
+/// string. Named vars (`ssaoDepth`, `ssaoViewPosition`, ...) are declared as stack items
+/// and referenced through `expression_typed` so the single-pass builder does not
+/// duplicate their subtrees.
 pub fn SSAONode.setup(mut n: SSAONode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
-    let _ = builder
-    let ao = three.nodes.float(1.0).sub(three.nodes.float(0.0)).toVar()
-    n._aoMaterial = .Some(ao)
-    let blurred = three.nodes.vec4(ao, ao, ao, ao)
-    n._blurMaterial = .Some(blurred)
+    let b = builder.clone()
+    b.set_shader_stage("fragment")
+    let uv_node = three.nodes.uv(0u64)
+    let depth_tex = three.nodes.texture_node_from_node(n.depthNode)
+    let normal_tex = three.nodes.texture_node_from_node(n.normalNode)
+    let near = n._cameraNear.clone()
+    let far = n._cameraFar.clone()
+    let proj = n._cameraProjectionMatrix.clone()
+    let proj_inv = n._cameraProjectionMatrixInverse.clone()
+    let radius = n.radius.clone()
+    let bias = n.bias.clone()
+    let intensity = n.intensity.clone()
+    let samples = three.nodes.uniform_set_name(n.samples.clone(), "ssaoSamples")
+
+    let outer = three.nodes.stack_node(.None)
+    // depth = sampleDepth( uvNode ).toVar()
+    outer = three.nodes.stack_add_to_stack(outer, ssao_sample_depth(depth_tex, uv_node, near, far).toVarName("ssaoDepth"), - 1i64)
+    let depth_ref = three.nodes.expression_typed("ssaoDepth", "float").node
+    // isBackgroundDepth( depth ).discard()
+    outer = three.nodes.stack_add_to_stack(outer, three.nodes.Discard(.Some(three.nodes.isBackgroundDepth(depth_ref, b))), - 1i64)
+    // viewPosition
+    let view_position = three.nodes.getViewPosition(uv_node, depth_ref, proj_inv, b)
+    outer = three.nodes.stack_add_to_stack(outer, view_position.toVarName("ssaoViewPosition"), - 1i64)
+    let view_pos_ref = three.nodes.expression_typed("ssaoViewPosition", "vec3").node
+    // viewNormal
+    let view_normal = normal_tex.sample(uv_node).node.rgb().normalize()
+    outer = three.nodes.stack_add_to_stack(outer, view_normal.toVarName("ssaoViewNormal"), - 1i64)
+    let view_normal_ref = three.nodes.expression_typed("ssaoViewNormal", "vec3").node
+    // phi = interleavedGradientNoise( screenCoordinate ) * PI2
+    let phi_node = three.nodes.interleavedGradientNoise(three.nodes.screenCoordinate(b)).mul(three.nodes.float(three.nodes.MathNode.PI2))
+    outer = three.nodes.stack_add_to_stack(outer, phi_node.toVarName("ssaoPhi"), - 1i64)
+    let phi_ref = three.nodes.expression_typed("ssaoPhi", "float").node
+    // clipPosition = projectionMatrix * vec4( viewPosition, 1.0 )
+    let clip_position = proj.mul(three.nodes.vec4_w(view_pos_ref, three.nodes.float(1.0)))
+    outer = three.nodes.stack_add_to_stack(outer, clip_position.toVarName("ssaoClipPosition"), - 1i64)
+    let clip_pos_ref = three.nodes.expression_typed("ssaoClipPosition", "vec4").node
+    // occlusion = float( 0 ).toVar()
+    outer = three.nodes.stack_add_to_stack(outer, three.nodes.float(0.0).toVarName("ssaoOcclusion"), - 1i64)
+    let occlusion_ref = three.nodes.expression_typed("ssaoOcclusion", "float").node
+
+    // Loop body
+    let i_node = three.nodes.expression_typed("i", "int").node
+    let body = three.nodes.stack_node(.None)
+    let offset = three.nodes.vogelDiskSample(i_node, samples, phi_ref).mul(radius)
+    body = three.nodes.stack_add_to_stack(body, offset.toVarName("ssaoOffset"), - 1i64)
+    let offset_ref = three.nodes.expression_typed("ssaoOffset", "vec2").node
+    let clip_offset = proj.mul(three.nodes.vec4_4(offset_ref.x(), offset_ref.y(), three.nodes.float(0.0), three.nodes.float(0.0)))
+    body = three.nodes.stack_add_to_stack(body, clip_offset.toVarName("ssaoClipOffset"), - 1i64)
+    let clip_offset_ref = three.nodes.expression_typed("ssaoClipOffset", "vec4").node
+    let sample_uv = three.nodes.getScreenPositionFromClip(clip_pos_ref.add(clip_offset_ref))
+    body = three.nodes.stack_add_to_stack(body, sample_uv.toVarName("ssaoSampleUv"), - 1i64)
+    let sample_uv_ref = three.nodes.expression_typed("ssaoSampleUv", "vec2").node
+    let sample_view_position = three.nodes.getViewPosition(sample_uv_ref, ssao_sample_depth(depth_tex, sample_uv_ref, near, far), proj_inv, b)
+    body = three.nodes.stack_add_to_stack(body, sample_view_position.toVarName("ssaoSampleViewPosition"), - 1i64)
+    let sample_view_ref = three.nodes.expression_typed("ssaoSampleViewPosition", "vec3").node
+    let v = sample_view_ref.sub(view_pos_ref)
+    body = three.nodes.stack_add_to_stack(body, v.toVarName("ssaoV"), - 1i64)
+    let v_ref = three.nodes.expression_typed("ssaoV", "vec3").node
+    let dist = v_ref.length()
+    body = three.nodes.stack_add_to_stack(body, dist.toVarName("ssaoDist"), - 1i64)
+    let dist_ref = three.nodes.expression_typed("ssaoDist", "float").node
+    let cos_angle = v_ref.dot(view_normal_ref).div(dist_ref.max(three.nodes.float(0.0001)))
+    body = three.nodes.stack_add_to_stack(body, cos_angle.toVarName("ssaoCosAngle"), - 1i64)
+    let cos_ref = three.nodes.expression_typed("ssaoCosAngle", "float").node
+    let falloff = radius.div(radius.add(dist_ref))
+    body = three.nodes.stack_add_to_stack(body, falloff.toVarName("ssaoFalloff"), - 1i64)
+    let falloff_ref = three.nodes.expression_typed("ssaoFalloff", "float").node
+    let occ_add = three.nodes.assign_node(occlusion_ref, occlusion_ref.add(cos_ref.sub(bias).max(three.nodes.float(0.0)).mul(falloff_ref)))
+    body = three.nodes.stack_add_to_stack(body, occ_add, - 1i64)
+    let params: Vec<three.nodes.LoopParam> = Vec.new()
+    params.push(three.nodes.LoopParam { type: "int", start: "0", end: "int( ssaoSamples )", condition: "<" })
+    let loop_node = three.nodes.Node.with_kind(.Loop { params, body: .Some(body) })
+    outer = three.nodes.stack_add_to_stack(outer, loop_node, - 1i64)
+
+    let ao_result = occlusion_ref.div(samples).mul(intensity).oneMinus().clamp(three.nodes.float(0.0), three.nodes.float(1.0))
+    let ao_node = three.nodes.stack_set_output(outer, ao_result)
+    n._aoMaterial = .Some(ao_node)
+
+    let blur_input = three.nodes.tsl_copy_texture_node(n._blurInput)
+    let blur_node = depthAwareBlurNode(blur_input, depth_tex, n._blurDirection.clone(), near, far, n.blurSharpness.clone(), radius)
+    n._blurMaterial = .Some(blur_node)
     return n._textureNode.clone()
 }
 
