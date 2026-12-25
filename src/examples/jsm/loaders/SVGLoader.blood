@@ -7,10 +7,15 @@
 ///   the minimal XML DOM in `XmlValue.blood` (`parse_xml`). `getElementById` for
 ///   `<use>` is resolved through an id map built from the whole tree; the source
 ///   node of each path (`userData.node`) is not stored, only its `id` (`node_id`).
-/// - CSS: `<style>` sheets are parsed by a small CSS rule parser (selectors `.class`,
-///   `#id`, `tag`, comma lists; declarations `prop: value`) instead of `node.sheet`.
-///   Inline `style="..."` attributes are parsed the same way. `@rules`, descendant
-///   selectors and specificity are not supported (gaps).
+/// - CSS: `<style>` sheets are parsed by a small CSS parser instead of `node.sheet`
+///   (no DOM). It supports comma-separated selector lists, compound selectors
+///   (`tag`, `#id`, `.class`, `[attr]`, `*`), descendant (`a b`) and child (`a > b`)
+///   combinators, and specificity ordering (inline `style` > `#id` > `.class`/attr >
+///   tag, later rule wins at equal specificity); `!important` is stripped. `@media` /
+///   `@supports` / `@layer` / `@container` blocks are descended into (their condition
+///   is ignored); other `@rules` (`@keyframes`, `@font-face`, `@import`, ...) are
+///   skipped. Sibling combinators (`+`, `~`) and pseudo-classes are not matched.
+///   Inline `style="..."` attributes are parsed the same way.
 /// - `parse(text) -> SvgData` never throws: malformed XML yields an empty result
 ///   (`try_parse(text) -> Result<SvgData, str>` exposes the parser error). The JS
 ///   `parseFloats` SyntaxError becomes "skip the offending character".
@@ -26,6 +31,19 @@
 ///   `SVGLoader.gradientTextureInfo(gradient, path, resolution) -> Option<SvgGradientInfo>`
 ///   and `createFillMaterial` falls back to the path's solid color for gradient fills.
 ///   `createStrokeMaterial` rejects gradient strokes like the JS code (warning only).
+///   When a path's fill is `url(#id)`, `SvgStyle.gradientFill` carries the resolved
+///   gradient descriptor (type, stops with offset/color/opacity, gradientTransform,
+///   coordinates); `svg_gradient_color_at(g, t)` / `svg_gradient_average_color(g)`
+///   give a vertex-color / solid-color approximation, and `path.color` is set to the
+///   average stop color. The canvas rasterization itself (`CanvasGradient` +
+///   `CanvasTexture`) has no Blood equivalent.
+/// - `SVGLoader.createShapesFromPath(style, path)` is a convenience on top of the JS
+///   `createShapes(shapePath)` (= `ShapePath.toShapes()`): it returns the fill shapes
+///   of a parsed `SvgPath` (`[]` when `fill: none`), with `fillRule` already applied
+///   by `toShapes()` and the transform already baked into `path.path` at parse time.
+///   `SVGLoader.createStrokeGeometriesFromPath(style, path, arcDivisions, minDistance)`
+///   tessellates stroke-only paths through `pointsToStroke` (one `BufferGeometry` per
+///   sub-path). `createShapes(shapePath)` keeps the three.js r189 signature.
 /// - `pointsToStroke` / `pointsToStrokeWithBuffers` are ported in full (round/bevel/
 ///   miter/miter-clip joins, butt/round/square caps, closed paths, duplicated-point
 ///   removal, clockwise triangle fix). The JS closures become functions on a
@@ -55,6 +73,16 @@ pub struct SvgStyle {
     pub strokeMiterLimit: f64 = 4.0
     pub visibility: Option<str> = .None
     pub display: Option<str> = .None
+    pub gradientFill: Option<SvgGradient> = .None
+}
+
+pub struct SvgCssRule {
+    pub selector: str = ""
+    pub specificity_id: u64 = 0u64
+    pub specificity_class: u64 = 0u64
+    pub specificity_tag: u64 = 0u64
+    pub order: u64 = 0u64
+    pub declarations: std.Map<str, str> = std.Map.new()
 }
 
 pub struct SvgGradientStop {
@@ -160,6 +188,8 @@ struct SvgParser {
     pub paths: Vec<SvgPath> = Vec.new()
     pub gradients: std.Map<str, SvgGradient> = std.Map.new()
     pub stylesheets: std.Map<str, std.Map<str, str>> = std.Map.new()
+    pub cssRules: Vec<SvgCssRule> = Vec.new()
+    pub ancestors: Vec<XmlElement> = Vec.new()
     pub transformStack: Vec<three.math.Matrix3> = Vec.new()
     pub currentTransform: three.math.Matrix3 = three.math.Matrix3.IDENTITY
     pub ids: std.Map<str, XmlElement> = std.Map.new()
@@ -1320,18 +1350,284 @@ fn svg_parse_declarations(body: str, mut out: std.Map<str, str>) {
     }
 }
 
-/// Parse a `<style>` sheet into `stylesheets[selector] = { prop: value }`.
-pub fn svg_parse_css(text: str, mut stylesheets: std.Map<str, std.Map<str, str>>) {
-    let mut_pos: u64 = 0u64
+fn svg_css_ws(ch: str) -> bool {
+    return ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+}
+
+fn svg_css_delim(ch: str) -> bool {
+    return svg_css_ws2(ch)
+}
+
+fn svg_css_ws2(ch: str) -> bool {
+    return svg_css_ws(ch) || ch == ">" || ch == "+" || ch == "~" || ch == ","
+}
+
+fn svg_strip_css_comments(text: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
     let n = text.len()
+    while i < n {
+        if i + 1u64 < n && svg_char_from(text, i) == "/" && svg_char_from(text, i + 1u64) == "*" {
+            let stop = text.find_from("*/", i + 2u64) ?? n
+            i = if stop < n { stop + 2u64 } else { n }
+        } else {
+            out = "${out}${svg_char_from(text, i)}"
+            i += 1u64
+        }
+    }
+    return out
+}
+
+fn svg_css_skip_block(text: str, openPos: u64) -> u64 {
+    let mut_depth: u64 = 0u64
+    let mut_i = openPos
+    let n = text.len()
+    while mut_i < n {
+        let ch = svg_char_from(text, mut_i)
+        if ch == "{" {
+            mut_depth += 1u64
+        } else if ch == "}" {
+            if mut_depth > 0u64 { mut_depth -= 1u64 }
+            if mut_depth == 0u64 { return mut_i + 1u64 }
+        }
+        mut_i += 1u64
+    }
+    return n
+}
+
+fn svg_ws_tokens(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && svg_css_ws(svg_char_from(s, i)) { i += 1u64 }
+        let start = i
+        while i < n && !svg_css_ws(svg_char_from(s, i)) { i += 1u64 }
+        if i > start { out.push(s[start..i]) }
+    }
+    return out
+}
+
+fn svg_has_class(el: XmlElement, cls: str) -> bool {
+    match el.attr("class") {
+        .Some(c) => {
+            let toks = svg_ws_tokens(c)
+            let i: u64 = 0u64
+            while i < toks.len() {
+                if toks[i] == cls { return true }
+                i += 1u64
+            }
+            return false
+        }
+        .None => return false
+    }
+}
+
+fn svg_selector_specificity(sel: str) -> [u64; 3] {
+    let mut_ids: u64 = 0u64
+    let mut_classes: u64 = 0u64
+    let mut_tags: u64 = 0u64
+    let n = sel.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let ch = svg_char_from(sel, mut_i)
+        if ch == "#" {
+            mut_ids += 1u64
+            mut_i += 1u64
+            while mut_i < n && !svg_css_delim(svg_char_from(sel, mut_i)) { mut_i += 1u64 }
+        } else if ch == "." {
+            mut_classes += 1u64
+            mut_i += 1u64
+            while mut_i < n && !svg_css_delim(svg_char_from(sel, mut_i)) { mut_i += 1u64 }
+        } else if ch == "[" {
+            mut_classes += 1u64
+            while mut_i < n && svg_char_from(sel, mut_i) != "]" { mut_i += 1u64 }
+            mut_i += 1u64
+        } else if ch == ":" {
+            mut_classes += 1u64
+            mut_i += 1u64
+            while mut_i < n && !svg_css_delim(svg_char_from(sel, mut_i)) && svg_char_from(sel, mut_i) != "(" { mut_i += 1u64 }
+            if mut_i < n && svg_char_from(sel, mut_i) == "(" {
+                while mut_i < n && svg_char_from(sel, mut_i) != ")" { mut_i += 1u64 }
+                mut_i += 1u64
+            }
+        } else if svg_css_delim(ch) || ch == "*" {
+            mut_i += 1u64
+        } else {
+            mut_tags += 1u64
+            while mut_i < n {
+                let c2 = svg_char_from(sel, mut_i)
+                if svg_css_delim(c2) || c2 == "." || c2 == "#" || c2 == "[" || c2 == ":" { break }
+                mut_i += 1u64
+            }
+        }
+    }
+    return [mut_ids, mut_classes, mut_tags]
+}
+
+fn svg_compound_matches(part: str, el: XmlElement) -> bool {
+    if part == "*" { return true }
+    let n = part.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let ch = svg_char_from(part, mut_i)
+        if ch == "#" {
+            let start = mut_i + 1u64
+            let mut_j = start
+            while mut_j < n {
+                let c2 = svg_char_from(part, mut_j)
+                if svg_css_delim(c2) || c2 == "." || c2 == "#" || c2 == "[" || c2 == ":" { break }
+                mut_j += 1u64
+            }
+            let id = part[start..mut_j]
+            let nodeId = el.attr("id") ?? ""
+            if nodeId != id { return false }
+            mut_i = mut_j
+        } else if ch == "." {
+            let start = mut_i + 1u64
+            let mut_j = start
+            while mut_j < n {
+                let c2 = svg_char_from(part, mut_j)
+                if svg_css_delim(c2) || c2 == "." || c2 == "#" || c2 == "[" || c2 == ":" { break }
+                mut_j += 1u64
+            }
+            if !svg_has_class(el, part[start..mut_j]) { return false }
+            mut_i = mut_j
+        } else if ch == "[" {
+            let start = mut_i + 1u64
+            let mut_j = start
+            while mut_j < n && svg_char_from(part, mut_j) != "]" { mut_j += 1u64 }
+            let inside = part[start..mut_j].trim()
+            let eq = inside.find("=") ?? 999999u64
+            if eq < inside.len() {
+                let name = inside[0u64..eq].trim()
+                let mut_val = inside[eq + 1u64..inside.len()].trim()
+                if mut_val.len() >= 2u64 && (mut_val.starts_with("\"") || mut_val.starts_with("'")) {
+                    mut_val = mut_val[1u64..mut_val.len() - 1u64]
+                }
+                match el.attr(name.clone()) {
+                    .Some(v) => {
+                        if v != mut_val { return false }
+                    }
+                    .None => { return false }
+                }
+            } else if inside.len() > 0u64 {
+                if !el.has_attr(inside.clone()) { return false }
+            }
+            mut_i = if mut_j < n { mut_j + 1u64 } else { n }
+        } else if ch == ":" {
+            return false
+        } else {
+            let start = mut_i
+            let mut_j = mut_i
+            while mut_j < n {
+                let c2 = svg_char_from(part, mut_j)
+                if svg_css_delim(c2) || c2 == "." || c2 == "#" || c2 == "[" || c2 == ":" { break }
+                mut_j += 1u64
+            }
+            let tag = part[start..mut_j]
+            if tag != "*" && tag != el.name { return false }
+            mut_i = mut_j
+        }
+    }
+    return true
+}
+
+fn svg_selector_tokenize(sel: str, mut parts: Vec<str>, mut combs: Vec<str>) {
+    let n = sel.len()
+    let mut_i: u64 = 0u64
+    let mut_pending: str = ""
+    while mut_i < n {
+        let mut_sawWs = false
+        while mut_i < n && svg_css_ws(svg_char_from(sel, mut_i)) {
+            mut_sawWs = true
+            mut_i += 1u64
+        }
+        if mut_i >= n { break }
+        let ch = svg_char_from(sel, mut_i)
+        if ch == ">" || ch == "+" || ch == "~" {
+            mut_pending = ch
+            mut_i += 1u64
+            continue
+        }
+        if mut_sawWs && mut_pending.len() == 0u64 && parts.len() > 0u64 { mut_pending = " " }
+        let start = mut_i
+        while mut_i < n {
+            let c2 = svg_char_from(sel, mut_i)
+            if svg_css_ws(c2) || c2 == ">" || c2 == "+" || c2 == "~" { break }
+            mut_i += 1u64
+        }
+        parts.push(sel[start..mut_i])
+        if combs.len() == 0u64 {
+            combs.push("")
+        } else {
+            combs.push(mut_pending.clone())
+        }
+        mut_pending = ""
+    }
+}
+
+fn svg_selector_match_at(parts: Vec<str>, combs: Vec<str>, pi: i64, el: XmlElement, ancestors: Vec<XmlElement>, ai: i64) -> bool {
+    if pi < 0i64 { return true }
+    if !svg_compound_matches(parts[pi.to_u64()].clone(), el) { return false }
+    if pi == 0i64 { return true }
+    let comb = combs[pi.to_u64()].clone()
+    if comb == ">" {
+        if ai < 0i64 { return false }
+        return svg_selector_match_at(parts, combs, pi - 1i64, ancestors[ai.to_u64()].clone(), ancestors, ai - 1i64)
+    }
+    let mut_j = ai
+    while mut_j >= 0i64 {
+        if svg_selector_match_at(parts, combs, pi - 1i64, ancestors[mut_j.to_u64()].clone(), ancestors, mut_j - 1i64) { return true }
+        mut_j -= 1i64
+    }
+    return false
+}
+
+/// Simple selector match: `tag`, `#id`, `.class`, `[attr]`, `[attr=value]`, compound
+/// (`rect.red#x`), descendant (`g .red`) and child (`g > .red`) combinators.
+pub fn svg_selector_matches(sel: str, el: XmlElement, ancestors: Vec<XmlElement>) -> bool {
+    let parts = Vec.new<str>()
+    let combs = Vec.new<str>()
+    svg_selector_tokenize(sel, mut parts, mut combs)
+    if parts.len() == 0u64 { return false }
+    return svg_selector_match_at(parts, combs, parts.len().to_i64() - 1i64, el, ancestors, ancestors.len().to_i64() - 1i64)
+}
+
+fn svg_rule_less(a: SvgCssRule, b: SvgCssRule) -> bool {
+    if a.specificity_id != b.specificity_id { return a.specificity_id < b.specificity_id }
+    if a.specificity_class != b.specificity_class { return a.specificity_class < b.specificity_class }
+    if a.specificity_tag != b.specificity_tag { return a.specificity_tag < b.specificity_tag }
+    return a.order < b.order
+}
+
+fn svg_parse_css_map_block(text: str, mut stylesheets: std.Map<str, std.Map<str, str>>) {
+    let n = text.len()
+    let mut_pos: u64 = 0u64
     while mut_pos < n {
+        while mut_pos < n && (svg_css_ws(svg_char_from(text, mut_pos)) || svg_char_from(text, mut_pos) == "}") { mut_pos += 1u64 }
+        if mut_pos >= n { break }
         let open = text.find_from("{", mut_pos) ?? n
+        let semi = text.find_from(";", mut_pos) ?? n
+        if semi < open {
+            mut_pos = semi + 1u64
+            continue
+        }
         if open >= n { break }
-        let close = text.find_from("}", open + 1u64) ?? n
         let selectorText = text[mut_pos..open].trim()
-        let body = if close > open + 1u64 { text[open + 1u64..close] } else { "" }
-        mut_pos = if close < n { close + 1u64 } else { n }
-        if selectorText.len() == 0u64 || selectorText.starts_with("@") { continue }
+        let close = svg_css_skip_block(text, open)
+        let mut_bodyEnd = close
+        if close > open + 1u64 && svg_char_from(text, close - 1u64) == "}" { mut_bodyEnd = close - 1u64 }
+        let body = if mut_bodyEnd > open + 1u64 { text[open + 1u64..mut_bodyEnd] } else { "" }
+        mut_pos = close
+        if selectorText.len() == 0u64 { continue }
+        if selectorText.starts_with("@") {
+            let low = svg_lower(selectorText)
+            if low.starts_with("@media") || low.starts_with("@supports") || low.starts_with("@layer") || low.starts_with("@container") {
+                svg_parse_css_map_block(body, mut stylesheets)
+            }
+            continue
+        }
         let defs = std.Map.new<str, str>()
         svg_parse_declarations(body, mut defs)
         let selectors = selectorText.split(",")
@@ -1349,6 +1645,68 @@ pub fn svg_parse_css(text: str, mut stylesheets: std.Map<str, std.Map<str, str>>
             si += 1u64
         }
     }
+}
+
+/// Parse a `<style>` sheet into `stylesheets[selector] = { prop: value }`.
+/// `@media`/`@supports` blocks are descended into; other `@rules` are skipped.
+pub fn svg_parse_css(text: str, mut stylesheets: std.Map<str, std.Map<str, str>>) {
+    svg_parse_css_map_block(svg_strip_css_comments(text), mut stylesheets)
+}
+
+fn svg_parse_css_rules_block(text: str, mut rules: Vec<SvgCssRule>, mut order: u64) {
+    let n = text.len()
+    let mut_pos: u64 = 0u64
+    while mut_pos < n {
+        while mut_pos < n && (svg_css_ws(svg_char_from(text, mut_pos)) || svg_char_from(text, mut_pos) == "}") { mut_pos += 1u64 }
+        if mut_pos >= n { break }
+        let open = text.find_from("{", mut_pos) ?? n
+        let semi = text.find_from(";", mut_pos) ?? n
+        if semi < open {
+            mut_pos = semi + 1u64
+            continue
+        }
+        if open >= n { break }
+        let selectorText = text[mut_pos..open].trim()
+        let close = svg_css_skip_block(text, open)
+        let mut_bodyEnd = close
+        if close > open + 1u64 && svg_char_from(text, close - 1u64) == "}" { mut_bodyEnd = close - 1u64 }
+        let body = if mut_bodyEnd > open + 1u64 { text[open + 1u64..mut_bodyEnd] } else { "" }
+        mut_pos = close
+        if selectorText.len() == 0u64 { continue }
+        if selectorText.starts_with("@") {
+            let low = svg_lower(selectorText)
+            if low.starts_with("@media") || low.starts_with("@supports") || low.starts_with("@layer") || low.starts_with("@container") {
+                svg_parse_css_rules_block(body, mut rules, mut order)
+            }
+            continue
+        }
+        let defs = std.Map.new<str, str>()
+        svg_parse_declarations(body, mut defs)
+        let selectors = selectorText.split(",")
+        let si: u64 = 0u64
+        while si < selectors.len() {
+            let sel = selectors[si].trim()
+            if sel.len() > 0u64 {
+                let spec = svg_selector_specificity(sel)
+                rules.push(SvgCssRule {
+                    selector: sel.clone(),
+                    specificity_id: spec[0],
+                    specificity_class: spec[1],
+                    specificity_tag: spec[2],
+                    order: order,
+                    declarations: defs.clone()
+                })
+                order += 1u64
+            }
+            si += 1u64
+        }
+    }
+}
+
+/// Parse a `<style>` sheet into a specificity-ordered rule list.
+pub fn svg_parse_css_rules(text: str, mut rules: Vec<SvgCssRule>) {
+    let mut_order: u64 = 0u64
+    svg_parse_css_rules_block(svg_strip_css_comments(text), mut rules, mut mut_order)
 }
 
 fn svg_style_value(node: XmlElement, sheets: std.Map<str, str>, inlineStyle: std.Map<str, str>, name: str) -> Option<str> {
@@ -1376,42 +1734,13 @@ fn svg_clamp01(v: f64) -> f64 {
     return std.f64.max(0.0, std.f64.min(1.0, v))
 }
 
-/// `parseStyle(node, style)`: attribute < stylesheet (`.class`, `#id`) < inline style.
-pub fn svg_parse_style(node: XmlElement, style: SvgStyle, stylesheets: std.Map<str, std.Map<str, str>>, defaultUnit: str, defaultDPI: f64) -> SvgStyle {
+fn svg_apply_style_sheets(node: XmlElement, style: SvgStyle, sheets: std.Map<str, str>, defaultUnit: str, defaultDPI: f64) -> SvgStyle {
     let out = style.clone()
-    let sheets = std.Map.new<str, str>()
-    match node.attr("class") {
-        .Some(cls) => {
-            let classes = cls.split(" ")
-            let i: u64 = 0u64
-            while i < classes.len() {
-                let c = classes[i].trim()
-                if c.len() > 0u64 {
-                    match stylesheets.lookup(".${c}") {
-                        .Some(m) => svg_merge_map(m, mut sheets)
-                        .None => {}
-                    }
-                }
-                i += 1u64
-            }
-        }
-        .None => {}
-    }
-    match node.attr("id") {
-        .Some(id) => {
-            match stylesheets.lookup("#${id}") {
-                .Some(m) => svg_merge_map(m, mut sheets)
-                .None => {}
-            }
-        }
-        .None => {}
-    }
     let inlineStyle = std.Map.new<str, str>()
     match node.attr("style") {
         .Some(s) => svg_parse_declarations(s, mut inlineStyle)
         .None => {}
     }
-
     match svg_style_value(node, sheets.clone(), inlineStyle.clone(), "color") {
         .Some(v) => out.color = v
         .None => {}
@@ -1465,6 +1794,117 @@ pub fn svg_parse_style(node: XmlElement, style: SvgStyle, stylesheets: std.Map<s
         .None => {}
     }
     return out
+}
+
+/// `parseStyle(node, style)` (legacy map form): attribute < stylesheet < inline style.
+pub fn svg_parse_style(node: XmlElement, style: SvgStyle, stylesheets: std.Map<str, std.Map<str, str>>, defaultUnit: str, defaultDPI: f64) -> SvgStyle {
+    let sheets = std.Map.new<str, str>()
+    match node.attr("class") {
+        .Some(cls) => {
+            let classes = svg_ws_tokens(cls)
+            let i: u64 = 0u64
+            while i < classes.len() {
+                match stylesheets.lookup(".${classes[i]}") {
+                    .Some(m) => svg_merge_map(m, mut sheets)
+                    .None => {}
+                }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    match node.attr("id") {
+        .Some(id) => {
+            match stylesheets.lookup("#${id}") {
+                .Some(m) => svg_merge_map(m, mut sheets)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    return svg_apply_style_sheets(node, style, sheets, defaultUnit, defaultDPI)
+}
+
+/// `parseStyle(node, style)` with CSS rules: matching rules are applied in ascending
+/// specificity order (`#id` > `.class`/attribute > tag; later rule wins on ties),
+/// then the inline `style` attribute overrides the stylesheet.
+pub fn svg_parse_style_rules(node: XmlElement, style: SvgStyle, rules: Vec<SvgCssRule>, ancestors: Vec<XmlElement>, defaultUnit: str, defaultDPI: f64) -> SvgStyle {
+    let sheets = std.Map.new<str, str>()
+    let idx = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        if svg_selector_matches(rules[i].selector.clone(), node.clone(), ancestors.clone()) { idx.push(i) }
+        i += 1u64
+    }
+    let k: u64 = 1u64
+    while k < idx.len() {
+        let cur = idx[k]
+        let mut_m = k.to_i64() - 1i64
+        while mut_m >= 0i64 && svg_rule_less(rules[idx[mut_m.to_u64()]].clone(), rules[cur].clone()) {
+            idx[(mut_m + 1i64).to_u64()] = idx[mut_m.to_u64()]
+            mut_m -= 1i64
+        }
+        idx[(mut_m + 1i64).to_u64()] = cur
+        k += 1u64
+    }
+    let j: u64 = 0u64
+    while j < idx.len() {
+        svg_merge_map(rules[idx[j]].declarations.clone(), mut sheets)
+        j += 1u64
+    }
+    return svg_apply_style_sheets(node, style, sheets, defaultUnit, defaultDPI)
+}
+
+// ------------------------------------------------------------------ gradient color helpers
+
+/// Color of a gradient stop (`stop-color`).
+pub fn svg_gradient_stop_color(stop: SvgGradientStop) -> three.math.Color {
+    let c = three.math.Color.new(1.0, 1.0, 1.0)
+    c.setStyle(stop.color.clone(), .Srgb)
+    return c
+}
+
+/// Linear-interpolated gradient color at `t` in [0, 1] (vertex-color approximation of
+/// the canvas gradient; stop opacity is not folded in).
+pub fn svg_gradient_color_at(g: SvgGradient, t: f64) -> three.math.Color {
+    if g.stops.len() == 0u64 { return three.math.Color.new(0.0, 0.0, 0.0) }
+    if t <= g.stops[0].offset { return svg_gradient_stop_color(g.stops[0].clone()) }
+    let last = g.stops.len() - 1u64
+    if t >= g.stops[last].offset { return svg_gradient_stop_color(g.stops[last].clone()) }
+    let i: u64 = 0u64
+    while i + 1u64 < g.stops.len() {
+        let a = g.stops[i].clone()
+        let b = g.stops[i + 1u64].clone()
+        if t >= a.offset && t <= b.offset {
+            let span = b.offset - a.offset
+            let f = if span > 0.0 { (t - a.offset) / span } else { 0.0 }
+            let ca = svg_gradient_stop_color(a)
+            let cb = svg_gradient_stop_color(b)
+            let out = three.math.Color.new(ca.r, ca.g, ca.b)
+            out.lerp(cb, f)
+            return out
+        }
+        i += 1u64
+    }
+    return svg_gradient_stop_color(g.stops[last].clone())
+}
+
+/// Average of all stop colors: the solid-color fallback for a gradient fill.
+pub fn svg_gradient_average_color(g: SvgGradient) -> three.math.Color {
+    if g.stops.len() == 0u64 { return three.math.Color.new(0.0, 0.0, 0.0) }
+    let mut_r: f64 = 0.0
+    let mut_g: f64 = 0.0
+    let mut_b: f64 = 0.0
+    let i: u64 = 0u64
+    while i < g.stops.len() {
+        let c = svg_gradient_stop_color(g.stops[i].clone())
+        mut_r += c.r
+        mut_g += c.g
+        mut_b += c.b
+        i += 1u64
+    }
+    let inv = 1.0 / g.stops.len().to_f64()
+    return three.math.Color.new(mut_r * inv, mut_g * inv, mut_b * inv)
 }
 
 // ------------------------------------------------------------------ gradients
@@ -1686,10 +2126,29 @@ fn svg_get_node_transform(mut p: SvgParser, node: XmlElement) -> Option<three.ma
 
 fn svg_parse_node(mut p: SvgParser, node: XmlElement, styleIn: SvgStyle, depth: u64) {
     if depth > 64u64 { return }
-    let style = svg_parse_style(node, styleIn, p.stylesheets.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    let style = if p.cssRules.len() > 0u64 {
+        svg_parse_style_rules(node.clone(), styleIn, p.cssRules.clone(), p.ancestors.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    } else {
+        svg_parse_style(node.clone(), styleIn, p.stylesheets.clone(), p.defaultUnit.clone(), p.defaultDPI)
+    }
     match style.display {
         .Some(d) => {
             if d == "none" { return }
+        }
+        .None => {}
+    }
+    // Resolve `fill: url(#id)` into the gradient descriptor carried on the style.
+    match style.fill {
+        .Some(f) => {
+            if svg_is_gradient_url(f) {
+                match svg_gradient_url_id(f) {
+                    .Some(gid) => match p.gradients.lookup(gid) {
+                        .Some(g) => style.gradientFill = .Some(g.clone())
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
         }
         .None => {}
     }
@@ -1739,8 +2198,19 @@ fn svg_parse_node(mut p: SvgParser, node: XmlElement, styleIn: SvgStyle, depth: 
             let mut_pathColor = three.math.Color.new(1.0, 1.0, 1.0)
             match mut_style.fill {
                 .Some(f) => {
-                    if f != "none" && !svg_is_gradient_url(f) {
-                        mut_pathColor.setStyle(f, .Srgb)
+                    if f != "none" {
+                        if svg_is_gradient_url(f) {
+                            // No canvas gradient in Blood: approximate with the average stop color.
+                            match style.gradientFill {
+                                .Some(g) => {
+                                    let avg = svg_gradient_average_color(g)
+                                    mut_pathColor = avg
+                                }
+                                .None => {}
+                            }
+                        } else {
+                            mut_pathColor.setStyle(f, .Srgb)
+                        }
                     }
                 }
                 .None => {}
@@ -1765,6 +2235,7 @@ fn svg_parse_node(mut p: SvgParser, node: XmlElement, styleIn: SvgStyle, depth: 
         }
         .None => {}
     }
+    p.ancestors.push(node.clone())
     let kids = node.child_elements()
     let i: u64 = 0u64
     while i < kids.len() {
@@ -1776,6 +2247,7 @@ fn svg_parse_node(mut p: SvgParser, node: XmlElement, styleIn: SvgStyle, depth: 
         }
         i += 1u64
     }
+    let mut_poppedAncestor = p.ancestors.pop()
     if transform is .Some(_) {
         let dropped = p.transformStack.pop() ?? three.math.Matrix3.IDENTITY
         if p.transformStack.len() > 0u64 {
@@ -1803,7 +2275,9 @@ pub fn SVGLoader.try_parse(loader: SVGLoader, text: str) -> Result<SvgData, str>
     svg_collect_named(root.clone(), "style", mut styleNodes)
     let si: u64 = 0u64
     while si < styleNodes.len() {
-        svg_parse_css(styleNodes[si].text_content(), mut mut_p.stylesheets)
+        let cssText = styleNodes[si].text_content()
+        svg_parse_css(cssText.clone(), mut mut_p.stylesheets)
+        svg_parse_css_rules(cssText, mut mut_p.cssRules)
         si += 1u64
     }
     let defaultStyle = SvgStyle {}
@@ -1863,6 +2337,60 @@ pub fn SVGLoader.createStrokeMaterial(shapePath: SvgPath) -> Option<three.materi
 /// `SVGLoader.createShapes(shapePath)` (r185+ deprecated alias of `shapePath.toShapes()`).
 pub fn SVGLoader.createShapes(mut shapePath: three.extras.ShapePath) -> Vec<three.extras.Shape> {
     return shapePath.toShapes()
+}
+
+/// Convenience wrapper: the fill `Shape`s of a parsed `SvgPath` (what a caller of the
+/// JS `parse()` does with `SVGLoader.createShapes(path.path)`). Returns `[]` when the
+/// effective `style.fill` is `none`. `path.path` is already transformed by `parse()`
+/// (like the JS code, which bakes `currentTransform` into the ShapePath), and
+/// `ShapePath.toShapes()` applies the fill rule (`evenodd` / `nonzero`) and winding
+/// (`isClockWise`) logic, so no transform is applied a second time here.
+pub fn SVGLoader.createShapesFromPath(style: SvgStyle, path: SvgPath) -> Vec<three.extras.Shape> {
+    match style.fill {
+        .Some(f) => {
+            if f == "none" { return Vec.new<three.extras.Shape>() }
+        }
+        .None => { return Vec.new<three.extras.Shape>() }
+    }
+    let mut_sp = path.path.clone()
+    if style.fillRule is .Some(_) {
+        match style.fillRule {
+            .Some(fr) => mut_sp.fillRule = fr
+            .None => {}
+        }
+    }
+    return mut_sp.toShapes()
+}
+
+/// Tessellate a stroked `SvgPath` with `SVGLoader.pointsToStroke`: one
+/// `BufferGeometry` per sub-path (the JS code does the same per sub-path in
+/// `parse()`'s consumer loop). `None` when the style has no stroke. The stroke width
+/// is the path's scaled `strokeWidth` when available, otherwise `style.strokeWidth`.
+pub fn SVGLoader.createStrokeGeometriesFromPath(style: SvgStyle, path: SvgPath, arcDivisions: u64, minDistance: f64) -> Vec<three.core.BufferGeometry> {
+    let out = Vec.new<three.core.BufferGeometry>()
+    let strokeColor = match style.stroke {
+        .Some(s) => {
+            if s == "none" { return out }
+            s
+        }
+        .None => { return out }
+    }
+    let mut_width = style.strokeWidth
+    if path.strokeWidth > 0.0 { mut_width = path.strokeWidth }
+    let strokeStyle = SVGLoader.getStrokeStyle(mut_width, strokeColor.clone(), style.strokeLineJoin.clone(), style.strokeLineCap.clone(), style.strokeMiterLimit)
+    let si: u64 = 0u64
+    while si < path.path.subPaths.len() {
+        let mut_sub = path.path.subPaths[si].clone()
+        let pts = three.extras.Path.getPoints(mut mut_sub, 12u64)
+        if pts.len() >= 2u64 {
+            match SVGLoader.pointsToStroke(pts.view_of(), strokeStyle.clone(), arcDivisions, minDistance) {
+                .Some(g) => out.push(g)
+                .None => {}
+            }
+        }
+        si += 1u64
+    }
+    return out
 }
 
 /// `SVGLoader.getStrokeStyle(width, color, lineJoin, lineCap, miterLimit)`.
