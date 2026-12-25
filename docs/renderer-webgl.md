@@ -386,8 +386,15 @@ WebGL renderer layer is:
      `blitFramebuffer( DEPTH_BUFFER_BIT )` for depth textures; `srcRegion` is
      `Vector4( minX, minY, maxX, maxY )`, `dstPosition` `Vector2( x, y )`. GL stub
      records the calls as event kinds 21 (`copyTexSubImage2D`) / 22
-     (`blitFramebuffer`). CPU-data upload paths (DataTexture/CompressedTexture source
-     without render-target properties) are not implemented — only GPU-side copies.
+     (`blitFramebuffer`). CPU-side textures (level 0, non-depth, not a render-target
+     texture, no uploaded properties) take the three.js upload path instead: the
+     destination is bound, `pixelStorei` flip/premultiply/alignment set, then
+     `texSubImage2D( TEXTURE_2D, 0, dstX, dstY, w, h, glFormat, glType, image.data )`
+     for `DataTexture` (and plain image sources) or
+     `compressedTexSubImage2D( ..., image.width, image.height, glFormat, image.data )`
+     for `CompressedTexture` (mip 0), followed by `generateMipmap` when
+     `generateMipmaps && mipmapsAutoUpdate`; GL stub records kinds 23 / 24 plus the
+     last upload byte length / hash (`gl_rec_last_upload_len/hash`).
   3. `NodeFrame.update_before_display()` — display nodes registered via
      `add_display_node( id, updateBeforeType )` are scheduled with the FRAME / RENDER /
      OBJECT bookkeeping and return the due ids. `WebGLPipeline.registerTemporalReprojectNode`
@@ -396,22 +403,41 @@ WebGL renderer layer is:
      shadow / scene passes, which runs `TemporalReprojectNode.executePlan` /
      `DenoiseNode.executePlan` (state machine + `renderNodeMaterialQuad` for every
      planned pass + `copyTextureToTexture` for every planned copy) at the drawing
-     buffer size. History rebinding / ping-pong swap state is applied by the state
-     machine; counters: `p.displayPassesRun`, `p.displayQuadPasses`,
-     `p.displayTextureCopies`, `p.displayHistorySwaps`, `p.nodeQuadDraws`,
-     `p.nodeQuadShaders`, `p.textureCopies`, `p.copiedTextureSrc/Dst`.
+     buffer size. The render camera is converted to a `ReprojectionCamera`
+     (`display_camera_snapshot`: matrixWorld / matrixWorldInverse / projectionMatrix /
+     projectionMatrixInverse / orthographic flag) and passed through
+     `updateNodeFrameDisplayNodes` → `executePlan( pipeline, w, h, camera )`, so
+     `updateBeforeWithCamera` runs with the real camera: denoise jitter / jitterDelta /
+     view-height / footprint / camera world + previous view/projection matrices and
+     `_historyValid`; temporal reproject `Reprojection.update` + `update_camera`
+     camera / previous-camera uniforms. `DenoiseNode` runs the JS second `_filter`
+     chain when the input texture size changes between frames
+     (`resizeRefilters`, merged plan at the new size). History rebinding / ping-pong
+     swap state is applied by the state machine; counters: `p.displayPassesRun`,
+     `p.displayQuadPasses`, `p.displayTextureCopies`, `p.displayHistorySwaps`,
+     `p.nodeQuadDraws`, `p.nodeQuadShaders`, `p.textureCopies`,
+     `p.copiedTextureSrc/Dst`.
   4. `QuadMesh.renderNodeMaterial( pipeline, material_node, target, width, height )`
      binds the material and draws through `renderNodeMaterialQuad`; `QuadMesh.render`
      still only records the renderer id. `Bindings.updateForRender` /
      `updateForCompute` / `updateSharedForRender` record their passes and counters
      (`renderUpdates`, `computeUpdates`, `sharedUpdates`, last ids).
-  Limitations: `executePlan` passes `camera = None` to the display nodes (jitter /
-  view-height / footprint / previous-matrix updates that need a camera snapshot are
-  skipped; call `updateBeforeWithCamera` directly with a snapshot when needed); the
-  renderer camera is not converted to a `ReprojectionCamera`; display materials are
-  built with an empty `NodeMaterialBuildOptions` (no lights / PBR variants for
-  `fragmentNode`-only display graphs); only the recording stub (no real GL driver)
-  has been exercised.
+  `buildNodeQuadShader` receives real `NodeMaterialBuildOptions` from
+  `node_quad_build_options( material, p.lightInputs )`: registered pipeline lights are
+  converted to `LightsGraphEntry` values and synced into a traversable
+  `LightsNode` (`LightsNode.sync( entries, "physical" )`; `LightsNode.setup` builds
+  the lighting graph from the entries), PBR node materials
+  (`MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial`, identified by
+  `material.type`) get the physical lighting model + metalness/roughness variant
+  slots + a lighting context, so a PBR quad emits `lightColor<N>` uniforms and the
+  direct/total/outgoing light + Roughness/Metalness/DiffuseContribution flow. TSL
+  `color` uniforms are declared as `vec3` in the generated GLSL.
+  Limitations: `display_camera_snapshot` leaves `near` / `far` at the
+  `ReprojectionCamera` defaults (the flattened `three.cameras.Camera` carries no
+  near/far); the denoise second filter is triggered by an input-size change between
+  frames (not by a pass-node resize during the same first frame); temporal reproject
+  uses the CPU `Reprojection` state (no TSL history node graph); only the recording
+  stub (no real GL driver) has been exercised.
 - **PMREM background** — covered by the recording-stub test `PMREM background:
   ENVMAP_TYPE_PMREM define, PMREM handle bound at box draw, lod uniforms`
   (`WebGLRendererPmrem_tests.blood`): a PMREM cube `scene.backgroundTexture` is bound

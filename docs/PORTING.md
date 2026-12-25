@@ -958,8 +958,18 @@ Status by area, with the remaining partial ports called out:
   `TemporalReprojectNode.executePlan` / `DenoiseNode.executePlan` run the planned
   passes and copies during `renderPipeline`; `QuadMesh.renderNodeMaterial` and
   `Bindings.updateFor*` are wired too (see [renderer-webgl.md](renderer-webgl.md)
-  "Display-node quad passes"). Remaining limits: `executePlan` passes no camera
-  snapshot (`camera = None`), and the recording stub is the only exercised backend.
+  "Display-node quad passes"). w140 follow-ups: `renderPipeline` passes the real
+  camera snapshot (`display_camera_snapshot` → `updateNodeFrameDisplayNodes` →
+  `executePlan(..., camera)`) so denoise jitter / view-height / footprint /
+  previous-matrix / `_historyValid` and temporal-reproject camera uniforms update;
+  `copyTextureToTexture` covers CPU-side DataTexture / CompressedTexture uploads
+  (`texSubImage2D` / `compressedTexSubImage2D`); quad materials build with real
+  `NodeMaterialBuildOptions` (pipeline lights + PBR lighting model/variants, so
+  `MeshStandardNodeMaterial` display passes emit light uniforms); `DenoiseNode` runs
+  the second filter chain when the input size changes between frames. Remaining
+  limits: camera snapshot near/far stay at defaults, temporal reprojection uses the
+  CPU `Reprojection` state (no TSL history graph), and the recording stub is the only
+  exercised backend.
 - **Loaders / exporters** — 73/73 loader files, 309/309 tests; w106/w118 upgraded
   VRML (tokenizer/parser/node builders, Billboard/Fog/Sensors/Sound/Script,
   VRML1.0 basics), 3MF (beam-lattice/implicit/textures), KTX2 (Zstd hook), DRACO

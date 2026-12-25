@@ -16,7 +16,11 @@
 // 17 clearColor (a/b/c = float bits r/g/b, d = alpha float bits),
 // 18 vertexAttribDivisor (a = index, b = divisor),
 // 19 bindVertexArray (obj = array),
-// 20 bufferData (a = byte len, b = target, obj = bound buffer).
+// 20 bufferData (a = byte len, b = target, obj = bound buffer),
+// 21 copyTexSubImage2D, 22 blitFramebuffer,
+// 23 texSubImage2D (a = target, b = level, c = xoffset, d = yoffset,
+//    obj = (width<<48)|(height<<32)|(format<<16)|type; data len/hash in accessors),
+// 24 compressedTexSubImage2D (same layout; data len/hash in accessors).
 typedef struct { int32_t kind; int32_t a, b, c; int64_t d; uint64_t obj; } GlRecEvent;
 #define GL_REC_MAX 8192
 #define GL_REC_SRC_MAX 4194304
@@ -113,6 +117,8 @@ typedef struct {
 static GlShaderRec gl_shaders[GL_MAX_SHADERS];
 static GlProgramRec gl_programs[GL_MAX_PROGRAMS];
 static double gl_rec_last_clear[4] = { -1.0, -1.0, -1.0, -1.0 };
+static int32_t gl_rec_upload_len_v = 0;
+static int32_t gl_rec_upload_hash_v = 0;
 
 typedef struct { char name[GL_NAME_MAX]; int32_t count; double vals[16]; } GlUniformValue;
 static GlUniformValue gl_uniform_values[GL_MAX_UNI_VALUES];
@@ -120,9 +126,19 @@ static int32_t gl_num_uniform_values = 0;
 
 static void gl_rec_reset_values(void) {
     gl_rec_last_clear[0] = gl_rec_last_clear[1] = gl_rec_last_clear[2] = gl_rec_last_clear[3] = -1.0;
+    gl_rec_upload_len_v = 0;
+    gl_rec_upload_hash_v = 0;
     gl_num_uniform_values = 0;
 }
 double gl_rec_clear_color(int32_t i) { return (i >= 0 && i < 4) ? gl_rec_last_clear[i] : -1.0; }
+int32_t gl_rec_last_upload_len(void) { return gl_rec_upload_len_v; }
+int32_t gl_rec_last_upload_hash(void) { return gl_rec_upload_hash_v; }
+static void gl_rec_note_upload(const uint8_t* data, int32_t len) {
+    int32_t h = 0;
+    for (int32_t i = 0; i < len; i++) h = (h * 31 + (int32_t)data[i]) & 0x7fffffff;
+    gl_rec_upload_len_v = len;
+    gl_rec_upload_hash_v = h;
+}
 double gl_rec_uniform_value(uint8_t* name, size_t name_len, int32_t index) {
     char nm[GL_NAME_MAX];
     size_t n = name_len < GL_NAME_MAX - 1 ? name_len : GL_NAME_MAX - 1;
@@ -870,7 +886,12 @@ void gl_texStorage3D(GlContext ctx, int32_t target, int32_t levels, int32_t inte
 void gl_texImage2D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t border, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
 void gl_texImage2DSource(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t format, int32_t kind, uint64_t source) {}
 void gl_texImage3D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t depth, int32_t border, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
-void gl_texSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {}
+void gl_texSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, int32_t kind, uint8_t* pixels, size_t pixels_len) {
+    (void)ctx;
+    gl_rec_note_upload(pixels, (int32_t)pixels_len);
+    uint64_t packed = ((uint64_t)(width & 0xffff) << 48) | ((uint64_t)(height & 0xffff) << 32) | ((uint64_t)(format & 0xffff) << 16) | (uint64_t)(kind & 0xffff);
+    gl_rec_push(23, target, level, xoffset, yoffset, packed);
+}
 void gl_texSubImage2DSource(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t format, int32_t kind, uint64_t source) {}
 // kind 21 copyTexSubImage2D: a=target, b=level, c=xoffset, d=yoffset,
 // obj = (x<<48)|(y<<32)|(width<<16)|height (16-bit fields).
@@ -884,7 +905,14 @@ void gl_texSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoff
 void gl_texElementSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t x, int32_t y, uint64_t image, int32_t width, int32_t height) {}
 void gl_compressedTexImage2D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t border, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
 void gl_compressedTexImage3D(GlContext ctx, int32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t depth, int32_t border, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
-void gl_compressedTexSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
+void gl_compressedTexSubImage2D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, int32_t format, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {
+    (void)ctx;
+    int32_t len = src_length > 0 ? (int32_t)src_length : (int32_t)data_len;
+    if (src_offset > 0 && (size_t)src_offset + (size_t)len > data_len) len = (int32_t)(data_len - (size_t)src_offset);
+    gl_rec_note_upload(data ? data + (src_offset > 0 ? (size_t)src_offset : 0) : 0, len);
+    uint64_t packed = ((uint64_t)(width & 0xffff) << 48) | ((uint64_t)(height & 0xffff) << 32) | ((uint64_t)(format & 0xffff) << 16);
+    gl_rec_push(24, target, level, xoffset, yoffset, packed);
+}
 void gl_compressedTexSubImage3D(GlContext ctx, int32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t zoffset, int32_t width, int32_t height, int32_t depth, int32_t format, uint8_t* data, size_t data_len, int64_t src_offset, int64_t src_length) {}
 uint64_t gl_createFramebuffer(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0x4000ull + (gl_rec_next_fbo++)) : 0ull; }
 uint64_t gl_createRenderbuffer(GlContext ctx) { (void)ctx; return gl_rec_armed ? (0x8000ull + (gl_rec_next_rbo++)) : 0ull; }

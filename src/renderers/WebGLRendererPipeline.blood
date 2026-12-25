@@ -6353,8 +6353,10 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
         p.clipping = clipping
     }
     // Display-node updateBefore dispatch (TemporalReprojectNode / DenoiseNode quad-pass
-    // plans execute into their render targets before the scene is drawn).
-    let _ = r.updateNodeFrameDisplayNodes(mut p)
+    // plans execute into their render targets before the scene is drawn). The render
+    // camera is passed as a ReprojectionCamera snapshot so updateBeforeWithCamera runs
+    // with the real jitter / view height / footprint / previous matrices.
+    let _ = r.updateNodeFrameDisplayNodes(mut p, .Some(display_camera_snapshot(camera)))
     // Pass the live scene / camera: copyScene drops child ids/types (Object3D.to_copyRecursive
     // does not copy id/type), which the registry lookup in shadowRenderObject needs.
     r.renderShadowMap(mut p, scene, camera)
@@ -6517,7 +6519,63 @@ fn nq_uniform_value(v: three.nodes.NodeValue, type_name: str) -> three.core.Unif
 /// TemporalReproject materials), otherwise `NodeMaterial.build_with_builder` (full
 /// node-material pipeline). `OutputStruct` graphs become MRT outputs
 /// (`layout(location = N) out`); all other graphs write `gl_FragColor`.
-pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial) -> NodeQuadShader {
+/// Build options for a display-pass `NodeMaterial` quad: lights come from the pipeline's
+/// registered light inputs (`LightsNode.sync( entries, "physical" )`), and PBR node
+/// materials (`MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial` — identified by
+/// their `material.type`, since the concrete material embeds a base `NodeMaterial`) get
+/// the physical lighting model + PBR variant slots so the quad builds with lighting.
+pub fn node_quad_build_options(nm: three.materials.nodes.NodeMaterial, light_inputs: Vec<three.webgl.LightInput>) -> three.materials.nodes.NodeMaterialBuildOptions {
+    let opts = three.materials.nodes.NodeMaterialBuildOptions.new()
+    let t = nm.material.type.clone()
+    let isPbr = t == "MeshStandardNodeMaterial" || t == "MeshPhysicalNodeMaterial"
+    if nm.lights == true || isPbr == true {
+        let entries: Vec<three.nodes.LightsGraphEntry> = Vec.new()
+        for i in 0..light_inputs.len() {
+            let li = light_inputs[i].clone()
+            let e = three.nodes.LightsGraphEntry {}
+            e.r = li.color.r
+            e.g = li.color.g
+            e.b = li.color.b
+            e.intensity = li.intensity
+            e.cast_shadow = li.castShadow
+            let px = li.matrixWorld.elements[12u64]
+            let py = li.matrixWorld.elements[13u64]
+            let pz = li.matrixWorld.elements[14u64]
+            match li.kind {
+                .Ambient => { e.kind = "ambient".clone() },
+                .Hemisphere => { e.kind = "hemisphere".clone(); e.x = px; e.y = py; e.z = pz },
+                .Point => { e.kind = "point".clone(); e.x = px; e.y = py; e.z = pz },
+                .RectArea => { e.kind = "point".clone(); e.x = px; e.y = py; e.z = pz },
+                .Directional => {
+                    e.kind = "directional".clone()
+                    e.x = px - li.targetMatrixWorld.elements[12u64]
+                    e.y = py - li.targetMatrixWorld.elements[13u64]
+                    e.z = pz - li.targetMatrixWorld.elements[14u64]
+                },
+                .Spot => {
+                    e.kind = "directional".clone()
+                    e.x = px - li.targetMatrixWorld.elements[12u64]
+                    e.y = py - li.targetMatrixWorld.elements[13u64]
+                    e.z = pz - li.targetMatrixWorld.elements[14u64]
+                }
+            }
+            entries.push(e)
+        }
+        let ln = three.nodes.LightsNode.new()
+        ln.sync(entries, "physical")
+        opts.lights = .Some(ln)
+        opts.lighting_context = .Some(three.nodes.LightingContext.new())
+        opts.lighting_model = .Some(.Physical(three.nodes.PhysicalLightingModel.new_default()))
+        opts.shadow_enabled = true
+    }
+    if isPbr == true {
+        opts.metalness_node = .Some(three.nodes.materialMetalness().node)
+        opts.roughness_node = .Some(three.nodes.materialRoughness().node)
+    }
+    return opts
+}
+
+pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial, opts: three.materials.nodes.NodeMaterialBuildOptions) -> NodeQuadShader {
     let out = NodeQuadShader {}
     let b = three.nodes.NodeBuilder.new()
     b.set_shader_stage("fragment")
@@ -6544,7 +6602,7 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial) -> NodeQu
             }
         },
         .None => {
-            let built = nm.build_with_builder(mut b.clone(), three.materials.nodes.NodeMaterialBuildOptions.new())
+            let built = nm.build_with_builder(mut b.clone(), opts)
             b = built.builder
             mutFlow = built.result.fragment_flow.clone()
             mutResult = built.result.fragment_code.clone()
@@ -6628,7 +6686,9 @@ pub fn buildNodeQuadShader(mut nm: three.materials.nodes.NodeMaterial) -> NodeQu
         }
         if mutDup { continue }
         uniformKeys.push(u.name.clone())
-        f.push_str("uniform ${u.type_name} ${u.name};\n")
+        // GLSL has no `color` type (TSL color uniforms are vec3 in GLSL)
+        let utype = if u.type_name == "color" { "vec3".clone() } else { u.type_name.clone() }
+        f.push_str("uniform ${utype} ${u.name};\n")
         let val = three.nodes.NodeUniform.get_value(u.clone())
         out.uniforms.insert(u.name.clone(), three.core.Uniform.new(u.name.clone(), nq_uniform_value(val, u.type_name.clone())))
     }
@@ -6770,7 +6830,7 @@ pub fn WebGLRenderer.renderNodeMaterialQuad(
     width: f64,
     height: f64
 ) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
-    let qs = buildNodeQuadShader(mut material_node.clone())
+    let qs = buildNodeQuadShader(mut material_node.clone(), node_quad_build_options(material_node.clone(), p.lightInputs.clone()))
     // stable synthetic material id keyed by the generated sources
     let mutHash: f64 = 2166136261.0
     mutHash = pl_hash_str_f64(mutHash, qs.vertex_shader)
@@ -6928,8 +6988,6 @@ pub fn WebGLRenderer.copyTextureToTexture(
         .Some(pos) => { mutDstX = pos.x; mutDstY = pos.y },
         .None => {}
     }
-    let srcHandle = ensureCopyTextureHandle(mut p, r.gl, mutSrcTex.clone())
-    let dstHandle = ensureCopyTextureHandle(mut p, r.gl, mutDstTex.clone())
     let isDepth = mutSrcTex.isDepthTexture || mutSrcTex.format == three.constants.DepthFormat || mutSrcTex.format == three.constants.DepthStencilFormat
     let minX = mutMinX.to_i32()
     let minY = mutMinY.to_i32()
@@ -6937,8 +6995,55 @@ pub fn WebGLRenderer.copyTextureToTexture(
     let h = mutHeight.to_i32()
     let dstX = mutDstX.to_i32()
     let dstY = mutDstY.to_i32()
-    let mutSt = p.state
     let mutGl = r.gl
+    // CPU-side texture path (three.js: depth / srcLevel != 0 / render-target / already
+    // uploaded properties -> GPU framebuffer copy; otherwise texSubImage2D /
+    // compressedTexSubImage2D from the image data).
+    let srcProps = p.textures.getTextureProperties(srcTextureId)
+    let isCpuCopy = level == 0u64 && isDepth == false && mutSrcTex.isRenderTargetTexture == false && srcProps.hasWebglTexture == false
+    if isCpuCopy == true {
+        let glFormat = three.webgl.WebGLUtils.convert(r.gl, mutDstTex.format, three.constants.NoColorSpace).to_i32()
+        let glType = three.webgl.WebGLUtils.convert(r.gl, mutDstTex.type, three.constants.NoColorSpace).to_i32()
+        let dstHandle = ensureCopyTextureHandle(mut p, r.gl, mutDstTex.clone())
+        let mutSt = p.state
+        mutSt.activeTexture(r.gl, 0x84C0i32)
+        mutSt.bindTextureDefault(r.gl, NQ_TEXTURE_2D, dstHandle)
+        three.gl.Gl.pixelStorei(move r.gl, 0x9240, if mutDstTex.flipY { 1i32 } else { 0i32 })
+        three.gl.Gl.pixelStorei(move r.gl, 0x9241, if mutDstTex.premultiplyAlpha { 1i32 } else { 0i32 })
+        three.gl.Gl.pixelStorei(move r.gl, 0x0CF5, mutDstTex.unpackAlignment.to_i32())
+        let mutUploaded = false
+        if mutSrcTex.isCompressedTexture == true {
+            if mutSrcTex.mipmaps.len() > 0u64 {
+                let mip = mutSrcTex.mipmaps[0u64].clone()
+                let mw = mip.width.to_i32()
+                let mh = mip.height.to_i32()
+                let data = mip.data.clone()
+                three.gl.Gl.compressedTexSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, mw, mh, glFormat, data, 0i64, data.len().to_i64())
+                mutUploaded = true
+            }
+        } else if mutSrcTex.source.isDataTexture == true {
+            let data = mutSrcTex.source.data.clone()
+            three.gl.Gl.texSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, w, h, glFormat, glType, data)
+            mutUploaded = true
+        } else {
+            // non-data image textures: no DOM image object in Blood; upload the source bytes
+            let data = mutSrcTex.source.data.clone()
+            three.gl.Gl.texSubImage2D(move r.gl, NQ_TEXTURE_2D, 0i32, dstX, dstY, w, h, glFormat, glType, data)
+            mutUploaded = true
+        }
+        mutSt.unbindTexture(r.gl)
+        p.state = mutSt
+        if mutUploaded == true && mutDstTex.generateMipmaps == true && mutDstTex.mipmapsAutoUpdate == true {
+            three.gl.Gl.generateMipmap(mutGl, NQ_TEXTURE_2D)
+        }
+        p.textureCopies += 1u64
+        p.copiedTextureSrc.push(srcTextureId)
+        p.copiedTextureDst.push(dstTextureId)
+        return true
+    }
+    let srcHandle = ensureCopyTextureHandle(mut p, r.gl, mutSrcTex.clone())
+    let dstHandle = ensureCopyTextureHandle(mut p, r.gl, mutDstTex.clone())
+    let mutSt = p.state
     mutSt.bindFramebuffer(move r.gl, NQ_READ_FRAMEBUFFER, r._srcFramebuffer)
     mutSt.bindFramebuffer(move r.gl, NQ_DRAW_FRAMEBUFFER, r._dstFramebuffer)
     if isDepth == true {
@@ -7016,7 +7121,21 @@ pub fn WebGLPipeline.registerDenoiseNode(mut p: WebGLPipeline, move node: three.
 /// `NodeFrame.update_before_display()` which display nodes are due this frame and run
 /// their `executePlan` (quad passes + texture copies + history swap) at the drawing
 /// buffer size. Called from `renderPipeline` before the scene is drawn.
-pub fn WebGLRenderer.updateNodeFrameDisplayNodes(mut r: WebGLRenderer, mut p: WebGLPipeline) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
+/// Snapshot a render camera into the `ReprojectionCamera` shape display nodes consume
+/// (matrixWorld / matrixWorldInverse / projectionMatrix / projectionMatrixInverse /
+/// orthographic flag). `near` / `far` keep the ReprojectionCamera defaults because the
+/// flattened `three.cameras.Camera` does not carry them.
+pub fn display_camera_snapshot(camera: three.cameras.Camera) -> three.examples.utils.ReprojectionCamera {
+    let c = three.examples.utils.ReprojectionCamera {}
+    c.matrixWorld.to_copy(camera.object.matrixWorld)
+    c.matrixWorldInverse.to_copy(camera.matrixWorldInverse)
+    c.projectionMatrix.to_copy(camera.projectionMatrix)
+    c.projectionMatrixInverse.to_copy(camera.projectionMatrixInverse)
+    c.isOrthographicCamera = camera.isOrthographicCamera
+    return c
+}
+
+pub fn WebGLRenderer.updateNodeFrameDisplayNodes(mut r: WebGLRenderer, mut p: WebGLPipeline, camera: Option<three.examples.utils.ReprojectionCamera>) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
     if p.nodeFrame.display_nodes.len() == 0u64 { return 0u64 }
     let mutWidth = r._width * r._pixelRatio
     let mutHeight = r._height * r._pixelRatio
@@ -7037,7 +7156,7 @@ pub fn WebGLRenderer.updateNodeFrameDisplayNodes(mut r: WebGLRenderer, mut p: We
             for j in 0..nodesT.len() {
                 if nodesT[j].node.id == id {
                     let mutNode = nodesT[j].clone()
-                    let plan = three.examples.tsl.display.TemporalReprojectNode.executePlan(mut mutNode, mut p, mutWidth, mutHeight, .None)
+                    let plan = three.examples.tsl.display.TemporalReprojectNode.executePlan(mut mutNode, mut p, mutWidth, mutHeight, camera.clone())
                     p.temporalNodes[j] = mutNode.clone()
                     p.displayPlans.push("TemporalReproject")
                     p.displayQuadPasses += plan.passes.len()
@@ -7049,7 +7168,7 @@ pub fn WebGLRenderer.updateNodeFrameDisplayNodes(mut r: WebGLRenderer, mut p: We
             for j in 0..nodesD.len() {
                 if nodesD[j].node.id == id {
                     let mutNode = nodesD[j].clone()
-                    let plan = three.examples.tsl.display.DenoiseNode.executePlan(mut mutNode, mut p, mutWidth, mutHeight, .None)
+                    let plan = three.examples.tsl.display.DenoiseNode.executePlan(mut mutNode, mut p, mutWidth, mutHeight, camera.clone())
                     p.denoiseNodes[j] = mutNode.clone()
                     p.displayPlans.push("Denoise")
                     p.displayQuadPasses += plan.passes.len()
