@@ -5,7 +5,7 @@ This file records, per module, how much of three.js **r189dev** is ported, how m
 tests exist, the notable deviations, which files are surface-only stubs, and what the
 independent audits found.
 
-All numbers below are a **snapshot** taken **2026-12-25 21:40 WIB, HEAD `420464a`**
+All numbers below are a **snapshot** taken **2026-12-25, HEAD `6aa7657` + working tree changes** (docs refresh after AUDIT-38)
 (docs refresh round 2, after verified sweep v2 at `3610f98` and the renderers
 re-check at `cf82aa2`; waves w103–w118 have landed; re-run the commands at the bottom
 of this file). Test counts are both `*_tests.blood` files and `test "..." { }` blocks.
@@ -35,15 +35,15 @@ of this file). Test counts are both `*_tests.blood` files and `test "..." { }` b
 | `src/renderers/webgl` | 30 | 30 | 28 | 232 | 13,840 | partial (GL via `three.gl.Gl`; audit-9 + audit-33 + audit-36 fixes landed; 232/232) |
 | `src/renderers/common` | 72 (incl. 9 nodes + 3 extras) | 73 (incl. 9 nodes + 3 extras) | 50 | 161 | 12,696 | partial (`Renderer.init`/`render` → `pipelineRender`; animation loop + host rAF bridge; default project hook wired; end-to-end WebGPU frame via `WebGPUFrame`; 161/161) |
 | `src/renderers/webgl-fallback` | 12 | 13 | 6 | 46 | 6,129 | partial (`WebGLBackend.draw` wired; backend + buffer renderer + GLSLNodeBuilder + utils) |
-| `src/renderers/webgpu` | 39 | 42 (+3 Blood-only) | 37 | 201 | 13,434 | partial (pure parts + hook-driven backend lifecycle + stateful `WGSLNodeBuilder` codegen + mock device + end-to-end frame w109 + live `WGSLNodeGraph` traversal w112/w116; JS `wgpu_*` glue host-side; 201/201, nodes 55/55) |
+| `src/renderers/webgpu` | 39 | 42 (+3 Blood-only) | 37 | 201 | 13,434 | partial (pure parts + hook-driven backend lifecycle + stateful `WGSLNodeBuilder` codegen + mock device + end-to-end frame w109 + live `WGSLNodeGraph` traversal w112/w116; JS `wgpu_*` glue host-side; 210/210, nodes 64/64) |
 | `src/renderers/webxr` | 3 | 3 | 1 | 10 | 1,023 | stubbed/partial (state only) |
 | `src/nodes` | 225 | 226 | 158 | 513 | 25,124 | partial/ported (real shadow/light graphs, Denoise/TemporalReproject full; perf round 6 w108; see `NODES_CORE.md`; 513/513) |
-| `src/examples/jsm` (35 subdirs + `Addons.blood`) | 489 across 36 subdirs + `Addons.js` | 478 (469 mirrored + 9 helper) | 375 | 1,788 | 161,206 | partial (see below; all 35 families 100% of tests passing) |
+| `src/examples/jsm` (35 subdirs + `Addons.blood`) | 489 across 36 subdirs + `Addons.js` | 478 (469 mirrored + 9 helper) | 375 | 1,803 | 162,108 | partial (see below; all 35 families 100% of tests passing) |
 | `src/examples/demo` (Blood-only) | — | 1 | 1 | 8 | 213 | smoke test |
 | `src/web` (Blood-only) | — | 1 | 0 | 0 | 90 | wasm entry `WebDemo.blood` (`@export("three_webgl_demo")`) |
 
 Repo totals at snapshot: **1,122** source files + **893** test files = **2,015**
-`.blood` files, **391,521 lines** (**296,011** source + **95,510** tests), **4,234**
+`.blood` files, **394,450 lines** (**297,868** source + **96,582** tests), **4,264**
 test blocks, 0 empty files. Reference: three.js `src` = 766 `.js` files / 191,157
 lines; `examples/jsm` = 489 `.js` files / 234,868 lines. (The
 `src/renderers/gl/Gl.blood`, `src/examples/demo/SceneDemo.blood`,
@@ -576,7 +576,7 @@ the pure tables/decision helpers in `WebGPUUtils`, `WebGPUTextureUtils`,
 (parameters surface, `selectBackend`, webgl-fallback switch on init failure,
 `StandardNodeLibrary`, `init`).
 
-`WGSLNodeBuilder.blood` (2,487 lines) ports all tables and template helpers **and** the
+`WGSLNodeBuilder.blood` (2,511 lines) ports all tables and template helpers **and** the
 stateful WGSL codegen: descriptor-driven node-graph walk (`getPropertyName` /
 `getDeclarationName`, `getUniformFromNode` + binding-group arrays, node-data caches,
 `sortBindingGroups`, `flowShaderNode` / `buildFunctionCode` with `wgslCodeCache`,
@@ -584,7 +584,7 @@ stateful WGSL codegen: descriptor-driven node-graph walk (`getPropertyName` /
 `buildCode` stage assembly. The descriptor path (`WGSLNodeInfo` / `WGSLUniform` /
 `WGSLFunctionNode`) remains for non-TSL materials.
 
-**Live node-graph traversal (w112/w116):** `nodes/WGSLNodeGraph.blood` (1,773 lines)
+**Live node-graph traversal (w112/w116):** `nodes/WGSLNodeGraph.blood` (2,175 lines)
 walks real `three.nodes.Node` graphs — assigns ids, runs the Blood `NodeBuilder`
 setup/analyze bookkeeping (`node_setup` lowering), emits WGSL and fills `WGSLStageInput`
 (`uniforms`, `attributes`, `varyings`, `vars`, `flow`, `result`, `resultType`,
@@ -857,7 +857,7 @@ Files that expose the three.js names but do not perform the real work:
     internal support / renamed / Blood-only files with no three.js counterpart at
     that path.
 
-## Remaining gaps (honest list at snapshot 21:40, HEAD `420464a`)
+## Remaining gaps (honest list at snapshot HEAD `6aa7657` + working tree changes)
 
 Status by area, with the remaining partial ports called out:
 
@@ -872,6 +872,15 @@ Status by area, with the remaining partial ports called out:
   refused**; all 35 `examples/jsm` families 100% (loaders 309/309, tsl 402/402,
   nodes 513/513, webxr 30/30, postprocessing 77/77). The w99 sweep is kept as
   historical record.
+- **AUDIT-38 known gaps** — WebGPU/WGSL (owned by w120 / follow-up, not edited by
+  w122): `WGSLNodeBuilder.generateWrapFunction` stores `tsl_coord_*` in
+  `wrapFunctions` but never emits the declaration (unfilterable textures fail WGSL
+  validation); `SetNode` puts target components at leading positions instead of
+  `components[0]` (`"y"`/`"z"`/`"yz"`/`"xz"` wrong); `WebGPUFrame` `getFormat`
+  ignores `colorSpace` (sRGB bound linear) and texture upload is single-face /
+  single-mip / single-layer (`mip_levels: 1`). WebGL: equirect cube target uses
+  `depthBuffer = false` (three.js default `true`, no visual effect). Details in
+  [renderer-webgpu.md](renderer-webgpu.md) / [renderer-webgl.md](renderer-webgl.md).
 - **Renderer frame path (WebGL)** — `WebGLRenderer.render()` runs the pipeline over
   the live scene graph, GPU shadow depth pass (incl. VSM blur), light uniforms,
   compile, texture-unit replay (material sampler uniforms now resolve through
@@ -880,6 +889,8 @@ Status by area, with the remaining partial ports called out:
   conversion, PMREM for `scene.environment` and `material.envMap` (incl.
   `fromSceneGpu` 6-face capture), `backgroundBlurriness` (`BackgroundBlurGenerator`
   GPU path), `dfgLUT`, unlit colour space, id-0 geometry registry, facade mirrors,
+  equirect→cube full-face coverage (cube geometry at ±1 under identity projection,
+  AUDIT-38 P1-3 fixed),
   `setAnimationLoopHost`, `Object3D` render hooks; audit-33/35/36 fixes landed.
   Remaining (minor, see [renderer-webgl.md](renderer-webgl.md)): plain
   `registerMesh` stores base params only; cube/data environment `TextureRef`
@@ -1040,7 +1051,7 @@ bench/run.sh
 web/build.sh            # needs wasm-ld + wasm32 clang; @export entry exists (src/web/WebDemo.blood)
 ```
 
-At this snapshot (HEAD `420464a`) the w103–w118 waves have landed and the verified
+At this snapshot (HEAD `6aa7657` + working tree changes) the w103–w118 waves have landed and the verified
 sweep v2 covers the per-area suite (numbers in [VERIFICATION.md](VERIFICATION.md));
 the renderers subtree is 772/772 at `cf82aa2`. A whole-package `blood test` /
 `blood check` is still not run as one command — verify your own files in a scratch

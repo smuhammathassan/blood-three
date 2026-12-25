@@ -9,6 +9,12 @@
 > **201/201**, webgpu/nodes **55/55**, common **161/161**, webgl **232/232** — **0
 > failed / 0 refused**. The tables below are kept as recorded for `3610f98`; see
 > "Post-sweep re-check at `cf82aa2`" at the end of this section.
+>
+> **Current tree counts (HEAD `6aa7657` + working tree changes, AUDIT-38 refresh):**
+> 2,015 `.blood` files (1,122 source + 893 test files), 394,450 lines (297,868 source +
+> 96,582 tests), 4,264 `test "..."` blocks; webgpu **210** / webgpu/nodes **64** /
+> webgl **232** test blocks. The `889 distinct test files` / `201` / `55` figures
+> below are the historical `3610f98` sweep and `cf82aa2` re-check.
 
 Fresh full sweep taken 2026-12-25 in a new scratch copy of shared HEAD `3610f98` (clean
 tree), one `blood test <area>` at a time, each wrapped in `perl -e 'alarm 240; exec @ARGV'`,

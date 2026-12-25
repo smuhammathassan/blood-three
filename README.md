@@ -16,16 +16,16 @@ under `three/examples/jsm`, revision `0fe7e6b`).
 
 ## Status
 
-Snapshot (**2026-12-25 21:40 WIB, HEAD `420464a`** — docs refresh round 2 after the
-verified sweep v2; the sweep itself was taken at `3610f98` and its renderers rows were
+Snapshot (**2026-12-25, HEAD `6aa7657` + working tree changes** — docs refresh after
+AUDIT-38; the verified sweep v2 was taken at `3610f98` and its renderers rows were
 re-checked at `cf82aa2`. Re-run the commands below for current numbers):
 
 - **1,122** source `.blood` files and **893** `*_tests.blood` files = **2,015** files
-- **391,521 lines** total (**296,011** source + **95,510** tests), **4,234**
+- **394,450 lines** total (**297,868** source + **96,582** tests), **4,264**
   `test "..." { }` blocks, 0 empty files
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.
-  `Addons.blood` and its test; **375** test files / **1,788** blocks / **161,206**
+  `Addons.blood` and its test; **375** test files / **1,803** blocks / **162,108**
   source lines) plus Blood-only files: `src/examples/demo/SceneDemo.blood`,
   `src/web/WebDemo.blood` (wasm entry), `src/renderers/gl/Gl.blood` + `gl_stub.c`,
   and the three WebGPU Blood-only helpers `src/renderers/webgpu/WebGPUFrame.blood`,
@@ -33,10 +33,11 @@ re-checked at `cf82aa2`. Re-run the commands below for current numbers):
 - **Tests** — **verified sweep v2** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
   `3610f98`): 1,029 row-files / **889 distinct test files**, **4,893 picked / 4,876
   passed / 9 failed / 8 refused** (679 cached verdicts; `picked = passed + failed +
-  refused`). All 9 failures and 8 refusals were transient w112-webgpunodes WIP
-  regressions in the renderers subtree and are **fixed at `cf82aa2`**: renderers
-  **772/772**, webgpu **201/201**, webgpu/nodes **55/55**, common **161/161**, webgl
-  **232/232** — **0 failed / 0 refused**. Every other area was already 0 failed / 0
+  refused`; the tree now has **893** test files). All 9 failures and 8 refusals were
+  transient w112-webgpunodes WIP regressions in the renderers subtree and are **fixed
+  at `cf82aa2`**: renderers **772/772**, webgpu **201/201**, webgpu/nodes **55/55**,
+  common **161/161**, webgl **232/232** — **0 failed / 0 refused**; the current tree
+  has 210 webgpu and 64 webgpu/nodes test blocks. Every other area was already 0 failed / 0
   refused, and all 35 `examples/jsm` families are **100%** (e.g. loaders 309/309,
   tsl 402/402, nodes 513/513, materials/nodes 77/77, webxr 30/30). The w99 sweep is
   kept in VERIFICATION.md as historical record.

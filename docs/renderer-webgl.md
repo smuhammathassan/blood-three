@@ -219,7 +219,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `420464a`)
+## Renderer status and remaining gaps (HEAD `6aa7657` + working tree changes)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is:
@@ -455,6 +455,10 @@ What the Blood renderer does now (w117 — equirectangular background):
   lookup), and renders all 6 cube faces through `drawEquirectCubePassGpu` on the
   pipeline render path (`drawFullscreenQuad` into each face framebuffer; source
   texture bound with `LinearFilter` during conversion to avoid blurred poles). The
+  cube geometry vertices sit at ±1 with an identity projection/view, so
+  `gl_Position = position` fills the full NDC [-1, 1] of every face (same normalized
+  face directions as three.js `BoxGeometry(5)` + 90° `CubeCamera`); covered by the
+  `equirect cube pass covers full NDC of every face` test. The
   generated cube is registered in `environments.cubeMaps` and the background box draw
   binds the generated cube handle (never the raw source texture). Counters:
   `backgroundCubeGenerations` / `backgroundCubeReuses` / `backgroundCubeDraws` /
@@ -476,6 +480,10 @@ What the Blood renderer does now (w117 — equirectangular background):
 
 Remaining gaps:
 
+- The equirect→cube render target is created with `depthBuffer = false`
+  (`createEquirectCubeTargetGpu`), whereas three.js `WebGLCubeRenderTarget` uses the
+  `RenderTarget` default (`depthBuffer: true`). No visual effect for the copy pass
+  (identity depth test), but it is a port deviation.
 - Only the recording GL stub (no real GL driver) has been exercised; `DataTexture` /
   `VideoTexture` upload/update paths themselves are not exercised by the background
   conversion (only their texture descriptors).

@@ -64,7 +64,7 @@ the same table later if Wasm FFI imports are preferred; the op list is the same.
 | `utils/WebGPUTimestampQueryPool.js` | `utils/WebGPUTimestampQueryPool.blood` | `getDuration` + index bookkeeping ported; query-set creation/resolve implemented hook-side — see below |
 | `nodes/WGSLNodeFunction.js` | `nodes/WGSLNodeFunction.blood` | ported (hand-written parser replacing the two regexps; `wgsl_type_lib`, `parse_wgsl`, `try_new`, `getCode`) |
 | `nodes/WGSLNodeParser.js` | `nodes/WGSLNodeParser.blood` | ported (`parseFunction` -> `WGSLNodeFunction`) |
-| `nodes/WGSLNodeBuilder.js` | `nodes/WGSLNodeBuilder.blood` | ported (2,487 lines): all tables + pure template helpers (17 `wgslPolyfill` sources, `wgslMethods`, `wgslTypeLib`, reserved keywords, diagnostics, struct/vertex/fragment/compute code templates) **and** the stateful descriptor-driven node-graph walk (`getPropertyName`, `getDeclarationName`, `getUniformFromNode` + bind-group arrays, node-data caches, `sortBindingGroups`, `flowShaderNode`/`buildFunctionCode`, `getSignature`, `format`, texture-dimension/gather records, `buildCode`); its `WGSLNodeInfo`/`WGSLUniform`/`WGSLFunctionNode` records are now fed by the live traversal in `nodes/WGSLNodeGraph.blood` |
+| `nodes/WGSLNodeBuilder.js` | `nodes/WGSLNodeBuilder.blood` | ported (2,511 lines): all tables + pure template helpers (17 `wgslPolyfill` sources, `wgslMethods`, `wgslTypeLib`, reserved keywords, diagnostics, struct/vertex/fragment/compute code templates) **and** the stateful descriptor-driven node-graph walk (`getPropertyName`, `getDeclarationName`, `getUniformFromNode` + bind-group arrays, node-data caches, `sortBindingGroups`, `flowShaderNode`/`buildFunctionCode`, `getSignature`, `format`, texture-dimension/gather records, `buildCode`); its `WGSLNodeInfo`/`WGSLUniform`/`WGSLFunctionNode` records are now fed by the live traversal in `nodes/WGSLNodeGraph.blood` |
 | `nodes/WGSLNodeGraph.js` (three.js `NodeBuilder.build`/`buildCode` glue) | `nodes/WGSLNodeGraph.blood` | live node-graph traversal: real `three.nodes.Node` roots → Blood `NodeBuilder` setup/analyze (`assign_ids`, `NodeData`, `node_setup`) → WGSL emission (const/uniform/attribute/varying/var/assign/texture/operator/math/join/split/convert/stack/output-struct) → `WGSLNodeBuilder.buildCode`; `buildWGSLNodeGraph` / `buildWGSLNodeGraphWithContext` / `buildWGSLMaterialGraph`; unsupported kinds recorded in `WGSLNodeGraph.unsupported` |
 | `nodes/BasicNodeLibrary.js` | `nodes/BasicNodeLibrary.blood` | data tables ported (8 light-node registrations, 6 tone mappings) |
 | `nodes/StandardNodeLibrary.js` | `nodes/StandardNodeLibrary.blood` | data tables ported (13 material registrations, 6 tone mappings) |
@@ -398,9 +398,34 @@ What actually remains:
   fields are built only where the hook table accepts them. `Renderer.setWebGPUBackend`
   takes the pipeline explicitly because Blood cannot `std.mem.replace` a struct
   containing function-pointer fields out of `Renderer`.
+- **AUDIT-38 WGSL / WebGPU gaps (still open)**:
+  - **Unfilterable texture paths emit an undeclared `tsl_coord_*` helper** —
+    `WGSLNodeBuilder.generateWrapFunction` stores the generated
+    `tsl_coord_<wrapS>S_<wrapT>T_2d/3d` function in `b.wrapFunctions` but never
+    emits its body into the shader (`wrapFunctions` is never read; three.js does
+    `nodeCode.build( this )` on the CodeNode). Affects every unfilterable sample
+    (`generateTextureLod`) and every `generateFilteredTexture` path (Nearest/Nearest
+    textures, integer textures, float32 without `float32Filterable`, multisampled,
+    Short/UnsignedShort normalized): the module fails WGSL validation. The unit
+    test only checks `b.wrapFunctions.contains(name)`, not the emitted shader.
+  - **`SetNode` ignores which components are set** — the traversal always places the
+    target components at the leading positions (`"y"` → `vec3(0.9, src.y, src.z)`
+    instead of `vec3(src.x, 0.9, src.z)`; `"yz"`/`"xz"` likewise wrong). three.js
+    inserts the target at `components[0]` and skips the following components. Only
+    `"x"` is covered by tests.
+  - **WebGPU texture format ignores `colorSpace`** — `WebGPUFrame` calls `getFormat`
+    with `transfer: ""` instead of `ColorManagement.getTransfer(texture.colorSpace)`,
+    so an `SRGBColorSpace` texture is uploaded/bound as `rgba8unorm` (no hardware sRGB
+    decode) even though `getFormat` supports `rgba8unorm-srgb`. Same hard-coded `""`
+    for storage textures in `WGSLNodeGraph`.
+  - **WebGPU texture upload is single-face / single-mip / single-layer** —
+    `WebGPUFrame` hard-codes `mip_levels: 1` even when `generateMipmaps` is true, and
+    the `updateTexture` write covers only `height` rows (one face/layer) for cube
+    (`depth = 6`) or array textures.
 - **Known failing test** — none: the previously failing `WGSLNodeBuilder_tests.blood`
   texture-dimension/gather record test passes (w109 scratch 184/184; sweep v2
-  re-check at `cf82aa2`: webgpu 201/201, webgpu/nodes 55/55).
+  re-check at `cf82aa2`: webgpu 201/201, webgpu/nodes 55/55; current tree at
+  `6aa7657`: 210 webgpu / 64 webgpu/nodes test blocks).
 - **PMREM / equirect background / background blur** — landed on the WebGL renderer
   pipeline (`src/extras/PMREMGenerator.blood`, `BackgroundBlurGenerator.blood`,
   `WebGLRendererPipeline.backgroundBlurEntries` / `backgroundCubeEntries`, w111/w115/
