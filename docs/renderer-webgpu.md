@@ -151,11 +151,57 @@ Implemented methods:
   `occludedResolveCache`, disposes the texture-utils sampler cache, drops the
   timestamp pool.
 
-Surface stubs (present with three.js names, no device calls yet):
-`beginRender(render_context_id) -> u64` (pass encoder handle, 0 = none),
-`finishRender`, `draw`, `beginCompute`, `compute`, `finishCompute`, `clear`,
-`copyFramebufferToTexture`, `copyTextureToBuffer` (returns empty `Vec<u8>`),
-`updateSize`.
+Lifecycle methods (hook-driven, real):
+- Records: `textures: Map<texture id, WebGPUTextureData>`, `renderTargets`,
+  `renderContexts: Map<renderContext.id, WebGPURenderContextData>` (encoder,
+  currentPass, descriptor, `currentSets`, `trace`), `computeGroups`.
+- `beginRender(rc: common.RenderContext) -> u64` — builds the pass descriptor via
+  `_getRenderPassDescriptor` (views from the texture records or the canvas
+  `canvas_texture`/`depth_buffer` handles; clear/load/store ops from
+  `rc.clearColor/clearDepth/clearStencil`), calls `createCommandEncoder` +
+  `beginRenderPass`, then `updateViewport`/`updateScissor`.
+- `finishRender(rc) -> bool` — `endRenderPass`, `finishEncoder`, `queueSubmit`,
+  resets the per-context sets.
+- `draw(ro: WebGPURenderObject, info: common.Info) -> u64` + `_draw` — resolved
+  GPU-side fields (pipeline, bind groups, vertex/index buffers, draw params,
+  indirect buffer/offset, stencil/blend state); caches pipeline/bind groups/
+  buffers in `currentSets`, issues `setPipeline` / `setBindGroup` /
+  `setVertexBuffer` / `setIndexBuffer` / `setStencilReference` /
+  `setBlendConstant` / `draw` / `drawIndexed` / `drawIndirect` /
+  `drawIndexedIndirect` and updates `Info.update(kind, count, instances)`.
+- `setPipeline(ctx, pass, pipeline)`, `setBindings(ctx, pass, [u64])`,
+  `setViewport` / `setScissorRect`.
+- `beginCompute(id)`, `compute(id, bindings, pipeline, x, y, z, indirect)`,
+  `finishCompute(id)` — `beginComputePass` / `setPipeline` / `setBindGroup` /
+  `dispatchWorkgroups` / `dispatchWorkgroupsIndirect` / `endComputePass` +
+  `finishEncoder` + `queueSubmit`.
+- `clear(color, depth, stencil, Option<RenderContext>, clearColor, clearDepth,
+  clearStencil)` — empty render pass with clear/load ops, submitted.
+- `copyFramebufferToTexture(texture_id, rc, rectangle)` (ends the active pass,
+  encodes the copy, resumes the pass with `load` ops or submits a new encoder),
+  `copyTextureToTextureRegion(src_id, dst_id, ...)` (id form; the handle form
+  `copyTextureToTexture` stays), `copyTextureToBuffer(texture_id, x, y, w, h,
+  face) -> Vec<u8>` (256-byte row padding stripped).
+- `initTexture(texture_id, WebGPUTextureDesc) -> u64` (createTexture +
+  createTextureView + cached default sampler), `initRenderTarget(id, w, h,
+  samples, color_ids, color_descs, depth_id, Option<desc>)`, `updateTexture`,
+  `destroyTextureById`, `updateSize`, `destroyCanvasTarget`, `dispose`.
+
+The pass/encoder hooks in `WebGPUDeviceOps` return a `u64` token (`0` from real
+glue). The backend appends every returned token to the active context's `trace`;
+tests install a recording mock device whose hooks return encoded call tokens
+(`tok(op, a, b)`) and assert the exact encoder -> pass -> pipeline -> bind groups
+-> buffers -> draw -> end -> finish sequence (`WebGPUBackend_tests.blood`).
+
+Utility device-facing methods made real: `WebGPUPipelineUtils.createRenderPipeline`
+/ `createComputePipeline` / `createPipelineLayout` / `createBundleEncoder`;
+`WebGPUBindingUtils.createBindGroupLayout` (cache + refcount) / `createBindGroup`
+/ `createBindGroupIndex` / `deleteBindGroupData` / `dispose`;
+`WebGPUAttributeUtils.createAttribute` (createBuffer + writeBuffer) /
+`updateAttribute` / `destroyAttribute`; `WebGPUTextureUtils.createTexture` /
+`createTextureView` / `destroyTextureGPU` / `createSampler` / `updateSampler` /
+`createDefaultSampler` / `destroySampler` (sampler cache + refcounts);
+`WebGPUUtils.submitCommand` / `submitEncoder`.
 
 ## Not ported — behaviour the glue / follow-up pass must implement
 
