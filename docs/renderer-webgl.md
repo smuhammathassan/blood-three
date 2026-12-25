@@ -301,18 +301,41 @@ WebGL renderer layer is:
   `getContextAttributes`, `makeXRCompatible`, `getSupportedExtensions`) are already
   declared in `Gl.blood` (all 114 `gl.*` names used by three.js's WebGL renderer are
   covered), implemented in `gl_stub.c`, and exercised by `Gl_tests.exercise_all`.
-- **Tests** — new `src/renderers/WebGLRendererGaps_tests.blood` (8/8); FramePath G4
+- **Tests** — `src/renderers/WebGLRendererGaps_tests.blood` (9/9, incl. audit-36
+  setClearColor+clear colour space); FramePath G4
   updated to assert the sRGB-encoded clear colour (three.js
   `WebGLBackground.setClear` → `getRGB(..., outputColorSpace)`).
 
-**Remaining gaps (audit-35 P0/P1, still open after w110):**
+- **DFG LUT** — `setProgram`'s material refresh sets `dfgLUT` for every material
+  whose uniform map declares it (three.js `WebGLRenderer.js:2764-2767`
+  `m_uniforms.dfgLUT.value = getDFGLUT()`). `WebGLPipeline.ensureDFGLUT()` lazily
+  builds `getDFGLUT()`, registers it as a `.Data` `TextureRef` under the synthetic id
+  `DFG_LUT_TEXTURE_ID` (high bit set, since `getDFGLUT()` leaves `Texture.id == 0`)
+  and caches it in `dfgLUTTextureId`; the `dfgLUT` sampler therefore binds a real
+  non-zero 16x16 RG16F 2D handle instead of texture 0.
+- **Clear colour colour space** — `WebGLRenderer._setClear` now converts the clear
+  colour through `unlitUniformColorSpace(r)` (`getRGB(..., unlitCS)`) like
+  `WebGLBackground.setClear`, so `setClearColor()` / `setClearAlpha()` / `clear()`
+  encode to the output colour space on the canvas and stay linear when a render
+  target is bound (premultiplied alpha is applied as in WebGLState).
 
-- **Material sampler uniforms bind texture 0** — `refreshUniformsCommon` stores
-  textures as `Uniform(.I64(textureId))`, but `UniformInput.from_uniform` maps `.I64`
-  to `UniformInput.i64` (not `.tex`), so `replayTextureUnits` sees `v.tex == 0` and
-  binds `EMPTY_TEXTURE` for `map`, `normalMap`, `envMap`, … Only `texvec` uniforms
-  (shadow maps) carry real ids. `registerMesh` also does not derive `MaterialParams`
-  from the material's maps (`materialParamsForBase` copies only opacity/side/alphaTest).
+**Remaining gaps (after w110 + w111 + audit-36 fixes):**
+
+- **Plain `registerMesh` still drops material maps** — `WebGLRendererPipeline.registerMesh`
+  only stores `materialParamsForBase(material)` (opacity / side / alphaTest) when the
+  material id is not already registered. A `MeshStandardMaterial` (or any material with
+  `map` / `normalMap` / `roughnessMap` / `metalnessMap` / `envMap` / roughness /
+  metalness / envMapIntensity) passed through plain `registerMesh` is rendered as
+  `kind = .Basic` with no maps and no PBR parameters. This is a silent foot-gun that
+  differs from three.js (where `WebGLRenderer` reads the material object directly).
+  Use `registerMeshStandard(mesh, mat)`, `registerMeshWithMaterialParams(mesh, mat, params)`,
+  `registerMeshFromObjectWithParams(mesh, mat, params)`, or the matching
+  `registerInstancedMeshStandard` / `registerInstancedMeshWithParams` helpers — these
+  derive the full `MaterialParams` (maps + PBR values) from the real material.
+- **Material texture binding is fixed** (audit-35's "sampler uniforms bind texture 0"
+  is resolved): `WebGLUniforms` `sampler_tex` / `sampler_tex_at` accept the `.I64`
+  texture ids stored by `refreshUniformsCommon`, `replayTextureUnits` resolves them
+  through `TextureRef` and uploads/binds real GL handles (AUDIT33 A35-1..4).
 - **`scene.environment` uploads** — the `TextureRef` for `scene.environment` is built
   with `from_texture` on a base `Texture`; cube / data / compressed environment
   sources only upload when registered with their real `TextureRef` subtype (the
@@ -333,8 +356,11 @@ WebGL renderer layer is:
   `morphTargetsTextureSize` is not set from the entry. Morph entries are keyed by
   `geometry.id`, so id-0 geometries still share one entry (register geometries with
   explicit ids).
-- **InstancedMesh public registration** — no `registerInstancedMesh` on the facade
-  (the pipeline has `p.registerInstancedMesh`).
+- **InstancedMesh public registration** — the facade has no `registerInstancedMesh`
+  wrapper; call it on the pipeline: `r.pipeline.registerInstancedMesh(mesh)` (base
+  `MaterialParams`), `registerInstancedMeshWithParams(mesh, mat, params)` or
+  `registerInstancedMeshStandard(mesh, mat)` (full PBR material params + maps).
+  `registerInstancedMesh` is exercised by AUDIT33 A35-3.
 - **Facade push-back** — only `shadowMap` settings and `background.premultipliedAlpha`
   are pushed facade → pipeline before a frame; mutations to the other facade mirrors
   (`r.state`, `r.programCache`, …) are not forwarded.

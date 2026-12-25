@@ -47,6 +47,16 @@
 /// - `updateBefore( frame )` renderer work is not executable; `setSize`, target swap,
 ///   field state, `temporal_reproject_temporal_weight` and
 ///   `temporal_reproject_variance_clip` are ported.
+/// - `setup` builds the full resolve graph: geometrically-weighted 4-tap bilinear
+///   history sampling with plane-distance + normal confidence (surface and hit history),
+///   3x3 neighbourhood ray-length statistics (`ENV_RAY_LENGTH` / `ENV_RAY_LENGTH_THRESHOLD`,
+///   Welford mean / std-dev, `envProbability`), specular hit-point weighting
+///   (`minConfHit`, `reflectionEdgeFactor`, `curvatureFactor`, `envProbability`,
+///   `confHit` / `confSurf`) and the confidence damping
+///   `mix( 1, historyTrust * 0.05 + 0.95, clamp( motionFactor * 100 ) )`.
+///   The previous-frame depth / normal textures are the `_previousDepthNode` /
+///   `_previousNormalNode` texture nodes; the host binds them (the node does not copy
+///   the textures, unlike JS `updateBefore`'s `copyTextureToTexture`).
 namespace three.examples.tsl.display
 
 pub struct TemporalReprojectStep {
@@ -98,6 +108,8 @@ pub struct TemporalReprojectNode {
     pub _originalProjectionMatrix: three.math.Matrix4 = three.math.Matrix4.IDENTITY
     pub _previousNormalTexture: Option<three.textures.Texture> = .None
     pub _previousNormalNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
+    /// Previous-frame depth texture node (three.js `reprojection.previousDepthNode`).
+    pub _previousDepthNode: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
     pub _needsPostProcessingSync: bool = false
     pub _externalHistoryRenderTarget: Option<three.core.RenderTarget> = .None
     pub cameraWorldMatrix: three.nodes.Node = three.nodes.Node.new("mat4")
@@ -268,44 +280,70 @@ pub fn temporal_reproject_project_world_to_uv(worldPos: three.nodes.Node, previo
 /// `_resolveMaterial` / `_seedMaterial` and returns `_textureNode`:
 ///   Seed: `safeHalfFloat( beautyNode.load( ivec2( floor( screenCoordinate - 0.5 ) ) ) )`
 ///     (output colour + frame weight 1; emitted as vec4( color.rgb, 1 )).
-///   Resolve:
+///   Resolve (matches `TemporalReprojectNode.js` `_buildResolve`):
 ///     screenTexel = ivec2( floor( screenCoordinate - 0.5 ) );
 ///     depth = depthNode.load( screenTexel ).r; isBackgroundDepth( depth ).discard();
 ///     inputColor = safeHalfFloat( beautyNode.load( screenTexel ) );
 ///     viewNormal = normalDecode( normalNode.load( screenTexel ) );
-///     historyUV = uv() - velocity.sample( uv() ).xy * vec2( 0.5, -0.5 );
-///     motionFactor = saturate( length( ( uv() - historyUV ) * resolution ) / maxVelocityLength );
-///     historyColor = safeHalfFloat( historyTexture.sample( historyUV ) );
-///     historyFrameWeight = historyFrameWeightTexture.sample( historyUV ).r;
-///     neighborhood: YCoCg of dampenForVarianceClip( rgb ) = rgb / ( luminance( rgb ) * flickerSuppression * 10 + 1 )
-///       over the 3x3 texels (beautyNode.load( texel + offset )) -> mean, stdColor;
+///     collectNeighborhood (3x3): YCoCg of dampenForVarianceClip( rgb ) = rgb / ( luminance( rgb ) * flickerSuppression * 10 + 1 )
+///       -> mean, stdColor; plus Welford ray-length stats over screen-space hits from the hit
+///       distance texture (`rayLength < ENV_RAY_LENGTH_THRESHOLD`):
+///       envProbability = 1 - count / 9, rayLength = count < 0.5 ? ENV_RAY_LENGTH :
+///       sum / max( count, 1e-4 ), stdDevRayLength = sqrt( m2 / max( count, 1 ) ).max( 1e-3 );
+///     worldNormal = viewNormal.transformNormalByInverseViewMatrix( cameraViewMatrix );
+///     viewPosition = getViewPosition( uv, depth, cameraProjectionMatrixInverse );
+///     worldPosition = cameraWorldMatrix * vec4( viewPosition, 1 ).xyz;
+///     historyUV = uv - velocity.sample( uv ).xy * vec2( 0.5, -0.5 );
+///     motionFactor = saturate( length( ( uv - historyUV ) * resolution ) / maxVelocityLength );
+///     sampleHistory( reprojUV ) = geometrically weighted 4-tap bilinear history sample:
+///       reprojPixelCoord = reprojUV * resolution - 0.5; reprojICoord = ivec2( floor( ... ) );
+///       fCoord = fract( ... ); weights f00/f10/f01/f11; each tap loads history colour +
+///       frame weight + previous depth + previous normal, reconstructs the previous view /
+///       world position / world normal, planeDiff = |dot( reprojWorldPos - worldPosition,
+///       worldNormal )| / |reprojViewPos.z|, normalConfidence = smoothstep( 0.95, 0.999,
+///       dot( reprojWorldNorm, worldNormal ) ), confidence = ( 1 - smoothstep( 0, 0.01,
+///       planeDiff ) ) * normalConfidence, weight = bilinearWeight * confidence;
+///       returns ( colorSum / weightSum, frameWeightSum / weightSum, maxConf, minConf ) or
+///       ( inputColor, 1, maxConf, minConf ) when weightSum <= 0.01;
+///     surf = sampleHistory( historyUV ); historyColor = surf.color; historyFrameWeight = surf.frameWeight;
+///     totalConfidence = 1; historyTrust = 0;
+///     specular mode -> resolveSpecularHistory:
+///       historyUV_hit = reprojectHitPoint( worldPosition, neighborhood.rayLength, cameraWorldPosition,
+///         previousCameraViewMatrix, previousCameraProjectionMatrix );
+///       hitValid = uv in [0,1]^2 && hitPointReprojection; hit = sampleHistory( historyUV_hit );
+///       hcHit = max( hit.color, 0 ); hcSurf = max( surf.color, 0 );
+///       confHit = hitValid ? hit.tapConfidence : 0; confSurf = surfValid ? surf.tapConfidence : 0;
+///       minConfHit = hit.minConfidence;
+///       reflectionEdgeFactor = 1 - min( stdDevRayLength * min( motionFactor * 100, 1 ) * 3.5, 1 );
+///       curvatureFactor = clamp( length( fwidth( worldNormal ) ) * 50, 0, 1 );
+///       envProbability = neighborhood.envProbability;
+///       wHitRaw = minConfHit * reflectionEdgeFactor * ( 1 - curvatureFactor ) * confHit;
+///       wHit = wHitRaw * ( 1 - envProbability^2 ); wSurf = ( 1 - wHit ) * confSurf;
+///       wSum = max( wHit + wSurf, EPSILON );
+///       color = ( hcHit * wHit + hcSurf * wSurf ) / wSum; confidence = ( confHit * wHit + confSurf * wSurf ) / wSum;
+///       If( wHit + wSurf < EPSILON || color.a < EPSILON ) color = inputColor, frameWeight = 1;
+///       historyColor = color; totalConfidence = confidence; historyTrust = wHitRaw;
+///     stretchConfidence = reprojectionStretchConfidence( historyUV, resolution );
+///     totalConfidence *= stretchConfidence^2;
 ///     varianceGamma = mix( 0.5, 1, ( 1 - motionFactor )^2 );
 ///     clipped = applyVarianceClipping( historyColor, mean, stdColor, varianceGamma, flickerSuppression );
-///     stretchConfidence = reprojectionStretchConfidence( historyUV, resolution );
 ///     clampIntensity = clampIntensity * max( min( motionFactor * 10, 1 ), 0.25 ) * ( 1 + clamp( ( 1 - stretchConfidence ) + ( 1 - historyTrust ) ) );
-///     totalConfidence = stretchConfidence^2 * exp( -length( originalHistory - clipped ) * clampIntensity * 30 )
-///       * mix( 1, 0.95, clamp( motionFactor * 100 ) );
-///     historyColor = mix( historyColor, clipped, clampIntensity ); If( totalConfidence < EPSILON ) historyColor = inputColor;
+///     originalHistory = vec3( historyColor.rgb ); historyColor = mix( historyColor, clipped, clampIntensity );
+///     totalConfidence *= exp( -length( originalHistory - clipped.rgb ) * clampIntensity * 30 );
+///     totalConfidence *= mix( 1, historyTrust * 0.05 + 0.95, clamp( motionFactor * 100, 0, 1 ) );
+///     If( totalConfidence < EPSILON ) historyColor = inputColor;
 ///     currentFrameCount = min( ( 1 / max( historyFrameWeight, EPSILON ) ) * totalConfidence + 1, maxFrames );
 ///     return vec4( historyColor.rgb, 1 / currentFrameCount ).
 ///
 /// Port notes: `historyUV` comes from the velocity node (`getHistoryUV` formula) and the
 /// previous-frame camera uniforms are synced by `update_camera( ReprojectionCamera )`
 /// (which also drives the `Reprojection` state struct, `three.examples.utils.Reprojection`);
-/// the specular hit-point reprojection branch is built in `setup` when `mode == "specular"`
-/// and `hitDistance` is given: world position (`cameraWorldMatrix * viewPosition`), world
-/// normal (`transpose( mat3( cameraViewMatrix ) ) * viewNormal`), ray length from the hit
-/// distance sample, `temporal_reproject_hit_point_uv` (`reprojectHitPoint` +
-/// `projectWorldToUV` with the previous view / projection matrices, gated by the runtime
-/// `hitPointReprojection` uniform and the [0,1] UV range), a 4-tap-free history sample at
-/// the hit UV and the surface/hit blend (`trSpecularColor` / `trSpecularFrameWeight`) with
-/// the no-coverage fallback to the current frame. `historyTrust` stays 0 (the full
-/// confidence-weighted specular resolve with env probability and ray-length stats is not
-/// built). Custom `normalDecode` callbacks stored in `normalDecode: Option<fn>` cannot be
-/// invoked through the field in this compiler, so the default
-/// `temporal_reproject_normal_decode` (`unpackRGBToNormal( value.rgb )`) is always used;
-/// the seed/resolve `outputStruct` results are emitted as `vec4` (`color.rgb`,
-/// `frameWeight`).
+/// the previous-frame depth / normal textures are `_previousDepthNode` / `_previousNormalNode`
+/// (the host binds them; the node does not copy the textures). The seed/resolve
+/// `outputStruct` results are emitted as `vec4` (`color.rgb`, `frameWeight`). Custom
+/// `normalDecode` callbacks stored in `normalDecode: Option<fn>` cannot be invoked through
+/// the field in this compiler, so the default `temporal_reproject_normal_decode`
+/// (`unpackRGBToNormal( value.rgb )`) is always used.
 pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
     let b = builder.clone()
     b.set_shader_stage("fragment")
@@ -341,66 +379,34 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
     let motion_factor = uv_node.clone().sub(history_uv_ref.clone()).mul(resolution.clone()).length().div(three.nodes.float(n.maxVelocityLength)).saturate().toVarName("trMotionFactor")
     stack = three.nodes.stack_add_to_stack(stack, motion_factor, - 1i64)
     let motion_ref = tr_ref("trMotionFactor", "float")
-    // history colour / frame weight
-    let history_color = three.nodes.safeHalfFloat(n._historyTextureNode.sample(history_uv_ref.clone()).node).toVarName("trHistoryColor")
-    stack = three.nodes.stack_add_to_stack(stack, history_color, - 1i64)
-    let history_ref = tr_ref("trHistoryColor", "vec4")
-    let history_weight = n._historyFrameWeightNode.sample(history_uv_ref.clone()).node.r().toVarName("trHistoryFrameWeight")
-    stack = three.nodes.stack_add_to_stack(stack, history_weight, - 1i64)
-    let weight_ref = tr_ref("trHistoryFrameWeight", "float")
-    // specular: parallax hit-point reprojection on top of the surface history
-    let is_specular = n.mode == "specular"
-    let has_hit_distance = n.hitDistanceNode.is_some()
-    if is_specular && has_hit_distance {
-        let hit_tex = three.nodes.texture_node_from_node(match n.hitDistanceNode { .Some(t) => t.clone(), .None => three.nodes.float(0.0) })
-        let view_position = three.nodes.getViewPosition(uv_node.clone(), depth_ref.clone(), n.cameraProjectionMatrixInverse.clone(), b).toVarName("trViewPosition")
-        stack = three.nodes.stack_add_to_stack(stack, view_position, - 1i64)
-        let vp_ref = tr_ref("trViewPosition", "vec3")
-        let world_position = n.cameraWorldMatrix.clone().mul(three.nodes.vec4_4(vp_ref.clone().x(), vp_ref.clone().y(), vp_ref.clone().z(), three.nodes.float(1.0))).xyz().toVarName("trWorldPosition")
-        stack = three.nodes.stack_add_to_stack(stack, world_position, - 1i64)
-        let wp_ref = tr_ref("trWorldPosition", "vec3")
-        let world_normal = three.nodes.transpose(three.nodes.mat3_1(n.cameraViewMatrix.clone())).mul(view_normal_ref.clone()).normalize().toVarName("trWorldNormal")
-        stack = three.nodes.stack_add_to_stack(stack, world_normal, - 1i64)
-        let wn_ref = tr_ref("trWorldNormal", "vec3")
-        let ray_length = hit_tex.sample(uv_node.clone()).node.r().max(three.nodes.float(0.0)).toVarName("trRayLength")
-        stack = three.nodes.stack_add_to_stack(stack, ray_length, - 1i64)
-        let rl_ref = tr_ref("trRayLength", "float")
-        let hit_step = temporal_reproject_hit_point_uv(wp_ref.clone(), rl_ref.clone(), n.cameraWorldPosition.clone(), n.previousCameraViewMatrix.clone(), n.previousCameraProjectionMatrix.clone(), stack)
-        stack = hit_step.stack
-        let hit_uv_ref = hit_step.node
-        let hit_valid = hit_uv_ref.clone().x().greaterThanEqual(three.nodes.float(0.0)).and(hit_uv_ref.clone().x().lessThanEqual(three.nodes.float(1.0))).and(hit_uv_ref.clone().y().greaterThanEqual(three.nodes.float(0.0))).and(hit_uv_ref.clone().y().lessThanEqual(three.nodes.float(1.0))).and(n.hitPointReprojection.clone()).toVarName("trHitValid")
-        stack = three.nodes.stack_add_to_stack(stack, hit_valid, - 1i64)
-        let hv_ref = tr_ref("trHitValid", "bool")
-        let hit_color = three.nodes.safeHalfFloat(n._historyTextureNode.sample(hit_uv_ref.clone()).node).toVarName("trHitColor")
-        stack = three.nodes.stack_add_to_stack(stack, hit_color, - 1i64)
-        let hc_ref = tr_ref("trHitColor", "vec4")
-        let hit_weight = n._historyFrameWeightNode.sample(hit_uv_ref.clone()).node.r().toVarName("trHitFrameWeight")
-        stack = three.nodes.stack_add_to_stack(stack, hit_weight, - 1i64)
-        let hw_ref = tr_ref("trHitFrameWeight", "float")
-        let w_hit = hv_ref.clone().select(three.nodes.float(1.0), three.nodes.float(0.0)).toVarName("trHitWeight")
-        stack = three.nodes.stack_add_to_stack(stack, w_hit, - 1i64)
-        let wh_ref = tr_ref("trHitWeight", "float")
-        let mixed_color = three.nodes.mix_t(history_ref.clone(), hc_ref.clone(), wh_ref.clone()).toVarName("trSpecularColor")
-        stack = three.nodes.stack_add_to_stack(stack, mixed_color, - 1i64)
-        let mc_ref = tr_ref("trSpecularColor", "vec4")
-        let mixed_weight = three.nodes.mix_t(weight_ref.clone(), hw_ref.clone(), wh_ref.clone()).toVarName("trSpecularFrameWeight")
-        stack = three.nodes.stack_add_to_stack(stack, mixed_weight, - 1i64)
-        let mw_ref = tr_ref("trSpecularFrameWeight", "float")
-        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(history_ref.clone(), mc_ref.clone()), - 1i64)
-        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(weight_ref.clone(), mw_ref.clone()), - 1i64)
-        // no usable tap or no coverage: fall back to the current frame
-        let fallback_body = three.nodes.stack_node(.None)
-        fallback_body = three.nodes.stack_add_to_stack(fallback_body, three.nodes.assign_node(history_ref.clone(), input_ref.clone()), - 1i64)
-        fallback_body = three.nodes.stack_add_to_stack(fallback_body, three.nodes.assign_node(weight_ref.clone(), three.nodes.float(1.0)), - 1i64)
-        let fallback_cond = mc_ref.clone().a().lessThan(three.nodes.float(std.f64.EPSILON))
-        stack = three.nodes.stack_add_to_stack(stack, tr_if(fallback_cond, fallback_body), - 1i64)
+    // hit distance texture (optional; drives the neighbourhood ray-length statistics)
+    let hit_tex_opt: Option<three.nodes.TextureNode> = .None
+    match n.hitDistanceNode.clone() {
+        .Some(t) => { hit_tex_opt = .Some(three.nodes.texture_node_from_node(t)) }
+        .None => {}
     }
-    // neighborhood: center + 8 offsets (YCoCg, dampened)
+    // neighbourhood: center + 8 offsets (YCoCg, dampened) + Welford ray-length stats
     let center_c = tr_ycocg(tr_dampen(input_ref.clone().rgb(), n.flickerSuppression.clone()))
     stack = three.nodes.stack_add_to_stack(stack, center_c.toVarName("trMoment1"), - 1i64)
     let moment1_ref = tr_ref("trMoment1", "vec4")
     stack = three.nodes.stack_add_to_stack(stack, center_c.clone().pow2().toVarName("trMoment2"), - 1i64)
     let moment2_ref = tr_ref("trMoment2", "vec4")
+    let rl_sum_ref = tr_var(stack, "trRlSum", three.nodes.float(0.0), "float")
+    stack = rl_sum_ref.stack
+    let rl_sum = rl_sum_ref.node
+    let rl_count_ref = tr_var(stack, "trRlCount", three.nodes.float(0.0), "float")
+    stack = rl_count_ref.stack
+    let rl_count = rl_count_ref.node
+    let rl_mean_ref = tr_var(stack, "trRlMean", three.nodes.float(0.0), "float")
+    stack = rl_mean_ref.stack
+    let rl_mean = rl_mean_ref.node
+    let rl_m2_ref = tr_var(stack, "trRlM2", three.nodes.float(0.0), "float")
+    stack = rl_m2_ref.stack
+    let rl_m2 = rl_m2_ref.node
+    match hit_tex_opt.clone() {
+        .Some(ht) => { stack = tr_accumulate_ray_length(stack, ht, texel_ref.clone(), 0i64, 0i64, "trRl0", rl_sum.clone(), rl_count.clone(), rl_mean.clone(), rl_m2.clone()) }
+        .None => {}
+    }
     let offsets: [i64; 16] = [- 1i64, - 1i64, - 1i64, 1i64, 1i64, - 1i64, 1i64, 1i64, 1i64, 0i64, 0i64, - 1i64, 0i64, 1i64, - 1i64, 0i64]
     let oi: u64 = 0u64
     while oi < 8u64 {
@@ -411,6 +417,12 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
         let c = tr_ycocg(tr_dampen(neighbor.rgb(), n.flickerSuppression.clone()))
         stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment1_ref.clone(), moment1_ref.clone().add(c.clone())), - 1i64)
         stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(moment2_ref.clone(), moment2_ref.clone().add(c.pow2())), - 1i64)
+        match hit_tex_opt.clone() {
+            .Some(ht) => {
+                stack = tr_accumulate_ray_length(stack, ht, texel_ref.clone(), ox.to_i64(), oy.to_i64(), "trRl${oi + 1u64}", rl_sum.clone(), rl_count.clone(), rl_mean.clone(), rl_m2.clone())
+            }
+            .None => {}
+        }
         oi += 1u64
     }
     let mean = moment1_ref.clone().div(three.nodes.float(9.0)).toVarName("trMean")
@@ -419,6 +431,119 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
     let std_color = moment2_ref.clone().div(three.nodes.float(9.0)).sub(mean_ref.clone().pow2()).max(three.nodes.float(0.0)).sqrt().toVarName("trStdColor")
     stack = three.nodes.stack_add_to_stack(stack, std_color, - 1i64)
     let std_ref = tr_ref("trStdColor", "vec4")
+    // neighbourhood ray-length statistics (collectNeighborhood tail)
+    let env_prob = rl_count.clone().div(three.nodes.float(9.0)).oneMinus().toVarName("trEnvProbability")
+    stack = three.nodes.stack_add_to_stack(stack, env_prob, - 1i64)
+    let env_ref = tr_ref("trEnvProbability", "float")
+    let ray_length = rl_count.clone().lessThan(three.nodes.float(0.5)).select(three.nodes.float(three.examples.tsl.utils.ENV_RAY_LENGTH), rl_sum.clone().div(rl_count.clone().max(three.nodes.float(1e-4)))).toVarName("trRayLength")
+    stack = three.nodes.stack_add_to_stack(stack, ray_length, - 1i64)
+    let rl_ref = tr_ref("trRayLength", "float")
+    let std_dev_rl = rl_m2.clone().div(rl_count.clone().max(three.nodes.float(1.0))).sqrt().max(three.nodes.float(1e-3)).toVarName("trStdDevRayLength")
+    stack = three.nodes.stack_add_to_stack(stack, std_dev_rl, - 1i64)
+    let std_rl_ref = tr_ref("trStdDevRayLength", "float")
+    // world-space position / normal
+    let view_position = three.nodes.getViewPosition(uv_node.clone(), depth_ref.clone(), n.cameraProjectionMatrixInverse.clone(), b).toVarName("trViewPosition")
+    stack = three.nodes.stack_add_to_stack(stack, view_position, - 1i64)
+    let vp_ref = tr_ref("trViewPosition", "vec3")
+    let world_position = n.cameraWorldMatrix.clone().mul(three.nodes.vec4_4(vp_ref.clone().x(), vp_ref.clone().y(), vp_ref.clone().z(), three.nodes.float(1.0))).xyz().toVarName("trWorldPosition")
+    stack = three.nodes.stack_add_to_stack(stack, world_position, - 1i64)
+    let wp_ref = tr_ref("trWorldPosition", "vec3")
+    let world_normal = view_normal_ref.clone().transformNormalByInverseViewMatrix(n.cameraViewMatrix.clone()).toVarName("trWorldNormal")
+    stack = three.nodes.stack_add_to_stack(stack, world_normal, - 1i64)
+    let wn_ref = tr_ref("trWorldNormal", "vec3")
+    // surface-velocity history: geometrically weighted 4-tap bilinear sample
+    let surf_step = tr_sample_history_4tap(n._historyTextureNode.clone(), n._historyFrameWeightNode.clone(), n._previousDepthNode.clone(), n._previousNormalNode.clone(), resolution.clone(), n.previousCameraProjectionMatrixInverse.clone(), n.previousCameraWorldMatrix.clone(), n.previousCameraViewMatrix.clone(), history_uv_ref.clone(), wp_ref.clone(), wn_ref.clone(), input_ref.clone(), b.clone(), "trSurf", stack)
+    stack = surf_step.stack
+    let surf_color_ref = surf_step.sample.color
+    let surf_fw_ref = surf_step.sample.frameWeight
+    let surf_conf_ref = surf_step.sample.tapConfidence
+    let surf_min_ref = surf_step.sample.minConfidence
+    let history_color = surf_color_ref.clone().toVarName("trHistoryColor")
+    stack = three.nodes.stack_add_to_stack(stack, history_color, - 1i64)
+    let history_ref = tr_ref("trHistoryColor", "vec4")
+    let history_weight = surf_fw_ref.clone().toVarName("trHistoryFrameWeight")
+    stack = three.nodes.stack_add_to_stack(stack, history_weight, - 1i64)
+    let weight_ref = tr_ref("trHistoryFrameWeight", "float")
+    let total_conf = three.nodes.float(1.0).toVarName("trTotalConfidence")
+    stack = three.nodes.stack_add_to_stack(stack, total_conf, - 1i64)
+    let conf_ref = tr_ref("trTotalConfidence", "float")
+    let history_trust = three.nodes.float(0.0).toVarName("trHistoryTrust")
+    stack = three.nodes.stack_add_to_stack(stack, history_trust, - 1i64)
+    let trust_ref = tr_ref("trHistoryTrust", "float")
+    // specular: parallax hit-point reprojection blended with the surface history
+    let is_specular = n.mode == "specular"
+    if is_specular {
+        let surf_valid = history_uv_ref.clone().x().greaterThanEqual(three.nodes.float(0.0)).and(history_uv_ref.clone().x().lessThanEqual(three.nodes.float(1.0))).and(history_uv_ref.clone().y().greaterThanEqual(three.nodes.float(0.0))).and(history_uv_ref.clone().y().lessThanEqual(three.nodes.float(1.0))).toVarName("trSurfValid")
+        stack = three.nodes.stack_add_to_stack(stack, surf_valid, - 1i64)
+        let sv_ref = tr_ref("trSurfValid", "bool")
+        let hit_step = temporal_reproject_hit_point_uv(wp_ref.clone(), rl_ref.clone(), n.cameraWorldPosition.clone(), n.previousCameraViewMatrix.clone(), n.previousCameraProjectionMatrix.clone(), stack)
+        stack = hit_step.stack
+        let hit_uv_ref = hit_step.node
+        let hit_valid = hit_uv_ref.clone().x().greaterThanEqual(three.nodes.float(0.0)).and(hit_uv_ref.clone().x().lessThanEqual(three.nodes.float(1.0))).and(hit_uv_ref.clone().y().greaterThanEqual(three.nodes.float(0.0))).and(hit_uv_ref.clone().y().lessThanEqual(three.nodes.float(1.0))).and(n.hitPointReprojection.clone()).toVarName("trHitValid")
+        stack = three.nodes.stack_add_to_stack(stack, hit_valid, - 1i64)
+        let hv_ref = tr_ref("trHitValid", "bool")
+        let hit_step2 = tr_sample_history_4tap(n._historyTextureNode.clone(), n._historyFrameWeightNode.clone(), n._previousDepthNode.clone(), n._previousNormalNode.clone(), resolution.clone(), n.previousCameraProjectionMatrixInverse.clone(), n.previousCameraWorldMatrix.clone(), n.previousCameraViewMatrix.clone(), hit_uv_ref.clone(), wp_ref.clone(), wn_ref.clone(), input_ref.clone(), b.clone(), "trHit", stack)
+        stack = hit_step2.stack
+        let hit_color = hit_step2.sample.color.clone().toVarName("trHitColor")
+        stack = three.nodes.stack_add_to_stack(stack, hit_color, - 1i64)
+        let hc_ref = tr_ref("trHitColor", "vec4")
+        let hit_fw = hit_step2.sample.frameWeight.clone().toVarName("trHitFrameWeight")
+        stack = three.nodes.stack_add_to_stack(stack, hit_fw, - 1i64)
+        let hw_ref = tr_ref("trHitFrameWeight", "float")
+        let hc_hit = hc_ref.clone().max(three.nodes.float(0.0))
+        let hc_surf = surf_color_ref.clone().max(three.nodes.float(0.0))
+        let conf_hit = hv_ref.clone().select(hit_step2.sample.tapConfidence.clone(), three.nodes.float(0.0)).toVarName("trConfHit")
+        stack = three.nodes.stack_add_to_stack(stack, conf_hit, - 1i64)
+        let ch_ref = tr_ref("trConfHit", "float")
+        let conf_surf = sv_ref.clone().select(surf_conf_ref.clone(), three.nodes.float(0.0)).toVarName("trConfSurf")
+        stack = three.nodes.stack_add_to_stack(stack, conf_surf, - 1i64)
+        let cs_ref = tr_ref("trConfSurf", "float")
+        let min_conf_hit = hit_step2.sample.minConfidence.clone().toVarName("trMinConfHit")
+        stack = three.nodes.stack_add_to_stack(stack, min_conf_hit, - 1i64)
+        let mch_ref = tr_ref("trMinConfHit", "float")
+        let reflection_edge = std_rl_ref.clone().mul(motion_ref.clone().mul(three.nodes.float(100.0)).min(three.nodes.float(1.0))).mul(three.nodes.float(3.5)).min(three.nodes.float(1.0)).oneMinus().toVarName("trReflectionEdgeFactor")
+        stack = three.nodes.stack_add_to_stack(stack, reflection_edge, - 1i64)
+        let re_ref = tr_ref("trReflectionEdgeFactor", "float")
+        let curvature = three.nodes.fwidth(wn_ref.clone().xyz()).length().mul(three.nodes.float(50.0)).clamp(three.nodes.float(0.0), three.nodes.float(1.0)).toVarName("trCurvatureFactor")
+        stack = three.nodes.stack_add_to_stack(stack, curvature, - 1i64)
+        let curv_ref = tr_ref("trCurvatureFactor", "float")
+        let w_hit_raw = mch_ref.clone().mul(re_ref.clone()).mul(curv_ref.clone().oneMinus()).mul(ch_ref.clone()).toVarName("trHitWeightRaw")
+        stack = three.nodes.stack_add_to_stack(stack, w_hit_raw, - 1i64)
+        let whr_ref = tr_ref("trHitWeightRaw", "float")
+        let w_hit = whr_ref.clone().mul(env_ref.clone().pow2().oneMinus()).toVarName("trHitWeight")
+        stack = three.nodes.stack_add_to_stack(stack, w_hit, - 1i64)
+        let wh_ref = tr_ref("trHitWeight", "float")
+        let w_surf = wh_ref.clone().oneMinus().mul(cs_ref.clone()).toVarName("trSurfWeight")
+        stack = three.nodes.stack_add_to_stack(stack, w_surf, - 1i64)
+        let ws_ref = tr_ref("trSurfWeight", "float")
+        let w_sum = wh_ref.clone().add(ws_ref.clone()).max(three.nodes.float(std.f64.EPSILON)).toVarName("trHitWeightSum")
+        stack = three.nodes.stack_add_to_stack(stack, w_sum, - 1i64)
+        let wsum_ref = tr_ref("trHitWeightSum", "float")
+        let spec_color = hc_hit.mul(wh_ref.clone()).add(hc_surf.mul(ws_ref.clone())).div(wsum_ref.clone()).toVarName("trSpecularColor")
+        stack = three.nodes.stack_add_to_stack(stack, spec_color, - 1i64)
+        let sc_ref = tr_ref("trSpecularColor", "vec4")
+        let spec_conf = ch_ref.clone().mul(wh_ref.clone()).add(cs_ref.clone().mul(ws_ref.clone())).div(wsum_ref.clone()).toVarName("trSpecularConfidence")
+        stack = three.nodes.stack_add_to_stack(stack, spec_conf, - 1i64)
+        let scf_ref = tr_ref("trSpecularConfidence", "float")
+        let spec_weight = weight_ref.clone().clone().toVarName("trSpecularFrameWeight")
+        stack = three.nodes.stack_add_to_stack(stack, spec_weight, - 1i64)
+        let sw_ref = tr_ref("trSpecularFrameWeight", "float")
+        // neither tap was usable or the history has no coverage: fall back to the current frame
+        let fallback_body = three.nodes.stack_node(.None)
+        fallback_body = three.nodes.stack_add_to_stack(fallback_body, three.nodes.assign_node(sc_ref.clone(), input_ref.clone()), - 1i64)
+        fallback_body = three.nodes.stack_add_to_stack(fallback_body, three.nodes.assign_node(sw_ref.clone(), three.nodes.float(1.0)), - 1i64)
+        let fallback_cond = wh_ref.clone().add(ws_ref.clone()).lessThan(three.nodes.float(std.f64.EPSILON)).or(sc_ref.clone().a().lessThan(three.nodes.float(std.f64.EPSILON)))
+        stack = three.nodes.stack_add_to_stack(stack, tr_if(fallback_cond, fallback_body), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(history_ref.clone(), sc_ref.clone()), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(weight_ref.clone(), sw_ref.clone()), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(conf_ref.clone(), scf_ref.clone()), - 1i64)
+        stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(trust_ref.clone(), whr_ref.clone()), - 1i64)
+    }
+    // universal stretch guard
+    let stretch = tr_stretch_confidence(history_uv_ref.clone(), resolution.clone()).toVarName("trStretchConfidence")
+    stack = three.nodes.stack_add_to_stack(stack, stretch, - 1i64)
+    let stretch_ref = tr_ref("trStretchConfidence", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(conf_ref.clone(), conf_ref.clone().mul(stretch_ref.clone().pow2())), - 1i64)
     // variance gamma / applyVarianceClipping
     let variance_gamma = three.nodes.float(VARIANCE_GAMMA_MIN).mix(three.nodes.float(VARIANCE_GAMMA_MAX), motion_ref.clone().oneMinus().pow2()).toVarName("trVarianceGamma")
     stack = three.nodes.stack_add_to_stack(stack, variance_gamma, - 1i64)
@@ -426,26 +551,25 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
     let clipped = tr_apply_variance_clipping(history_ref.clone(), mean_ref.clone(), std_ref.clone(), gamma_ref.clone(), n.flickerSuppression.clone()).toVarName("trClippedHistory")
     stack = three.nodes.stack_add_to_stack(stack, clipped, - 1i64)
     let clipped_ref = tr_ref("trClippedHistory", "vec4")
-    // stretchConfidence
-    let stretch = tr_stretch_confidence(history_uv_ref.clone(), resolution.clone()).toVarName("trStretchConfidence")
-    stack = three.nodes.stack_add_to_stack(stack, stretch, - 1i64)
-    let stretch_ref = tr_ref("trStretchConfidence", "float")
-    // clampIntensity
-    let history_trust = three.nodes.float(0.0)
-    let clamp_intensity = n.clampIntensity.clone().mul(motion_ref.clone().mul(three.nodes.float(10.0)).min(three.nodes.float(1.0)).max(three.nodes.float(0.25))).mul(three.nodes.float(1.0).add(stretch_ref.clone().oneMinus().add(history_trust.oneMinus()).clamp(three.nodes.float(0.0), three.nodes.float(1.0)))).toVarName("trClampIntensity")
+    // clampIntensity (uses the real specular history trust)
+    let clamp_intensity = n.clampIntensity.clone().mul(motion_ref.clone().mul(three.nodes.float(10.0)).min(three.nodes.float(1.0)).max(three.nodes.float(0.25))).mul(three.nodes.float(1.0).add(stretch_ref.clone().oneMinus().add(trust_ref.clone().oneMinus()).clamp(three.nodes.float(0.0), three.nodes.float(1.0)))).toVarName("trClampIntensity")
     stack = three.nodes.stack_add_to_stack(stack, clamp_intensity, - 1i64)
     let clamp_ref = tr_ref("trClampIntensity", "float")
-    // totalConfidence
     let original_history = history_ref.clone().rgb().toVarName("trOriginalHistoryColor")
     stack = three.nodes.stack_add_to_stack(stack, original_history, - 1i64)
     let original_ref = tr_ref("trOriginalHistoryColor", "vec3")
     let history_mixed = three.nodes.mix_t(history_ref.clone(), clipped_ref.clone(), clamp_ref.clone())
     stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(history_ref.clone(), history_mixed), - 1i64)
-    let total_conf = stretch_ref.clone().pow2()
-        .mul(original_ref.clone().sub(clipped_ref.clone().rgb()).length().mul(clamp_ref.clone()).mul(three.nodes.float(30.0)).negate().exp())
-        .mul(three.nodes.float(1.0).mix(three.nodes.float(0.95), motion_ref.clone().mul(three.nodes.float(100.0)).clamp(three.nodes.float(0.0), three.nodes.float(1.0)))).toVarName("trTotalConfidence")
-    stack = three.nodes.stack_add_to_stack(stack, total_conf, - 1i64)
-    let conf_ref = tr_ref("trTotalConfidence", "float")
+    // totalConfidence *= exp( -length( original - clipped ) * clampIntensity * 30 )
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(conf_ref.clone(), conf_ref.clone().mul(original_ref.clone().sub(clipped_ref.clone().rgb()).length().mul(clamp_ref.clone()).mul(three.nodes.float(30.0)).negate().exp())), - 1i64)
+    // totalConfidence *= mix( 1, historyTrust * 0.05 + 0.95, clamp( motionFactor * 100 ) )
+    let trust_damp = trust_ref.clone().mul(three.nodes.float(0.05)).add(three.nodes.float(0.95)).toVarName("trTrustDamping")
+    stack = three.nodes.stack_add_to_stack(stack, trust_damp, - 1i64)
+    let td_ref = tr_ref("trTrustDamping", "float")
+    let damped_conf = three.nodes.float(1.0).mix(td_ref.clone(), motion_ref.clone().mul(three.nodes.float(100.0)).clamp(three.nodes.float(0.0), three.nodes.float(1.0))).toVarName("trConfidenceDamping")
+    stack = three.nodes.stack_add_to_stack(stack, damped_conf, - 1i64)
+    let dc_ref = tr_ref("trConfidenceDamping", "float")
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.assign_node(conf_ref.clone(), conf_ref.clone().mul(dc_ref.clone())), - 1i64)
     let low_conf_body = three.nodes.stack_node(.None)
     low_conf_body = three.nodes.stack_add_to_stack(low_conf_body, three.nodes.assign_node(history_ref.clone(), input_ref.clone()), - 1i64)
     stack = three.nodes.stack_add_to_stack(stack, tr_if(conf_ref.clone().lessThan(three.nodes.float(std.f64.EPSILON)), low_conf_body), - 1i64)
@@ -467,6 +591,202 @@ pub fn TemporalReprojectNode.setup(mut n: TemporalReprojectNode, builder: three.
     seed.node_type = .Some("vec4")
     n._seedMaterial = .Some(seed)
     return n._textureNode.clone()
+}
+
+pub struct TemporalReprojectHistorySample {
+    pub color: three.nodes.Node = three.nodes.Node.new("vec4")
+    pub frameWeight: three.nodes.Node = three.nodes.Node.new("float")
+    pub tapConfidence: three.nodes.Node = three.nodes.Node.new("float")
+    pub minConfidence: three.nodes.Node = three.nodes.Node.new("float")
+}
+
+pub struct TemporalReprojectHistoryStep {
+    pub sample: TemporalReprojectHistorySample = TemporalReprojectHistorySample {}
+    pub stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+pub struct TemporalReprojectVar {
+    pub node: three.nodes.Node = three.nodes.Node.new("")
+    pub stack: three.nodes.Node = three.nodes.Node.new("")
+}
+
+/// Emits `let <name> = <value>` on the stack and returns the reference + updated stack.
+priv fn tr_var(stack: three.nodes.Node, name: str, value: three.nodes.Node, type_name: str) -> TemporalReprojectVar {
+    let v = value.toVarName(name)
+    let st = three.nodes.stack_add_to_stack(stack, v, - 1i64)
+    return TemporalReprojectVar { node: tr_ref(name, type_name), stack: st }
+}
+
+/// Welford ray-length accumulation for one neighbourhood texel:
+/// `If( rayLength < ENV_RAY_LENGTH_THRESHOLD ) { sum += rl; count += 1;
+///   delta = rl - mean; mean += delta / count; m2 += delta * ( rl - mean ); }`.
+priv fn tr_accumulate_ray_length(
+    stack: three.nodes.Node,
+    hit_tex: three.nodes.TextureNode,
+    texel_ref: three.nodes.Node,
+    ox: i64,
+    oy: i64,
+    tag: str,
+    sum_ref: three.nodes.Node,
+    count_ref: three.nodes.Node,
+    mean_ref: three.nodes.Node,
+    m2_ref: three.nodes.Node,
+) -> three.nodes.Node {
+    let nt = three.nodes.ivec2(texel_ref.x().add(three.nodes.int(ox)), texel_ref.y().add(three.nodes.int(oy)))
+    let rl_name = "${tag}Len"
+    let rl = hit_tex.load(nt).node.r().max(three.nodes.float(0.0)).toVarName(rl_name)
+    let st = three.nodes.stack_add_to_stack(stack, rl, - 1i64)
+    let rl_ref = tr_ref(rl_name, "float")
+    let delta_name = "${tag}Delta"
+    let delta = rl_ref.clone().sub(mean_ref.clone()).toVarName(delta_name)
+    let body = three.nodes.stack_node(.None)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(sum_ref.clone(), sum_ref.clone().add(rl_ref.clone())), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(count_ref.clone(), count_ref.clone().add(three.nodes.float(1.0))), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, delta, - 1i64)
+    let d_ref = tr_ref(delta_name, "float")
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(mean_ref.clone(), mean_ref.clone().add(d_ref.clone().div(count_ref.clone()))), - 1i64)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(m2_ref.clone(), m2_ref.clone().add(d_ref.clone().mul(rl_ref.clone().sub(mean_ref.clone())))), - 1i64)
+    let cond = rl_ref.clone().lessThan(three.nodes.float(three.examples.tsl.utils.ENV_RAY_LENGTH_THRESHOLD))
+    return three.nodes.stack_add_to_stack(st, tr_if(cond, body), - 1i64)
+}
+
+/// One bilinear history tap with plane-distance + normal confidence (JS
+/// `createSampleBilinearTap` + `bilinearHistoryTap`): loads colour / frame weight /
+/// previous depth / previous normal at `tap_icoord`, reconstructs the previous view
+/// position, world position and world normal, and accumulates the confidence-weighted
+/// colour, frame weight, weight, max confidence and min confidence into the refs.
+priv fn tr_bilinear_history_tap(
+    stack: three.nodes.Node,
+    history_tex: three.nodes.TextureNode,
+    history_fw_tex: three.nodes.TextureNode,
+    prev_depth_tex: three.nodes.TextureNode,
+    prev_normal_tex: three.nodes.TextureNode,
+    resolution: three.nodes.Node,
+    prev_proj_inv: three.nodes.Node,
+    prev_cam_world: three.nodes.Node,
+    prev_cam_view: three.nodes.Node,
+    tap_icoord: three.nodes.Node,
+    bilinear_weight: three.nodes.Node,
+    world_pos: three.nodes.Node,
+    world_normal: three.nodes.Node,
+    builder: three.nodes.NodeBuilder,
+    tag: str,
+    color_sum_ref: three.nodes.Node,
+    fw_sum_ref: three.nodes.Node,
+    weight_sum_ref: three.nodes.Node,
+    max_conf_ref: three.nodes.Node,
+    min_conf_ref: three.nodes.Node,
+) -> three.nodes.Node {
+    let color = three.nodes.safeHalfFloat(history_tex.load(tap_icoord.clone()).node).toVarName("${tag}Color")
+    let st = three.nodes.stack_add_to_stack(stack, color, - 1i64)
+    let color_ref = tr_ref("${tag}Color", "vec4")
+    let fw = history_fw_tex.load(tap_icoord.clone()).node.r().toVarName("${tag}Fw")
+    st = three.nodes.stack_add_to_stack(st, fw, - 1i64)
+    let fw_ref = tr_ref("${tag}Fw", "float")
+    let reproj_depth = prev_depth_tex.load(tap_icoord.clone()).node.r().toVarName("${tag}Depth")
+    st = three.nodes.stack_add_to_stack(st, reproj_depth, - 1i64)
+    let rd_ref = tr_ref("${tag}Depth", "float")
+    let tap_uv = three.nodes.vec2(tap_icoord.clone().x().toFloat(), tap_icoord.clone().y().toFloat()).add(three.nodes.float(0.5)).div(resolution.clone())
+    let reproj_view = three.nodes.getViewPosition(tap_uv, rd_ref.clone(), prev_proj_inv.clone(), builder.clone()).toVarName("${tag}ViewPos")
+    st = three.nodes.stack_add_to_stack(st, reproj_view, - 1i64)
+    let rv_ref = tr_ref("${tag}ViewPos", "vec3")
+    let reproj_world = prev_cam_world.clone().mul(three.nodes.vec4_4(rv_ref.clone().x(), rv_ref.clone().y(), rv_ref.clone().z(), three.nodes.float(1.0))).xyz().toVarName("${tag}WorldPos")
+    st = three.nodes.stack_add_to_stack(st, reproj_world, - 1i64)
+    let rw_ref = tr_ref("${tag}WorldPos", "vec3")
+    let prev_normal_load = prev_normal_tex.load(tap_icoord.clone()).node
+    let reproj_normal = temporal_reproject_normal_decode(prev_normal_load).transformNormalByInverseViewMatrix(prev_cam_view.clone()).toVarName("${tag}WorldNorm")
+    st = three.nodes.stack_add_to_stack(st, reproj_normal, - 1i64)
+    let rn_ref = tr_ref("${tag}WorldNorm", "vec3")
+    let plane_diff = rw_ref.clone().sub(world_pos.clone()).dot(world_normal.clone()).abs().div(rv_ref.clone().z().abs()).toVarName("${tag}PlaneDiff")
+    st = three.nodes.stack_add_to_stack(st, plane_diff, - 1i64)
+    let pd_ref = tr_ref("${tag}PlaneDiff", "float")
+    let normal_conf = three.nodes.smoothstep(three.nodes.float(0.95), three.nodes.float(0.999), rn_ref.clone().dot(world_normal.clone())).toVarName("${tag}NormalConf")
+    st = three.nodes.stack_add_to_stack(st, normal_conf, - 1i64)
+    let nc_ref = tr_ref("${tag}NormalConf", "float")
+    let confidence = three.nodes.smoothstep(three.nodes.float(0.0), three.nodes.float(0.01), pd_ref.clone()).oneMinus().mul(nc_ref.clone()).toVarName("${tag}Confidence")
+    st = three.nodes.stack_add_to_stack(st, confidence, - 1i64)
+    let cf_ref = tr_ref("${tag}Confidence", "float")
+    let weight = bilinear_weight.mul(cf_ref.clone()).toVarName("${tag}Weight")
+    st = three.nodes.stack_add_to_stack(st, weight, - 1i64)
+    let wt_ref = tr_ref("${tag}Weight", "float")
+    st = three.nodes.stack_add_to_stack(st, three.nodes.assign_node(color_sum_ref.clone(), color_sum_ref.clone().add(color_ref.clone().mul(wt_ref.clone()))), - 1i64)
+    st = three.nodes.stack_add_to_stack(st, three.nodes.assign_node(fw_sum_ref.clone(), fw_sum_ref.clone().add(fw_ref.clone().mul(wt_ref.clone()))), - 1i64)
+    st = three.nodes.stack_add_to_stack(st, three.nodes.assign_node(weight_sum_ref.clone(), weight_sum_ref.clone().add(wt_ref.clone())), - 1i64)
+    st = three.nodes.stack_add_to_stack(st, three.nodes.assign_node(max_conf_ref.clone(), max_conf_ref.clone().max(cf_ref.clone())), - 1i64)
+    st = three.nodes.stack_add_to_stack(st, three.nodes.assign_node(min_conf_ref.clone(), min_conf_ref.clone().min(cf_ref.clone())), - 1i64)
+    return st
+}
+
+/// Geometrically-weighted 4-tap bilinear history sample (JS `createSampleHistory4Tap`):
+/// `reprojPixelCoord = reprojUV * resolution - 0.5`, `reprojICoord = ivec2( floor( ... ) )`,
+/// `fCoord = fract( ... )`, bilinear weights `f00/f10/f01/f11`; returns the confidence-
+/// weighted colour / frame weight (falling back to `inputColor` / `1` when
+/// `weightSum <= 0.01`), `tapConfidence = maxConf` and `minConfidence = minConf`.
+priv fn tr_sample_history_4tap(
+    history_tex: three.nodes.TextureNode,
+    history_fw_tex: three.nodes.TextureNode,
+    prev_depth_tex: three.nodes.TextureNode,
+    prev_normal_tex: three.nodes.TextureNode,
+    resolution: three.nodes.Node,
+    prev_proj_inv: three.nodes.Node,
+    prev_cam_world: three.nodes.Node,
+    prev_cam_view: three.nodes.Node,
+    reproj_uv: three.nodes.Node,
+    world_pos: three.nodes.Node,
+    world_normal: three.nodes.Node,
+    input_color: three.nodes.Node,
+    builder: three.nodes.NodeBuilder,
+    prefix: str,
+    stack: three.nodes.Node,
+) -> TemporalReprojectHistoryStep {
+    let pixel = reproj_uv.mul(resolution.clone()).sub(three.nodes.float(0.5)).toVarName("${prefix}ReprojPixel")
+    let st = three.nodes.stack_add_to_stack(stack, pixel, - 1i64)
+    let pix_ref = tr_ref("${prefix}ReprojPixel", "vec2")
+    let icoord = three.nodes.ivec2(pix_ref.clone().x().floor(), pix_ref.clone().y().floor()).toVarName("${prefix}ReprojI")
+    st = three.nodes.stack_add_to_stack(st, icoord, - 1i64)
+    let i_ref = tr_ref("${prefix}ReprojI", "ivec2")
+    let fcoord = pix_ref.clone().fract()
+    let fx = fcoord.x()
+    let fy = fcoord.y()
+    let f00 = three.nodes.float(1.0).sub(fx.clone()).mul(three.nodes.float(1.0).sub(fy.clone()))
+    let f10 = fx.clone().mul(three.nodes.float(1.0).sub(fy.clone()))
+    let f01 = three.nodes.float(1.0).sub(fx.clone()).mul(fy.clone())
+    let f11 = fx.clone().mul(fy.clone())
+    let color_sum = tr_var(st, "${prefix}ColorSum", three.nodes.vec4_c(0.0, 0.0, 0.0, 0.0), "vec4")
+    st = color_sum.stack
+    let cs_ref = color_sum.node
+    let fw_sum = tr_var(st, "${prefix}FwSum", three.nodes.float(0.0), "float")
+    st = fw_sum.stack
+    let fs_ref = fw_sum.node
+    let weight_sum = tr_var(st, "${prefix}WeightSum", three.nodes.float(0.0), "float")
+    st = weight_sum.stack
+    let ws_ref = weight_sum.node
+    let max_conf = tr_var(st, "${prefix}MaxConf", three.nodes.float(0.0), "float")
+    st = max_conf.stack
+    let mx_ref = max_conf.node
+    let min_conf = tr_var(st, "${prefix}MinConf", three.nodes.float(1.0), "float")
+    st = min_conf.stack
+    let mn_ref = min_conf.node
+    let taps: [i64; 8] = [0i64, 0i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64]
+    let weights: [three.nodes.Node; 4] = [f00, f10, f01, f11]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        let tap_i = three.nodes.ivec2(i_ref.clone().x().add(three.nodes.int(taps[ti * 2u64])), i_ref.clone().y().add(three.nodes.int(taps[ti * 2u64 + 1u64])))
+        st = tr_bilinear_history_tap(st, history_tex.clone(), history_fw_tex.clone(), prev_depth_tex.clone(), prev_normal_tex.clone(), resolution.clone(), prev_proj_inv.clone(), prev_cam_world.clone(), prev_cam_view.clone(), tap_i, weights[ti].clone(), world_pos.clone(), world_normal.clone(), builder.clone(), "${prefix}Tap${ti}", cs_ref.clone(), fs_ref.clone(), ws_ref.clone(), mx_ref.clone(), mn_ref.clone())
+        ti += 1u64
+    }
+    let valid = ws_ref.clone().greaterThan(three.nodes.float(0.01))
+    let color_out = valid.clone().select(cs_ref.clone().div(ws_ref.clone()), input_color.clone()).toVarName("${prefix}SampleColor")
+    st = three.nodes.stack_add_to_stack(st, color_out, - 1i64)
+    let fw_out = valid.clone().select(fs_ref.clone().div(ws_ref.clone()), three.nodes.float(1.0)).toVarName("${prefix}SampleFrameWeight")
+    st = three.nodes.stack_add_to_stack(st, fw_out, - 1i64)
+    let sample = TemporalReprojectHistorySample {
+        color: tr_ref("${prefix}SampleColor", "vec4"),
+        frameWeight: tr_ref("${prefix}SampleFrameWeight", "float"),
+        tapConfidence: mx_ref.clone(),
+        minConfidence: mn_ref.clone()
+    }
+    return TemporalReprojectHistoryStep { sample, stack: st }
 }
 
 /// Default `normalDecode = ( value ) => unpackRGBToNormal( value.rgb )`.

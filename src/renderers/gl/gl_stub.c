@@ -693,8 +693,18 @@ void gl_shaderSource(GlContext ctx, uint64_t shader, uint8_t* source, size_t sou
 }
 void gl_uniformBlockBinding(GlContext ctx, uint64_t program, int32_t block_index, int32_t block_binding) {}
 void gl_useProgram(GlContext ctx, uint64_t program) { (void)ctx; gl_rec_push(11, 0, 0, 0, 0, program); }
-void gl_uniform1f(GlContext ctx, uint64_t location, double x) {}
-void gl_uniform1fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
+void gl_uniform1f(GlContext ctx, uint64_t location, double x) {
+    (void)ctx;
+    double vals[1] = { x };
+    gl_uniform_record(location, vals, 1);
+}
+void gl_uniform1fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
+    (void)ctx;
+    double vals[16];
+    int32_t n = (int32_t)(v_len > 16 ? 16 : v_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = v ? (double)v[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
 void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {
     (void)ctx;
     double vals[1] = { (double)x };
@@ -703,7 +713,11 @@ void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {
 void gl_uniform1iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
 void gl_uniform1ui(GlContext ctx, uint64_t location, uint32_t v) {}
 void gl_uniform1uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
-void gl_uniform2f(GlContext ctx, uint64_t location, double x, double y) {}
+void gl_uniform2f(GlContext ctx, uint64_t location, double x, double y) {
+    (void)ctx;
+    double vals[2] = { x, y };
+    gl_uniform_record(location, vals, 2);
+}
 void gl_uniform2fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
 void gl_uniform2i(GlContext ctx, uint64_t location, int32_t x, int32_t y) {}
 void gl_uniform2iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
@@ -725,15 +739,31 @@ void gl_uniform3i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_
 void gl_uniform3iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
 void gl_uniform3ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z) {}
 void gl_uniform3uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
-void gl_uniform4f(GlContext ctx, uint64_t location, double x, double y, double z, double w) {}
+void gl_uniform4f(GlContext ctx, uint64_t location, double x, double y, double z, double w) {
+    (void)ctx;
+    double vals[4] = { x, y, z, w };
+    gl_uniform_record(location, vals, 4);
+}
 void gl_uniform4fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {}
 void gl_uniform4i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z, int32_t w) {}
 void gl_uniform4iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {}
 void gl_uniform4ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {}
 void gl_uniform4uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {}
 void gl_uniformMatrix2fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {}
-void gl_uniformMatrix3fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {}
-void gl_uniformMatrix4fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {}
+void gl_uniformMatrix3fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
+    (void)ctx; (void)transpose;
+    double vals[9];
+    int32_t n = (int32_t)(value_len > 9 ? 9 : value_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = value ? (double)value[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
+void gl_uniformMatrix4fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
+    (void)ctx; (void)transpose;
+    double vals[16];
+    int32_t n = (int32_t)(value_len > 16 ? 16 : value_len);
+    for (int32_t i = 0; i < n; i++) vals[i] = value ? (double)value[i] : 0.0;
+    gl_uniform_record(location, vals, n);
+}
 void gl_generateMipmap(GlContext ctx, int32_t target) {}
 void gl_texParameterf(GlContext ctx, int32_t target, int32_t pname, double param) {}
 void gl_texParameteri(GlContext ctx, int32_t target, int32_t pname, int32_t param) {}
