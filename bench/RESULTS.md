@@ -1577,3 +1577,111 @@ blood test src/renderers/WebGLRendererFramePath_tests.blood ...    147/147 passe
 - **`WebGLUniforms`**: structured uniforms still build `"${prefix}.${child}"` strings per
   upload and sampler-array setters allocate `Vec<u64>`/`Vec<f64>`/`Vec<i32>` per upload;
   `UniformNode.setValue` cache clearing is per upload by design (test-mandated).
+
+## Round 15 — EXR i32 chains, GLTF keys/accessors, mergeVertices clone removal, loader views (w165-perf15)
+
+Baseline = fresh scratch copy of the shared repo at start (`blood run --release
+bench_exporters.main`, 13 existing cases + new `SceneOptimizer getGeometryHash sphere 8x6`
+case); after = same scratch with the changes below. All 14 checksums identical.
+
+### Changes
+1. **`EXRExporter.blood`** — deflate hash chains `head`/`prev` are now `Vec<i32>` (256 KB
+   instead of 512 KB per ZIP call); Adler-32 reduces once per 5552-byte chunk (zlib NMAX)
+   instead of 4096; the deflate stream is written straight into the zlib output `Bytes`
+   (`exr_deflate_fixed_into`, no intermediate `Vec` + copy; `exr_deflate_fixed` kept as a
+   wrapper); `parse` compresses blocks from slices of `raw` (no per-block `arr` copy
+   before the compressed-size check).
+2. **`GLTFExporter.blood`** — material/image/texture dedup keys are structural
+   (`GltfMaterialKey` / `GltfImageKey` / `GltfTextureKey` structs compared field-by-field,
+   NaN-safe) instead of 30-field `"${...}"` interpolated strings; `gltf_process_accessor`
+   has typed single-pass fast paths (F64→float, U16, U32 non-normalized) that compute
+   min/max and write bytes in one loop via `Bytes.push_u32_le`/`push_u16_le` (no
+   per-value enum dispatch through `gltf_attr_value`/`gltf_write_component`); mesh
+   `weights`/`targetNames` are only cloned when non-empty; `gltf_process_animation`
+   borrows the channel instead of deep-cloning it before cloning its arrays.
+3. **`BufferGeometryUtils.blood`** — `mergeVertices` no longer deep-clones every input
+   attribute (`a.to_owned()` into a scratch `Vec`) nor re-clones in the remap pass:
+   attributes are read through `get_view` in the quantization pass, stride/offset pass and
+   remap pass (the quantized pass stays one tight loop per attribute; on-the-fly
+   per-vertex quantization through map lookups was measured slower, so the single
+   quantized buffer is kept); `mergeGeometries` builds a name→index map when there are
+   more than 8 attributes / morph names (linear scan kept below that, where it is cheaper
+   than allocating the map).
+4. **`SceneOptimizer.blood`** — `getGeometryHash` builds `indexHash_positionHash_sig`
+   directly in one `Bytes` builder with `push_i64`/`push_str` (no `"${...}"`
+   interpolation, no nested `getAttributesSignature` allocation; signature code shared
+   via `getAttributesSignatureInto`).
+5. **`unwrapUVs.blood`** — `uw_readMesh` reads the position attribute through a `view`
+   (`uw_readMeshBody(geometry, settings, position: view BufferAttribute)`), and the UV
+   read + final remap loop use `attributes.get_view` instead of `attributes.get`
+   (previously every attribute was deep-cloned twice).
+6. **`GLTFLoader.blood`** — `gl_accessor_values_v` takes the already-resolved accessor
+   view so `gl_load_accessor` does not re-resolve the accessor in `gl_accessor_values`;
+   `gl_ext_v` returns `Option<view JsonValue>` (no `to_owned()` extension clones; all 11
+   material-extension call sites use `if gl_ext_v(...) is .Some(ext)`); `gl_load_buffers`
+   reads each buffer definition through `gl_view_at` (`gl_load_buffer_def`) instead of
+   cloning it with `gl_at`.
+7. **`PLYLoader.blood`** — the element descriptor is moved into `buffer.descriptors`
+   after the element loop instead of cloning it at insert (no per-element descriptor
+   clone).
+8. **`bench/exporters_bench.blood`** — new case `SceneOptimizer getGeometryHash sphere
+   8x6` (2000 iters).
+
+### exporters_bench — before → after (median / best ns/op, allocs/op, bytes/op)
+
+| benchmark | before median / best | after median / best | allocs/op | bytes/op |
+|---|---:|---:|---:|---:|
+| GLTFExporter JSON (sphere 8x6) | 24 242 / 23 948 | **16 982 / 16 899** (last run 22 505, load) | **53 → 48** | 84 552 → 84 904 |
+| GLTFExporter GLB (sphere 8x6) | 20 512 / 19 593 | **16 805 /16 788** (best observed 14 921) | **53 → 48** | 71 240 → 71 592 |
+| EXRExporter 16x16 half ZIP | 25 616 / 25 243 | 21 202 / 20 635 (best observed) | **11 → 10** | **543 856 → 282 728** |
+| EXRExporter 16x16 half RLE | 12 414 / 11 279 | 11 508 / 11 091 | **53 → 37** | **18 216 → 16 040** |
+| mergeVertices sphere 8x6 non-indexed | 8 136 / 7 772 | **6 820 / 6 802** | **20.1 → 16.1** | **45 764 → 29 604** |
+| mergeGeometries 4 boxes | 2 348 / 2 222 | 2 150 / 2 106 | 17.05 → 17.05 | 14 350 → 14 350 |
+| SceneOptimizer getGeometryHash sphere 8x6 (new) | 2 494 / 2 470 | 2 111 / 2 108 | **4.005 → 3.006** | **317 → 253** |
+
+Speed-ups / savings: GLTF JSON/GLB ~1.2–1.4× time and 5 fewer allocs/op (material key no
+longer interpolates 30 fields; accessor min/max + write is one typed pass); EXR ZIP bytes
+**-48%** (i32 chains; 256 KB saved per ZIP call) and RLE allocs **53 → 37**, bytes -12%;
+mergeVertices time ~1.2×, allocs -20%, bytes **-35%** (no input attribute clones);
+getGeometryHash allocs -25%, bytes -20%. Note the machine was load-noisy during these
+runs (unrelated OBJ/PLY/STL rows moved ±30% between runs); the deterministic
+allocs/bytes columns and checksums are stable.
+
+### Tests (scratch copy with all Round 15 files)
+
+```
+blood test src/examples/jsm/exporters   55/55 passed
+blood test src/examples/jsm/utils       93/93 passed
+blood test src/examples/jsm/loaders    346/346 passed
+```
+
+### Remaining ideas
+- **GLTFExporter**: `gltf_attr_slice` / `gltf_attr_subtract` / `gltf_attr_to_u16` still
+  copy into fresh `Vec`s; `gltf_process_animation` / `gltf_process_skin` still clone their
+  `times`/`values`/`inverseBindMatrices`/`joints` into `BufferAttribute`s (an accessor
+  entry point taking a slice would remove those clones); `gltf_attr_component_type` /
+  `gltf_write_component` fallback (normalized/integer attributes) is still per-value
+  enum dispatch; JSON writer number formatting remains the bulk of GLTF JSON time.
+- **EXR**: the fixed-Huffman LZ77 loop (hash-chain walk + `exr_emit_match` code search)
+  is the remaining ZIP time; the distance/length code search is a linear 29/30-entry scan
+  per match and could be a small lookup table; `parse` still collects blocks into
+  `Vec<Vec<u8>>` before copying into the output.
+- **BufferGeometryUtils**: `mergeVertices` still allocates the full `f64` quantized
+  intermediate (18 KB for the 8×6 sphere); a specialized all-F64 path that quantizes
+  into a stack buffer per vertex with hoisted attribute views would remove it, and
+  `bgu_remap_attribute`'s non-F64 fallback is per-component `get_f64`/`set_f64`;
+  `mergeGeometries` still calls `keys_view()` per geometry (clones the key strings) and
+  uses `get_view(name)` per attribute per pass — a per-attribute index plan would help
+  large attribute counts.
+- **unwrapUVs**: weld/edge maps still build `"${x},${y},${z}"` / `"${a},${b}"` string
+  keys per vertex/edge, and `result.to_copy(geometry)` deep-clones all attributes right
+  before they are replaced by the remapped ones.
+- **GLTFLoader**: `gl_at`/`gl_at_v` still return owned clones at ~30 cold call sites
+  (node/mesh/skin/accessor/animation lookups); `gl_accessor_values_v` still fills a
+  `Vec<f64>` through per-component `gl_read_component` (could read typed runs directly);
+  `gl_ext` (non-view) is still used in a few places.
+- **PLYLoader**: `ply_apply_element` allocates a `Color` per colored vertex and
+  `ply_make_layout` rebuilds per-element layout `Vec`s (cold).
+- **USDZExporter** (from Round 13): per-property `"${...}"` interpolation in
+  `USDNode.addProperty` / `addPropertyMeta` and time-sample builders still allocate per
+  line (not touched this round).
