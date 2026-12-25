@@ -1,12 +1,29 @@
 /// Port of three/examples/jsm/utils/unwrapUVs.js (three.js r189dev).
+/// Pure-CPU UV unwrapper: welds positions, grows charts over connected faces by normal
+/// similarity, parameterizes each chart (planar projection + least-squares conformal map
+/// refinement in "normal" mode), checks stretch / area ratio / overlaps, packs the charts
+/// into a square atlas (potpack with a shelf fallback, density binary search) and rebuilds
+/// the geometry with the new UV attribute.
 ///
-/// Not ported: three.js `unwrapUVs(root, options)` is a ~870-line UV atlas unwrapper
-/// (chart growing, LSCM/least-squares solve, `potpack` rectangle packing, tangent-space
-/// stretch metrics) that traverses an Object3D tree of meshes (`root.traverse(mesh => ...)`,
-/// `mesh.isMesh`, `mesh.isInstancedMesh`, `mesh.isBatchedMesh`, `mesh.geometry`) and writes
-/// a new UV attribute onto each mesh's geometry. Blood's value-type scene graph does not
-/// store typed meshes inside Object3D children, so the traversal root cannot be represented.
-/// The default settings are kept below for reference.
+/// Port notes:
+/// - `unwrapUVs(root, options)` walks an Object3D tree in three.js; Blood's scene graph
+///   does not store typed meshes, so `unwrapUVs(geometry)` / `unwrapUVsWithSettings`
+///   operate on a single `BufferGeometry` (vertex positions are taken as world space).
+///   `UnwrapResult.geometry` is the rebuilt geometry (three.js assigns it to `mesh.geometry`).
+/// - `unwrapUVs.js` is ~870 lines; this port keeps the whole CPU pipeline: `readMesh`
+///   (welding, face normals, edge pairing with UV-seam respect), `growCharts`,
+///   `parameterize` (including `solveLSCM` — the sparse least-squares conformal map solved
+///   with the same Jacobi-preconditioned conjugate gradient), `splitFaces`,
+///   `connectedComponents`, `checkChart`, `hasOverlap` / `overlapSAT`, `alignChart`,
+///   `packCharts` / `potpack` / `packShelves`, `validateFloat32Chart`, `rebuildGeometry`.
+/// - `settings.maxStretch` / `respectUVSeams`: three.js derives them from `mode`
+///   (`normal` → 2 / true, `lightmap` → 1.5 / false unless given). Blood has no `??=`;
+///   `unwrapUVsWithSettings` applies the same derivation from `settings.mode`.
+/// - `morphAttributes` are not remapped on the rebuilt geometry (Blood's geometry keeps the
+///   map but source-vertex remapping is skipped); `userData` does not exist. `name`,
+///   `groups`, `drawRange`, `morphTargetsRelative` and all regular attributes are copied /
+///   remapped like three.js. `tangent` is deleted when `attribute == "uv"`.
+/// - `faceCharts` uses `-1` for excluded faces (three.js `Int32Array.fill(-1)`).
 namespace three.examples.utils
 
 pub struct UnwrapUVsSettings {
@@ -31,7 +48,1584 @@ pub fn normalModeSettings() -> UnwrapUVsSettings {
     return UnwrapUVsSettings { mode: "normal", maxStretch: 2.0, respectUVSeams: true }
 }
 
-/// `unwrapUVs(root, options)` is not ported (see file header).
+/// `unwrapUVs(root, options)` is CPU-only now; kept for API parity with the old shell.
 pub fn unwrapUVsSupported() -> bool {
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Result / internal data
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct UnwrapChartInfo {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub struct UnwrapWarnings {
+    pub excludedFaces: u64 = 0
+    pub tinyFaces: u64 = 0
+    pub singleTriangleCharts: u64 = 0
+}
+
+pub struct UnwrapResult {
+    pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
+    pub attribute: str = ""
+    pub resolution: u64 = 0
+    pub padding: u64 = 0
+    pub texelsPerUnit: f64 = 0.0
+    pub charts: Vec<UnwrapChartInfo> = Vec.new()
+    pub faceCharts: Vec<i64> = Vec.new()
+    pub sourceVertices: Vec<u64> = Vec.new()
+    pub warnings: UnwrapWarnings = UnwrapWarnings {}
+}
+
+@derive(Copy)
+struct UwEdgeRef {
+    pub f: u64 = 0
+    pub j: u64 = 0
+    pub a: u64 = 0
+    pub b: u64 = 0
+}
+
+struct UwFace {
+    pub vertices: [u64; 3] = [0u64, 0u64, 0u64]
+    pub welds: [u64; 3] = [0u64, 0u64, 0u64]
+    pub normal: three.math.Vector3 = three.math.Vector3.ZERO
+    pub area: f64 = 0.0
+    pub ignored: bool = false
+    pub neighbors: Vec<u64> = Vec.new()
+}
+
+struct UwRecord {
+    pub points: Vec<three.math.Vector3> = Vec.new()
+    pub faces: Vec<UwFace> = Vec.new()
+    pub vertexKeys: Vec<str> = Vec.new()
+    pub faceCharts: Vec<i64> = Vec.new()
+    pub hasUV: bool = false
+    pub uv: Vec<f64> = Vec.new()
+}
+
+struct UwChart {
+    pub faces: Vec<u64> = Vec.new()
+    pub vertexMap: std.Map<str, u64> = std.Map.new()
+    pub uv: Vec<f64> = Vec.new()
+    pub worldArea: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub positions: Vec<three.math.Vector3> = Vec.new()
+    pub triangles: Vec<[u64; 3]> = Vec.new()
+    pub boxX: f64 = 0.0
+    pub boxY: f64 = 0.0
+    pub boxW: f64 = 0.0
+    pub boxH: f64 = 0.0
+    pub outputUV: Vec<f64> = Vec.new()
+    pub dropped: Vec<bool> = Vec.new()
+}
+
+@derive(Copy)
+struct UwQuality {
+    pub area: f64 = 0.0
+    pub maxStretch: f64 = 0.0
+}
+
+@derive(Copy)
+struct UwFrame {
+    pub length: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub cross: f64 = 0.0
+}
+
+@derive(Copy)
+struct UwBounds {
+    pub minX: f64 = 0.0
+    pub minY: f64 = 0.0
+    pub maxX: f64 = 0.0
+    pub maxY: f64 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+fn uw_cross2p(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn uw_cross2(uv: [f64], a: u64, b: u64, c: u64) -> f64 {
+    return uw_cross2p(uv[a * 2u64], uv[a * 2u64 + 1u64], uv[b * 2u64], uv[b * 2u64 + 1u64], uv[c * 2u64], uv[c * 2u64 + 1u64])
+}
+
+fn uw_bounds(uv: [f64]) -> UwBounds {
+    let b = UwBounds {}
+    let n = uv.len() / 2u64
+    if n == 0u64 {
+        return b
+    }
+    b.minX = uv[0]
+    b.maxX = uv[0]
+    b.minY = uv[1]
+    b.maxY = uv[1]
+    let i: u64 = 1u64
+    while i < n {
+        let x = uv[i * 2u64]
+        let y = uv[i * 2u64 + 1u64]
+        b.minX = std.f64.min(b.minX, x)
+        b.maxX = std.f64.max(b.maxX, x)
+        b.minY = std.f64.min(b.minY, y)
+        b.maxY = std.f64.max(b.maxY, y)
+        i += 1u64
+    }
+    return b
+}
+
+fn uw_triangleFrame(positions: [three.math.Vector3], tri: [u64; 3]) -> UwFrame {
+    let a = positions[tri[0]]
+    let b = positions[tri[1]]
+    let c = positions[tri[2]]
+    let ab = b.clone().sub(a)
+    let ac = c.clone().sub(a)
+    let length = ab.length()
+    let cr = ab.clone().cross(ac)
+    let crossLen = cr.length()
+    let f = UwFrame {}
+    f.length = length
+    f.x = if length > 0.0 { ac.dot(ab) / length } else { 0.0 }
+    f.y = if length > 0.0 { crossLen / length } else { 0.0 }
+    f.cross = crossLen
+    return f
+}
+
+// ---------------------------------------------------------------------------
+// readMesh
+// ---------------------------------------------------------------------------
+
+fn uw_readMesh(geometry: three.core.BufferGeometry, settings: UnwrapUVsSettings) -> UwRecord {
+    let record = UwRecord {}
+    let position = geometry.attributes.get("position") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 3u64)
+    let hasIndex = geometry.index.is_some()
+    let index = geometry.index ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+    let count: u64 = if hasIndex { index.count } else { position.count }
+    let welds = Vec.new<u64>()
+    let unique = std.Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < position.count {
+        let x = position.getX(i)
+        let y = position.getY(i)
+        let z = position.getZ(i)
+        let key = "${x},${y},${z}"
+        if !unique.contains(key) {
+            unique.insert(key.clone(), unique.len())
+        }
+        welds.push(unique.get(key) ?? 0u64)
+        record.points.push(three.math.Vector3.new(x, y, z))
+        i += 1u64
+    }
+    // per-triangle material index from groups
+    let triTotal = count / 3u64
+    let materials = Vec.filled<u64>(triTotal, 0u64)
+    let gi: u64 = 0u64
+    while gi < geometry.groups.len() {
+        let group = geometry.groups[gi]
+        let start = group.start / 3u64
+        let end = (group.start + group.count) / 3u64
+        let mi = group.materialIndex ?? 0u64
+        let t = start
+        while t < end && t < triTotal {
+            materials.items[t] = mi
+            t += 1u64
+        }
+        gi += 1u64
+    }
+    // faces + edges
+    let edges = std.Map.new<str, Vec<UwEdgeRef>>()
+    let offset = 0u64
+    while offset + 2u64 < count {
+        let v0: u64 = if hasIndex { index.getX(offset).to_u64() } else { offset }
+        let v1: u64 = if hasIndex { index.getX(offset + 1u64).to_u64() } else { offset + 1u64 }
+        let v2: u64 = if hasIndex { index.getX(offset + 2u64).to_u64() } else { offset + 2u64 }
+        let p0 = record.points[v0]
+        let p1 = record.points[v1]
+        let p2 = record.points[v2]
+        let n = p1.clone().sub(p0).cross(p2.clone().sub(p0))
+        let area = n.length() * 0.5
+        let d0 = p0.distanceToSquared(p1)
+        let d1 = p1.distanceToSquared(p2)
+        let d2 = p2.distanceToSquared(p0)
+        let longest = std.f64.max(d0, std.f64.max(d1, d2))
+        let ignored = !(area > longest * 1e-6)
+        let face = UwFace {}
+        face.vertices = [v0, v1, v2]
+        face.welds = [welds[v0], welds[v1], welds[v2]]
+        face.normal = n.clone().normalize()
+        face.area = area
+        face.ignored = ignored
+        let f = record.faces.len()
+        record.faces.push(face)
+        if !ignored {
+            let j: u64 = 0u64
+            while j < 3u64 {
+                let a = welds[record.faces[f].vertices[j]]
+                let b = welds[record.faces[f].vertices[(j + 1u64) % 3u64]]
+                let key = if a < b { "${a},${b}" } else { "${b},${a}" }
+                let list = edges.get(key) ?? Vec.new<UwEdgeRef>()
+                let er = UwEdgeRef {}
+                er.f = f
+                er.j = j
+                er.a = a
+                er.b = b
+                list.push(er)
+                edges.insert(key, list)
+                j += 1u64
+            }
+        }
+        offset += 3u64
+    }
+    // UV attribute
+    let hasUV = geometry.attributes.contains("uv")
+    if hasUV {
+        record.hasUV = true
+        let uvAttr = geometry.attributes.get("uv") ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 2u64)
+        let k: u64 = 0u64
+        while k < position.count {
+            record.uv.push(uvAttr.getX(k))
+            record.uv.push(uvAttr.getY(k))
+            k += 1u64
+        }
+    }
+    // pair edges and link neighbors
+    let checkSeams = (settings.respectUVSeams || settings.useInputUVs) && hasUV
+    for key in edges.keys_view() {
+        let edge = edges.get(key) ?? Vec.new<UwEdgeRef>()
+        let pairs = Vec.new<[u64; 2]>()
+        let used = Vec.filled<bool>(edge.len(), false)
+        let xi: u64 = 0u64
+        while xi < edge.len() {
+            let x = edge[xi]
+            let best: i64 = -1i64
+            let bestDot: f64 = -std.f64.INFINITY
+            let yi: u64 = 0u64
+            while yi < edge.len() {
+                let y = edge[yi]
+                if !(used[xi] || used[yi] || y.a != x.b || y.b != x.a || materials[x.f] != materials[y.f]) {
+                    let dot = record.faces[x.f].normal.dot(record.faces[y.f].normal)
+                    if dot > bestDot {
+                        best = yi.to_i64()
+                        bestDot = dot
+                    }
+                }
+                yi += 1u64
+            }
+            if best >= 0i64 {
+                pairs.push([xi, best.to_u64()])
+                used.items[xi] = true
+                used.items[best.to_u64()] = true
+            }
+            xi += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < pairs.len() {
+            let a = edge[pairs[pi][0]]
+            let b = edge[pairs[pi][1]]
+            if checkSeams {
+                let av = record.faces[a.f].vertices
+                let bv = record.faces[b.f].vertices
+                let av0 = av[a.j]
+                let bv1 = bv[(b.j + 1u64) % 3u64]
+                let av1 = av[(a.j + 1u64) % 3u64]
+                let bv0 = bv[b.j]
+                let eq1 = record.uv[av0 * 2u64] == record.uv[bv1 * 2u64] && record.uv[av0 * 2u64 + 1u64] == record.uv[bv1 * 2u64 + 1u64]
+                let eq2 = record.uv[av1 * 2u64] == record.uv[bv0 * 2u64] && record.uv[av1 * 2u64 + 1u64] == record.uv[bv0 * 2u64 + 1u64]
+                if !eq1 || !eq2 {
+                    // UV seam: do not link
+                    pi += 1u64
+                    continue
+                }
+            }
+            record.faces.items[a.f].neighbors.push(b.f)
+            record.faces.items[b.f].neighbors.push(a.f)
+            pi += 1u64
+        }
+    }
+    // vertex keys
+    let vi: u64 = 0u64
+    while vi < position.count {
+        let weld = welds[vi]
+        let key: str = if checkSeams {
+            "${weld},${record.uv[vi * 2u64]},${record.uv[vi * 2u64 + 1u64]}"
+        } else {
+            "${weld}"
+        }
+        record.vertexKeys.push(key)
+        vi += 1u64
+    }
+    // faceCharts filled with -1
+    let fc = Vec.filled<i64>(record.faces.len(), -1i64)
+    record.faceCharts = fc
+    return record
+}
+
+// ---------------------------------------------------------------------------
+// growCharts
+// ---------------------------------------------------------------------------
+
+fn uw_growCharts(record: UwRecord, settings: UnwrapUVsSettings) -> Vec<Vec<u64>> {
+    let assigned = Vec.filled<bool>(record.faces.len(), false)
+    let charts = Vec.new<Vec<u64>>()
+    let limit: u64 = if settings.mode == "lightmap" { 8192u64 } else { 2048u64 }
+    let cosine: f64 = if settings.useInputUVs && record.hasUV {
+        -1.0
+    } else if settings.mode == "normal" {
+        0.35
+    } else {
+        1.0 / settings.maxStretch
+    }
+    let seed: u64 = 0u64
+    while seed < assigned.len() {
+        if !assigned[seed] && !record.faces[seed].ignored {
+            let faces = Vec.new<u64>()
+            faces.push(seed)
+            let normal = record.faces[seed].normal
+            assigned.items[seed] = true
+            let i: u64 = 0u64
+            while i < faces.len() && faces.len() < limit {
+                let neighbors = record.faces[faces[i]].neighbors.clone()
+                let ni: u64 = 0u64
+                while ni < neighbors.len() {
+                    let neighbor = neighbors[ni]
+                    ni += 1u64
+                    if assigned[neighbor] || record.faces[neighbor].normal.dot(normal) < cosine {
+                        continue
+                    }
+                    assigned.items[neighbor] = true
+                    faces.push(neighbor)
+                    if faces.len() == limit {
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            charts.push(faces)
+        }
+        seed += 1u64
+    }
+    return charts
+}
+
+// ---------------------------------------------------------------------------
+// checkChart
+// ---------------------------------------------------------------------------
+
+fn uw_hasOverlap(uv: [f64], triangles: [[u64; 3]]) -> bool {
+    let bounds = uw_bounds(uv)
+    let extent = std.f64.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
+    if !(extent > 0.0) {
+        return false
+    }
+    let cellSize = extent / std.f64.max(1.0, std.f64.sqrt(triangles.len().to_f64()))
+    let epsilon = extent * 1e-10
+    let cells = std.Map.new<str, Vec<u64>>()
+    let i: u64 = 0u64
+    while i < triangles.len() {
+        let tri = triangles[i]
+        let ax = uv[tri[0] * 2u64]
+        let ay = uv[tri[0] * 2u64 + 1u64]
+        let bx = uv[tri[1] * 2u64]
+        let by = uv[tri[1] * 2u64 + 1u64]
+        let cx = uv[tri[2] * 2u64]
+        let cy = uv[tri[2] * 2u64 + 1u64]
+        let minX = std.f64.min(ax, std.f64.min(bx, cx))
+        let maxX = std.f64.max(ax, std.f64.max(bx, cx))
+        let minY = std.f64.min(ay, std.f64.min(by, cy))
+        let maxY = std.f64.max(ay, std.f64.max(by, cy))
+        let seen = std.Map.new<u64, bool>()
+        let x0 = std.f64.floor((minX - bounds.minX) / cellSize).to_i64()
+        let x1 = std.f64.floor((maxX - bounds.minX) / cellSize).to_i64()
+        let y0 = std.f64.floor((minY - bounds.minY) / cellSize).to_i64()
+        let y1 = std.f64.floor((maxY - bounds.minY) / cellSize).to_i64()
+        let x = x0
+        while x <= x1 {
+            let y = y0
+            while y <= y1 {
+                let key = "${x},${y}"
+                let cell = cells.get(key) ?? Vec.new<u64>()
+                let ci: u64 = 0u64
+                while ci < cell.len() {
+                    let other = cell[ci]
+                    ci += 1u64
+                    if seen.contains(other) {
+                        continue
+                    }
+                    seen.insert(other, true)
+                    let ot = triangles[other]
+                    if uw_overlapSAT(ax, ay, bx, by, cx, cy, uv[ot[0] * 2u64], uv[ot[0] * 2u64 + 1u64], uv[ot[1] * 2u64], uv[ot[1] * 2u64 + 1u64], uv[ot[2] * 2u64], uv[ot[2] * 2u64 + 1u64], epsilon) {
+                        return true
+                    }
+                }
+                cell.push(i)
+                cells.insert(key, cell)
+                y += 1i64
+            }
+            x += 1i64
+        }
+        i += 1u64
+    }
     return false
+}
+
+fn uw_overlapSAT(
+    a0x: f64, a0y: f64, a1x: f64, a1y: f64, a2x: f64, a2y: f64,
+    b0x: f64, b0y: f64, b1x: f64, b1y: f64, b2x: f64, b2y: f64,
+    epsilon: f64,
+) -> bool {
+    // axes from triangle A, then triangle B
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let px: f64 = 0.0
+        let py: f64 = 0.0
+        let qx: f64 = 0.0
+        let qy: f64 = 0.0
+        let j: u64 = 0u64
+        while j < 3u64 {
+            if pass == 0u64 {
+                if j == 0u64 { px = a0x; py = a0y; qx = a1x; qy = a1y }
+                else if j == 1u64 { px = a1x; py = a1y; qx = a2x; qy = a2y }
+                else { px = a2x; py = a2y; qx = a0x; qy = a0y }
+            } else {
+                if j == 0u64 { px = b0x; py = b0y; qx = b1x; qy = b1y }
+                else if j == 1u64 { px = b1x; py = b1y; qx = b2x; qy = b2y }
+                else { px = b2x; py = b2y; qx = b0x; qy = b0y }
+            }
+            let nx = py - qy
+            let ny = qx - px
+            let da0 = a0x * nx + a0y * ny
+            let da1 = a1x * nx + a1y * ny
+            let da2 = a2x * nx + a2y * ny
+            let db0 = b0x * nx + b0y * ny
+            let db1 = b1x * nx + b1y * ny
+            let db2 = b2x * nx + b2y * ny
+            let minA = std.f64.min(da0, std.f64.min(da1, da2))
+            let maxA = std.f64.max(da0, std.f64.max(da1, da2))
+            let minB = std.f64.min(db0, std.f64.min(db1, db2))
+            let maxB = std.f64.max(db0, std.f64.max(db1, db2))
+            if std.f64.min(maxA, maxB) - std.f64.max(minA, minB) <= epsilon * std.f64.sqrt(nx * nx + ny * ny) {
+                return false
+            }
+            j += 1u64
+        }
+        pass += 1u64
+    }
+    return true
+}
+
+/// `checkChart(positions, triangles, uv, worldArea, settings)`; `maxStretch` /
+/// `maxAreaRatio` are passed explicitly (three.js reads them from `settings`).
+fn uw_checkChart(
+    positions: [three.math.Vector3],
+    triangles: [[u64; 3]],
+    uv: [f64],
+    worldArea: f64,
+    maxStretchLimit: f64,
+    maxAreaRatio: f64,
+) -> Option<UwQuality> {
+    let n = uv.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !(std.f64.is_finite(uv[i])) {
+            return .None
+        }
+        i += 1u64
+    }
+    let area: f64 = 0.0
+    let maxStretch: f64 = 1.0
+    let minRatio: f64 = std.f64.INFINITY
+    let maxRatio: f64 = 0.0
+    let t: u64 = 0u64
+    while t < triangles.len() {
+        let tri = triangles[t]
+        let fr = uw_triangleFrame(positions, tri)
+        let p = tri[0]
+        let q = tri[1]
+        let r = tri[2]
+        let determinant = uw_cross2(uv, p, q, r)
+        if !(determinant > 0.0) {
+            return .None
+        }
+        area += determinant * 0.5
+        let ux = (uv[q * 2u64] - uv[p * 2u64]) / fr.length
+        let vx = (uv[q * 2u64 + 1u64] - uv[p * 2u64 + 1u64]) / fr.length
+        let uy = (uv[r * 2u64] - uv[p * 2u64] - ux * fr.x) / fr.y
+        let vy = (uv[r * 2u64 + 1u64] - uv[p * 2u64 + 1u64] - vx * fr.x) / fr.y
+        let aa = ux * ux + vx * vx
+        let bb = uy * uy + vy * vy
+        let cc = ux * uy + vx * vy
+        let trace = aa + bb
+        let difference = aa - bb
+        let delta = std.f64.sqrt(difference * difference + 4.0 * cc * cc)
+        let largest = (trace + delta) * 0.5
+        let jacobianDet = determinant / fr.cross
+        let stretch = largest / jacobianDet
+        if !(std.f64.is_finite(stretch)) || stretch > maxStretchLimit * (1.0 + 1e-8) {
+            return .None
+        }
+        maxStretch = std.f64.max(maxStretch, stretch)
+        minRatio = std.f64.min(minRatio, jacobianDet)
+        maxRatio = std.f64.max(maxRatio, jacobianDet)
+        t += 1u64
+    }
+    let mean = area / worldArea
+    if minRatio / mean < 1.0 / maxAreaRatio - 1e-8 || maxRatio / mean > maxAreaRatio + 1e-8 {
+        return .None
+    }
+    if uw_hasOverlap(uv, triangles) {
+        return .None
+    }
+    let q = UwQuality {}
+    q.area = area
+    q.maxStretch = maxStretch
+    return .Some(q)
+}
+
+// ---------------------------------------------------------------------------
+// alignChart
+// ---------------------------------------------------------------------------
+
+fn uw_alignChart(mut uv: Vec<f64>) {
+    let n = uv.len() / 2u64
+    if n == 0u64 {
+        return
+    }
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        cx += uv[i * 2u64]
+        cy += uv[i * 2u64 + 1u64]
+        i += 1u64
+    }
+    cx /= n.to_f64()
+    cy /= n.to_f64()
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    i = 0u64
+    while i < n {
+        let dx = uv[i * 2u64] - cx
+        let dy = uv[i * 2u64 + 1u64] - cy
+        xx += dx * dx
+        yy += dy * dy
+        xy += dx * dy
+        i += 1u64
+    }
+    let angle = 0.5 * std.f64.atan2(2.0 * xy, xx - yy)
+    let cosine = std.f64.cos(angle)
+    let sine = std.f64.sin(angle)
+    let rotated = Vec.filled<f64>(uv.len(), 0.0)
+    i = 0u64
+    while i < n {
+        let x = uv[i * 2u64]
+        let y = uv[i * 2u64 + 1u64]
+        rotated.items[i * 2u64] = cosine * x + sine * y
+        rotated.items[i * 2u64 + 1u64] = -sine * x + cosine * y
+        i += 1u64
+    }
+    let a = uw_bounds(uv)
+    let b = uw_bounds(rotated)
+    if (b.maxX - b.minX) * (b.maxY - b.minY) < (a.maxX - a.minX) * (a.maxY - a.minY) {
+        i = 0u64
+        while i < uv.len() {
+            uv.items[i] = rotated[i]
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// solveLSCM (least squares conformal map, Jacobi-preconditioned CG)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct UwRow {
+    pub indices: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub values: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// `solveLSCM(positions, triangles, initial)`: pins the left-most vertex and the farthest
+/// vertex from it, builds two rows per triangle (the conformal energy gradients) and solves
+/// the normal equations with Jacobi-preconditioned conjugate gradients.
+pub fn uw_solveLSCM(positions: [three.math.Vector3], triangles: [[u64; 3]], initial: [f64]) -> Option<Vec<f64>> {
+    let nVerts = initial.len() / 2u64
+    let pinA: u64 = 0u64
+    let pinB: u64 = 0u64
+    let i: u64 = 1u64
+    while i < nVerts {
+        if initial[i * 2u64] < initial[pinA * 2u64] {
+            pinA = i
+        }
+        i += 1u64
+    }
+    let distance: f64 = 0.0
+    i = 0u64
+    while i < nVerts {
+        let dx = initial[i * 2u64] - initial[pinA * 2u64]
+        let dy = initial[i * 2u64 + 1u64] - initial[pinA * 2u64 + 1u64]
+        let d = dx * dx + dy * dy
+        if d > distance {
+            distance = d
+            pinB = i
+        }
+        i += 1u64
+    }
+    if distance == 0.0 {
+        return .None
+    }
+    let n = nVerts * 2u64
+    let fixed = Vec.filled<bool>(n, false)
+    fixed.items[pinA * 2u64] = true
+    fixed.items[pinA * 2u64 + 1u64] = true
+    fixed.items[pinB * 2u64] = true
+    fixed.items[pinB * 2u64 + 1u64] = true
+    let rows = Vec.new<UwRow>()
+    let t: u64 = 0u64
+    while t < triangles.len() {
+        let tri = triangles[t]
+        let fr = uw_triangleFrame(positions, tri)
+        if !(fr.y > 0.0 && fr.length > 0.0) {
+            return .None
+        }
+        let weight = std.f64.sqrt(fr.length * fr.y * 0.5)
+        let gx: [f64; 3] = [-1.0 / fr.length, 1.0 / fr.length, 0.0]
+        let gy: [f64; 3] = [(fr.x - fr.length) / (fr.length * fr.y), -fr.x / (fr.length * fr.y), 1.0 / fr.y]
+        let r1 = UwRow {}
+        let r2 = UwRow {}
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let idx = tri[j]
+            r1.indices[j * 2u64] = idx * 2u64
+            r1.indices[j * 2u64 + 1u64] = idx * 2u64 + 1u64
+            r1.values[j * 2u64] = gx[j] * weight
+            r1.values[j * 2u64 + 1u64] = -gy[j] * weight
+            r2.indices[j * 2u64] = idx * 2u64
+            r2.indices[j * 2u64 + 1u64] = idx * 2u64 + 1u64
+            r2.values[j * 2u64] = gy[j] * weight
+            r2.values[j * 2u64 + 1u64] = gx[j] * weight
+            j += 1u64
+        }
+        rows.push(r1)
+        rows.push(r2)
+        t += 1u64
+    }
+    let diagonal = Vec.filled<f64>(n, 0.0)
+    let rhs = Vec.filled<f64>(n, 0.0)
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let row = rows[ri]
+        let offset: f64 = 0.0
+        let j: u64 = 0u64
+        while j < 6u64 {
+            let idx = row.indices[j]
+            if fixed[idx] {
+                offset += row.values[j] * initial[idx]
+            }
+            j += 1u64
+        }
+        j = 0u64
+        while j < 6u64 {
+            let idx = row.indices[j]
+            if !fixed[idx] {
+                diagonal.items[idx] += row.values[j] * row.values[j]
+                rhs.items[idx] -= row.values[j] * offset
+            }
+            j += 1u64
+        }
+        ri += 1u64
+    }
+    let solution = Vec.filled<f64>(n, 0.0)
+    let residual = Vec.filled<f64>(n, 0.0)
+    let direction = Vec.filled<f64>(n, 0.0)
+    let product = Vec.filled<f64>(n, 0.0)
+    i = 0u64
+    while i < n {
+        if !fixed[i] {
+            solution.items[i] = initial[i]
+        }
+        i += 1u64
+    }
+    // multiply(solution, product)
+    let mul = UwSolverMul {}
+    mul.rows = rows.clone()
+    mul.fixed = fixed.clone()
+    mul.n = n
+    uw_multiply(mul, solution, product)
+    let rz: f64 = 0.0
+    i = 0u64
+    while i < n {
+        residual.items[i] = rhs[i] - product[i]
+        direction.items[i] = if diagonal[i] > 0.0 { residual[i] / diagonal[i] } else { 0.0 }
+        rz += residual[i] * direction[i]
+        i += 1u64
+    }
+    let tolerance = rz * 1e-12
+    let maxIter = std.u64.min(n, 300u64)
+    let iteration: u64 = 0u64
+    let rzCur = rz
+    while iteration < maxIter && rzCur > tolerance && rzCur > 1e-24 {
+        uw_multiply(mul, direction, product)
+        let denominator: f64 = 0.0
+        i = 0u64
+        while i < n {
+            denominator += direction[i] * product[i]
+            i += 1u64
+        }
+        if !(denominator > 0.0) {
+            return .None
+        }
+        let alpha = rzCur / denominator
+        let next: f64 = 0.0
+        i = 0u64
+        while i < n {
+            solution.items[i] += alpha * direction[i]
+            residual.items[i] -= alpha * product[i]
+            if diagonal[i] > 0.0 {
+                next += residual[i] * residual[i] / diagonal[i]
+            }
+            i += 1u64
+        }
+        let beta = next / rzCur
+        i = 0u64
+        while i < n {
+            direction.items[i] = (if diagonal[i] > 0.0 { residual[i] / diagonal[i] } else { 0.0 }) + beta * direction[i]
+            i += 1u64
+        }
+        rzCur = next
+        iteration += 1u64
+    }
+    let out = Vec.filled<f64>(n, 0.0)
+    i = 0u64
+    while i < nVerts {
+        if fixed[i * 2u64] {
+            out.items[i * 2u64] = initial[i * 2u64]
+            out.items[i * 2u64 + 1u64] = initial[i * 2u64 + 1u64]
+        } else {
+            out.items[i * 2u64] = solution[i * 2u64]
+            out.items[i * 2u64 + 1u64] = solution[i * 2u64 + 1u64]
+        }
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+struct UwSolverMul {
+    pub rows: Vec<UwRow> = Vec.new()
+    pub fixed: Vec<bool> = Vec.new()
+    pub n: u64 = 0u64
+}
+
+/// `multiply(input, output)`: `A^T A x` over the sparse rows, skipping fixed variables.
+fn uw_multiply(mul: UwSolverMul, input: [f64], mut output: Vec<f64>) {
+    let i: u64 = 0u64
+    while i < mul.n {
+        output.items[i] = 0.0
+        i += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < mul.rows.len() {
+        let row = mul.rows[ri]
+        let sum: f64 = 0.0
+        let j: u64 = 0u64
+        while j < 6u64 {
+            let idx = row.indices[j]
+            if !mul.fixed[idx] {
+                sum += row.values[j] * input[idx]
+            }
+            j += 1u64
+        }
+        j = 0u64
+        while j < 6u64 {
+            let idx = row.indices[j]
+            if !mul.fixed[idx] {
+                output.items[idx] += row.values[j] * sum
+            }
+            j += 1u64
+        }
+        ri += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parameterize / splitFaces / connectedComponents
+// ---------------------------------------------------------------------------
+
+fn uw_connectedComponents(record: UwRecord, faces: [u64]) -> Vec<Vec<u64>> {
+    let remaining = std.Map.new<u64, bool>()
+    let i: u64 = 0u64
+    while i < faces.len() {
+        remaining.insert(faces[i], true)
+        i += 1u64
+    }
+    let components = Vec.new<Vec<u64>>()
+    i = 0u64
+    while i < faces.len() {
+        let seed = faces[i]
+        i += 1u64
+        if !remaining.contains(seed) {
+            continue
+        }
+        remaining.remove(seed)
+        let component = Vec.new<u64>()
+        component.push(seed)
+        let ci: u64 = 0u64
+        while ci < component.len() {
+            let neighbors = record.faces[component[ci]].neighbors.clone()
+            let ni: u64 = 0u64
+            while ni < neighbors.len() {
+                let nb = neighbors[ni]
+                ni += 1u64
+                if remaining.contains(nb) {
+                    remaining.remove(nb)
+                    component.push(nb)
+                }
+            }
+            ci += 1u64
+        }
+        components.push(component)
+    }
+    return components
+}
+
+fn uw_splitFaces(mut record: UwRecord, faces: Vec<u64>, settings: UnwrapUVsSettings, mut charts: Vec<UwChart>) {
+    let half = faces.len() / 2u64
+    let s1 = Vec.new<u64>()
+    let s2 = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < faces.len() {
+        if i < half { s1.push(faces[i]) } else { s2.push(faces[i]) }
+        i += 1u64
+    }
+    let subsets = Vec.new<Vec<u64>>()
+    subsets.push(s1)
+    subsets.push(s2)
+    let si: u64 = 0u64
+    while si < subsets.len() {
+        let comps = uw_connectedComponents(record, subsets[si])
+        let ci: u64 = 0u64
+        while ci < comps.len() {
+            uw_parameterize(mut record, comps[ci], settings, mut charts)
+            ci += 1u64
+        }
+        si += 1u64
+    }
+}
+
+fn uw_parameterize(mut record: UwRecord, faces: Vec<u64>, settings: UnwrapUVsSettings, mut charts: Vec<UwChart>) {
+    let normal = three.math.Vector3.new(0.0, 0.0, 0.0)
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = record.faces[faces[fi]]
+        normal.addScaledVector(face.normal, face.area)
+        fi += 1u64
+    }
+    normal.normalize()
+    let axis = if normal.x.abs() < 0.8 { three.math.Vector3.new(1.0, 0.0, 0.0) } else { three.math.Vector3.new(0.0, 1.0, 0.0) }
+    let u = axis.clone().cross(normal).normalize()
+    let v = normal.clone().cross(u)
+    let vertexMap = std.Map.new<str, u64>()
+    let positions = Vec.new<three.math.Vector3>()
+    let uv = Vec.new<f64>()
+    let triangles = Vec.new<[u64; 3]>()
+    let useInput = settings.useInputUVs && record.hasUV
+    let origin = record.points[record.faces[faces[0]].vertices[0]]
+    let worldArea: f64 = 0.0
+    fi = 0u64
+    while fi < faces.len() {
+        let face = record.faces[faces[fi]]
+        worldArea += face.area
+        let tri: [u64; 3] = [0u64, 0u64, 0u64]
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let vertex = face.vertices[j]
+            let key = record.vertexKeys[vertex]
+            if !vertexMap.contains(key) {
+                vertexMap.insert(key.clone(), positions.len())
+                let p = record.points[vertex].clone().sub(origin)
+                positions.push(p)
+                if useInput {
+                    uv.push(record.uv[vertex * 2u64])
+                    uv.push(record.uv[vertex * 2u64 + 1u64])
+                } else {
+                    uv.push(p.dot(u))
+                    uv.push(p.dot(v))
+                }
+            }
+            tri[j] = vertexMap.get(key) ?? 0u64
+            j += 1u64
+        }
+        triangles.push(tri)
+        fi += 1u64
+    }
+    if useInput {
+        let sum: f64 = 0.0
+        let ti: u64 = 0u64
+        while ti < triangles.len() {
+            let tr = triangles[ti]
+            sum += uw_cross2(uv, tr[0], tr[1], tr[2])
+            ti += 1u64
+        }
+        if sum < 0.0 {
+            let k: u64 = 0u64
+            while k < uv.len() / 2u64 {
+                uv.items[k * 2u64 + 1u64] = -uv[k * 2u64 + 1u64]
+                k += 1u64
+            }
+        }
+    }
+    let candidate = uv.clone()
+    let initialQuality = uw_checkChart(positions, triangles, uv, worldArea, settings.maxStretch, settings.maxAreaRatio)
+    let quality = initialQuality
+    let haveQuality = initialQuality.is_some()
+    if settings.mode == "normal" && faces.len() > 1u64 && !(haveQuality && (useInput || (initialQuality ?? UwQuality {}).maxStretch < 1.000001)) {
+        let conformal = uw_solveLSCM(positions, triangles, uv)
+        if conformal.is_some() {
+            let c = conformal ?? Vec.new<f64>()
+            let cq = uw_checkChart(positions, triangles, c, worldArea, settings.maxStretch, settings.maxAreaRatio)
+            if cq.is_some() {
+                candidate = c
+                quality = cq
+            }
+        }
+    }
+    if quality.is_none() {
+        if useInput && (settings.mode == "lightmap" || faces.len() == 1u64) {
+            let s2 = UnwrapUVsSettings {
+                attribute: settings.attribute.clone(),
+                mode: settings.mode.clone(),
+                resolution: settings.resolution,
+                padding: settings.padding,
+                texelsPerUnit: settings.texelsPerUnit,
+                useInputUVs: false,
+                maxAreaRatio: settings.maxAreaRatio,
+                maxStretch: settings.maxStretch,
+                respectUVSeams: settings.respectUVSeams
+            }
+            uw_parameterize(mut record, faces, s2, mut charts)
+            return
+        }
+        if faces.len() == 1u64 {
+            record.faces.items[faces[0]].ignored = true
+            return
+        }
+        uw_splitFaces(mut record, faces, settings, mut charts)
+        return
+    }
+    let q = quality ?? UwQuality {}
+    let scale = std.f64.sqrt(worldArea / q.area)
+    let k: u64 = 0u64
+    while k < candidate.len() {
+        candidate.items[k] *= scale
+        k += 1u64
+    }
+    uw_alignChart(candidate)
+    let bounds = uw_bounds(candidate)
+    k = 0u64
+    while k < candidate.len() / 2u64 {
+        candidate.items[k * 2u64] -= bounds.minX
+        candidate.items[k * 2u64 + 1u64] -= bounds.minY
+        k += 1u64
+    }
+    let chart = UwChart {}
+    chart.faces = faces
+    chart.vertexMap = vertexMap
+    chart.uv = candidate
+    chart.worldArea = worldArea
+    chart.width = bounds.maxX - bounds.minX
+    chart.height = bounds.maxY - bounds.minY
+    chart.positions = positions
+    chart.triangles = triangles
+    charts.push(chart)
+}
+
+// ---------------------------------------------------------------------------
+// packing: potpack + shelves + density search
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct UwPackBox {
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub placed: bool = false
+}
+
+@derive(Copy)
+struct UwSpace {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+@derive(Copy)
+struct UwPackResult {
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+/// `potpack(boxes)` from examples/jsm/libs/potpack.module.js (boxes are sorted by height
+/// descending with a stable insertion sort; `box.placed` marks boxes that found a space).
+fn uw_potpack(mut boxes: Vec<UwPackBox>) -> UwPackResult {
+    let area: f64 = 0.0
+    let maxWidth: f64 = 0.0
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        area += boxes[i].w * boxes[i].h
+        maxWidth = std.f64.max(maxWidth, boxes[i].w)
+        i += 1u64
+    }
+    // stable sort by h descending
+    i = 1u64
+    while i < boxes.len() {
+        let key = boxes[i]
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && boxes[j.to_u64()].h < key.h {
+            boxes.items[(j + 1i64).to_u64()] = boxes[j.to_u64()]
+            j -= 1i64
+        }
+        boxes.items[(j + 1i64).to_u64()] = key
+        i += 1u64
+    }
+    let startWidth = std.f64.max(std.f64.ceil(std.f64.sqrt(area / 0.95)), maxWidth)
+    let spaces = Vec.new<UwSpace>()
+    let start = UwSpace { x: 0.0, y: 0.0, w: startWidth, h: std.f64.INFINITY }
+    spaces.push(start)
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let box = boxes[bi]
+        let si: i64 = spaces.len().to_i64() - 1i64
+        while si >= 0i64 {
+            let idx = si.to_u64()
+            let space = spaces[idx]
+            if !(box.w > space.w || box.h > space.h) {
+                box.x = space.x
+                box.y = space.y
+                box.placed = true
+                height = std.f64.max(height, box.y + box.h)
+                width = std.f64.max(width, box.x + box.w)
+                if box.w == space.w && box.h == space.h {
+                    let last = spaces.pop()
+                    if idx < spaces.len() {
+                        spaces.items[idx] = last
+                    }
+                } else if box.h == space.h {
+                    space.x += box.w
+                    space.w -= box.w
+                    spaces.items[idx] = space
+                } else if box.w == space.w {
+                    space.y += box.h
+                    space.h -= box.h
+                    spaces.items[idx] = space
+                } else {
+                    let ns = UwSpace { x: space.x + box.w, y: space.y, w: space.w - box.w, h: box.h }
+                    spaces.push(ns)
+                    space.y += box.h
+                    space.h -= box.h
+                    spaces.items[idx] = space
+                }
+                boxes.items[bi] = box
+                break
+            }
+            si -= 1i64
+        }
+        bi += 1u64
+    }
+    let r = UwPackResult {}
+    r.w = width
+    r.h = height
+    return r
+}
+
+/// `packShelves(boxes, resolution)`: `None` when a box or the shelf stack exceeds the atlas.
+fn uw_packShelves(mut boxes: Vec<UwPackBox>, resolution: f64) -> Option<UwPackResult> {
+    let shelves = Vec.new<UwSpace>()
+    let height: f64 = 0.0
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let box = boxes[bi]
+        if box.w > resolution || box.h > resolution {
+            return .None
+        }
+        let best: i64 = -1i64
+        let bestX: f64 = -1.0
+        let si: u64 = 0u64
+        while si < shelves.len() {
+            let shelf = shelves[si]
+            if shelf.h >= box.h && shelf.x + box.w <= resolution && (best < 0i64 || shelf.x > bestX) {
+                best = si.to_i64()
+                bestX = shelf.x
+            }
+            si += 1u64
+        }
+        let useIdx: u64 = 0u64
+        if best < 0i64 {
+            if height + box.h > resolution {
+                return .None
+            }
+            let ns = UwSpace { x: 0.0, y: height, w: 0.0, h: box.h }
+            shelves.push(ns)
+            height += box.h
+            useIdx = shelves.len() - 1u64
+        } else {
+            useIdx = best.to_u64()
+        }
+        let shelf = shelves[useIdx]
+        box.x = shelf.x
+        box.y = shelf.y
+        box.placed = true
+        shelf.x += box.w
+        shelves.items[useIdx] = shelf
+        boxes.items[bi] = box
+        bi += 1u64
+    }
+    let r = UwPackResult {}
+    let si: u64 = 0u64
+    while si < boxes.len() {
+        r.w = std.f64.max(r.w, boxes[si].x + boxes[si].w)
+        r.h = std.f64.max(r.h, boxes[si].y + boxes[si].h)
+        si += 1u64
+    }
+    return .Some(r)
+}
+
+fn uw_packAt(charts: Vec<UwChart>, settings: UnwrapUVsSettings, density: f64) -> Option<Vec<UwPackBox>> {
+    let border = settings.padding.to_f64() + 0.5
+    let res = settings.resolution.to_f64()
+    let boxes = Vec.new<UwPackBox>()
+    let i: u64 = 0u64
+    while i < charts.len() {
+        let chart = charts[i]
+        let b = UwPackBox {}
+        b.w = std.f64.max(1.0, std.f64.ceil(chart.width * density + border * 2.0))
+        b.h = std.f64.max(1.0, std.f64.ceil(chart.height * density + border * 2.0))
+        boxes.push(b)
+        i += 1u64
+    }
+    let packed = boxes.clone()
+    let result = uw_potpack(mut packed)
+    if result.w > res || result.h > res {
+        return uw_packShelves(mut boxes, res)
+    }
+    return .Some(packed)
+}
+
+/// `packCharts(charts, settings)`: returns the texel density (or `None` when the charts do
+/// not fit the atlas) and writes each chart's `boxX/boxY/boxW/boxH`.
+fn uw_packCharts(mut charts: Vec<UwChart>, settings: UnwrapUVsSettings) -> Option<f64> {
+    if charts.len() == 0u64 {
+        return .Some(0.0)
+    }
+    let density = settings.texelsPerUnit
+    let boxes = Vec.new<UwPackBox>()
+    let haveBoxes = false
+    if density > 0.0 {
+        let p = uw_packAt(charts, settings, density)
+        if p.is_some() {
+            boxes = p ?? Vec.new<UwPackBox>()
+            haveBoxes = true
+        }
+    }
+    let finalDensity = density
+    if !haveBoxes {
+        let area: f64 = 0.0
+        let i: u64 = 0u64
+        while i < charts.len() {
+            area += charts[i].width * charts[i].height
+            i += 1u64
+        }
+        let low: f64 = 0.0
+        let high: f64 = settings.resolution.to_f64() / std.f64.sqrt(area)
+        let iteration: u64 = 0u64
+        while iteration < 24u64 {
+            let middle = (low + high) * 0.5
+            let trial = uw_packAt(charts, settings, middle)
+            if trial.is_some() {
+                low = middle
+                boxes = trial ?? Vec.new<UwPackBox>()
+                haveBoxes = true
+            } else {
+                high = middle
+            }
+            iteration += 1u64
+        }
+        finalDensity = low
+        if !haveBoxes {
+            return .None
+        }
+    }
+    let i: u64 = 0u64
+    while i < boxes.len() && i < charts.len() {
+        let b = boxes[i]
+        let c = charts[i]
+        c.boxX = b.x
+        c.boxY = b.y
+        c.boxW = b.w
+        c.boxH = b.h
+        charts.items[i] = c
+        i += 1u64
+    }
+    return .Some(finalDensity)
+}
+
+/// `validateFloat32Chart(chart, settings, density)`: writes `outputUV` (fround to f32 like
+/// `Float32BufferAttribute`) and `dropped`, returns false when the chart fails validation.
+/// `faceAreas[i]` is the world-space area of triangle i (`record.faces[chart.faces[i]].area`).
+fn uw_validateFloat32Chart(mut chart: UwChart, settings: UnwrapUVsSettings, density: f64, faceAreas: [f64]) -> bool {
+    let border = settings.padding.to_f64() + 0.5
+    let res = settings.resolution.to_f64()
+    let n = chart.uv.len() / 2u64
+    let out = Vec.filled<f64>(chart.uv.len(), 0.0)
+    let i: u64 = 0u64
+    while i < n {
+        let x = (chart.boxX + border + chart.uv[i * 2u64] * density) / res
+        let y = (chart.boxY + border + chart.uv[i * 2u64 + 1u64] * density) / res
+        out.items[i * 2u64] = std.f32.to_f64(std.f64.to_f32(x))
+        out.items[i * 2u64 + 1u64] = std.f32.to_f64(std.f64.to_f32(y))
+        i += 1u64
+    }
+    chart.outputUV = out
+    chart.dropped = Vec.filled<bool>(chart.triangles.len(), false)
+    let maxStretch = settings.maxStretch * (1.0 + 5e-4)
+    let maxAreaRatio = settings.maxAreaRatio * (1.0 + 5e-4)
+    let ok = uw_checkChart(chart.positions, chart.triangles, chart.outputUV, chart.worldArea, maxStretch, maxAreaRatio)
+    if ok.is_some() {
+        return true
+    }
+    let kept = Vec.new<[u64; 3]>()
+    let worldArea: f64 = chart.worldArea
+    let ti: u64 = 0u64
+    while ti < chart.triangles.len() {
+        let triangle = chart.triangles[ti]
+        let faceArea = faceAreas[ti]
+        let drop = false
+        if chart.triangles.len() == 1u64 {
+            drop = true
+        } else if faceArea * density * density < 1.0 {
+            // a sub-texel triangle that fails its own check is dropped
+            let single: [three.math.Vector3] = chart.positions.clone().view_of()
+            let one = Vec.new<[u64; 3]>()
+            one.push(triangle)
+            if uw_checkChart(single, one, chart.outputUV, faceArea, maxStretch, maxAreaRatio).is_none() {
+                drop = true
+            }
+        }
+        if drop {
+            chart.dropped.items[ti] = true
+            worldArea -= faceArea
+        } else {
+            kept.push(triangle)
+        }
+        ti += 1u64
+    }
+    if kept.len() == 0u64 {
+        return true
+    }
+    let ok2 = uw_checkChart(chart.positions, kept, chart.outputUV, worldArea, maxStretch, maxAreaRatio)
+    return ok2.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// rebuildGeometry
+// ---------------------------------------------------------------------------
+
+fn uw_remapAttribute(attribute: three.core.BufferAttribute, source: [u64]) -> three.core.BufferAttribute {
+    let itemSize = attribute.itemSize
+    let count = source.len()
+    let values = Vec.filled<f64>(count * itemSize, 0.0)
+    let i: u64 = 0u64
+    while i < count {
+        let src = source[i]
+        let c: u64 = 0u64
+        while c < itemSize {
+            values.items[i * itemSize + c] = attribute.getComponent(src, c)
+            c += 1u64
+        }
+        i += 1u64
+    }
+    return three.core.BufferAttribute.new(.F64(values), itemSize, attribute.normalized)
+}
+
+// ---------------------------------------------------------------------------
+// unwrapUVs entry points
+// ---------------------------------------------------------------------------
+
+/// `unwrapUVs(root, options)` for one geometry; returns `None` when the charts cannot be
+/// packed into the atlas (three.js returns null after logging an error).
+pub fn unwrapUVsWithSettings(geometry: three.core.BufferGeometry, settingsIn: UnwrapUVsSettings) -> Option<UnwrapResult> {
+    // three.js: maxStretch = mode === 'normal' ? 2 : 1.5; respectUVSeams ??= mode === 'normal'
+    let settings = UnwrapUVsSettings {
+        attribute: settingsIn.attribute.clone(),
+        mode: settingsIn.mode.clone(),
+        resolution: settingsIn.resolution,
+        padding: settingsIn.padding,
+        texelsPerUnit: settingsIn.texelsPerUnit,
+        useInputUVs: settingsIn.useInputUVs,
+        maxAreaRatio: settingsIn.maxAreaRatio,
+        maxStretch: if settingsIn.mode == "normal" { 2.0 } else { settingsIn.maxStretch },
+        respectUVSeams: if settingsIn.mode == "normal" { true } else { settingsIn.respectUVSeams }
+    }
+    let record = uw_readMesh(geometry, settings)
+    let charts = Vec.new<UwChart>()
+    let seeds = uw_growCharts(record, settings)
+    let si: u64 = 0u64
+    while si < seeds.len() {
+        uw_parameterize(mut record, seeds[si].clone(), settings, mut charts)
+        si += 1u64
+    }
+    let density: f64 = 0.0
+    let ok = false
+    let rounds: u64 = 0u64
+    while rounds < 64u64 {
+        let d = uw_packCharts(mut charts, settings)
+        if d.is_none() {
+            return .None
+        }
+        density = d ?? 0.0
+        let failed = Vec.new<UwChart>()
+        let keptCharts = Vec.new<UwChart>()
+        let i: u64 = 0u64
+        while i < charts.len() {
+            let c = uw_copyChart(charts[i])
+            let faceAreas = Vec.new<f64>()
+            let fa: u64 = 0u64
+            while fa < c.faces.len() {
+                faceAreas.push(record.faces[c.faces[fa]].area)
+                fa += 1u64
+            }
+            if !uw_validateFloat32Chart(mut c, settings, density, faceAreas) {
+                failed.push(c)
+            } else {
+                keptCharts.push(c)
+            }
+            i += 1u64
+        }
+        charts = keptCharts
+        if failed.len() == 0u64 {
+            ok = true
+            break
+        }
+        let fi: u64 = 0u64
+        while fi < failed.len() {
+            uw_splitFaces(mut record, failed[fi].faces.clone(), settings, mut charts)
+            fi += 1u64
+        }
+        rounds += 1u64
+    }
+    if !ok {
+        return .None
+    }
+    // remove charts whose faces were all dropped
+    let kept = Vec.new<UwChart>()
+    let ci: u64 = 0u64
+    while ci < charts.len() {
+        let c = charts[ci]
+        let droppedCount: u64 = 0u64
+        let k: u64 = 0u64
+        while k < c.dropped.len() {
+            if c.dropped[k] {
+                droppedCount += 1u64
+            }
+            k += 1u64
+        }
+        if droppedCount != c.faces.len() {
+            kept.push(c)
+        }
+        ci += 1u64
+    }
+    charts = kept
+    ci = 0u64
+    while ci < charts.len() {
+        let c = charts[ci]
+        let t: u64 = 0u64
+        while t < c.faces.len() {
+            let dropped = if t < c.dropped.len() { c.dropped[t] } else { false }
+            if !dropped {
+                record.faceCharts.items[c.faces[t]] = ci.to_i64()
+            }
+            t += 1u64
+        }
+        ci += 1u64
+    }
+    let newGeometry = uw_rebuildGeometry(record, charts, settings, geometry)
+    // tiny faces
+    let tinyFaces: u64 = 0u64
+    let resSq = settings.resolution.to_f64() * settings.resolution.to_f64()
+    ci = 0u64
+    while ci < charts.len() {
+        let c = charts[ci]
+        let t: u64 = 0u64
+        while t < c.triangles.len() {
+            let dropped = if t < c.dropped.len() { c.dropped[t] } else { false }
+            if !dropped {
+                let tr = c.triangles[t]
+                let cr = uw_cross2(c.outputUV, tr[0], tr[1], tr[2])
+                if cr.abs() * resSq / 2.0 < 0.01 {
+                    tinyFaces += 1u64
+                }
+            }
+            t += 1u64
+        }
+        ci += 1u64
+    }
+    let excludedFaces: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < record.faceCharts.len() {
+        if record.faceCharts[fi] == -1i64 {
+            excludedFaces += 1u64
+        }
+        fi += 1u64
+    }
+    let singleTriangleCharts: u64 = 0u64
+    ci = 0u64
+    while ci < charts.len() {
+        if charts[ci].faces.len() == 1u64 {
+            singleTriangleCharts += 1u64
+        }
+        ci += 1u64
+    }
+    let result = UnwrapResult {}
+    result.geometry = newGeometry
+    result.attribute = settings.attribute
+    result.resolution = settings.resolution
+    result.padding = settings.padding
+    result.texelsPerUnit = density
+    ci = 0u64
+    while ci < charts.len() {
+        let c = charts[ci]
+        let info = UnwrapChartInfo { x: c.boxX, y: c.boxY, width: c.boxW, height: c.boxH }
+        result.charts.push(info)
+        ci += 1u64
+    }
+    result.faceCharts = record.faceCharts
+    result.warnings = UnwrapWarnings { excludedFaces: excludedFaces, tinyFaces: tinyFaces, singleTriangleCharts: singleTriangleCharts }
+    return .Some(result)
+}
+
+/// `unwrapUVs(geometry)` with the default ("lightmap") settings.
+pub fn unwrapUVs(geometry: three.core.BufferGeometry) -> Option<UnwrapResult> {
+    return unwrapUVsWithSettings(geometry, defaultSettings())
+}
+
+/// `unwrapUVs(geometry, { mode: "normal" })`.
+pub fn unwrapUVsNormal(geometry: three.core.BufferGeometry) -> Option<UnwrapResult> {
+    return unwrapUVsWithSettings(geometry, normalModeSettings())
+}
+
+/// Value copy of an `UwChart` (the chart struct is not Copy because it owns Vecs).
+fn uw_copyChart(src: UwChart) -> UwChart {
+    let d = UwChart {}
+    d.faces = src.faces.clone()
+    d.vertexMap = src.vertexMap.clone()
+    d.uv = src.uv.clone()
+    d.worldArea = src.worldArea
+    d.width = src.width
+    d.height = src.height
+    d.positions = src.positions.clone()
+    d.triangles = src.triangles.clone()
+    d.boxX = src.boxX
+    d.boxY = src.boxY
+    d.boxW = src.boxW
+    d.boxH = src.boxH
+    d.outputUV = src.outputUV.clone()
+    d.dropped = src.dropped.clone()
+    return d
+}
+
+/// `rebuildGeometry(record, charts, settings)`: remaps every attribute through the new
+/// vertex list, writes the index and the new UV attribute.
+fn uw_rebuildGeometry(record: UwRecord, charts: Vec<UwChart>, settings: UnwrapUVsSettings, geometry: three.core.BufferGeometry) -> three.core.BufferGeometry {
+    let lookup = std.Map.new<str, u64>()
+    let source = Vec.new<u64>()
+    let values = Vec.new<f64>()
+    let indices = Vec.new<u64>()
+    let weldUVs = std.Map.new<u64, [f64; 2]>()
+    let f: u64 = 0u64
+    while f < record.faces.len() {
+        let chartIndex = record.faceCharts[f]
+        if chartIndex >= 0i64 && chartIndex.to_u64() < charts.len() {
+            let chart = charts[chartIndex.to_u64()]
+            let face = record.faces[f]
+            let j: u64 = 0u64
+            while j < 3u64 {
+                let vertex = face.vertices[j]
+                let key = record.vertexKeys[vertex]
+                let vi = chart.vertexMap.get(key) ?? 0u64
+                let p: [f64; 2] = [chart.outputUV[vi * 2u64], chart.outputUV[vi * 2u64 + 1u64]]
+                weldUVs.insert(face.welds[j], p)
+                j += 1u64
+            }
+        }
+        f += 1u64
+    }
+    f = 0u64
+    while f < record.faces.len() {
+        let chartIndex = record.faceCharts[f]
+        let hasChart = chartIndex >= 0i64 && chartIndex.to_u64() < charts.len()
+        let face = record.faces[f]
+        let fallback: [f64; 2] = [0.0, 0.0]
+        if !hasChart {
+            let j: u64 = 0u64
+            while j < 3u64 {
+                if weldUVs.contains(face.welds[j]) {
+                    let p = weldUVs.get(face.welds[j]) ?? fallback
+                    fallback[0] = p[0]
+                    fallback[1] = p[1]
+                    break
+                }
+                j += 1u64
+            }
+        }
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let vertex = face.vertices[j]
+            let key: str = if hasChart {
+                "${vertex},${chartIndex}"
+            } else {
+                "${vertex},${fallback[0]},${fallback[1]}"
+            }
+            if !lookup.contains(key) {
+                lookup.insert(key.clone(), source.len())
+                source.push(vertex)
+                if hasChart {
+                    let chart = charts[chartIndex.to_u64()]
+                    let vi = chart.vertexMap.get(record.vertexKeys[vertex]) ?? 0u64
+                    values.push(chart.outputUV[vi * 2u64])
+                    values.push(chart.outputUV[vi * 2u64 + 1u64])
+                } else {
+                    values.push(fallback[0])
+                    values.push(fallback[1])
+                }
+            }
+            indices.push(lookup.get(key) ?? 0u64)
+            j += 1u64
+        }
+        f += 1u64
+    }
+    let result = three.core.BufferGeometry.new()
+    result.to_copy(geometry)
+    // attributes are remapped from the original geometry by name
+    for name in geometry.attributes.keys_view() {
+        let attr = geometry.attributes.get(name) ?? three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+        result.setAttribute(name.clone(), uw_remapAttribute(attr, source))
+    }
+    result.setIndexArray(indices)
+    result.setAttribute(settings.attribute.clone(), three.core.BufferAttribute.new(.F64(values), 2u64, false))
+    if settings.attribute == "uv" {
+        result.deleteAttribute("tangent")
+    }
+    return result
 }
