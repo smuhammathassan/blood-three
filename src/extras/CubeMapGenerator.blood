@@ -2,16 +2,26 @@
 /// Renders a texture (equirectangular or cubemap) into a cube render target through a
 /// cube camera viewing an inverted box; shared by PMREMGenerator and BackgroundBlurGenerator.
 ///
-/// Port notes (no WebGLRenderer yet):
-/// - The renderer, CubeCamera, Mesh/BoxGeometry, ShaderMaterial and ShaderChunk cube_vert
-///   are GPU objects that do not exist in Blood yet. They are represented by opaque
-///   placeholder fields: `renderer: Option<str>` (renderer id), `cubeCamera` / `boxMesh`
-///   flags, and `CubeMaterial` descriptors (name, shader kind, fixed GL state).
-/// - `render()` / `fromTexture()` / `compile*Shader()` keep the three.js control flow and
-///   the exact viewport / flipEnvMap bookkeeping, but the actual GPU draw and
-///   `renderer.compile` are no-ops: `fromTexture` returns the given `renderTarget`
-///   unchanged (or `.None` if none was given). The GLSL fragment shaders
-///   (`CubemapToCubemap`, `EquirectangularToCubemap`) are not embedded here.
+/// Port notes:
+/// - The WebGL renderer, CubeCamera, Mesh/BoxGeometry and the embedded cube_vert /
+///   CubemapToCubemap / EquirectangularToCubemap shaders live in the GPU layer
+///   (`PMREMGenerator.blood`: `PMREM_CUBE_VERTEX`, `PMREM_CUBEMAP_FRAGMENT`,
+///   `PMREM_EQUIRECT_FRAGMENT`, `PMREMGenerator.drawCubePass`). This file keeps the
+///   generator state and the pure API, and exposes the real GPU draw as
+///   `fromTextureGpu(g, renderer, pipeline, texture, cubeTarget, lod)` which creates the
+///   cube/equirect material, binds `envMap` / `flipEnvMap`, registers the source texture
+///   and renders all six faces through `WebGLRenderer.drawFullscreenQuad`.
+/// - The pure `render()` / `fromTexture()` cannot draw without a renderer, so they
+///   record the exact render plan three.js would execute: `render()` sets the lod
+///   viewport, then appends six `CubeRenderPass` records (one per cube face 0..5, with
+///   the lod face size, material kind, envMap id and flipEnvMap) and restores the full
+///   viewport; `fromTexture()` selects the material, sets the uniforms state and calls
+///   `render(target, 0)` so the returned target carries the plan in `lastPasses` /
+///   `passesRecorded` / `faceDraws`. Use `fromTextureGpu` for actual rendering (the
+///   `PMREMGenerator.*Gpu` methods do).
+/// - `compileCubemapShader()` / `compileEquirectangularShader()` create the material and
+///   record a compile request (`lastCompileRequest`, `compileRequests`); the pipeline's
+///   shader compile is performed by the GPU layer on first draw.
 /// - `createCubeRenderTarget` builds a real `three.core.RenderTarget` with the three.js
 ///   options (LinearMipmapLinearFilter, HalfFloatType, LinearSRGBColorSpace).
 /// - `texture.mapping`, `texture.isRenderTargetTexture` are passed as plain arguments
@@ -34,6 +44,25 @@ pub fn CubeMaterial.new(name: str, fragmentShaderName: str) -> CubeMaterial {
     CubeMaterial { name: name.clone(), fragmentShaderName: fragmentShaderName.clone() }
 }
 
+/// One cube-face draw of a `render(target, lod)` pass (six per cube-camera update).
+pub struct CubeRenderPass {
+    pub renderer: str = ""
+    pub target_width: f64 = 0.0
+    pub lod: u64 = 0u64
+    pub face: u64 = 0u64
+    pub viewport_size: f64 = 0.0
+    pub material: str = ""
+    pub envMapId: Option<u64> = .None
+    pub flipEnvMap: f64 = -1.0
+}
+
+/// A shader compile request recorded by `compile*Shader`.
+pub struct CubeCompileRequest {
+    pub renderer: str = ""
+    pub material: str = ""
+    pub fragmentShaderName: str = ""
+}
+
 pub struct CubeMapGenerator {
     /// Opaque renderer id (three.js `_renderer`).
     pub renderer: Option<str> = .None
@@ -53,6 +82,16 @@ pub struct CubeMapGenerator {
     pub envMapId: Option<u64> = .None
     /// Which material the last `fromTexture`/`render` used ("cubemap" / "equirect" / "custom").
     pub lastMaterialKind: str = ""
+    /// Six face-pass records of the last `render()` (one per cube face 0..5).
+    pub lastPasses: Vec<CubeRenderPass> = Vec.new()
+    /// Total passes (cube-camera updates) recorded by `render()`.
+    pub passesRecorded: u64 = 0u64
+    /// Total cube faces recorded by `render()` (6 per pass).
+    pub faceDraws: u64 = 0u64
+    /// Last shader compile request recorded by `compile*Shader`.
+    pub lastCompileRequest: Option<CubeCompileRequest> = .None
+    /// All compile requests recorded.
+    pub compileRequests: Vec<CubeCompileRequest> = Vec.new()
 }
 
 /// three.js `new CubeMapGenerator(renderer, name)`.
@@ -61,6 +100,12 @@ pub fn CubeMapGenerator.new(renderer: str, name: str) -> CubeMapGenerator {
 }
 
 pub fn CubeMapGenerator.default() -> CubeMapGenerator { CubeMapGenerator {} }
+
+/// Owned copy of the renderer name (three.js `_renderer` id string).
+fn generator_renderer_name(g: CubeMapGenerator) -> str {
+    let r = g.renderer ?? ""
+    return r.clone()
+}
 
 /// three.js `createCubeRenderTarget(size, generateMipmaps, depthBuffer)`.
 /// The three.js `texture` overrides (minFilter, type, colorSpace) are kept on the
@@ -105,7 +150,8 @@ pub fn getEquirectMaterial(name: str) -> CubeMaterial {
 /// three.js `fromTexture(texture, renderTarget)`.
 /// `mapping` is `texture.mapping`, `isRenderTargetTexture` is `texture.isRenderTargetTexture`,
 /// `envMapId` is an opaque texture id stored as the `envMap` uniform.
-/// Returns the render target (the GPU render is a no-op placeholder).
+/// Returns the render target; the six-face render plan is recorded in `lastPasses`
+/// (actual GPU drawing is `fromTextureGpu`).
 pub fn CubeMapGenerator.fromTexture(mut g: CubeMapGenerator, mapping: i64, isRenderTargetTexture: bool, envMapId: Option<u64>, move renderTarget: Option<three.core.RenderTarget>) -> Option<three.core.RenderTarget> {
     if isCubeMapping(mapping) {
         if g.cubemapMaterial.is_none() {
@@ -136,31 +182,120 @@ pub fn CubeMapGenerator.renderSize(target: three.core.RenderTarget, lod: u64) ->
 }
 
 /// three.js `render(target, lod, material)`: sets the target viewport to the lod face
-/// size, (in three.js runs `cubeCamera.update(renderer, boxMesh)`), then restores the full
-/// viewport. The update is a placeholder no-op here.
+/// size, runs the cube-camera update over the six cube faces and restores the full
+/// viewport. Without a renderer the update is recorded as six `CubeRenderPass` face
+/// records in `lastPasses` (the exact draws `fromTextureGpu` performs on the GPU).
 pub fn CubeMapGenerator.render(mut g: CubeMapGenerator, mut target: three.core.RenderTarget, lod: u64) {
     g.activeMipmapLevel = lod
     let size = CubeMapGenerator.renderSize(target, lod)
     target.viewport.set(0.0, 0.0, size, size)
-    // placeholder for cubeCamera.update( this._renderer, boxMesh )
+    let passes: Vec<CubeRenderPass> = Vec.new()
+    let renderer = generator_renderer_name(g)
+    let face: u64 = 0u64
+    while face < 6u64 {
+        passes.push(CubeRenderPass {
+            renderer: renderer.clone(),
+            target_width: target.width,
+            lod: lod,
+            face: face,
+            viewport_size: size,
+            material: g.lastMaterialKind.clone(),
+            envMapId: g.envMapId,
+            flipEnvMap: g.flipEnvMap
+        })
+        face += 1u64
+    }
+    g.lastPasses = move passes
+    g.passesRecorded += 1u64
+    g.faceDraws += 6u64
     target.viewport.set(0.0, 0.0, target.width, target.height)
 }
 
-/// three.js `compileCubemapShader()`: creates the cubemap material if absent and compiles
-/// it. Compilation is a placeholder no-op without a renderer.
+/// three.js `compileCubemapShader()`: creates the cubemap material if absent and records
+/// the compile request (`_compileMaterial( this._cubemapMaterial )`).
 pub fn CubeMapGenerator.compileCubemapShader(mut g: CubeMapGenerator) {
     if g.cubemapMaterial.is_none() {
         g.cubemapMaterial = .Some(getCubemapMaterial(g.name))
-        // placeholder for _compileMaterial( this._cubemapMaterial )
+    }
+    match g.cubemapMaterial {
+        .Some(m) => {
+            let req = CubeCompileRequest { renderer: generator_renderer_name(g), material: m.name.clone(), fragmentShaderName: m.fragmentShaderName.clone() }
+            g.lastCompileRequest = .Some(req.clone())
+            g.compileRequests.push(move req)
+        },
+        .None => {}
     }
 }
 
-/// three.js `compileEquirectangularShader()`.
+/// three.js `compileEquirectangularShader()` / `compileEquirectangularShader()`.
 pub fn CubeMapGenerator.compileEquirectangularShader(mut g: CubeMapGenerator) {
     if g.equirectMaterial.is_none() {
         g.equirectMaterial = .Some(getEquirectMaterial(g.name))
-        // placeholder for _compileMaterial( this._equirectMaterial )
     }
+    match g.equirectMaterial {
+        .Some(m) => {
+            let req = CubeCompileRequest { renderer: generator_renderer_name(g), material: m.name.clone(), fragmentShaderName: m.fragmentShaderName.clone() }
+            g.lastCompileRequest = .Some(req.clone())
+            g.compileRequests.push(move req)
+        },
+        .None => {}
+    }
+}
+
+/// Real GPU draw: copies `texture` into the six faces of `target` at mip level `lod`
+/// through the WebGL renderer pipeline (three.js `fromTexture` -> `render` ->
+/// `cubeCamera.update(renderer, boxMesh)`). Creates the `${name}CubemapToCubemap` or
+/// `${name}EquirectangularToCubemap` shader material on first use, binds `envMap` and
+/// `flipEnvMap`, registers the source texture and draws the six cube faces. Returns the
+/// number of faces drawn (6).
+pub fn CubeMapGenerator.fromTextureGpu(
+    mut g: CubeMapGenerator,
+    mut r: three.renderers.WebGLRenderer,
+    mut p: three.renderers.WebGLPipeline,
+    texture: three.textures.Texture,
+    target: three.extras.PMREMCubeTarget,
+    lod: u64
+) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
+    let mapping = texture.mapping
+    let is_cube = isCubeMapping(mapping)
+    let flip = if texture.isRenderTargetTexture { 1.0 } else { -1.0 }
+    // delegate material creation + state to the PMREM generator's copy-material helpers
+    let helper = PMREMGenerator.new(generator_renderer_name(g))
+    helper.cubeMapGenerator = g.clone()
+    PMREMGenerator.ensureCopyMaterials(mut helper, mut p, mapping, flip)
+    g = helper.cubeMapGenerator.clone()
+    g.envMapId = .Some(texture.id)
+    p.registerTextureRef(three.webgl.TextureRef.from_texture(three.renderers.copyTextureOwned(texture)))
+    let mat_id = if is_cube { helper.cubemapMaterialId } else { helper.equirectMaterialId }
+    let u = std.Map.new<str, three.core.Uniform>()
+    u.insert("envMap", three.core.Uniform.new("envMap", .I64(texture.id.to_i64())))
+    if is_cube {
+        u.insert("flipEnvMap", three.core.Uniform.new("flipEnvMap", .F64(flip)))
+    }
+    three.extras.pmremUpdateMaterialUniforms(mut p, mat_id, u)
+    PMREMGenerator.drawCubePass(mut helper, mut r, mut p, target, lod, mat_id)
+    g.activeMipmapLevel = lod
+    // record the executed plan
+    let passes: Vec<CubeRenderPass> = Vec.new()
+    let size = target.width / std.f64.pow(2.0, lod.to_f64())
+    let face: u64 = 0u64
+    while face < 6u64 {
+        passes.push(CubeRenderPass {
+            renderer: generator_renderer_name(g),
+            target_width: target.width,
+            lod: lod,
+            face: face,
+            viewport_size: size,
+            material: g.lastMaterialKind.clone(),
+            envMapId: g.envMapId,
+            flipEnvMap: g.flipEnvMap
+        })
+        face += 1u64
+    }
+    g.lastPasses = move passes
+    g.passesRecorded += 1u64
+    g.faceDraws += 6u64
+    return 6u64
 }
 
 /// three.js `dispose()`: disposes both materials and the box mesh geometry.
