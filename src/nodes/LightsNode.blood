@@ -361,8 +361,9 @@ pub fn LightsNode.setup_direct_rect_area_light(l: LightsNode, mut ctx: LightingC
 /// `LightKind` tag (set by each subtype's `new`) to the subtype's `setup` method, which
 /// calls `setupDirect` / `setupDirectRectArea` → `LightsNode.setup_direct_light` →
 /// lighting-model `direct(...)` graph.
-/// Gaps: `.IesSpot` / `.Projector` run the plain spot path (IES / projector attenuation
-/// needs texture sampling); `.Tsl` light nodes are built as plain nodes (no setup stage).
+/// `.IesSpot` / `.Projector` construct `IESSpotLightNode` / `ProjectorLightNode` from the
+/// embedded spot node plus the light's snapshot fields (`ies_map`, projector aspect/map)
+/// and run their `setup` (IES texture sampling / projector sdBox attenuation).
 pub fn setup_light_node(light_node: LightNodeRef, mut ctx: LightingContext, builder: NodeBuilder) {
     let receive_shadow = ctx.object_receive_shadow
     let shadow_enabled = ctx.shadow_enabled
@@ -384,9 +385,25 @@ pub fn setup_light_node(light_node: LightNodeRef, mut ctx: LightingContext, buil
                     let cone = a.cone_cos_node.clone() ?? uniform(.F64(0.0), "float")
                     let pen = a.penumbra_cos_node.clone() ?? uniform(.F64(0.0), "float")
                     let cutoff = a.cutoff_distance_node.clone() ?? uniform(.F64(0.0), "float")
-                    let decay = a.decay_exponent_node.clone() ?? uniform(.F64(0.0), "float")
+                    // three.js SpotLight default decay is 2.
+                    let decay = a.decay_exponent_node.clone() ?? uniform(.F64(2.0), "float")
                     let s = SpotLightNode { base: a, coneCosNode: cone, penumbraCosNode: pen, cutoffDistanceNode: cutoff, decayExponentNode: decay }
-                    s.setup(mut ctx, builder, receive_shadow, shadow_enabled)
+                    match a.light_kind {
+                        .IesSpot => {
+                            let ies = IESSpotLightNode { base: s, _iesTextureNode: .None, ies_map: a.ies_map, ies_map_size: a.ies_map_size }
+                            ies.setup(mut ctx, builder, receive_shadow, shadow_enabled)
+                        },
+                        .Projector => {
+                            let pr = ProjectorLightNode {
+                                base: s,
+                                light_aspect: a.projector_aspect,
+                                light_map_width: a.projector_map_width,
+                                light_map_height: a.projector_map_height
+                            }
+                            pr.setup(mut ctx, builder, receive_shadow, shadow_enabled)
+                        },
+                        _ => s.setup(mut ctx, builder, receive_shadow, shadow_enabled)
+                    }
                 },
                 .Hemisphere => {
                     let ground = a.ground_color_node.clone() ?? uniform_node(.Color(three.math.Color {}), .None)
@@ -486,9 +503,9 @@ fn lighting_model_finish(m: LightingModelInstance, mut ctx: LightingContext, bui
 ///   for ( const lightNode of lightNodes ) lightNode.build( builder );
 ///   if ( builder.context.lightProbeIrradiance !== undefined )
 ///       builder.context.irradiance.addAssign( builder.context.lightProbeIrradiance );
-/// Port note: `irradiance.addAssign( ... )` is not built (TSL operator layer); the
-/// `lightProbeIrradiance` node is returned so callers can wire it.
-pub fn LightsNode.setup_lights(l: LightsNode, mut builder: NodeBuilder, light_nodes: Vec<LightNodeRef>, ctx: LightingContext) -> Option<Node> {
+/// Builds `ctx.irradiance = ctx.irradiance.addAssign( lightProbeIrradiance )` and returns
+/// the irradiance node.
+pub fn LightsNode.setup_lights(l: LightsNode, mut builder: NodeBuilder, light_nodes: Vec<LightNodeRef>, mut ctx: LightingContext) -> Option<Node> {
     let _ = l
     let li: u64 = 0
     while li < light_nodes.len() {
@@ -499,7 +516,13 @@ pub fn LightsNode.setup_lights(l: LightsNode, mut builder: NodeBuilder, light_no
         }
         li += 1u64
     }
-    return ctx.light_probe_irradiance.clone()
+    match ctx.light_probe_irradiance.clone() {
+        .Some(lpi) => {
+            ctx.irradiance = ctx.irradiance.addAssign(lpi.clone())
+            return .Some(lpi)
+        },
+        .None => return .None
+    }
 }
 
 /// `getLightNodes( builder )` — resolves and caches the light nodes of this lights node.
@@ -557,10 +580,50 @@ pub fn LightsNode.setup(l: LightsNode, mut ctx: LightingContext, builder: NodeBu
                 .Some(lpi) => { ctx.irradiance = ctx.irradiance.addAssign(lpi) },
                 .None => {}
             }
-            // constant indirect radiance from ambient lights (lightingModel.indirectRadiance)
+            // indirect radiance (lightingModel.indirectRadiance): constant ambient radiance
             if ctx.indirect_radiance_count > 0u64 {
                 match ctx.indirect_radiance_node.clone() {
                     .Some(rad) => { ctx.radiance = ctx.radiance.addAssign(rad) },
+                    .None => {}
+                }
+                // hemisphere lights: evaluate radianceAt( direction, roughness ) along the
+                // reflection vector (and the retro-reflected / clearcoat lookups).
+                match ctx.hemisphere_light_direction_node.clone() {
+                    .Some(light_dir) => {
+                        let ground = ctx.hemisphere_ground_color_node.clone() ?? vec3_c(0.0, 0.0, 0.0)
+                        let color = ctx.hemisphere_color_node.clone() ?? vec3_c(0.0, 0.0, 0.0)
+                        match m0.clone() {
+                            .Physical(pm) => {
+                                let n_view = normalView(b)
+                                let view_dir = positionViewDirection(b)
+                                let rough = roughness()
+                                let radiance_normal = if pm.anisotropy == true {
+                                    bentNormalView(anisotropy_b(), view_dir, n_view, anisotropy(), rough)
+                                } else {
+                                    n_view.clone()
+                                }
+                                let lookup = view_dir.negate().reflect(radiance_normal)
+                                let direction = pow4(rough).mix(lookup, radiance_normal).normalize().transformDirection(cameraWorldMatrix(b))
+                                let radiance = hemisphere_radiance_at_node(ground.clone(), color.clone(), light_dir.clone(), direction, rough)
+                                ctx.radiance = ctx.radiance.addAssign(radiance)
+                                if pm.retroreflection == true {
+                                    let d2 = pow4(rough).mix(view_dir, radiance_normal).normalize().transformDirection(cameraWorldMatrix(b))
+                                    let retro = hemisphere_radiance_at_node(ground.clone(), color.clone(), light_dir.clone(), d2, rough)
+                                    let mix_node = prop_retroreflectivity().clamp(float(0.0), float(1.0)).mix(ctx.radiance, retro)
+                                    ctx.radiance = ctx.radiance.addAssign(mix_node)
+                                }
+                                if pm.clearcoat == true {
+                                    let cc_n = clearcoatNormalView(b)
+                                    let cc_dir = pow4(clearcoat_roughness()).mix(view_dir.negate().reflect(cc_n), cc_n).normalize().transformDirection(cameraWorldMatrix(b))
+                                    let cc_rad = hemisphere_radiance_at_node(ground.clone(), color.clone(), light_dir.clone(), cc_dir, clearcoat_roughness())
+                                    let pm2 = pm
+                                    pm2.clearcoat_radiance = pm2.clearcoat_radiance.addAssign(cc_rad)
+                                    ctx.model = .Some(.Physical(pm2))
+                                }
+                            },
+                            _ => {}
+                        }
+                    },
                     .None => {}
                 }
             }

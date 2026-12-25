@@ -11,10 +11,11 @@
 ///   closure in JS; ported as the scalar `point_shadow_depth( distance, near, far, bias,
 ///   reversed_depth_buffer, logarithmic_depth_buffer, max_abs ) -> f64`.
 /// - The filter functions (`BasicPointShadowFilter`, `PointShadowFilter`, `pointShadowFilter`)
-///   are `Fn(...)` shader functions; ported as `PointShadowFilterKind` (`Basic` /
-///   `PCF` — `getShadowFilterFn( BasicShadowMap )` returns the basic one, anything else the
-///   PCF one) plus the scalar helpers `point_shadow_texel_size` and
-///   `point_shadow_in_range`. The expression graphs themselves need the TSL operator layer.
+///   are `Fn(...)` shader functions; `PointShadowFilterKind` selects Basic/PCF and the
+///   graphs are built by `basic_point_shadow_filter` / `point_shadow_pcf_filter` /
+///   `point_shadow_filter_graph` (depth remap `point_shadow_depth_node`, 5-tap Vogel disk
+///   in cube-face tangent space, `inRange` select). `setupShadowCoord` is the identity
+///   (`setup_shadow_coord_node`), as in three.js.
 /// - `setupRenderTarget` creates `CubeDepthTexture` + cube render target through the builder
 ///   (renderer-owned): returns `PointShadowRenderTargetHandles` with the compare function.
 /// - `renderShadow( frame )` is the 6-face render loop; the renderer / scene / camera calls
@@ -138,26 +139,131 @@ pub fn PointShadowNode.get_shadow_filter_fn(p: PointShadowNode, shadow_type: i64
     return point_shadow_filter_for_type(shadow_type)
 }
 
-/// `setupShadowCoord( builder, shadowPosition )` — identity for point shadows.
+/// `setupShadowCoord( builder, shadowPosition )` — identity for point shadows (the
+/// unaltered shadow position is the vector from the light to the fragment).
 pub fn PointShadowNode.setup_shadow_coord(p: PointShadowNode, shadow_position: three.math.Vector3) -> three.math.Vector3 {
     let _ = p
     return shadow_position
 }
 
-/// `setupShadowFilter( builder, { filterFn, depthTexture, shadowCoord, shadow } )` —
-/// `pointShadowFilter( ... )`:
+/// Node form of `setupShadowCoord`: returns `shadowPosition` unchanged.
+pub fn PointShadowNode.setup_shadow_coord_node(p: PointShadowNode, shadow_position: Node) -> Node {
+    let _ = p
+    return shadow_position
+}
+
+/// `getPointShadowDepthFn( distance, near, far, bias, renderer )( maxAbs )` as a node graph:
+///   logarithmic: viewZToLogarithmicDepth( maxAbs.mul( distance ).negate(), near, far ).add( bias );
+///   else: depthRange = far.sub( near ); nearFar = near.mul( far ).div( depthRange.mul( distance ) );
+///         reversed: depthA = near.div( depthRange ).add( bias ).negate(); depthB = nearFar;
+///         normal:   depthA = far.div( depthRange ).add( bias );           depthB = nearFar.negate();
+///         return depthA.add( depthB.div( maxAbs ) ).
+pub fn point_shadow_depth_node(distance: Node, near: Node, far: Node, bias: Node, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool, max_abs: Node) -> Node {
+    if logarithmic_depth_buffer == true {
+        let d = viewZToLogarithmicDepth(max_abs.mul(distance).negate(), near, far).add(bias)
+        d.node_type = .Some("float")
+        return d
+    }
+    let depth_range = far.sub(near)
+    let near_far = near.mul(far).div(depth_range.mul(distance))
+    let depth_a = if reversed_depth_buffer {
+        near.div(depth_range).add(bias).negate()
+    } else {
+        far.div(depth_range).add(bias)
+    }
+    let depth_b = if reversed_depth_buffer { near_far } else { near_far.negate() }
+    let out = depth_a.add(depth_b.div(max_abs))
+    out.node_type = .Some("float")
+    return out
+}
+
+/// `PointShadowFilter( { depthTexture, bd3D, distance, shadow } )` — 5-tap Vogel disk PCF
+/// in the cube-face tangent space, rotated by interleaved gradient noise.
+pub fn point_shadow_pcf_filter(depth_texture: TextureNode, bd3d: Node, distance: Node, near: Node, far: Node, bias: Node, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool, builder: NodeBuilder) -> Node {
+    let radius = shadow_radius_uniform()
+    let map_size = shadow_map_size_uniform()
+    let texel_size = radius.div(map_size.x())
+    let abs_dir = bd3d.abs()
+    let tangent = bd3d.cross(abs_dir.x().greaterThan(abs_dir.z()).select(vec3_c(0.0, 1.0, 0.0), vec3_c(1.0, 0.0, 0.0))).normalize()
+    let bitangent = bd3d.cross(tangent)
+    let phi = interleavedGradientNoise(screenCoordinate(builder)).mul(float(6.28318530718))
+    let result = float(0.0).toVar()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let sample = vogelDiskSample(float(i.to_f64()), float(5.0), phi)
+        let direction = bd3d.add(tangent.mul(sample.x()).add(bitangent.mul(sample.y())).mul(texel_size))
+        let abs_direction = direction.abs()
+        let max_abs = abs_direction.x().max(abs_direction.y()).max(abs_direction.z())
+        let dp = point_shadow_depth_node(distance, near, far, bias, reversed_depth_buffer, logarithmic_depth_buffer, max_abs)
+        let cmp = basic_point_shadow_filter(depth_texture, direction, dp)
+        result = result.add(cmp)
+        i += 1u64
+    }
+    let out = result.mul(float(0.2))
+    out.node_type = .Some("float")
+    return out
+}
+
+/// `pointShadowFilter( { filterFn, depthTexture, shadowCoord, shadow }, builder )`:
 ///   shadowPosition = shadowCoord.xyz; viewZ = max( |x|, |y|, |z| );
-///   result = 1; if ( viewZ - far <= 0 && viewZ - near >= 0 ) {
+///   result = 1.0;
+///   If ( viewZ - far <= 0 && viewZ - near >= 0 ) {
 ///       bd3D = normalize( shadowPosition ); distance = length( shadowPosition );
 ///       dp = getDepth( viewZ / distance );
-///       result = ( context.shadowFilter || filterFn )( { depthTexture, bd3D, dp, distance, shadow } );
+///       result = filterFn( { depthTexture, bd3D, dp, distance, shadow } );
 ///   }
-/// Port note: the expression graph is not built; returns a placeholder `float` node.
-pub fn PointShadowNode.setup_shadow_filter(p: PointShadowNode, builder: NodeBuilder, shadow_coord: three.math.Vector3, near: f64, far: f64) -> Node {
+/// The `If` is built as `inRange.select( filter, 1.0 )`.
+pub fn point_shadow_filter_graph(builder: NodeBuilder, shadow_coord: Node, depth_texture: TextureNode, filter: PointShadowFilterKind, near: Node, far: Node, bias: Node, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool) -> Node {
+    let shadow_position = shadow_coord.xyz()
+    let shadow_position_abs = shadow_position.abs()
+    let view_z = shadow_position_abs.x().max(shadow_position_abs.y()).max(shadow_position_abs.z())
+    let bd3d = shadow_position.normalize()
+    let distance = shadow_position.length()
+    let filtered = match filter {
+        .Basic => {
+            let dp = point_shadow_depth_node(distance, near, far, bias, reversed_depth_buffer, logarithmic_depth_buffer, view_z.div(distance))
+            basic_point_shadow_filter(depth_texture, bd3d, dp)
+        },
+        .PCF => point_shadow_pcf_filter(depth_texture, bd3d, distance, near, far, bias, reversed_depth_buffer, logarithmic_depth_buffer, builder)
+    }
+    let in_range = view_z.sub(far).lessThanEqual(float(0.0)).and(view_z.sub(near).greaterThanEqual(float(0.0)))
+    let out = in_range.select(filtered, float(1.0))
+    out.node_type = .Some("float")
+    return out
+}
+
+/// `setupShadowFilter( builder, { filterFn, depthTexture, shadowCoord, shadow } )` —
+/// `pointShadowFilter(...)`. The default uniforms are `shadowCameraNear` / `shadowCameraFar`
+/// / `shadowBias`; `filter` selects `BasicPointShadowFilter` vs `PointShadowFilter`.
+pub fn PointShadowNode.setup_shadow_filter_node(p: PointShadowNode, builder: NodeBuilder, shadow_coord: Node, depth_texture: TextureNode, filter: PointShadowFilterKind, near: Node, far: Node, bias: Node, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool) -> Node {
     let _ = p
-    let _ = builder
-    let _ = point_shadow_in_range(point_shadow_view_z(shadow_coord.x, shadow_coord.y, shadow_coord.z), near, far)
-    return Node.new("float")
+    return point_shadow_filter_graph(builder, shadow_coord, depth_texture, filter, near, far, bias, reversed_depth_buffer, logarithmic_depth_buffer)
+}
+
+/// `setupShadowFilter( builder, ... )` with the default PCF filter, default shadow depth
+/// texture and the `shadowCameraNear/Far/Bias` uniforms.
+pub fn PointShadowNode.setup_shadow_filter(p: PointShadowNode, builder: NodeBuilder, shadow_coord: three.math.Vector3, near: f64, far: f64) -> Node {
+    let sc = vec3_c(shadow_coord.x, shadow_coord.y, shadow_coord.z)
+    let depth_texture = shadow_default_depth_texture()
+    return point_shadow_filter_graph(builder, sc, depth_texture, .PCF, float(near), float(far), shadow_bias_uniform(), false, false)
+}
+
+/// Point-light shadow output graph (`setupShadow` with the point overrides):
+///   shadowPosition = lightShadowMatrix( light ).mul( shadowPositionWorld + normalWorld * normalBias );
+///   shadowCoord    = setupShadowCoord( shadowPosition )   // identity
+///   shadowNode     = setupShadowFilter( ... )             // pointShadowFilter
+///   shadowOutput   = mix( 1, shadowNode, shadowIntensity ).
+pub fn point_shadow_graph_build(builder: NodeBuilder, shadow_position: Node, depth_texture: TextureNode, filter: PointShadowFilterKind, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool) -> Node {
+    let shadow_node = point_shadow_filter_graph(builder, shadow_position, depth_texture, filter, shadow_camera_near_uniform(), shadow_camera_far_uniform(), shadow_bias_uniform(), reversed_depth_buffer, logarithmic_depth_buffer)
+    let out = float(1.0).mix(shadow_node, shadow_intensity_uniform())
+    out.node_type = .Some("float")
+    return out
+}
+
+/// `PointShadowNode.setup_shadow_graph(...)` — node wrapper over `point_shadow_graph_build`.
+pub fn PointShadowNode.setup_shadow_graph(p: PointShadowNode, builder: NodeBuilder, shadow_position: Node, depth_texture: TextureNode, filter: PointShadowFilterKind, reversed_depth_buffer: bool, logarithmic_depth_buffer: bool) -> Node {
+    let _ = p
+    return point_shadow_graph_build(builder, shadow_position, depth_texture, filter, reversed_depth_buffer, logarithmic_depth_buffer)
 }
 
 /// `setupRenderTarget( shadow, builder )`:
