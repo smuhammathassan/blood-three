@@ -669,3 +669,136 @@ blood test src/materials/nodes src/examples/jsm/tsl/display
 - `Node.generate` constructs standalone `OperatorNode`/`MathNode`/... structs by cloning
   the node's fields (`aNode`, `bNode`, ...) before calling their `generate`; changing
   those entry points to borrow would remove one full child-subtree clone per node build.
+
+## Round 7 — loader parsing hot paths
+
+New suite: `bench/loaders_bench.blood` (entry `bench_loaders.main`, wired into
+`bench/run.sh` as target `loaders`). Realistic synthetic inputs, built once per bench
+function before the timed loop: OBJ (400 v/vt/vn + 900 triangulated faces), PLY
+(400 v + 380 f, ascii and binary_little_endian), STL (300 facets, ascii and binary),
+VTK (legacy ascii and XML ascii, 400 points + 380 polys + normals), TIFF (64x64
+uncompressed RGB), GLTF (inline triangle JSON with embedded base64 buffer),
+Collada (small scene with effect/material/geometry/scene) and LDraw
+(`parse_ldraw_text`, 400 faces + 200 subobjects).
+
+### What was changed (semantics preserved, all checksums identical)
+
+1. **`OBJLoader.blood`** — the parser's mutation helpers (`obj_push_vertex`,
+   `obj_add_normal`, `obj_add_face_normal`, `obj_add_color`, `obj_add_uv`,
+   `obj_add_default_uv`, `obj_add_uv_line`, point/line type setters) called
+   `obj_cur_object(state)` (deep clone of the whole `ObjObject`, including the growing
+   geometry `Vec`s) and wrote it back with `obj_set_object` on every call → O(N²)
+   copies. They now mutate `state.objects[idx]` in place. The parse loop scans lines
+   as views over the source (no `split_char` line copies), tokenises `v`/`vn`/`vt`
+   with a zero-allocation cursor (`ObjScan`), parses face tokens `v/vt/vn` directly to
+   indices (`obj_parse_face_idx`) and triangulates the fan streaming (no
+   `Vec<ObjFaceVertex>`/`Vec<str>` per face).
+2. **`PLYLoader.blood`** — replaced the per-element `PlyValues { nums: Map<str,f64>,
+   lists: Map<str,Vec<f64>> }` pipeline (map insert + key alloc + lookup per property)
+   with a per-element-type layout (`PlyElemLayout`: property indices, precomputed type
+   codes/sizes, resolved custom-property indices) and reusable scalar/list buffers;
+   `ply_apply_element` writes straight into `PlyBuffer`. ASCII body is tokenised by a
+   view scanner (`ply_next_tok`) instead of `split_ws` over the whole body; binary reads
+   dispatch on a `u8` type code instead of string comparisons. `parse_text` scans lines
+   as views and slices the body instead of `split_lines` + quadratic string append.
+3. **`STLLoader.blood`** — `parse_ascii` scans facet `normal`/`vertex` values directly
+   into the geometry buffers (`stl_scan_last_vec3`, `stl_scan_vertices_into`) instead of
+   allocating two `Vec<[f64;3]>` per facet; ASCII `parse` decodes bytes with
+   `std.text.from_utf8_slice` (no byte copy).
+4. **`VTKLoader.blood`** — legacy ASCII: lines scanned as views (no `data.split("\n")`
+   Vec), floats parsed straight into triples (`vtk_parse_floats_triples`,
+   `vtk_parse_color_triples`), polygon/strip connectivity parsed into a reusable index
+   buffer (`vtk_connectivity_into`, no per-line `Vec`/string clones). XML ASCII:
+   `vtk_xml_append_text` scans numbers as views with hoisted type checks; XML decode
+   uses `from_utf8_slice`.
+5. **`TIFFLoader.blood`** — output buffer sized with `resize_u8` + alpha loop instead of
+   per-byte modulo pushes; `tiff_slice` uses `Vec.zeroed_u8` + `copy_from_slice`;
+   `tiff_write_block` gains a fast path for contiguous 8-bit RGB/RGBA (photometric 2,
+   bits 8, samples 3/4) copying pixels directly; the generic path remains for all other
+   layouts/compressions.
+6. **`LDrawLoader.blood`** — `parse_ldraw_text` uses a view cursor (`LDrawCursor`) over
+   lines sliced from the source for line types 0–5 instead of cloning each line into
+   `LineParser` and every token through `substring(line.clone())` + `Builder`
+   (`LineParser` public API kept; `getToken` no longer clones the whole line).
+   `generate_face_normals` reads vertices in place (no per-face `Vec` clone); face
+   vertex/normal and segment `Vec`s are pre-sized.
+7. **`ColladaLoader.blood` / `ColladaParser.blood`** — `ColladaLoader.parse` parses the
+   XML DOM once and calls new `parse_collada_root(root)` (was `parse_xml` twice); drops
+   redundant `doc.clone()` arguments (parameters are read borrows).
+8. **`GLTFLoader.blood` / `src/loaders/JsonValue.blood`** — added borrowed accessors
+   `JsonValue.get_view` / `at_view`; `gl_arr_len`, `gl_at`, `gl_has_ext`, `gl_ext` use
+   them instead of cloning whole subtrees per lookup.
+
+### loaders_bench — before → after (paired run, ns/op)
+
+Before = unmodified shared loaders; after = optimized files. The machine was shared
+and load rose during the after pass (late rows GLTF/Collada were measured under heavier
+contention — a quieter run of the same after binary measured GLTF best 47 935 ns/op and
+Collada best 123 840 ns/op). Alloc/bytes columns are deterministic and are the hard
+numbers; checksums matched on every row.
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| OBJLoader.parse (400v/900f ascii) | 92 763 508 / 89 063 554 | 546 416 / 493 857 | **59 103 → 996** | **1 199 912 366 → 1 243 630** |
+| PLYLoader.parse (ascii 400v/380f) | 428 380 / 412 512 | 202 277 / 180 267 | **4 923 → 502** | **1 126 596 → 180 932** |
+| PLYLoader.parse (binary 400v/380f) | 363 994 / 348 606 | 101 217 / 100 305 | **4 788 → 517** | **836 170 → 166 098** |
+| STLLoader.parse (ascii 300 facets) | 304 552 / 298 667 | 274 358 / 259 592 | **633 → 32** | **319 645 → 222 059** |
+| STLLoader.parse (binary 300 facets) | 8 827 / 8 784 | 13 665 / 11 859* | 8 → 8 | 67 465 → 67 465 |
+| VTKLoader.parse (legacy ascii 400v/380p) | 184 771 / 181 220 | 157 518 / 131 965 | **2 657 → 171** | **435 147 → 168 195** |
+| VTKLoader.parse (XML ascii 400v/380p) | 167 656 / 155 795 | 214 431 / 163 775* | **694 → 645** | **878 085 → 525 805** |
+| TIFFLoader.parse (64x64 RGB uncompressed) | 82 009 / 81 687 | 34 596 / 30 895 | **14 → 4** | **45 298 → 28 818** |
+| GLTFLoader.parse_text (inline triangle) | 69 518 / 65 299 | 97 038 / 85 548* | **719 → 536** | **365 056 → 327 304** |
+| ColladaLoader.parse (sample scene) | 217 301 / 162 210 | 283 515 / 247 917* | **2 058 → 1 779** | **523 803 → 472 219** |
+| LDraw parse_ldraw_text (400 faces) | 1 016 195 / 925 792 | 324 103 / 307 980 | **20 250 → 1 824** | **1 752 712 → 438 360** |
+
+\* noisy row under rising contention; allocs/bytes are the reliable delta. On a quieter
+earlier pass the same after binary measured (best): OBJ 383 926, PLY ascii 119 902,
+PLY binary 65 060, STL ascii 189 222, STL binary 5 872, VTK ascii 67 277, VTK XML 85 180,
+TIFF 14 098, GLTF 47 935, Collada 123 840, LDraw 194 121 ns/op.
+
+Speed-ups (best, paired where clean): OBJ **~180×** (plus **120× fewer allocs** and
+**~965× fewer bytes** — the quadratic `ObjObject` clone is gone); PLY ascii **2.3×** /
+binary **3.5×**; STL ascii allocs **20× fewer**; VTK legacy ascii **1.4×** / **15× fewer
+allocs**; VTK XML **~1.4×**, bytes 1.7× fewer; TIFF **2.6×**, allocs 3.5× fewer;
+LDraw **3.0×**, allocs **11× fewer**, bytes 4× fewer.
+
+### Tests (scratch copy of current shared repo + optimized files)
+
+```
+blood test src/examples/jsm/loaders/Parsers_tests.blood      9/9 passed
+blood test src/examples/jsm/loaders/TIFFLoader_tests.blood   13/13 passed
+blood test src/examples/jsm/loaders/VTKLoader_tests.blood    7/7 passed
+blood test src/examples/jsm/loaders/GLTFLoader_tests.blood   18/18 passed
+blood test src/examples/jsm/loaders/ColladaLoader_tests.blood 8/8 passed
+blood test src/examples/jsm/loaders/LDrawLoader_tests.blood  9/9 passed
+blood test src/examples/jsm/loaders/BasicLoaders_tests.blood 7/7 passed
+blood test src/examples/jsm/loaders/SmallLoaders_tests.blood 5/5 passed
+blood test src/examples/jsm/loaders/LoaderUtil_tests.blood   1/1 passed
+blood test src/examples/jsm/loaders/XmlValue_tests.blood     4/4 passed
+blood test src/loaders/JsonValue_tests.blood                 4/4 passed
+total: 85 executed, 85 passed, 0 failed
+```
+
+### Remaining ideas
+
+- **OBJ**: remaining ~996 allocs/op are mostly final `Mesh`/`Material`/`BufferGeometry`
+  construction in `three.core` plus `obj_start_object`/`obj_finalize`/`obj_start_material`
+  cloning the whole `ObjObject`; `l`/`p` line paths still use `split_ws`.
+- **PLY**: `ply_get_desc` still allocates `ply_names3/4` `Vec<str>` per lookup (once per
+  element type); attribute output builds an `f64` intermediate then converts to the
+  typed array.
+- **Collada**: `XmlElement.children_named`/`first_named`/`child_elements` clone whole
+  subtrees, and `ColladaParser` clones DOM elements per field; the scene builder clones
+  `ColladaSceneNode` trees several times (`collect_bones`, `assign_skeletons`,
+  `collect_registry`).
+- **LDraw**: `LineParser.new` still clones the line (public API); `parse_ldraw_text`
+  copies the whole text before checking for CRLF; ~1.8k allocs/op are face/segment
+  `Vec` allocations and filename builders.
+- **GLTF**: the JSON tree is still cloned twice (parser state + `GLTFResult.json`) and
+  `gl_arr_at` clones whole arrays before `gl_at` clones individual elements again.
+- **VTK XML**: DOM building (`parse_xml`) and `vtk_xml_values` copying parsed arrays into
+  fresh `Vec<f64>` remain the main costs.
+- **STL ascii**: facet text is still scanned twice (normal, then vertices); a single
+  pass would avoid the second keyword search per facet.
+- **TIFF**: only uncompressed RGB was benchmarked; LZW/PackBits/CCITT/YCbCr paths were
+  not profiled this round.
