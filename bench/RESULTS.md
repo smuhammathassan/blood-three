@@ -2321,3 +2321,108 @@ blood test src/nodes/LightingModels_tests.blood LightsGraph_tests.blood \
   terms at every light use; binding those via the same preamble would cut standard
   construction another ~4× but changes the emitted WGSL (inlines vs named variables),
   so it was left out to keep existing checksums identical.
+
+## Round 20 — WebGL renderer hot path: setProgram stack/cold-path split, allocation-free matrix uniforms, renderObjects scratch reuse (w176-perf20)
+
+Baseline = fresh scratch copy of the shared repo at start of round (Round 12/14/18 code);
+after = same scratch with the changes below. Renderer rows are `bench/render_bench.blood`
+(stubbed GL, setup excluded from the timed loop). Checksums are identical on every row
+(render: 100 / 1000 / 600 / 100). Timings on the shared 8 GB Mac moved ±20–30% between
+runs (busy machine); allocs/bytes are exact. Best-of-two after values are quoted.
+
+### Changes
+
+**`src/renderers/WebGLRendererPipeline.blood`**
+1. **`setProgram` cold-path split + fixed setters** — the camera/projection refresh,
+   shadow-map sampler arrays, skinning/batching/morph uniforms, material/fog/environment
+   refresh+upload, and custom-shader `uniformsNeedUpdate` blocks moved into
+   `@inline(never)` helpers (`spCameraUniforms`, `spUploadShadowMaps`,
+   `spUploadObjectUniforms`, `spRefreshMaterial`, `spShaderUniformsNeedUpdate`). The hot
+   function shrank 20 352 → 7 936 bytes; its unconditional 15 368-byte stack `bzero` per
+   call (37.6% of the draw in `blood profile`) is gone (stack frame still large from
+   spills, but no per-call memset). The `objectIndex` lookup for skinning/batching/morph is
+   now only done for those draw kinds; `modelViewMatrix` / `normalMatrix` / `modelMatrix`
+   / sprite `center` use the new allocation-free fixed setters; the empty
+   `replayTextureUnits` fast path is inlined.
+2. **`propsMetaForDraw` + `writePropsBack`** — the draw's property-bag copy no longer clones
+   `cacheKey` / `outputColorSpace` strings; `setProgram` writes back only the fields it
+   mutates (`receiveShadow`, `uniforms`) into the registered bag in place (falling back to
+   `upsertProps` when absent). `getUniformList` borrows the property bag instead of
+   `propsOf`'s full deep clone (uniform map included).
+3. **`getProgram`** — reads `MaterialParams` through `get_view` (env kind / envMap) instead
+   of cloning the whole record per program build.
+4. **`renderObjects`** — reusable per-pipeline scene-graph path buffers (map/paths/offsets/
+   lengths/scratch path taken out of the pipeline, cleared, restored), plus a stored path
+   offset per node (removes the per-item O(slot) prefix sum). `renderBufferDirectFull`:
+   `rbEnsureBindingProgram`, `rbFillScratchBinding`, `rbBatchedMultiDraw` extracted as
+   `@inline(never)` helpers; the scratch `BindingObject` is mutated directly and passed
+   from `p.scratchBinding` (no local copy); the 3 304-byte per-call stack `bzero` is gone
+   (21 KB → 2.1 KB code).
+
+**`src/renderers/webgl/WebGLUniforms.blood`**
+5. New allocation-free `setMat4Fixed` / `setMat3Fixed` / `setVec2Fixed` setters (name →
+   node lookup, 16/9/2-element cache check, `uniformMatrix*fv` from a stack `[f32; 16]`
+   slice). `applySetter` M3/M4 fixed branches also upload from `to_f32_stack` (no
+   `Vec<f32>` allocation when a matrix changes, e.g. moving objects / camera changes).
+
+**`src/renderers/webgl/WebGLMaterials.blood`**
+6. `setUniformColor` / `setUniformVec2` reuse the existing `UniformValue.F64Vec` storage
+   in place instead of allocating a fresh `Vec<f64>` on every material refresh.
+
+**`src/renderers/webgl/WebGLObjects.blood`**
+7. `updateInstancedAttributes` uses `attributes.updateBorrowed` (version check first, no
+   per-frame `BufferAttribute` clone of `instanceMatrix` / `instanceColor`).
+
+### render_bench — before → after (best-run medians; stubbed GL, setup excluded)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| projectObject+sort (100 meshes) | 8 585 / 8 352 | 6 742 / 6 608 (unchanged code) | 0.395 → 0.395 | 34 254.2 → 34 254.2 |
+| projectObject+sort (1000 meshes) | 117 096 / 116 121 | 94 400 / 91 513 (unchanged code) | 4.10 → 4.10 | 351 861.6 → 351 861.6 |
+| renderObjects (list of 100 items) | 133 227 / 119 592 | **55 545 / 55 498** | 122.5 → **74.28** | 89 567.2 → **65 824.8** |
+| renderBufferDirectFull (1 draw) | 1 384 / 1 357 | **656 / 649** | 1.108 → 1.104 | 3 071.0 → 3 070.3 |
+
+`renderObjects` is ~2.4× faster on the baseline run and allocs -48.2/op (-39%), bytes
+-23.7 KB/op (-27%). Steady-state (warm) `renderObjects` loop: 40 → 24 allocs/call
+(4 352 → 1 728 bytes/call) — the remaining 24 allocs are the `WebGLBindingStates` cached
+`BindingState` clones on geometry switches (6 switches × 4 allocs: 3 `Vec<i32>` + attribute
+map). `renderBufferDirectFull` is ~2.1× faster; its steady-state allocation count is 0
+(the bench's 1.104 allocs/op is the setup amortised over 500 draws), and the per-call
+stack memset/bzero (15 KB in `setProgram`, 3.3 KB in `renderBufferDirectFull`) is gone.
+A 2 M-draw profile probe of `renderBufferDirectFull` went 1 663 ms → 957 ms after the
+`setProgram` split (then further with the helper extraction).
+
+### Tests (scratch copy with the Round 20 files)
+
+```
+blood test src/renderers/WebGLRendererPipeline_tests.blood   33/33 passed
+blood test src/renderers/WebGLRendererFramePath_tests.blood  5/5 passed
+blood test src/renderers/WebGLRendererGaps_tests.blood       9/9 passed
+blood test src/renderers/AUDIT33_tests.blood                15/15 passed
+blood test src/renderers/WebGLRendererPmrem_tests.blood     17/17 passed
+blood test src/renderers/WebGLRendererQuadPass_tests.blood  24/24 passed
+blood test src/renderers/WebGLRenderer_tests.blood          16/16 passed
+blood test src/renderers/WebGLRendererShadowGpu_tests.blood 3/3 passed
+blood test src/renderers/WebGLRendererTargetShadow_tests.blood 2/2 passed
+blood test src/renderers/webgl                         239/239 passed (all files)
+blood test src/renderers/common                        169/169 passed (all files)
+```
+
+### Remaining ideas
+- **Renderer**: `WebGLBindingStates.setupBorrowed` still clones the cached `BindingState`
+  (3 `Vec<i32>` + attribute `Map`) on every geometry switch (24 allocs/call in the
+  `renderObjects` benchmark; the map/`states` contract is asserted by tests, so a
+  numeric-indexed state store with the string map kept only for compatibility would be
+  needed); `needsUpdateInfo` still computes `attributeFingerprint` (hashes every
+  attribute's bytes) per attribute per draw — a version-keyed fingerprint memo on the
+  geometry/attribute would remove the byte scan for large meshes while keeping the
+  replacement check; `renderObjectsDraw` still does one `copyMaterial` per item
+  (~40–50 ns, 0 heap allocs) because a `get_view` of `p.materialsById` cannot be passed
+  alongside `mut p` — an internal material-id draw variant would remove it;
+  `propsView` still returns a 128-byte struct (`PropsView {}` zero-init + copy) every
+  draw; `setProgram` still has a ~20 KB stack frame (766 spills/traps in helpers) —
+  splitting the remaining hot-path `get_view`/registry lookups into a draw-descriptor
+  cache keyed by `(material_id, program_index, geometry_id)` is the next step.
+- **BindingStates**: `states` key strings are built by interpolation on switch (inline
+  small strings today, but large ids could spill to the heap).
+- **Nodes/TSL**: untouched this round (left to w172/w174 to avoid overlap).

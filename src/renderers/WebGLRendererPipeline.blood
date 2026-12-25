@@ -354,6 +354,12 @@ pub struct WebGLPipeline {
     /// Reusable scratch BindingObject for `renderBufferDirectFull` (avoids a fresh
     /// BindingObject + instanced map per draw).
     pub scratchBinding: three.webgl.BindingObject = three.webgl.BindingObject.new(0u64, false)
+    /// Reusable per-`renderObjects` scene-graph path index buffers (cleared each call).
+    pub renderObjMap: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    pub renderObjPaths: Vec<u64> = Vec.new<u64>()
+    pub renderObjOffsets: Vec<u64> = Vec.new<u64>()
+    pub renderObjLengths: Vec<u64> = Vec.new<u64>()
+    pub renderObjPath: Vec<u64> = Vec.new<u64>()
     /// Shadow-caster draws collected by the frame-path shadow pass (per light, face,
     /// visible shadow-casting mesh). `shadowDraws` is cleared at the start of each
     /// `renderShadowMap`; `shadowDrawCount` is cumulative.
@@ -1659,6 +1665,71 @@ priv fn propsMeta(p: WebGLPipeline, id: u64) -> PipelineMaterialProps {
     }
 }
 
+/// Scalar copy of a material-property bag for a draw that writes only `uniforms` /
+/// `receiveShadow` back (via `writePropsBack`): the cache-key / color-space strings
+/// are not cloned (left empty) because they are never read or written back from it.
+priv fn propsMetaForDraw(p: WebGLPipeline, id: u64) -> PipelineMaterialProps {
+    match p.materialPropsIndex(id) {
+        .Some(i) => {
+            match p.materialProps.get_view(i) {
+                .Some(x) => {
+                    let c = PipelineMaterialProps {}
+                    c.id = x.id
+                    c.hasVersion = x.hasVersion
+                    c.version = x.version
+                    c.hasProgram = x.hasProgram
+                    c.programIndex = x.programIndex
+                    c.toneMapping = x.toneMapping
+                    c.needsLights = x.needsLights
+                    c.lightsStateVersion = x.lightsStateVersion
+                    c.envMapId = x.envMapId
+                    c.fogPresent = x.fogPresent
+                    c.hasClippingCounts = x.hasClippingCounts
+                    c.numClippingPlanes = x.numClippingPlanes
+                    c.numIntersection = x.numIntersection
+                    c.vertexAlphas = x.vertexAlphas
+                    c.vertexTangents = x.vertexTangents
+                    c.morphTargets = x.morphTargets
+                    c.morphNormals = x.morphNormals
+                    c.morphColors = x.morphColors
+                    c.morphTargetsCount = x.morphTargetsCount
+                    c.numLightProbeGrids = x.numLightProbeGrids
+                    c.receiveShadow = x.receiveShadow
+                    c.batching = x.batching
+                    c.batchingColor = x.batchingColor
+                    c.instancing = x.instancing
+                    c.instancingColor = x.instancingColor
+                    c.instancingMorph = x.instancingMorph
+                    c.skinning = x.skinning
+                    c.wireframe = x.wireframe
+                    c.hasShaderFingerprint = x.hasShaderFingerprint
+                    c.shaderFingerprint = x.shaderFingerprint
+                    return c
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let empty = PipelineMaterialProps {}
+    empty.id = id
+    return empty
+}
+
+/// Writes back the fields `setProgram` mutates on its property-bag copy
+/// (`receiveShadow`, `uniforms`) into the registered bag in place, keeping its
+/// cache-key / color-space strings (no re-clone). Falls back to `upsertProps` when
+/// the material has no registered bag yet.
+priv fn writePropsBack(mut p: WebGLPipeline, id: u64, move props: PipelineMaterialProps) {
+    match p.materialPropsIndex(id) {
+        .Some(i) => {
+            p.materialProps[i].receiveShadow = props.receiveShadow
+            p.materialProps[i].uniforms = move props.uniforms
+        }
+        .None => { p.upsertProps(move props) }
+    }
+}
+
 /// Copyable scalar snapshot of a material-property bag for `setProgram`'s
 /// change-detection chain (no strings, no uniform map copy).
 @derive(Copy)
@@ -2240,10 +2311,11 @@ pub fn shallowCopyObject3D(o: three.core.Object3D) -> three.core.Object3D {
 
 /// Index every node in a scene graph: `map[id] = slot`, `lengths[slot]` = path
 /// depth and `paths[offsets[slot] ..]` = child indices from the root.
-priv fn indexObjectPaths(o: three.core.Object3D, mut path: Vec<u64>, depth: u64, mut map: std.Map<u64, u64>, mut paths: Vec<u64>, mut lengths: Vec<u64>) {
+priv fn indexObjectPaths(o: three.core.Object3D, mut path: Vec<u64>, depth: u64, mut map: std.Map<u64, u64>, mut paths: Vec<u64>, mut offsets: Vec<u64>, mut lengths: Vec<u64>) {
     let slot = lengths.len()
     map.insert(o.id, slot)
     lengths.push(depth)
+    offsets.push(paths.len())
     for k in 0..depth {
         paths.push(path[k])
     }
@@ -2256,7 +2328,7 @@ priv fn indexObjectPaths(o: three.core.Object3D, mut path: Vec<u64>, depth: u64,
             path.push(i)
         }
         match o.children.get_view(i) {
-            .Some(c) => { indexObjectPaths(c, mut path, depth + 1u64, mut map, mut paths, mut lengths) }
+            .Some(c) => { indexObjectPaths(c, mut path, depth + 1u64, mut map, mut paths, mut offsets, mut lengths) }
             .None => {}
         }
         i += 1u64
@@ -2303,12 +2375,18 @@ pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, i
     // Resolve object ids to scene-graph paths in one O(nodes) walk (the old
     // per-item tree search was O(items * nodes)); the resolved node is copied
     // into a reusable scratch Object3D per draw (no allocation, no string clones).
-    let objMap = std.Map.new<u64, u64>()
-    let objPaths = Vec.new<u64>()
-    let objLengths = Vec.new<u64>()
+    let objMap = std.mem.take(mut p.renderObjMap)
+    let objPaths = std.mem.take(mut p.renderObjPaths)
+    let objOffsets = std.mem.take(mut p.renderObjOffsets)
+    let objLengths = std.mem.take(mut p.renderObjLengths)
+    let scratchPath = std.mem.take(mut p.renderObjPath)
     if n > 1u64 {
-        let scratchPath = Vec.new<u64>()
-        indexObjectPaths(scene.object, mut scratchPath, 0u64, mut objMap, mut objPaths, mut objLengths)
+        objMap.clear()
+        objPaths.clear()
+        objOffsets.clear()
+        objLengths.clear()
+        scratchPath.clear()
+        indexObjectPaths(scene.object, mut scratchPath, 0u64, mut objMap, mut objPaths, mut objOffsets, mut objLengths)
     }
     let scratchObj = three.core.Object3D.new_default()
     for i in 0..n {
@@ -2330,10 +2408,7 @@ pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, i
             match objMap.lookup(item.object_id) {
                 .Some(slot) => {
                     let len = objLengths[slot]
-                    let pathOff = 0u64
-                    for k in 0..slot {
-                        pathOff += objLengths[k]
-                    }
+                    let pathOff = objOffsets[slot]
                     match resolveObjectPath(scene.object, objPaths.view_of(), pathOff, len) {
                         .Some(o) => {
                             copyObjectForRender(mut scratchObj, o)
@@ -2380,6 +2455,11 @@ pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, i
             }
         }
     }
+    p.renderObjMap = objMap
+    p.renderObjPaths = objPaths
+    p.renderObjOffsets = objOffsets
+    p.renderObjLengths = objLengths
+    p.renderObjPath = scratchPath
 }
 
 /// Draw one `renderObjects` item with the object and borrowed geometry already
@@ -2575,56 +2655,11 @@ pub fn WebGLRenderer.renderBufferDirectFull(
     if drawCount < 0.0 || drawCount == std.f64.INFINITY { return }
 
     if !p.bindingPrograms.contains(programIndex) {
-        let mutProgramId = 0u64
-        let attrs = std.Map.new<str, three.webgl.AttributeLocation>()
-        match p.programs.programDrawInfoAt(programIndex) {
-            .Some(info) => { mutProgramId = info.0; attrs = info.1 }
-            .None => {}
-        }
-        let bprog = three.webgl.BindingProgram.new(mutProgramId)
-        let keys = attrs.keys_view()
-        for i in 0..keys.len() {
-            let name = keys[i]
-            let a = attrs.lookup(name) ?? three.webgl.AttributeLocation {}
-            bprog.setAttribute(name, a.location, a.locationSize)
-        }
-        p.bindingPrograms.insert(programIndex, bprog)
+        rbEnsureBindingProgram(mut p, programIndex)
     }
-    let mutBinding = std.mem.take(mut p.scratchBinding)
-    mutBinding.id = object.id
-    mutBinding.isInstancedMesh = flags.isInstancedMesh
-    mutBinding.instanceMatrix = .None
-    mutBinding.instanceColor = .None
-    mutBinding.instanced.clear()
-    let bobj = mutBinding
-    if flags.isInstancedMesh {
-        match p.pipelineObjectOf(object.id) {
-            .Some(po) => {
-                bobj.instanceMatrix = po.instanceMatrix.clone()
-                bobj.instanceColor = po.instanceColor.clone()
-                bobj.instanced.insert("instanceMatrix", 1u64)
-                match po.instanceColor {
-                    .Some(_) => { bobj.instanced.insert("instanceColor", 1u64) }
-                    .None => {}
-                }
-            }
-            .None => {}
-        }
-    }
-    // Geometry-declared instanced attributes (InstancedBufferAttribute / meshPerAttribute).
-    if geometry.instancedAttributes.len() > 0u64 {
-        let instKeys = geometry.instancedAttributes.keys_view()
-        for i in 0..instKeys.len() {
-            match geometry.instancedAttributes.lookup(instKeys[i]) {
-                .Some(ia) => { bobj.instanced.insert(instKeys[i].clone(), ia.meshPerAttribute) }
-                .None => {}
-            }
-        }
-    }
-    p.scratchBinding = bobj
-    let scratchB = p.scratchBinding
+    rbFillScratchBinding(mut p, object, flags, geometry)
     match p.bindingPrograms.get_view(programIndex) {
-        .Some(bprog) => { p.bindingStates.setupBorrowed(move r.gl, mut p.attributes, scratchB, wireframe, bprog, geometry, mutHasIndex, mutIndexVersion) }
+        .Some(bprog) => { p.bindingStates.setupBorrowed(move r.gl, mut p.attributes, p.scratchBinding, wireframe, bprog, geometry, mutHasIndex, mutIndexVersion) }
         .None => {}
     }
     let indexKey = if mutHasIndex && !wireframe { three.webgl.geometryIndexKey(geometry) } else { "" }
@@ -2684,58 +2719,7 @@ pub fn WebGLRenderer.renderBufferDirectFull(
     // (WEBGL_multi_draw when available, else one draw per range like three.js).
     let mutBatchedHandled = false
     if flags.isBatchedMesh {
-        match p.pipelineObjectOf(object.id) {
-            .Some(bpo) => {
-                let mdCount = bpo.batchingMultiDrawCount.to_i32()
-                if mdCount > 0i32 && bpo.batchingMultiDrawStarts.len() >= mdCount.to_u64() && bpo.batchingMultiDrawCounts.len() >= mdCount.to_u64() {
-                    let starts = bpo.batchingMultiDrawStarts.clone()
-                    let counts = bpo.batchingMultiDrawCounts.clone()
-                    let mutExtensions = p.extensions
-                    let ext = mutExtensions.get(move r.gl, "WEBGL_multi_draw")
-                    p.extensions = mutExtensions
-                    let hasExt = match ext { .Some(h) => h != 0u64, .None => false }
-                    if hasExt {
-                        if mutHasIndex {
-                            let ir = p.indexedBufferRenderer
-                            ir.setMode(mode)
-                            ir.renderMultiDraw(move r.gl, mut p.extensions, mut p.info, starts, counts, mdCount)
-                            p.indexedBufferRenderer = ir
-                        } else {
-                            let br = p.bufferRenderer
-                            br.setMode(mode)
-                            br.renderMultiDraw(move r.gl, mut p.extensions, mut p.info, starts, counts, mdCount)
-                            p.bufferRenderer = br
-                        }
-                    } else {
-                        let bpe = if mutHasIndex && bpo.batchingBytesPerElement > 0i64 { bpo.batchingBytesPerElement } else { 1i64 }
-                        let i: u64 = 0u64
-                        while i < mdCount.to_u64() {
-                            let st = (starts[i].to_i64() / bpe).to_i32()
-                            let cnt = counts[i]
-                            // three.js (no WEBGL_multi_draw): set the `_gl_DrawID` uniform
-                            // to the draw index before each draw so `gl_DrawID` selects
-                            // the right batching matrix / indirect entry.
-                            let bUniforms = p.programs.programUniformsAt(programIndex, move r.gl)
-                            bUniforms.setValue(move r.gl, "_gl_DrawID", three.webgl.UniformInput.i64(i.to_i64()), mut p.textureUnits)
-                            if mutHasIndex {
-                                let ir = p.indexedBufferRenderer
-                                ir.setMode(mode)
-                                ir.render(move r.gl, mut p.info, st, cnt)
-                                p.indexedBufferRenderer = ir
-                            } else {
-                                let br = p.bufferRenderer
-                                br.setMode(mode)
-                                br.render(move r.gl, mut p.info, st, cnt)
-                                p.bufferRenderer = br
-                            }
-                            i += 1
-                        }
-                    }
-                    mutBatchedHandled = true
-                }
-            }
-            .None => {}
-        }
+        mutBatchedHandled = rbBatchedMultiDraw(mut r, mut p, object, flags, programIndex, mutHasIndex, mode)
     }
     // Exactly one draw path: indexed (drawElements / drawElementsInstanced) when the
     // geometry has an index, otherwise non-indexed (drawArrays / drawArraysInstanced).
@@ -2773,10 +2757,34 @@ pub fn WebGLRenderer.renderBufferDirectFull(
 /// JS `getUniformList( materialProperties )` — the program's uniform nodes whose
 /// names are present in the material's uniform map.
 pub fn WebGLRenderer.getUniformList(mut r: WebGLRenderer, mut p: WebGLPipeline, material: three.materials.Material) -> Vec<three.webgl.UniformNode> needs { three.gl.Gl } {
-    let props = propsOf(p, material.id)
-    let program = p.programs.programAt(props.programIndex) ?? three.webgl.WebGLProgram {}
+    // Borrow the registered property bag (no full props/uniform-map clone).
+    let mutProgramIndex = 0u64
+    let mutFound = false
+    match p.materialPropsIndex(material.id) {
+        .Some(pi) => {
+            match p.materialProps.get_view(pi) {
+                .Some(props) => {
+                    mutProgramIndex = props.programIndex
+                    mutFound = true
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !mutFound { return Vec.new<three.webgl.UniformNode>() }
+    let program = p.programs.programAt(mutProgramIndex) ?? three.webgl.WebGLProgram {}
     let pUniforms = program.getUniforms(move r.gl)
-    return three.webgl.WebGLUniforms.seqWithValue(pUniforms.seq, props.uniforms)
+    match p.materialPropsIndex(material.id) {
+        .Some(pi) => {
+            match p.materialProps.get_view(pi) {
+                .Some(props) => { return three.webgl.WebGLUniforms.seqWithValue(pUniforms.seq, props.uniforms) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    return Vec.new<three.webgl.UniformNode>()
 }
 
 /// JS `updateCommonMaterialProperties( material, parameters )`.
@@ -2895,17 +2903,41 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
     }
 
     let env = three.webgl.EnvInfo.new()
-    let envMP = match p.materialParamsIndex(material.id) {
-        .Some(i) => p.materialParamsById[i].clone()
-        .None => materialParamsForBase(material)
+    // Read the material-params record through a borrowed view (no MaterialParams clone).
+    let mutEnvKind: three.webgl.MaterialKind = .Basic
+    let mutEnvHasMap = false
+    let mutEnvMap: Option<three.textures.Texture> = .None
+    match p.materialParamsIndex(material.id) {
+        .Some(i) => {
+            match p.materialParamsById.get_view(i) {
+                .Some(envMP) => {
+                    mutEnvKind = envMP.kind
+                    match envMP.envMap {
+                        .Some(me) => { mutEnvHasMap = true; mutEnvMap = .Some(me.clone()) }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            let envBase = materialParamsForBase(material)
+            mutEnvKind = envBase.kind
+            match envBase.envMap {
+                .Some(me) => { mutEnvHasMap = true; mutEnvMap = .Some(me) }
+                .None => {}
+            }
+        }
     }
+    let envKind = mutEnvKind
     // three.js: material.envMap || (isMeshStandardMaterial || isMeshLambertMaterial ||
     // isMeshPhongMaterial) ? scene.environment : null
-    let envKindAllowed = envMP.kind == .Standard || envMP.kind == .Physical ||
-        envMP.kind == .Lambert || envMP.kind == .Phong
-    match envMP.envMap.clone() {
+    let envKindAllowed = envKind == .Standard || envKind == .Physical ||
+        envKind == .Lambert || envKind == .Phong
+    if mutEnvHasMap {
+        match mutEnvMap {
         .Some(me) => {
-            let resolved = envMapResolvedTexture(p, me, envMapUsesPmrem(envMP.kind, true))
+            let resolved = envMapResolvedTexture(p, me, envMapUsesPmrem(envKind, true))
             view.envMap = true
             env.present = resolved.id != 0u64
             env.mapping = resolved.mapping
@@ -2914,8 +2946,10 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
             env.size = resolved.source.width
             if resolved.id != 0u64 { p.registerTextureRef(three.webgl.TextureRef.from_texture(copyTextureOwned(resolved))) }
         }
-        .None => {
-            if envKindAllowed {
+        .None => {}
+        }
+    } else {
+        if envKindAllowed {
                 match scene.environment.clone() {
                     .Some(e) => {
                         let resolved = envMapResolvedTexture(p, copyTextureOwned(e), true)
@@ -2935,7 +2969,6 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
                     }
                     .None => {}
                 }
-            }
         }
     }
     let lights = lightCountsOf(p.lights.state)
@@ -3563,9 +3596,9 @@ pub fn WebGLRenderer.setProgram(
     p.textureUnits.bindings.clear()
     p.textures.textureUnits = 0u64
     let colorSpace = if r._currentRenderTarget is .None {
-        r._outputColorSpace.clone()
+        r._outputColorSpace
     } else {
-        three.constants.LinearSRGBColorSpace.clone()
+        three.constants.LinearSRGBColorSpace
     }
     let colorItemSize = match geometry.attributes.lookup("color") {
         .Some(c) => c.itemSize
@@ -3711,9 +3744,69 @@ pub fn WebGLRenderer.setProgram(
     // Only copy the full property bag (with its strings) when this draw writes it
     // back; the common cached draw leaves it untouched in the registry.
     let mutNeedFullProps = mutPropsDirty || mutRefreshMaterial || pv.receiveShadow != object.receiveShadow || pv.needsLights
-    let mutProps = if mutNeedFullProps { propsMeta(p, material.id) } else { PipelineMaterialProps {} }
+    let mutProps = if mutNeedFullProps { propsMetaForDraw(p, material.id) } else { PipelineMaterialProps {} }
     let cameraChanged = p.currentCameraId != .Some(camera.object.id)
     if mutRefreshProgram || cameraChanged {
+        spCameraUniforms(r, mut p, camera, material, mut p_uniforms, ctx)
+        if cameraChanged { mutRefreshMaterial = true }
+    }
+    // shadow map texture arrays (lights.state.*ShadowMap)
+    if mutProps.needsLights {
+        spUploadShadowMaps(mut p, mut p_uniforms, ctx)
+    }
+    // skinning / batched / morph uniforms must be set even if the material did not
+    // change (three.js reads them off the object; here they come from the registry).
+    if flags.isSkinnedMesh || flags.isBatchedMesh || geometry.morphAttributes.len() > 0u64 {
+        spUploadObjectUniforms(mut p, mut p_uniforms, ctx, geometry, object, flags)
+    }
+    let mutPropsWrite = mutPropsDirty
+    if mutRefreshMaterial || mutProps.receiveShadow != object.receiveShadow {
+        mutProps.receiveShadow = object.receiveShadow
+        mutPropsWrite = true
+        p_uniforms.setValue(move ctx, "receiveShadow", three.webgl.UniformInput.bool(object.receiveShadow), mut p.textureUnits)
+    }
+    let shaderIdx = p.shaderMaterialIndex(material.id)
+    if mutRefreshMaterial {
+        spRefreshMaterial(r, mut p, material, scene, camera, mutMPi, shaderIdx, mut p_uniforms, ctx, mut mutProps)
+        mutPropsWrite = true
+    } else {
+        // material.uniformsNeedUpdate === true re-uploads the custom uniforms
+        match shaderIdx {
+            .Some(si) => { spShaderUniformsNeedUpdate(mut p, material, si, mut p_uniforms, ctx) }
+            .None => {}
+        }
+    }
+    p_uniforms.setMat4Fixed(move ctx, "modelViewMatrix", object.modelViewMatrix.elements, mut p.textureUnits)
+    p_uniforms.setMat3Fixed(move ctx, "normalMatrix", object.normalMatrix.elements, mut p.textureUnits)
+    p_uniforms.setMat4Fixed(move ctx, "modelMatrix", object.matrixWorld.elements, mut p.textureUnits)
+    if flags.isSprite {
+        p_uniforms.setVec2Fixed(move ctx, "center", flags.center_x, flags.center_y, mut p.textureUnits)
+    }
+    if mutPropsWrite { writePropsBack(mut p, material.id, move mutProps) }
+    p.programs.putUniformsAt(mutProgramIndex, move p_uniforms)
+    // Replay the recorded texture-unit bindings onto WebGLState / WebGLTextures.
+    if p.textureUnits.bindings.len() == 0u64 {
+        // No recorded bindings: only the unit counter needs to reach WebGLTextures.
+        p.textures.textureUnits = p.textureUnits.next_unit
+    } else {
+        replayTextureUnits(mut p, move ctx)
+    }
+    return mutProgramIndex
+}
+
+/// Cold part of `setProgram`: camera/projection uniforms when the program or camera
+/// changed. Kept out of line so its `UniformInput` temporaries stay out of the hot
+/// stack frame.
+@inline(never)
+priv fn spCameraUniforms(
+    r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    camera: three.cameras.Camera,
+    material: three.materials.Material,
+    mut p_uniforms: three.webgl.WebGLUniforms,
+    ctx: three.gl.GlContext
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let cameraChanged = p.currentCameraId != .Some(camera.object.id)
         // reversedDepthBuffer handling
         let reversed = p.state.buffers.depth.getReversed()
         if reversed && camera._reversedDepth != true {
@@ -3723,25 +3816,31 @@ pub fn WebGLRenderer.setProgram(
             let cam = camera.clone()
             cam._reversedDepth = true
         }
-        p_uniforms.setValue(move ctx, "projectionMatrix", mat4Input(camera.projectionMatrix), mut p.textureUnits)
-        p_uniforms.setValue(move ctx, "viewMatrix", mat4Input(camera.matrixWorldInverse), mut p.textureUnits)
+        p_uniforms.setValue(ctx, "projectionMatrix", mat4Input(camera.projectionMatrix), mut p.textureUnits)
+        p_uniforms.setValue(ctx, "viewMatrix", mat4Input(camera.matrixWorldInverse), mut p.textureUnits)
         if p_uniforms.map.contains("cameraPosition") {
             p._vector3.setFromMatrixPosition(camera.object.matrixWorld)
-            p_uniforms.setValue(move ctx, "cameraPosition", vec3Input(p._vector3), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "cameraPosition", vec3Input(p._vector3), mut p.textureUnits)
         }
         if material.type == "MeshPhongMaterial" || material.type == "MeshToonMaterial" ||
             material.type == "MeshLambertMaterial" || material.type == "MeshBasicMaterial" ||
             material.type == "MeshStandardMaterial" || material.type == "MeshPhysicalMaterial" ||
             material.type == "ShaderMaterial" {
-            p_uniforms.setValue(move ctx, "isOrthographic", three.webgl.UniformInput.bool(camera.object.type == "OrthographicCamera"), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "isOrthographic", three.webgl.UniformInput.bool(camera.object.type == "OrthographicCamera"), mut p.textureUnits)
         }
         if cameraChanged {
             p.currentCameraId = .Some(camera.object.id)
-            mutRefreshMaterial = true
         }
-    }
-    // shadow map texture arrays (lights.state.*ShadowMap)
-    if mutProps.needsLights {
+}
+
+/// Cold part of `setProgram`: shadow-map sampler arrays (only for materials that
+/// use lights).
+@inline(never)
+priv fn spUploadShadowMaps(
+    mut p: WebGLPipeline,
+    mut p_uniforms: three.webgl.WebGLUniforms,
+    ctx: three.gl.GlContext
+) needs { three.gl.Gl, three.webgl.TexGl } {
         let ds = p.lights.state.directionalShadowMap
         if ds.len() > 0u64 {
             let ids = Vec.new<u64>()
@@ -3757,7 +3856,7 @@ pub fn WebGLRenderer.setProgram(
                     p.shadowMapUniformUploads += 1u64
                 }
             }
-            p_uniforms.setValue(move ctx, "directionalShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "directionalShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
         }
         let ss = p.lights.state.spotShadowMap
         if ss.len() > 0u64 {
@@ -3774,7 +3873,7 @@ pub fn WebGLRenderer.setProgram(
                     p.shadowMapUniformUploads += 1u64
                 }
             }
-            p_uniforms.setValue(move ctx, "spotShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "spotShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
         }
         let ps = p.lights.state.pointShadowMap
         if ps.len() > 0u64 {
@@ -3791,12 +3890,20 @@ pub fn WebGLRenderer.setProgram(
                     p.shadowMapUniformUploads += 1u64
                 }
             }
-            p_uniforms.setValue(move ctx, "pointShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "pointShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
         }
-    }
-    // skinning / batched / morph uniforms must be set even if the material did not
-    // change (three.js reads them off the object; here they come from the registry).
-    // The registry entry is read through a borrowed view (no PipelineObject copy).
+}
+
+/// Cold part of `setProgram`: skinning / batching / morph-target uniforms.
+@inline(never)
+priv fn spUploadObjectUniforms(
+    mut p: WebGLPipeline,
+    mut p_uniforms: three.webgl.WebGLUniforms,
+    ctx: three.gl.GlContext,
+    geometry: three.core.BufferGeometry,
+    object: three.core.Object3D,
+    flags: ObjectFlags
+) needs { three.gl.Gl, three.webgl.TexGl } {
     let poIndex = p.objectIndex(object.id)
     if flags.isSkinnedMesh {
         match poIndex {
@@ -3804,20 +3911,20 @@ pub fn WebGLRenderer.setProgram(
                 match p.objectsById.get_view(pii) {
                     .Some(po) => {
                         match po.skin_bindMatrix {
-                            .Some(m) => { p_uniforms.setValue(move ctx, "bindMatrix", mat4Input(m), mut p.textureUnits) }
+                            .Some(m) => { p_uniforms.setValue(ctx, "bindMatrix", mat4Input(m), mut p.textureUnits) }
                             .None => {}
                         }
                         match po.skin_bindMatrixInverse {
-                            .Some(m) => { p_uniforms.setValue(move ctx, "bindMatrixInverse", mat4Input(m), mut p.textureUnits) }
+                            .Some(m) => { p_uniforms.setValue(ctx, "bindMatrixInverse", mat4Input(m), mut p.textureUnits) }
                             .None => {}
                         }
                         if po.skin_boneTexture != 0u64 {
-                            p_uniforms.setValue(move ctx, "boneTexture", three.webgl.UniformInput.tex(po.skin_boneTexture), mut p.textureUnits)
+                            p_uniforms.setValue(ctx, "boneTexture", three.webgl.UniformInput.tex(po.skin_boneTexture), mut p.textureUnits)
                         }
                         match po.skin_boneMatrices {
                             .Some(bm) => {
                                 if bm.len() > 0u64 && p_uniforms.map.contains("boneMatrices") {
-                                    p_uniforms.setValue(move ctx, "boneMatrices", three.webgl.UniformInput.vec(bm.clone()), mut p.textureUnits)
+                                    p_uniforms.setValue(ctx, "boneMatrices", three.webgl.UniformInput.vec(bm.clone()), mut p.textureUnits)
                                 }
                             }
                             .None => {}
@@ -3835,13 +3942,13 @@ pub fn WebGLRenderer.setProgram(
                 match p.objectsById.get_view(pii) {
                     .Some(po) => {
                         if po.batchingTexture != 0u64 {
-                            p_uniforms.setValue(move ctx, "batchingTexture", three.webgl.UniformInput.tex(po.batchingTexture), mut p.textureUnits)
+                            p_uniforms.setValue(ctx, "batchingTexture", three.webgl.UniformInput.tex(po.batchingTexture), mut p.textureUnits)
                         }
                         if po.batchingIdTexture != 0u64 {
-                            p_uniforms.setValue(move ctx, "batchingIdTexture", three.webgl.UniformInput.tex(po.batchingIdTexture), mut p.textureUnits)
+                            p_uniforms.setValue(ctx, "batchingIdTexture", three.webgl.UniformInput.tex(po.batchingIdTexture), mut p.textureUnits)
                         }
                         if po.batchingColorTexture != 0u64 {
-                            p_uniforms.setValue(move ctx, "batchingColorTexture", three.webgl.UniformInput.tex(po.batchingColorTexture), mut p.textureUnits)
+                            p_uniforms.setValue(ctx, "batchingColorTexture", three.webgl.UniformInput.tex(po.batchingColorTexture), mut p.textureUnits)
                         }
                     }
                     .None => {}
@@ -3870,23 +3977,32 @@ pub fn WebGLRenderer.setProgram(
             p.registerTextureRef(morphTextureRef(upd.textureId, upd.width, upd.height, upd.count, upd.data.clone()))
         }
         if upd.influences.len() > 0u64 {
-            p_uniforms.setValue(move ctx, "morphTargetInfluences", three.webgl.UniformInput.vec(upd.influences.clone()), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "morphTargetInfluences", three.webgl.UniformInput.vec(upd.influences.clone()), mut p.textureUnits)
         }
-        p_uniforms.setValue(move ctx, "morphTargetBaseInfluence", three.webgl.UniformInput.f64(upd.morphBaseInfluence), mut p.textureUnits)
+        p_uniforms.setValue(ctx, "morphTargetBaseInfluence", three.webgl.UniformInput.f64(upd.morphBaseInfluence), mut p.textureUnits)
         if upd.textureId != 0u64 {
-            p_uniforms.setValue(move ctx, "morphTargetsTexture", three.webgl.UniformInput.tex(upd.textureId), mut p.textureUnits)
+            p_uniforms.setValue(ctx, "morphTargetsTexture", three.webgl.UniformInput.tex(upd.textureId), mut p.textureUnits)
         }
     }
-    let mutPropsWrite = mutPropsDirty
-    if mutRefreshMaterial || mutProps.receiveShadow != object.receiveShadow {
-        mutProps.receiveShadow = object.receiveShadow
-        mutPropsWrite = true
-        p_uniforms.setValue(move ctx, "receiveShadow", three.webgl.UniformInput.bool(object.receiveShadow), mut p.textureUnits)
-    }
-    let shaderIdx = p.shaderMaterialIndex(material.id)
-    if mutRefreshMaterial {
+}
+
+/// Cold part of `setProgram`: refreshes material/fog/environment uniforms, uploads
+/// the material uniform map and light uniforms when the program or material changed.
+@inline(never)
+priv fn spRefreshMaterial(
+    r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    material: three.materials.Material,
+    scene: three.scenes.Scene,
+    camera: three.cameras.Camera,
+    mutMPi: Option<u64>,
+    shaderIdx: Option<u64>,
+    mut p_uniforms: three.webgl.WebGLUniforms,
+    ctx: three.gl.GlContext,
+    mut mutProps: PipelineMaterialProps
+) needs { three.gl.Gl, three.webgl.TexGl } {
         let unlitCS = unlitUniformColorSpace(r)
-        p_uniforms.setValue(move ctx, "toneMappingExposure", three.webgl.UniformInput.f64(r.toneMappingExposure), mut p.textureUnits)
+        p_uniforms.setValue(ctx, "toneMappingExposure", three.webgl.UniformInput.f64(r.toneMappingExposure), mut p.textureUnits)
         let mutUniforms = propsTakeUniforms(mut p, material.id)
         let mutIsShader = false
         let mutShaderNeedsUpdate = false
@@ -3991,46 +4107,159 @@ pub fn WebGLRenderer.setProgram(
             let lutId = p.ensureDFGLUT()
             three.webgl.setUniformTexture(mut mutUniforms, "dfgLUT", lutId)
         }
-        p_uniforms.upload(move ctx, mutUniforms, mut p.textureUnits)
+        p_uniforms.upload(ctx, mutUniforms, mut p.textureUnits)
         if mutIsShader {
             p.shaderUniformUploads += 1u64
         }
         if mutProps.needsLights {
             markUniformsLightsNeedsUpdate(mut p, true)
-            uploadLightUniforms(mut p_uniforms, move ctx, p.lights.state.clone(), mut p.textureUnits)
+            uploadLightUniforms(mut p_uniforms, ctx, p.lights.state.clone(), mut p.textureUnits)
         }
         mutProps.uniforms = move mutUniforms
-        mutPropsWrite = true
-        let _ = mutShaderNeedsUpdate
-    } else {
-        // material.uniformsNeedUpdate === true re-uploads the custom uniforms
-        match shaderIdx {
-            .Some(si) => {
-                let sm = p.shaderMaterials[si].clone()
-                if sm.uniformsNeedUpdate {
-                    let mutUniforms = propsUniformsOf(p, material.id)
-                    syncShaderUniforms(mut mutUniforms, sm)
-                    p_uniforms.upload(move ctx, mutUniforms, mut p.textureUnits)
-                    p.shaderUniformUploads += 1u64
-                    let sm2 = p.shaderMaterials[si].clone()
-                    sm2.uniformsNeedUpdate = false
-                    p.shaderMaterials[si] = sm2
+}
+
+/// Cold part of `setProgram`: custom ShaderMaterial `uniformsNeedUpdate` re-upload.
+@inline(never)
+priv fn spShaderUniformsNeedUpdate(
+    mut p: WebGLPipeline,
+    material: three.materials.Material,
+    si: u64,
+    mut p_uniforms: three.webgl.WebGLUniforms,
+    ctx: three.gl.GlContext
+) needs { three.gl.Gl, three.webgl.TexGl } {
+    let sm = p.shaderMaterials[si].clone()
+    if sm.uniformsNeedUpdate {
+        let mutUniforms = propsUniformsOf(p, material.id)
+        syncShaderUniforms(mut mutUniforms, sm)
+        p_uniforms.upload(ctx, mutUniforms, mut p.textureUnits)
+        p.shaderUniformUploads += 1u64
+        let sm2 = p.shaderMaterials[si].clone()
+        sm2.uniformsNeedUpdate = false
+        p.shaderMaterials[si] = sm2
+    }
+}
+
+
+/// Cold part of `renderBufferDirectFull`: creates the per-program `BindingProgram`
+/// (attribute name -> location map) the first time a program is drawn.
+@inline(never)
+priv fn rbEnsureBindingProgram(mut p: WebGLPipeline, programIndex: u64) {
+    let mutProgramId = 0u64
+    let attrs = std.Map.new<str, three.webgl.AttributeLocation>()
+    match p.programs.programDrawInfoAt(programIndex) {
+        .Some(info) => { mutProgramId = info.0; attrs = info.1 }
+        .None => {}
+    }
+    let bprog = three.webgl.BindingProgram.new(mutProgramId)
+    let keys = attrs.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let a = attrs.lookup(name) ?? three.webgl.AttributeLocation {}
+        bprog.setAttribute(name, a.location, a.locationSize)
+    }
+    p.bindingPrograms.insert(programIndex, bprog)
+}
+
+/// Fills the reusable scratch `BindingObject` for this draw (instanced mesh
+/// attributes / geometry-declared instanced attributes).
+@inline(never)
+priv fn rbFillScratchBinding(mut p: WebGLPipeline, object: three.core.Object3D, flags: ObjectFlags, geometry: three.core.BufferGeometry) {
+    p.scratchBinding.id = object.id
+    p.scratchBinding.isInstancedMesh = flags.isInstancedMesh
+    p.scratchBinding.instanceMatrix = .None
+    p.scratchBinding.instanceColor = .None
+    p.scratchBinding.instanced.clear()
+    if flags.isInstancedMesh {
+        match p.pipelineObjectOf(object.id) {
+            .Some(po) => {
+                p.scratchBinding.instanceMatrix = po.instanceMatrix.clone()
+                p.scratchBinding.instanceColor = po.instanceColor.clone()
+                p.scratchBinding.instanced.insert("instanceMatrix", 1u64)
+                match po.instanceColor {
+                    .Some(_) => { p.scratchBinding.instanced.insert("instanceColor", 1u64) }
+                    .None => {}
                 }
             }
             .None => {}
         }
     }
-    p_uniforms.setValue(move ctx, "modelViewMatrix", mat4Input(object.modelViewMatrix), mut p.textureUnits)
-    p_uniforms.setValue(move ctx, "normalMatrix", mat3Input(object.normalMatrix), mut p.textureUnits)
-    p_uniforms.setValue(move ctx, "modelMatrix", mat4Input(object.matrixWorld), mut p.textureUnits)
-    if flags.isSprite {
-        p_uniforms.setValue(move ctx, "center", three.webgl.UniformInput.vec2_fixed(flags.center_x, flags.center_y), mut p.textureUnits)
+    // Geometry-declared instanced attributes (InstancedBufferAttribute / meshPerAttribute).
+    if geometry.instancedAttributes.len() > 0u64 {
+        let instKeys = geometry.instancedAttributes.keys_view()
+        for i in 0..instKeys.len() {
+            match geometry.instancedAttributes.lookup(instKeys[i]) {
+                .Some(ia) => { p.scratchBinding.instanced.insert(instKeys[i].clone(), ia.meshPerAttribute) }
+                .None => {}
+            }
+        }
     }
-    if mutPropsWrite { p.upsertProps(mutProps) }
-    p.programs.putUniformsAt(mutProgramIndex, move p_uniforms)
-    // Replay the recorded texture-unit bindings onto WebGLState / WebGLTextures.
-    replayTextureUnits(mut p, move ctx)
-    return mutProgramIndex
+}
+
+/// Cold part of `renderBufferDirectFull`: BatchedMesh multi-draw (WEBGL_multi_draw or
+/// one draw per range). Returns whether the draws were handled here.
+@inline(never)
+priv fn rbBatchedMultiDraw(
+    mut r: WebGLRenderer,
+    mut p: WebGLPipeline,
+    object: three.core.Object3D,
+    flags: ObjectFlags,
+    programIndex: u64,
+    mutHasIndex: bool,
+    mode: i32
+) -> bool needs { three.gl.Gl } {
+        match p.pipelineObjectOf(object.id) {
+            .Some(bpo) => {
+                let mdCount = bpo.batchingMultiDrawCount.to_i32()
+                if mdCount > 0i32 && bpo.batchingMultiDrawStarts.len() >= mdCount.to_u64() && bpo.batchingMultiDrawCounts.len() >= mdCount.to_u64() {
+                    let starts = bpo.batchingMultiDrawStarts.clone()
+                    let counts = bpo.batchingMultiDrawCounts.clone()
+                    let mutExtensions = p.extensions
+                    let ext = mutExtensions.get(r.gl, "WEBGL_multi_draw")
+                    p.extensions = mutExtensions
+                    let hasExt = match ext { .Some(h) => h != 0u64, .None => false }
+                    if hasExt {
+                        if mutHasIndex {
+                            let ir = p.indexedBufferRenderer
+                            ir.setMode(mode)
+                            ir.renderMultiDraw(r.gl, mut p.extensions, mut p.info, starts, counts, mdCount)
+                            p.indexedBufferRenderer = ir
+                        } else {
+                            let br = p.bufferRenderer
+                            br.setMode(mode)
+                            br.renderMultiDraw(r.gl, mut p.extensions, mut p.info, starts, counts, mdCount)
+                            p.bufferRenderer = br
+                        }
+                    } else {
+                        let bpe = if mutHasIndex && bpo.batchingBytesPerElement > 0i64 { bpo.batchingBytesPerElement } else { 1i64 }
+                        let i: u64 = 0u64
+                        while i < mdCount.to_u64() {
+                            let st = (starts[i].to_i64() / bpe).to_i32()
+                            let cnt = counts[i]
+                            // three.js (no WEBGL_multi_draw): set the `_gl_DrawID` uniform
+                            // to the draw index before each draw so `gl_DrawID` selects
+                            // the right batching matrix / indirect entry.
+                            let bUniforms = p.programs.programUniformsAt(programIndex, r.gl)
+                            bUniforms.setValue(r.gl, "_gl_DrawID", three.webgl.UniformInput.i64(i.to_i64()), mut p.textureUnits)
+                            if mutHasIndex {
+                                let ir = p.indexedBufferRenderer
+                                ir.setMode(mode)
+                                ir.render(r.gl, mut p.info, st, cnt)
+                                p.indexedBufferRenderer = ir
+                            } else {
+                                let br = p.bufferRenderer
+                                br.setMode(mode)
+                                br.render(r.gl, mut p.info, st, cnt)
+                                p.bufferRenderer = br
+                            }
+                            i += 1
+                        }
+                    }
+                    return true
+                }
+            }
+            .None => {}
+        }
+    return false
 }
 
 // ---------------------------------------------------------------------------
