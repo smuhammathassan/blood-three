@@ -140,8 +140,9 @@ pub fn SSGINode.update_temporal(mut n: SSGINode, frame: u64) {
 /// `direction_right = true` / `false` (build-time constant); the 32-bit
 /// `globalOccludedBitfield` occlusion zones are replaced by the per-sample horizon span
 /// `clamp( frontBackHorizon.y - frontBackHorizon.x, 0, 1 )` (same `[0,1]` weight);
-/// the `resolutionScale < 1` depth-gather branch is omitted (full-resolution depth
-/// sample); `useLinearThickness` uses `sampleViewPosition.z.negate() / far * 100`.
+/// the `resolutionScale < 1` depth-gather branch (nearest gathered texel, reversed-depth
+/// aware, normalUV snapped at >1% view-Z silhouettes) is built; `useLinearThickness`
+/// uses `sampleViewPosition.z.negate() / far * 100`.
 pub fn SSGINode.setup(mut n: SSGINode, builder: three.nodes.NodeBuilder) -> three.nodes.Node {
     let b = builder.clone()
     b.set_shader_stage("fragment")
@@ -165,15 +166,57 @@ pub fn SSGINode.setup(mut n: SSGINode, builder: three.nodes.NodeBuilder) -> thre
         _ => {}
     }
     let stack = three.nodes.stack_node(.None)
-    // depth = sampleDepth( uvNode )
-    let depth = three.nodes.projectionDepth(depth_tex.sample(uv_node.clone()).node.r(), near.clone(), far.clone(), false)
-    stack = three.nodes.stack_add_to_stack(stack, depth.toVarName("ssgiDepth"), - 1i64)
+    // depth = float( 0 ).toVar(); normalUV = uvNode.toVar();
+    stack = three.nodes.stack_add_to_stack(stack, three.nodes.float(0.0).toVarName("ssgiDepth"), - 1i64)
     let depth_ref = ssgi_ref("ssgiDepth", "float")
+    stack = three.nodes.stack_add_to_stack(stack, uv_node.clone().toVarName("ssgiNormalUV"), - 1i64)
+    let normal_uv_ref = ssgi_ref("ssgiNormalUV", "vec2")
+    // If( _resolutionScale < 1 ) { gather nearest depth; at silhouettes (>1% view-Z diff) snap normalUV } Else { depth = sampleDepth }
+    let then_body = three.nodes.stack_node(.None)
+    let g_sample = depth_tex.clone().gather(three.nodes.int(0i64)).sample(uv_node.clone()).node.toVarName("ssgiGather")
+    then_body = three.nodes.stack_add_to_stack(then_body, g_sample, - 1i64)
+    let g_ref = ssgi_ref("ssgiGather", "vec4")
+    let min_d = three.nodes.min_t(three.nodes.min_t(g_ref.clone().x(), g_ref.clone().y()), three.nodes.min_t(g_ref.clone().z(), g_ref.clone().w())).toVarName("ssgiMinD")
+    then_body = three.nodes.stack_add_to_stack(then_body, min_d, - 1i64)
+    let min_d_ref = ssgi_ref("ssgiMinD", "float")
+    let max_d = three.nodes.max_t(three.nodes.max_t(g_ref.clone().x(), g_ref.clone().y()), three.nodes.max_t(g_ref.clone().z(), g_ref.clone().w())).toVarName("ssgiMaxD")
+    then_body = three.nodes.stack_add_to_stack(then_body, max_d, - 1i64)
+    let max_d_ref = ssgi_ref("ssgiMaxD", "float")
+    let d_sel = if b.renderer_reversed_depth_buffer() { max_d_ref.clone() } else { min_d_ref.clone() }
+    let d_ref = three.nodes.projectionDepth(d_sel, near.clone(), far.clone(), false).toVarName("ssgiGatherDepth")
+    then_body = three.nodes.stack_add_to_stack(then_body, d_ref, - 1i64)
+    then_body = three.nodes.stack_add_to_stack(then_body, three.nodes.assign_node(depth_ref.clone(), ssgi_ref("ssgiGatherDepth", "float")), - 1i64)
+    let min_view_z = three.nodes.depthToViewZ(min_d_ref.clone(), near.clone(), far.clone(), false, false, false)
+    let max_view_z = three.nodes.depthToViewZ(max_d_ref.clone(), near.clone(), far.clone(), false, false, false)
+    let silhouette_cond = min_view_z.div(max_view_z).sub(three.nodes.float(1.0)).abs().greaterThan(three.nodes.float(0.01))
+    let sil_body = three.nodes.stack_node(.None)
+    let ts_g = three.nodes.textureSize(depth_tex.clone(), .Some(three.nodes.int(0i64))).node
+    let g_size = three.nodes.vec2(ts_g.clone().x(), ts_g.clone().y()).toVarName("ssgiGatherSize")
+    sil_body = three.nodes.stack_add_to_stack(sil_body, g_size, - 1i64)
+    let gs_ref = ssgi_ref("ssgiGatherSize", "vec2")
+    let gd_ref = ssgi_ref("ssgiGatherDepth", "float")
+    let g_off = g_ref.clone().w().equal(gd_ref.clone()).select(
+        three.nodes.vec2_c(0.5, 0.5),
+        g_ref.clone().z().equal(gd_ref.clone()).select(
+            three.nodes.vec2_c(1.5, 0.5),
+            g_ref.clone().y().equal(gd_ref.clone()).select(three.nodes.vec2_c(1.5, 1.5), three.nodes.vec2_c(0.5, 1.5))
+        )
+    ).toVarName("ssgiGatherOffset")
+    sil_body = three.nodes.stack_add_to_stack(sil_body, g_off, - 1i64)
+    let go_ref = ssgi_ref("ssgiGatherOffset", "vec2")
+    let g_nuv = uv_node.clone().mul(gs_ref.clone()).sub(three.nodes.float(0.5)).floor().add(go_ref.clone()).div(gs_ref.clone())
+    sil_body = three.nodes.stack_add_to_stack(sil_body, three.nodes.assign_node(normal_uv_ref.clone(), g_nuv), - 1i64)
+    then_body = three.nodes.stack_add_to_stack(then_body, three.nodes.ConditionalNode.new(silhouette_cond, sil_body, .None).node, - 1i64)
+    let else_body = three.nodes.stack_node(.None)
+    let sample_depth = three.nodes.projectionDepth(depth_tex.sample(uv_node.clone()).node.r(), near.clone(), far.clone(), false)
+    else_body = three.nodes.stack_add_to_stack(else_body, three.nodes.assign_node(depth_ref.clone(), sample_depth), - 1i64)
+    let gather_if = three.nodes.ConditionalNode.new(n._resolutionScale.clone().lessThan(three.nodes.float(1.0)), then_body, .Some(else_body))
+    stack = three.nodes.stack_add_to_stack(stack, gather_if.node, - 1i64)
     stack = three.nodes.stack_add_to_stack(stack, three.nodes.Discard(.Some(three.nodes.isBackgroundDepth(depth_ref.clone(), b))), - 1i64)
     // viewPosition / viewNormal / viewDir
     stack = three.nodes.stack_add_to_stack(stack, three.nodes.getViewPosition(uv_node.clone(), depth_ref.clone(), proj_inv.clone(), b).toVarName("ssgiViewPosition"), - 1i64)
     let view_pos_ref = ssgi_ref("ssgiViewPosition", "vec3")
-    stack = three.nodes.stack_add_to_stack(stack, normal_tex.sample(uv_node.clone()).node.rgb().normalize().toVarName("ssgiViewNormal"), - 1i64)
+    stack = three.nodes.stack_add_to_stack(stack, normal_tex.sample(normal_uv_ref.clone()).node.rgb().normalize().toVarName("ssgiViewNormal"), - 1i64)
     let view_normal_ref = ssgi_ref("ssgiViewNormal", "vec3")
     stack = three.nodes.stack_add_to_stack(stack, view_pos_ref.clone().xyz().negate().normalize().toVarName("ssgiViewDir"), - 1i64)
     let view_dir_ref = ssgi_ref("ssgiViewDir", "vec3")

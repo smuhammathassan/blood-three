@@ -6,10 +6,12 @@
 /// - `BloomNode extends Node` becomes a struct embedding `node: Node`; the bright target
 ///   and the 5 horizontal / vertical mip targets are `three.core.RenderTarget` values in
 ///   `Vec`s; the high-pass, composite and 5 separable-blur materials are `NodeMaterial`s.
-/// - `luminosityHighPass` and `compositePass` graphs are built (`build_high_pass`,
-///   `build_composite`). The separable blur pass uses `Loop( offsets.length )` ->
-///   documented gap; `get_separable_blur_kernel( kernelRadius )` is the pure coefficient
-///   / offset / weight computation and `separable_blur_sample_uv` the scalar tap offset.
+/// - `luminosityHighPass`, the 5 separable blur passes and `compositePass` graphs are
+///   all built (`luminosity_high_pass`, `build_separable_blur`, `build_composite`).
+///   Each blur material samples a `colorTexture` node with a `Loop( offsets.length )`
+///   over the paired gaussian offsets/weights from `get_separable_blur_kernel`, and
+///   carries `invSize` / `direction` uniforms (stored in `_blurInvSize` /
+///   `_blurDirection`); `setSize` updates `invSize` per mip.
 /// - `safeHalfFloat( input )` is a precision hint wrapper; the port uses `input` directly.
 /// - `bloomTintColors` is a fixed `[Vector3; 5]`; `strength` / `radius` / `threshold` are
 ///   plain `Node` fields (uniform nodes when built from numbers).
@@ -43,6 +45,9 @@ pub struct BloomNode {
     pub _compositeMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
     pub _highPassFilterMaterial: three.materials.nodes.NodeMaterial = three.materials.nodes.NodeMaterial.new()
     pub _separableBlurMaterials: Vec<three.materials.nodes.NodeMaterial> = Vec.new()
+    pub _blurColorTexture: Vec<three.nodes.TextureNode> = Vec.new()
+    pub _blurInvSize: Vec<three.nodes.Node> = Vec.new()
+    pub _blurDirection: Vec<three.nodes.Node> = Vec.new()
     pub _textureNodeBright: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
     pub _textureNodeBlur0: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
     pub _textureNodeBlur1: three.nodes.TextureNode = three.nodes.TextureNode.new(.None, .None, .None, .None)
@@ -101,6 +106,9 @@ pub fn BloomNode.setSize(mut b: BloomNode, width: f64, height: f64) {
     while i < b._nMips {
         b._renderTargetsHorizontal[i].setSize2(mut_resx, mut_resy)
         b._renderTargetsVertical[i].setSize2(mut_resx, mut_resy)
+        if i < b._blurInvSize.len() {
+            b._blurInvSize[i].value = .Vec2(three.math.Vector2 { x: 1.0 / mut_resx, y: 1.0 / mut_resy })
+        }
         mut_resx = std.f64.floor(mut_resx / 2.0)
         mut_resy = std.f64.floor(mut_resy / 2.0)
         i += 1u64
@@ -195,12 +203,76 @@ pub fn BloomNode.build_composite(b: BloomNode) -> three.nodes.Node {
     return mut_sum.mul(b.strength)
 }
 
-/// `setup( builder )` — builds high-pass and composite materials; separable blur
-/// materials are left as placeholders (loop gap, see header). Returns `_textureOutput`.
+/// `_getSeparableBlurMaterial` fragment graph: gaussian separable blur pass.
+///   diffuseSum = sample( uv() ).rgb * centerWeight;
+///   Loop( i = 0 .. offsets.length ) {
+///     uvOffset = direction * invSize * gaussianOffsets[i];
+///     diffuseSum += ( sample( uv + uvOffset ).rgb + sample( uv - uvOffset ).rgb ) * gaussianWeights[i];
+///   }
+///   return vec4( diffuseSum, 1.0 ).
+pub fn build_separable_blur(colorTexture: three.nodes.TextureNode, invSize: three.nodes.Node, direction: three.nodes.Node, kernelRadius: f64) -> three.nodes.Node {
+    let kernel = get_separable_blur_kernel(kernelRadius)
+    let offset_vals: Vec<three.nodes.Node> = Vec.new()
+    let weight_vals: Vec<three.nodes.Node> = Vec.new()
+    let i: u64 = 0u64
+    while i < kernel.offsets.len() {
+        offset_vals.push(three.nodes.float(kernel.offsets[i]))
+        weight_vals.push(three.nodes.float(kernel.weights[i]))
+        i += 1u64
+    }
+    let gaussianOffsets = three.nodes.array(offset_vals)
+    let gaussianWeights = three.nodes.array(weight_vals)
+    let uvNode = three.nodes.uv(0u64)
+    let stack = three.nodes.stack_node(.None)
+    let centerSample = colorTexture.sample(uvNode.clone()).node.rgb()
+    stack = three.nodes.stack_add_to_stack(stack, centerSample.mul(three.nodes.float(kernel.centerWeight)).toVarName("bloomDiffuseSum"), - 1i64)
+    let sum_ref = three.nodes.expression_typed("bloomDiffuseSum", "vec3").node
+    // Loop body over the paired gaussian taps.
+    let i_ref = three.nodes.expression_typed("i", "int").node
+    let body = three.nodes.stack_node(.None)
+    let w = three.nodes.arrayElement(gaussianWeights, i_ref.clone()).node
+    let uvOffset = direction.clone().mul(invSize.clone()).mul(three.nodes.arrayElement(gaussianOffsets, i_ref).node).toVarName("bloomUvOffset")
+    body = three.nodes.stack_add_to_stack(body, uvOffset, - 1i64)
+    let offset_ref = three.nodes.expression_typed("bloomUvOffset", "vec2").node
+    let sample1 = colorTexture.sample(uvNode.clone().add(offset_ref.clone())).node.rgb()
+    let sample2 = colorTexture.sample(uvNode.clone().sub(offset_ref)).node.rgb()
+    let weighted = sample1.add(sample2).mul(w)
+    body = three.nodes.stack_add_to_stack(body, three.nodes.assign_node(sum_ref.clone(), sum_ref.clone().add(weighted)), - 1i64)
+    let params: Vec<three.nodes.LoopParam> = Vec.new()
+    params.push(three.nodes.LoopParam { type: "int", start: "0", end: "${kernel.offsets.len()}", condition: "<" })
+    let loop_node = three.nodes.Node.with_kind(.Loop { params, body: .Some(body) })
+    stack = three.nodes.stack_add_to_stack(stack, loop_node, - 1i64)
+    return three.nodes.stack_set_output(stack, three.nodes.vec4(sum_ref, three.nodes.float(1.0)))
+}
+
+/// `setup( builder )` — builds the high-pass material, the 5 separable blur materials
+/// (`_separableBlurMaterials[i]`, kernels `[6, 10, 14, 18, 22]`) and the composite
+/// material. Returns `_textureOutput`.
 pub fn BloomNode.setup(mut b: BloomNode, builder: three.nodes.NodeBuilder) -> three.nodes.PassTextureNode {
     let highPass = luminosity_high_pass(b.inputNode, b.threshold, b.smoothWidth)
     b._highPassFilterMaterial.material.name = "Bloom_highPass"
     b._highPassFilterMaterial.fragmentNode = .Some(highPass)
+    // Gaussian separable blur materials (horizontal + vertical share one material per mip;
+    // the renderer swaps colorTexture / direction between the two quad passes).
+    b._separableBlurMaterials.clear()
+    b._blurColorTexture.clear()
+    b._blurInvSize.clear()
+    b._blurDirection.clear()
+    let i: u64 = 0u64
+    while i < b._nMips {
+        let colorTexture = three.nodes.texture(.None, .None, .None, .None)
+        let invSize = three.nodes.uniform(.Vec2(three.math.Vector2 { x: 0.0, y: 0.0 }), "vec2")
+        let direction = three.nodes.uniform(.Vec2(three.math.Vector2 { x: 0.5, y: 0.5 }), "vec2")
+        let blurFragment = build_separable_blur(colorTexture.clone(), invSize.clone(), direction.clone(), BLOOM_KERNEL_SIZES[i])
+        let mat = three.materials.nodes.NodeMaterial.new()
+        mat.material.name = "Bloom_separable"
+        mat.fragmentNode = .Some(blurFragment)
+        b._separableBlurMaterials.push(mat)
+        b._blurColorTexture.push(colorTexture)
+        b._blurInvSize.push(invSize)
+        b._blurDirection.push(direction)
+        i += 1u64
+    }
     let composite = b.build_composite()
     b._compositeMaterial.material.name = "Bloom_comp"
     b._compositeMaterial.fragmentNode = .Some(composite)
