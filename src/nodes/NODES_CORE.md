@@ -80,8 +80,10 @@ tsl: `TSLBase`, `TSLCore` (pure part) · core: `constants`, `NodeUtils`, `StackT
   `NodeMaterial.build` exists (`NodeMaterial.blood:410`, vertex/fragment graph +
   GLSL result), `LightsNode.setup`/`setup_light_node` exist (`LightsNode.blood:366,
   542`), but `build_node` does not invoke `LightsNode`'s `setup` override
-  (`LightsNode.blood:535`) — light graphs are not wired in. `ShadowNode`/
-  `ShadowFilterNode` are still placeholders (`ShadowNode.blood:22,197,231,263`).
+  (`LightsNode.blood:535`) — light graphs are not wired in. `ShadowNode` builds the real
+  sampling graph (`shadow_graph_build`, `.Shadow` NodeKind arm) and `ShadowFilterNode`'s
+  Basic/PCF/VSM filters are real node graphs; renderer-owned shadow map / VSM blur
+  targets stay handles.
   `TSLCore` is ~15%; closures/StackNode builders are omitted (see above).
 - **Node**: no `onUpdate`/`onFrameUpdate`/`onRenderUpdate`/`onObjectUpdate`/
   `onReference` closures; `update*` bodies abstract; `serialize`/`deserialize`/`toJSON`
