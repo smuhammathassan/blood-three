@@ -7,16 +7,32 @@
 /// - `parse(buffer)` returns `Result<TIFFData, str>` with `{ width, height, data (RGBA8),
 ///   flipY: true, magFilter: LinearFilter, minFilter: LinearMipmapLinearFilter }`, the
 ///   object the JS `parse` returns for `DataTextureLoader`.
-/// - Supported: little- and big-endian classic TIFF (magic 42), first IFD, strips,
-///   SamplesPerPixel 1/3/4, BitsPerSample 8 or 16 (16-bit samples are shifted to 8),
-///   PhotometricInterpretation 0 (WhiteIsZero), 1 (BlackIsZero), 2 (RGB), 3 (palette),
-///   Compression 1 (none), 5 (LZW), 8/32946 (Deflate via `zlib_inflate` in
-///   Inflate.blood), 32773 (PackBits), Predictor 1 (none) and 2 (horizontal differencing),
-///   ExtraSamples alpha (unassociated/associated), single-IFD documents.
-/// - Gaps vs UTIF: JPEG-compressed TIFF (Compression 7 — UTIF bundles a JPEG decoder),
-///   CCITT Group 3/4 fax (Compression 2/3/4), tiled TIFFs (TileWidth/TileLength),
-///   YCbCr / CIELab photometric conversions, multi-page documents (only IFD 0 is read,
-///   matching `ifds[0]` in the JS), BigTIFF. These return `Err` (or are skipped).
+/// - Supported: little- and big-endian classic TIFF (magic 42) and BigTIFF (magic 43,
+///   8-byte offsets/counts, 20-byte IFD entries, LONG8/SLONG8/IFD8 types), first IFD,
+///   strips AND tiles (TileWidth/TileLength/TileOffsets/TileByteCounts, partial edge
+///   tiles clipped), SamplesPerPixel 1/3/4, BitsPerSample 1/8/16 (16-bit samples take
+///   the high byte), PhotometricInterpretation 0 (WhiteIsZero), 1 (BlackIsZero),
+///   2 (RGB), 3 (palette), Compression 1 (none), 2 (CCITT Group 3 1D, no EOL),
+///   3 (CCITT Group 3 1D with EOL), 4 (CCITT Group 4 / T.6 2D MMR), 5 (LZW),
+///   8/32946 (Deflate via `zlib_inflate` in Inflate.blood), 32773 (PackBits),
+///   Predictor 1 (none) and 2 (horizontal differencing), ExtraSamples alpha,
+///   single-IFD documents.
+/// - CCITT fax (Compression 2/3/4) uses the T.4 modified Huffman tables (white/black
+///   terminating + makeup + shared extended makeup) and the T.6 2D changing-element
+///   decoder (pass / horizontal / vertical modes, reference-line update per row). The
+///   output is a 1-bit-per-pixel packed bitmap (1 = black); photometric 0/1 selects
+///   which value is white. Compression 3 expects an EOL before every row (fill bits
+///   tolerated); compression 2 has none; both are byte-aligned per row.
+/// - JPEG-in-TIFF (Compression 7) has no bundled decoder here (UTIF ships one). Use
+///   `TIFFLoader.parse_with_jpeg(buffer, jpeg_decoder)`: the hook receives the raw
+///   strip/tile bytes plus the block width/height and returns RGBA8 (4 bytes/pixel,
+///   row-major, top row first) of `width * height * 4` bytes; the block is copied into
+///   the image at its strip/tile origin (JPEGTables/YCbCr upsampling are the hook's
+///   responsibility). Without a hook compression 7 returns `Err`.
+/// - Gaps vs UTIF: YCbCr / CIELab photometric conversions (6 returns `Err`), Planar
+///   Configuration 2 (returns `Err`), multi-page documents (only IFD 0 is read,
+///   matching `ifds[0]` in the JS), LZW predictor 2 on 16-bit samples (16-bit
+///   horizontal differencing is applied to the high bytes only when bps == 8).
 namespace three.examples.loaders
 
 pub struct TIFFData {
@@ -30,6 +46,7 @@ pub struct TIFFData {
 
 struct TIFFIfd {
     pub le: bool = true
+    pub big: bool = false
     pub width: u64 = 0u64
     pub height: u64 = 0u64
     pub bitsPerSample: u64 = 1u64
@@ -46,42 +63,56 @@ struct TIFFIfd {
     pub sampleFormat: u64 = 1u64
     pub tileWidth: u64 = 0u64
     pub tileLength: u64 = 0u64
+    pub tileOffsets: Vec<u64> = Vec.new()
+    pub tileByteCounts: Vec<u64> = Vec.new()
 }
 
 fn tiff_u16(b: [u8], at: u64, le: bool) -> u64 {
+    if at + 2u64 > b.len() { return 0u64 }
     return (if le { read_u16_le(b, at) } else { read_u16_be(b, at) }).to_u64()
 }
 
 fn tiff_u32(b: [u8], at: u64, le: bool) -> u64 {
+    if at + 4u64 > b.len() { return 0u64 }
     return (if le { read_u32_le(b, at) } else { read_u32_be(b, at) }).to_u64()
 }
 
+/// 64-bit value (BigTIFF offsets, LONG8 values).
+fn tiff_u64(b: [u8], at: u64, le: bool) -> u64 {
+    if at + 8u64 > b.len() { return 0u64 }
+    let lo = tiff_u32(b, at, le)
+    let hi = tiff_u32(b, at + 4u64, le)
+    if le { return (hi << 32u64) | lo }
+    return (lo << 32u64) | hi
+}
+
+/// Size in bytes of one TIFF field value of `type`.
 fn tiff_type_size(t: u64) -> u64 {
     if t == 1u64 || t == 2u64 || t == 6u64 || t == 7u64 { return 1u64 }
     if t == 3u64 || t == 8u64 { return 2u64 }
-    if t == 4u64 || t == 9u64 || t == 11u64 { return 4u64 }
-    if t == 5u64 || t == 10u64 || t == 12u64 { return 8u64 }
+    if t == 4u64 || t == 9u64 || t == 11u64 || t == 13u64 { return 4u64 }
+    if t == 5u64 || t == 10u64 || t == 12u64 || t == 16u64 || t == 17u64 || t == 18u64 { return 8u64 }
     return 0u64
+}
+
+/// One scalar value at `p` decoded according to its TIFF field type.
+fn tiff_scalar(b: [u8], p: u64, type_: u64, le: bool) -> u64 {
+    if type_ == 3u64 || type_ == 8u64 { return tiff_u16(b, p, le) }
+    if type_ == 1u64 || type_ == 6u64 || type_ == 7u64 { return if p < b.len() { b[p].to_u64() } else { 0u64 } }
+    if type_ == 16u64 || type_ == 17u64 || type_ == 18u64 { return tiff_u64(b, p, le) }
+    if type_ == 5u64 {
+        let n = tiff_u32(b, p, le)
+        let d = tiff_u32(b, p + 4u64, le)
+        return if d != 0u64 { n / d } else { 0u64 }
+    }
+    return tiff_u32(b, p, le)
 }
 
 fn tiff_read_values(b: [u8], at: u64, count: u64, type_: u64, le: bool) -> Vec<u64> {
     let out = Vec.with_capacity<u64>(count)
     let ts = tiff_type_size(type_)
     for i in 0..count {
-        let p = at + i * ts
-        if type_ == 3u64 {
-            out.push(tiff_u16(b, p, le))
-        } else if type_ == 1u64 {
-            out.push(if p < b.len() { b[p].to_u64() } else { 0u64 })
-        } else if type_ == 4u64 || type_ == 9u64 {
-            out.push(tiff_u32(b, p, le))
-        } else if type_ == 5u64 {
-            let n = tiff_u32(b, p, le)
-            let d = tiff_u32(b, p + 4u64, le)
-            out.push(if d != 0u64 { n / d } else { 0u64 })
-        } else {
-            out.push(tiff_u32(b, p, le))
-        }
+        out.push(tiff_scalar(b, at + i * ts, type_, le))
     }
     return out
 }
@@ -92,42 +123,59 @@ fn tiff_read_ifd0(b: [u8]) -> Result<TIFFIfd, str> {
     let b1 = b[1u64]
     let le: bool = false
     if b0 == 0x49u8 && b1 == 0x49u8 { le = true } else if b0 == 0x4Du8 && b1 == 0x4Du8 { le = false } else { return .Err("THREE.TIFFLoader: Invalid TIFF byte order.") }
-    if tiff_u16(b, 2u64, le) != 42u64 { return .Err("THREE.TIFFLoader: Unsupported TIFF variant (BigTIFF?).") }
-    let ifd_offset = tiff_u32(b, 4u64, le)
-    if ifd_offset + 2u64 > b.len() { return .Err("THREE.TIFFLoader: Invalid IFD offset.") }
-    let count = tiff_u16(b, ifd_offset, le)
-    let ifd = TIFFIfd { le: le }
+    let magic = tiff_u16(b, 2u64, le)
+    let big = magic == 43u64
+    if magic != 42u64 && !big { return .Err("THREE.TIFFLoader: Unsupported TIFF variant (BigTIFF?).") }
+    let ifd_offset = if big {
+        if b.len() < 16u64 { return .Err("THREE.TIFFLoader: Invalid TIFF (too short).") }
+        tiff_u64(b, 8u64, le)
+    } else {
+        tiff_u32(b, 4u64, le)
+    }
+    let count_size = if big { 8u64 } else { 2u64 }
+    let entry_size = if big { 20u64 } else { 12u64 }
+    let value_size = if big { 8u64 } else { 4u64 }
+    let count_at = if big { 4u64 } else { 4u64 }
+    if ifd_offset + count_size > b.len() { return .Err("THREE.TIFFLoader: Invalid IFD offset.") }
+    let count = if big { tiff_u64(b, ifd_offset, le) } else { tiff_u16(b, ifd_offset, le) }
+    let ifd = TIFFIfd { le: le, big: big }
     ifd.rowsPerStrip = 0xffffffffu64
     let mut_i: u64 = 0u64
     while mut_i < count {
-        let e = ifd_offset + 2u64 + mut_i * 12u64
-        if e + 12u64 > b.len() { break }
+        let e = ifd_offset + count_size + mut_i * entry_size
+        if e + entry_size > b.len() { break }
         let tag = tiff_u16(b, e, le)
         let type_ = tiff_u16(b, e + 2u64, le)
-        let n = tiff_u32(b, e + 4u64, le)
+        let n = if big { tiff_u64(b, e + count_at, le) } else { tiff_u32(b, e + 4u64, le) }
         let ts = tiff_type_size(type_)
-        let mut_vp: u64 = e + 8u64
-        if ts * n > 4u64 { mut_vp = tiff_u32(b, e + 8u64, le) }
-        if tag == 256u64 { ifd.width = tiff_u32(b, mut_vp, le) }
-        else if tag == 257u64 { ifd.height = tiff_u32(b, mut_vp, le) }
-        else if tag == 258u64 { ifd.bitsPerSample = tiff_read_values(b, mut_vp, n, type_, le)[0u64] }
-        else if tag == 259u64 { ifd.compression = tiff_u32(b, mut_vp, le) }
-        else if tag == 262u64 { ifd.photometric = tiff_u32(b, mut_vp, le) }
+        let mut_vp: u64 = e + value_size
+        if ts * n > value_size { mut_vp = if big { tiff_u64(b, e + value_size, le) } else { tiff_u32(b, e + value_size, le) } }
+        if tag == 256u64 { ifd.width = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 257u64 { ifd.height = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 258u64 { ifd.bitsPerSample = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 259u64 { ifd.compression = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 262u64 { ifd.photometric = tiff_scalar(b, mut_vp, type_, le) }
         else if tag == 273u64 { ifd.stripOffsets = tiff_read_values(b, mut_vp, n, type_, le) }
-        else if tag == 277u64 { ifd.samplesPerPixel = tiff_u32(b, mut_vp, le) }
-        else if tag == 278u64 { ifd.rowsPerStrip = tiff_u32(b, mut_vp, le) }
+        else if tag == 277u64 { ifd.samplesPerPixel = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 278u64 { ifd.rowsPerStrip = tiff_scalar(b, mut_vp, type_, le) }
         else if tag == 279u64 { ifd.stripByteCounts = tiff_read_values(b, mut_vp, n, type_, le) }
-        else if tag == 284u64 { ifd.planarConfiguration = tiff_u32(b, mut_vp, le) }
-        else if tag == 317u64 { ifd.predictor = tiff_u32(b, mut_vp, le) }
+        else if tag == 284u64 { ifd.planarConfiguration = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 317u64 { ifd.predictor = tiff_scalar(b, mut_vp, type_, le) }
         else if tag == 320u64 { ifd.colorMap = tiff_read_values(b, mut_vp, n, type_, le) }
-        else if tag == 338u64 { ifd.extraSamples = tiff_u32(b, mut_vp, le) }
-        else if tag == 339u64 { ifd.sampleFormat = tiff_u32(b, mut_vp, le) }
-        else if tag == 322u64 { ifd.tileWidth = tiff_u32(b, mut_vp, le) }
-        else if tag == 323u64 { ifd.tileLength = tiff_u32(b, mut_vp, le) }
+        else if tag == 338u64 { ifd.extraSamples = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 339u64 { ifd.sampleFormat = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 322u64 { ifd.tileWidth = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 323u64 { ifd.tileLength = tiff_scalar(b, mut_vp, type_, le) }
+        else if tag == 324u64 { ifd.tileOffsets = tiff_read_values(b, mut_vp, n, type_, le) }
+        else if tag == 325u64 { ifd.tileByteCounts = tiff_read_values(b, mut_vp, n, type_, le) }
         mut_i += 1u64
     }
     return .Ok { value: ifd }
 }
+
+// ---------------------------------------------------------------------------
+// PackBits / LZW / Deflate
+// ---------------------------------------------------------------------------
 
 fn tiff_packbits(src: [u8], mut out: Vec<u8>) {
     let mut_i: u64 = 0u64
@@ -233,23 +281,391 @@ fn tiff_lzw(src: [u8], expected: u64) -> Vec<u8> {
     return out
 }
 
-fn tiff_decompress_strip(b: [u8], offset: u64, count: u64, compression: u64, expected: u64) -> Result<Vec<u8>, str> {
+// ---------------------------------------------------------------------------
+// CCITT Group 3 (1D modified Huffman) and Group 4 (2D MMR) fax decoders
+// ---------------------------------------------------------------------------
+
+/// T.4 white terminating codes, indexed by run length 0..63.
+const TIFF_FAX_WHITE_TERM: [str; 64] = [
+    "00110101", "000111", "0111", "1000", "1011", "1100", "1110", "1111",
+    "10011", "10100", "00111", "01000", "001000", "000011", "110100", "110101",
+    "101010", "101011", "0100111", "0001100", "0001000", "0010111", "0000011", "0000100",
+    "0101000", "0101011", "0010011", "0100100", "0011000", "00000010", "00000011", "00011010",
+    "00011011", "00010010", "00010011", "00010100", "00010101", "00010110", "00010111", "00101000",
+    "00101001", "00101010", "00101011", "00101100", "00101101", "00000100", "00000101", "00001010",
+    "00001011", "01010010", "01010011", "01010100", "01010101", "00100100", "00100101", "01011000",
+    "01011001", "01011010", "01011011", "01001010", "01001011", "00110010", "00110011", "00110100"
+]
+
+/// T.4 white makeup codes: run = 64 * (index + 1), 64..1728.
+const TIFF_FAX_WHITE_MAKEUP: [str; 27] = [
+    "11011", "10010", "010111", "0110111", "00110110", "00110111", "01100100", "01100101",
+    "01101000", "01100111", "011001100", "011001101", "011010010", "011010011", "011010100",
+    "011010101", "011010110", "011010111", "011011000", "011011001", "011011010", "011011011",
+    "010011000", "010011001", "010011010", "011000000", "011000100"
+]
+
+/// T.4 black terminating codes, indexed by run length 0..63.
+const TIFF_FAX_BLACK_TERM: [str; 64] = [
+    "0000110111", "010", "11", "10", "011", "0011", "0010", "00011",
+    "000101", "000100", "0000100", "0000101", "0000111", "00000100", "00000111", "000011000",
+    "0000010111", "0000011000", "0000001000", "00001100111", "00001101000", "00001101100", "00000110111", "00000101000",
+    "00000010111", "00000011000", "000011001010", "000011001011", "000011001100", "000011001101", "000001101000", "000001101001",
+    "000001101010", "000001101011", "000011010010", "000011010011", "000011010100", "000011010101", "000011010110", "000011010111",
+    "000001101100", "000001101101", "000011011010", "000011011011", "000001010100", "000001010101", "000001010110", "000001010111",
+    "000001100100", "000001100101", "000001010010", "000001010011", "000000100100", "000000110111", "000000111000", "000000100111",
+    "000001011000", "000001011001", "000000101011", "000000101100", "000001011010", "000001100110", "000001100111", "000000111001"
+]
+
+/// T.4 black makeup codes: run = 64 * (index + 1), 64..1728.
+const TIFF_FAX_BLACK_MAKEUP: [str; 27] = [
+    "0000001111", "000011001000", "000011001001", "000001011011", "000000110011", "000000110100",
+    "000000110101", "0000001101100", "0000001101101", "0000001001010", "0000001001011", "0000001001100",
+    "0000001001101", "0000001110010", "0000001110011", "0000001110100", "0000001110101", "0000001110110",
+    "0000001110111", "0000001010010", "0000001010011", "0000001010100", "0000001010101", "0000001011010",
+    "0000001011011", "0000001100100", "0000001100101"
+]
+
+/// Shared extended makeup codes: run = 1792 + 64 * index, 1792..2560.
+const TIFF_FAX_EXT_MAKEUP: [str; 13] = [
+    "00000001000", "00000001100", "00000001101", "000000010010", "000000010011", "000000010100", "000000010101",
+    "000000010110", "000000010111", "000000011100", "000000011101", "000000011110", "000000011111"
+]
+
+struct TIFFBitReader {
+    pub data: Vec<u8> = Vec.new()
+    pub bitpos: u64 = 0u64
+    pub nbits: u64 = 0u64
+}
+
+fn tiff_br_new(data: Vec<u8>) -> TIFFBitReader {
+    return TIFFBitReader { data: data.clone(), bitpos: 0u64, nbits: data.len() * 8u64 }
+}
+
+fn tiff_br_remaining(br: TIFFBitReader) -> u64 {
+    if br.bitpos >= br.nbits { return 0u64 }
+    return br.nbits - br.bitpos
+}
+
+fn tiff_br_bit(br: TIFFBitReader, pos: u64) -> u64 {
+    if pos >= br.nbits { return 0u64 }
+    let byte = br.data[pos >> 3u64].to_u64()
+    return (byte >> (7u64 - (pos & 7u64))) & 1u64
+}
+
+/// Next `n` bits (MSB first), zero-padded past the end of the buffer.
+fn tiff_br_peek(br: TIFFBitReader, n: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        v = (v << 1u64) | tiff_br_bit(br, br.bitpos + i)
+        i += 1u64
+    }
+    return v
+}
+
+fn tiff_br_skip(mut br: TIFFBitReader, n: u64) {
+    br.bitpos += n
+    if br.bitpos > br.nbits { br.bitpos = br.nbits }
+}
+
+fn tiff_br_align(mut br: TIFFBitReader) {
+    let r = br.bitpos % 8u64
+    if r != 0u64 { br.bitpos += 8u64 - r }
+    if br.bitpos > br.nbits { br.bitpos = br.nbits }
+}
+
+fn tiff_fax_code(s: str) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        v = (v << 1u64) | (s.byte(i) & 1u8).to_u64()
+        i += 1u64
+    }
+    return v
+}
+
+fn tiff_fax_match(br: TIFFBitReader, s: str) -> bool {
+    let l = s.len()
+    if l == 0u64 || tiff_br_remaining(br) < l { return false }
+    return tiff_br_peek(br, l) == tiff_fax_code(s)
+}
+
+/// One run length (terminating + zero or more makeup codes); -1 on invalid data.
+fn tiff_fax_run(mut br: TIFFBitReader, white: bool) -> i64 {
+    let mut_total: i64 = 0i64
+    let mut_guard: u64 = 0u64
+    while mut_guard < 64u64 {
+        mut_guard += 1u64
+        // terminating codes 0..63
+        let mut_i: u64 = 0u64
+        while mut_i < 64u64 {
+            let s = if white { TIFF_FAX_WHITE_TERM[mut_i] } else { TIFF_FAX_BLACK_TERM[mut_i] }
+            if tiff_fax_match(br, s) {
+                tiff_br_skip(mut br, s.len())
+                return mut_total + mut_i.to_i64()
+            }
+            mut_i += 1u64
+        }
+        // makeup codes 64..1728
+        let mut_j: u64 = 0u64
+        let mut_found = false
+        while mut_j < 27u64 {
+            let s = if white { TIFF_FAX_WHITE_MAKEUP[mut_j] } else { TIFF_FAX_BLACK_MAKEUP[mut_j] }
+            if tiff_fax_match(br, s) {
+                tiff_br_skip(mut br, s.len())
+                mut_total += ((mut_j + 1u64) * 64u64).to_i64()
+                mut_found = true
+                break
+            }
+            mut_j += 1u64
+        }
+        if mut_found { continue }
+        // shared extended makeup 1792..2560
+        let mut_k: u64 = 0u64
+        while mut_k < 13u64 {
+            let s = TIFF_FAX_EXT_MAKEUP[mut_k]
+            if tiff_fax_match(br, s) {
+                tiff_br_skip(mut br, s.len())
+                mut_total += (1792u64 + mut_k * 64u64).to_i64()
+                mut_found = true
+                break
+            }
+            mut_k += 1u64
+        }
+        if !mut_found { return -1i64 }
+    }
+    return -1i64
+}
+
+/// Set bits [x0, min(x1, width)) in the packed row starting at `row_start`.
+fn tiff_set_black(mut out: Vec<u8>, row_start: u64, x0: u64, x1: u64, width: u64) {
+    let hi = if x1 < width { x1 } else { width }
+    let mut_k = x0
+    while mut_k < hi {
+        let idx = row_start + (mut_k >> 3u64)
+        if idx < out.len() {
+            out[idx] = (out[idx].to_u64() | (0x80u64 >> (mut_k & 7u64))).to_u8()
+        }
+        mut_k += 1u64
+    }
+}
+
+/// Group 3 1D row: runs alternating white/black until `width`.
+fn tiff_ccitt_g3_row(mut br: TIFFBitReader, width: u64, row_bytes: u64, mut out: Vec<u8>, row_index: u64, has_eol: bool) {
+    if has_eol {
+        // fill bits (zeros) + EOL (000000000001): skip zeros, then the terminating 1
+        let mut_guard: u64 = 0u64
+        while mut_guard < 100000u64 && tiff_br_remaining(br) > 0u64 && tiff_br_bit(br, br.bitpos) == 0u64 {
+            tiff_br_skip(mut br, 1u64)
+            mut_guard += 1u64
+        }
+        tiff_br_skip(mut br, 1u64)
+    }
+    let row_start = row_index * row_bytes
+    let mut_x: u64 = 0u64
+    let mut_white = true
+    let mut_guard2: u64 = 0u64
+    while mut_x < width && mut_guard2 < 10000u64 {
+        mut_guard2 += 1u64
+        let run = tiff_fax_run(mut br, mut_white)
+        if run < 0i64 { break }
+        let r = run.to_u64()
+        if !mut_white { tiff_set_black(mut out, row_start, mut_x, mut_x + r, width) }
+        mut_x += r
+        mut_white = !mut_white
+    }
+    tiff_br_align(mut br)
+}
+
+/// Group 4 2D row: returns the changing-element list of this row (plus the `width`
+/// sentinel) to serve as the reference line for the next row.
+fn tiff_ccitt_g4_row(
+    mut br: TIFFBitReader,
+    ref: [i64],
+    width: u64,
+    row_bytes: u64,
+    mut out: Vec<u8>,
+    row_index: u64
+) -> Vec<i64> {
+    let cur = Vec.new<i64>()
+    let w = width.to_i64()
+    let mut_a0: i64 = -1i64
+    let mut_color: i64 = 0i64 // 0 = white, 1 = black
+    let mut_guard: u64 = 0u64
+    while mut_a0 < w && mut_guard < 1000000u64 {
+        mut_guard += 1u64
+        if tiff_br_remaining(br) == 0u64 { break }
+        // b1: first changing element on the reference line right of a0 of opposite
+        // colour to a0 (ref[even] changes to black, ref[odd] to white).
+        let parity: i64 = if mut_color == 0i64 { 0i64 } else { 1i64 }
+        let mut_bi: u64 = ref.len()
+        let mut_k: u64 = 0u64
+        while mut_k < ref.len() {
+            if ref[mut_k] > mut_a0 && (mut_k.to_i64() % 2i64) == parity {
+                mut_bi = mut_k
+                break
+            }
+            mut_k += 1u64
+        }
+        let b1: i64 = if mut_bi < ref.len() { ref[mut_bi] } else { w }
+        let b2: i64 = if mut_bi + 1u64 < ref.len() { ref[mut_bi + 1u64] } else { w }
+        // mode code
+        let mut_mode: i64 = 0i64 // 1 pass, 2 horizontal, 3 vertical
+        let mut_delta: i64 = 0i64
+        if tiff_br_peek(br, 1u64) == 1u64 {
+            tiff_br_skip(mut br, 1u64)
+            mut_mode = 3i64
+            mut_delta = 0i64
+        } else {
+            let p3 = tiff_br_peek(br, 3u64)
+            if p3 == 1u64 {
+                tiff_br_skip(mut br, 3u64)
+                mut_mode = 2i64
+            } else if p3 == 2u64 {
+                tiff_br_skip(mut br, 3u64)
+                mut_mode = 3i64
+                mut_delta = -1i64
+            } else if p3 == 3u64 {
+                tiff_br_skip(mut br, 3u64)
+                mut_mode = 3i64
+                mut_delta = 1i64
+            } else if tiff_br_peek(br, 4u64) == 1u64 {
+                tiff_br_skip(mut br, 4u64)
+                mut_mode = 1i64
+            } else {
+                let p6 = tiff_br_peek(br, 6u64)
+                if p6 == 2u64 {
+                    tiff_br_skip(mut br, 6u64)
+                    mut_mode = 3i64
+                    mut_delta = -2i64
+                } else if p6 == 3u64 {
+                    tiff_br_skip(mut br, 6u64)
+                    mut_mode = 3i64
+                    mut_delta = 2i64
+                } else {
+                    let p7 = tiff_br_peek(br, 7u64)
+                    if p7 == 2u64 {
+                        tiff_br_skip(mut br, 7u64)
+                        mut_mode = 3i64
+                        mut_delta = -3i64
+                    } else if p7 == 3u64 {
+                        tiff_br_skip(mut br, 7u64)
+                        mut_mode = 3i64
+                        mut_delta = 3i64
+                    }
+                }
+            }
+        }
+        if mut_mode == 0i64 { break }
+        if mut_mode == 1i64 {
+            // pass: a0 = b2, colour unchanged
+            mut_a0 = if b2 < w { b2 } else { w }
+            continue
+        }
+        if mut_mode == 2i64 {
+            // horizontal: two runs in the current colour order
+            let r1 = tiff_fax_run(mut br, mut_color == 0i64)
+            let r2 = tiff_fax_run(mut br, mut_color != 0i64)
+            if r1 < 0i64 || r2 < 0i64 { break }
+            let a1 = mut_a0 + r1
+            let a2 = a1 + r2
+            if a1 < w { cur.push(a1) }
+            if a2 < w { cur.push(a2) }
+            mut_a0 = a2
+        } else {
+            // vertical: a1 = b1 + delta, colour flips
+            let a1 = b1 + mut_delta
+            if a1 < 0i64 { break }
+            if a1 < w { cur.push(a1) }
+            mut_a0 = a1
+            mut_color = 1i64 - mut_color
+        }
+    }
+    // paint the row from its changing elements
+    let row_start = row_index * row_bytes
+    let mut_color2: i64 = 0i64
+    let mut_prev: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < cur.len() {
+        let pos = if cur[ci] > 0i64 { cur[ci].to_u64() } else { 0u64 }
+        if mut_color2 == 1i64 { tiff_set_black(mut out, row_start, mut_prev, pos, width) }
+        mut_prev = pos
+        mut_color2 = 1i64 - mut_color2
+        ci += 1u64
+    }
+    if mut_color2 == 1i64 { tiff_set_black(mut out, row_start, mut_prev, width, width) }
+    let next = Vec.with_capacity<i64>(cur.len() + 1u64)
+    for i in 0..cur.len() { next.push(cur[i]) }
+    next.push(w)
+    return next
+}
+
+/// CCITT fax block -> 1-bit packed bitmap, `rows` rows of `ceil(width/8)` bytes, 1 = black.
+fn tiff_decode_ccitt(src: [u8], compression: u64, width: u64, rows: u64) -> Vec<u8> {
+    let row_bytes = (width + 7u64) / 8u64
+    let out = Vec.with_capacity<u8>(row_bytes * rows)
+    for i in 0..row_bytes * rows { out.push(0u8) }
+    let br = tiff_br_new(src)
+    if compression == 4u64 {
+        let mut_ref = Vec.new<i64>()
+        mut_ref.push(width.to_i64())
+        let mut_r: u64 = 0u64
+        while mut_r < rows {
+            mut_ref = tiff_ccitt_g4_row(mut br, mut_ref, width, row_bytes, mut out, mut_r)
+            mut_r += 1u64
+        }
+    } else {
+        let has_eol = compression == 3u64
+        let mut_r: u64 = 0u64
+        while mut_r < rows {
+            tiff_ccitt_g3_row(mut br, width, row_bytes, mut out, mut_r, has_eol)
+            mut_r += 1u64
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Block decompression + pixel conversion
+// ---------------------------------------------------------------------------
+
+fn tiff_slice(b: [u8], offset: u64, count: u64) -> Vec<u8> {
     let src = Vec.with_capacity<u8>(count)
     for i in 0..count {
         if offset + i < b.len() { src.push(b[offset + i]) }
     }
-    if compression == 1u64 {
+    return src
+}
+
+/// Decompress one strip/tile block. CCITT blocks come back as 1-bit packed rows
+/// (1 = black) and are handled by the bps == 1 pixel path.
+fn tiff_decompress_block(
+    b: [u8],
+    offset: u64,
+    count: u64,
+    ifd: TIFFIfd,
+    expected: u64,
+    width: u64,
+    rows: u64
+) -> Result<Vec<u8>, str> {
+    let src = tiff_slice(b, offset, count)
+    if ifd.compression == 1u64 {
         return .Ok { value: src }
-    } else if compression == 5u64 {
+    } else if ifd.compression == 5u64 {
         return .Ok { value: tiff_lzw(src, expected) }
-    } else if compression == 32773u64 {
+    } else if ifd.compression == 32773u64 {
         let out = Vec.new<u8>()
         tiff_packbits(src, mut out)
         return .Ok { value: out }
-    } else if compression == 8u64 || compression == 32946u64 {
+    } else if ifd.compression == 8u64 || ifd.compression == 32946u64 {
         return zlib_inflate(src)
+    } else if ifd.compression == 2u64 || ifd.compression == 3u64 || ifd.compression == 4u64 {
+        return .Ok { value: tiff_decode_ccitt(src, ifd.compression, width, rows) }
+    } else if ifd.compression == 7u64 {
+        return .Err("THREE.TIFFLoader: JPEG-compressed TIFF requires a JPEG decoder hook (pass one to TIFFLoader.parse_with_jpeg).")
     }
-    return .Err("THREE.TIFFLoader: Unsupported TIFF compression: ${compression}")
+    return .Err("THREE.TIFFLoader: Unsupported TIFF compression: ${ifd.compression}")
 }
 
 fn tiff_apply_predictor(mut data: Vec<u8>, rows: u64, width: u64, samples: u64, bps: u64) {
@@ -269,70 +685,55 @@ fn tiff_apply_predictor(mut data: Vec<u8>, rows: u64, width: u64, samples: u64, 
     }
 }
 
-/// `parse( buffer )` -> TIFFData (RGBA8).
-pub fn TIFFLoader.parse(buffer: [u8]) -> Result<TIFFData, str> {
-    let ifdRes = tiff_read_ifd0(buffer)
-    let ifd = match ifdRes {
-        .Ok(v) => v
-        .Err(e) => {
-            let msg: str = ""
-            msg.push(e)
-            return .Err(msg)
-        }
-    }
-    if ifd.tileWidth > 0u64 || ifd.tileLength > 0u64 {
-        return .Err("THREE.TIFFLoader: Tiled TIFF is not supported.")
-    }
-    if ifd.planarConfiguration != 1u64 {
-        return .Err("THREE.TIFFLoader: Planar TIFF (PlanarConfiguration 2) is not supported.")
-    }
-    if ifd.photometric == 6u64 {
-        return .Err("THREE.TIFFLoader: YCbCr TIFF is not supported.")
-    }
-    if ifd.bitsPerSample != 8u64 && ifd.bitsPerSample != 16u64 {
-        return .Err("THREE.TIFFLoader: Unsupported BitsPerSample: ${ifd.bitsPerSample}")
-    }
-    let bps_bytes = ifd.bitsPerSample / 8u64
-    let samples = if ifd.samplesPerPixel == 0u64 { 1u64 } else { ifd.samplesPerPixel }
-    let width = ifd.width
-    let height = ifd.height
-    let rows_per_strip = if ifd.rowsPerStrip == 0u64 || ifd.rowsPerStrip > height { height } else { ifd.rowsPerStrip }
-    let out = TIFFData { width: width, height: height }
-    for i in 0..width * height * 4u64 { out.data.push(0u8) }
-    let mut_row: u64 = 0u64
-    let strip_count = ifd.stripOffsets.len()
-    let si: u64 = 0u64
-    while si < strip_count && mut_row < height {
-        let rows_this = if mut_row + rows_per_strip <= height { rows_per_strip } else { height - mut_row }
-        let expected = rows_this * width * samples * bps_bytes
-        let byte_count = if si < ifd.stripByteCounts.len() { ifd.stripByteCounts[si] } else { expected }
-        let dec = tiff_decompress_strip(buffer, ifd.stripOffsets[si], byte_count, ifd.compression, expected)
-        let strip = match dec {
-            .Ok(v) => v
-            .Err(e) => {
-                let msg: str = ""
-                msg.push(e)
-                return .Err(msg)
-            }
-        }
-        if ifd.predictor == 2u64 {
-            tiff_apply_predictor(mut strip, rows_this, width, samples, ifd.bitsPerSample)
-        }
-        let mut_y: u64 = 0u64
-        while mut_y < rows_this {
-            let y = mut_row + mut_y
-            let mut_x: u64 = 0u64
-            while mut_x < width {
-                let px = (y * width + mut_x) * 4u64
-                let src_base = (mut_y * width + mut_x) * samples * bps_bytes
-                let mut_r: u64 = 0u64
-                let mut_g: u64 = 0u64
-                let mut_b: u64 = 0u64
-                let mut_a: u64 = 255u64
+/// Writes `visible_w` x `visible_h` pixels from a decoded block (block width
+/// `block_w`, sample bytes `bps_bytes`) into `out` at (dst_x, dst_y).
+fn tiff_write_block(
+    mut out: TIFFData,
+    ifd: TIFFIfd,
+    block: [u8],
+    block_w: u64,
+    rows: u64,
+    visible_w: u64,
+    visible_h: u64,
+    dst_x: u64,
+    dst_y: u64,
+    samples: u64,
+    bps_bytes: u64
+) {
+    let width = out.width
+    let height = out.height
+    let row_packed = (block_w + 7u64) / 8u64
+    let mut_y: u64 = 0u64
+    while mut_y < rows && mut_y < visible_h {
+        let y = dst_y + mut_y
+        if y >= height { break }
+        let mut_x: u64 = 0u64
+        while mut_x < visible_w && mut_x < block_w {
+            let x = dst_x + mut_x
+            if x >= width { break }
+            let px = (y * width + x) * 4u64
+            let mut_r: u64 = 0u64
+            let mut_g: u64 = 0u64
+            let mut_b: u64 = 0u64
+            let mut_a: u64 = 255u64
+            if ifd.bitsPerSample == 1u64 {
+                // 1-bit packed row, MSB first; bit 1 = black (CCITT convention)
+                let byte_i = mut_y * row_packed + (mut_x >> 3u64)
+                let bit = if byte_i < block.len() { (block[byte_i].to_u64() >> (7u64 - (mut_x & 7u64))) & 1u64 } else { 0u64 }
+                let v: u64 = if ifd.photometric == 0u64 {
+                    if bit == 1u64 { 255u64 } else { 0u64 } // WhiteIsZero: 1 = white
+                } else {
+                    if bit == 1u64 { 0u64 } else { 255u64 } // BlackIsZero: 1 = black
+                }
+                mut_r = v
+                mut_g = v
+                mut_b = v
+            } else {
+                let src_base = (mut_y * block_w + mut_x) * samples * bps_bytes
                 if samples == 1u64 {
-                    let g = if src_base + bps_bytes <= strip.len() {
-                        if bps_bytes == 2u64 { strip[src_base].to_u64() } else { strip[src_base].to_u64() }
-                    } else { 0u64 }
+                    // 16-bit samples: take the most significant byte (byte 1 in LE, byte 0 in BE)
+                    let gpos = if bps_bytes == 2u64 && ifd.le { src_base + 1u64 } else { src_base }
+                    let g = if gpos < block.len() { block[gpos].to_u64() } else { 0u64 }
                     if ifd.photometric == 0u64 {
                         mut_r = 255u64 - g
                         mut_g = 255u64 - g
@@ -350,22 +751,179 @@ pub fn TIFFLoader.parse(buffer: [u8]) -> Result<TIFFData, str> {
                 } else {
                     let mut_c: u64 = 0u64
                     while mut_c < samples && mut_c < 4u64 {
-                        let p = src_base + mut_c * bps_bytes
-                        let v = if p < strip.len() { strip[p].to_u64() } else { 0u64 }
+                        let mut_p = src_base + mut_c * bps_bytes
+                        if bps_bytes == 2u64 && ifd.le { mut_p += 1u64 }
+                        let p = mut_p
+                        let v = if p < block.len() { block[p].to_u64() } else { 0u64 }
                         if mut_c == 0u64 { mut_r = v } else if mut_c == 1u64 { mut_g = v } else if mut_c == 2u64 { mut_b = v } else { mut_a = v }
                         mut_c += 1u64
                     }
                 }
-                out.data[px] = mut_r.to_u8()
-                out.data[px + 1u64] = mut_g.to_u8()
-                out.data[px + 2u64] = mut_b.to_u8()
-                out.data[px + 3u64] = mut_a.to_u8()
-                mut_x += 1u64
             }
-            mut_y += 1u64
+            out.data[px] = mut_r.to_u8()
+            out.data[px + 1u64] = mut_g.to_u8()
+            out.data[px + 2u64] = mut_b.to_u8()
+            out.data[px + 3u64] = mut_a.to_u8()
+            mut_x += 1u64
         }
+        mut_y += 1u64
+    }
+}
+
+fn tiff_err(e: str) -> Result<TIFFData, str> {
+    let msg: str = ""
+    msg.push(e)
+    return .Err(msg)
+}
+
+/// `parse( buffer )` -> TIFFData (RGBA8).
+pub fn TIFFLoader.parse(buffer: [u8]) -> Result<TIFFData, str> {
+    return TIFFLoader.parse_with_jpeg(buffer, .None)
+}
+
+/// `parse( buffer )` with the optional JPEG-in-TIFF decoder hook: `jpeg_decode(strip_or_tile_bytes, width, height)`
+/// returns RGBA8 (`width * height * 4` bytes, top row first).
+pub fn TIFFLoader.parse_with_jpeg(
+    buffer: [u8],
+    jpeg_decoder: Option<fn(Vec<u8>, u64, u64) -> Result<Vec<u8>, str>>
+) -> Result<TIFFData, str> {
+    let ifdRes = tiff_read_ifd0(buffer)
+    let ifd = match ifdRes {
+        .Ok(v) => v
+        .Err(e) => return tiff_err(e)
+    }
+    if ifd.planarConfiguration != 1u64 {
+        return .Err("THREE.TIFFLoader: Planar TIFF (PlanarConfiguration 2) is not supported.")
+    }
+    if ifd.photometric == 6u64 {
+        return .Err("THREE.TIFFLoader: YCbCr TIFF is not supported.")
+    }
+    if ifd.bitsPerSample != 1u64 && ifd.bitsPerSample != 8u64 && ifd.bitsPerSample != 16u64 {
+        return .Err("THREE.TIFFLoader: Unsupported BitsPerSample: ${ifd.bitsPerSample}")
+    }
+    if ifd.bitsPerSample == 1u64 && ifd.samplesPerPixel > 1u64 {
+        return .Err("THREE.TIFFLoader: Unsupported 1-bit SamplesPerPixel: ${ifd.samplesPerPixel}")
+    }
+    if ifd.compression == 7u64 && jpeg_decoder is .None {
+        return .Err("THREE.TIFFLoader: JPEG-compressed TIFF requires a JPEG decoder hook (pass one to TIFFLoader.parse_with_jpeg).")
+    }
+    let bps_bytes = if ifd.bitsPerSample == 16u64 { 2u64 } else { 1u64 }
+    let samples = if ifd.samplesPerPixel == 0u64 { 1u64 } else { ifd.samplesPerPixel }
+    let width = ifd.width
+    let height = ifd.height
+    let out = TIFFData { width: width, height: height }
+    for i in 0..width * height * 4u64 { out.data.push(0u8) }
+    let tiled = ifd.tileWidth > 0u64 && ifd.tileLength > 0u64 && ifd.tileOffsets.len() > 0u64
+    if tiled {
+        let tw = ifd.tileWidth
+        let th = ifd.tileLength
+        let across = (width + tw - 1u64) / tw
+        let down = (height + th - 1u64) / th
+        let expected = tw * th * samples * bps_bytes
+        let mut_ty: u64 = 0u64
+        while mut_ty < down {
+            let mut_tx: u64 = 0u64
+            while mut_tx < across {
+                let ti = mut_ty * across + mut_tx
+                if ti >= ifd.tileOffsets.len() { break }
+                let byte_count = if ti < ifd.tileByteCounts.len() { ifd.tileByteCounts[ti] } else { expected }
+                let dst_x = mut_tx * tw
+                let dst_y = mut_ty * th
+                let vis_w = if dst_x + tw <= width { tw } else { width - dst_x }
+                let vis_h = if dst_y + th <= height { th } else { height - dst_y }
+                if ifd.compression == 7u64 {
+                    let dec = jpeg_decoder ?? tiff_no_jpeg
+                    let src = tiff_slice(buffer, ifd.tileOffsets[ti], byte_count)
+                    match dec(src, tw, th) {
+                        .Ok(rgba) => {
+                            // copy RGBA8 rows of the tile into the image
+                            let mut_y: u64 = 0u64
+                            while mut_y < vis_h {
+                                let mut_x: u64 = 0u64
+                                while mut_x < vis_w {
+                                    let s = (mut_y * tw + mut_x) * 4u64
+                                    let d = ((dst_y + mut_y) * width + (dst_x + mut_x)) * 4u64
+                                    if s + 3u64 < rgba.len() && d + 3u64 < out.data.len() {
+                                        out.data[d] = rgba[s]
+                                        out.data[d + 1u64] = rgba[s + 1u64]
+                                        out.data[d + 2u64] = rgba[s + 2u64]
+                                        out.data[d + 3u64] = rgba[s + 3u64]
+                                    }
+                                    mut_x += 1u64
+                                }
+                                mut_y += 1u64
+                            }
+                        }
+                        .Err(e) => return tiff_err(e)
+                    }
+                } else {
+                    let dec = tiff_decompress_block(buffer, ifd.tileOffsets[ti], byte_count, ifd, expected, tw, th)
+                    let tile = match dec {
+                        .Ok(v) => v
+                        .Err(e) => return tiff_err(e)
+                    }
+                    if ifd.predictor == 2u64 {
+                        tiff_apply_predictor(mut tile, th, tw, samples, ifd.bitsPerSample)
+                    }
+                    tiff_write_block(mut out, ifd, tile, tw, th, vis_w, vis_h, dst_x, dst_y, samples, bps_bytes)
+                }
+                mut_tx += 1u64
+            }
+            mut_ty += 1u64
+        }
+        return .Ok { value: out }
+    }
+    let rows_per_strip = if ifd.rowsPerStrip == 0u64 || ifd.rowsPerStrip > height { height } else { ifd.rowsPerStrip }
+    let mut_row: u64 = 0u64
+    let strip_count = ifd.stripOffsets.len()
+    let si: u64 = 0u64
+    while si < strip_count && mut_row < height {
+        let rows_this = if mut_row + rows_per_strip <= height { rows_per_strip } else { height - mut_row }
+        let expected = rows_this * width * samples * bps_bytes
+        let byte_count = if si < ifd.stripByteCounts.len() { ifd.stripByteCounts[si] } else { expected }
+        if ifd.compression == 7u64 {
+            let dec = jpeg_decoder ?? tiff_no_jpeg
+            let src = tiff_slice(buffer, ifd.stripOffsets[si], byte_count)
+            match dec(src, width, rows_this) {
+                .Ok(rgba) => {
+                    let mut_y: u64 = 0u64
+                    while mut_y < rows_this {
+                        let mut_x: u64 = 0u64
+                        while mut_x < width {
+                            let s = (mut_y * width + mut_x) * 4u64
+                            let d = ((mut_row + mut_y) * width + mut_x) * 4u64
+                            if s + 3u64 < rgba.len() && d + 3u64 < out.data.len() {
+                                out.data[d] = rgba[s]
+                                out.data[d + 1u64] = rgba[s + 1u64]
+                                out.data[d + 2u64] = rgba[s + 2u64]
+                                out.data[d + 3u64] = rgba[s + 3u64]
+                            }
+                            mut_x += 1u64
+                        }
+                        mut_y += 1u64
+                    }
+                }
+                .Err(e) => return tiff_err(e)
+            }
+            mut_row += rows_this
+            si += 1u64
+            continue
+        }
+        let dec = tiff_decompress_block(buffer, ifd.stripOffsets[si], byte_count, ifd, expected, width, rows_this)
+        let strip = match dec {
+            .Ok(v) => v
+            .Err(e) => return tiff_err(e)
+        }
+        if ifd.predictor == 2u64 {
+            tiff_apply_predictor(mut strip, rows_this, width, samples, ifd.bitsPerSample)
+        }
+        tiff_write_block(mut out, ifd, strip, width, rows_this, width, rows_this, 0u64, mut_row, samples, bps_bytes)
         mut_row += rows_this
         si += 1u64
     }
     return .Ok { value: out }
+}
+
+fn tiff_no_jpeg(src: Vec<u8>, width: u64, height: u64) -> Result<Vec<u8>, str> {
+    return .Err("THREE.TIFFLoader: JPEG-compressed TIFF requires a JPEG decoder hook (pass one to TIFFLoader.parse_with_jpeg).")
 }
