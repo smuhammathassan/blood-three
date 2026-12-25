@@ -346,38 +346,56 @@ What actually remains:
     `SetNode`, `BitcastNode` / `PackFloatNode` / `UnpackFloatNode` / `BitcountNode`,
     `PropertyNode` (module-scope var/varying + placeholder), `Object3DNode`
     (`modelWorldMatrix`, `objectPosition`, ... in the object group);
+  - **buffer / storage nodes**: `BufferAttributeNode` (vertex `@location` inputs,
+    instanced flag, fragment synthesized varying, layout facts recorded in
+    `WGSLNodeGraph.buffer_attributes`), `UniformArrayNode` / `BufferNode` (padded
+    uniform-buffer bindings returning `name.value`, values in `buffer_values`),
+    `StorageBufferNode` (`var<storage, ...>` array or storage-struct binding),
+    `StorageTextureNode` (`texture_storage_2d<format, access>` + `textureStore(...)`
+    flow or `textureLoad(...)`), and `ParameterNode`;
+  - **lighting / environment**: `ShadowNode` (`shadow_graph_build`: shadow coord,
+    PCF/basic/VSM depth filters, frustum `select`, render-group shadow uniforms),
+    `PMREMNode` (cube `textureSampleLevel` with `materialEnvRotation` / mip level),
+    `EnvironmentNode` (`radiance += ...` / `irradiance += ...` from PMREM radiance +
+    irradiance contexts), `LightsNode` (`.Lights` snapshot -> real
+    `lights_graph_from_entries` running `PhysicalLightingModel` / `Phong` / `Toon` /
+    `Basic` `start` / `direct` / `indirect` / `finish`; directional / ambient /
+    hemisphere / point, optional shadow multiply), normal-map and bump-map setup
+    graphs, and the physical option subgraphs (clearcoat, anisotropy, iridescence
+    sensitivity, sheen BRDF);
   - **accessors / materials**: camera accessors (`Camera.blood`) lower to render-group
     uniforms; `buildTSLStandardMaterialGraph` builds a `MeshStandardMaterial` graph
     through the traversal (object group + frame group + Lambert sum over directional
     lights + `vNormal` varying) and is wired via `WebGPUSceneObject.use_tsl_graph`
-    with `material == "MeshStandardMaterial"`;
-  - **caching / consts**: repeated cacheable subexpressions (structural node key) are
-    bound once to `let node<id>`; deterministic read-only `VarNode`s emit module-scope
-    `const name = ...;`;
+    with `material == "MeshStandardMaterial"`; `buildTSLNodeMaterialGraph` builds a
+    `MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial` through the real
+    lighting-model family and `addWebGPUSceneObject` routes those two material names
+    through it;
+  - **caching / consts**: repeated cacheable subexpressions (depth-limited structural
+    node key, per-stage usage counts, re-entrancy guard) are bound once to
+    `let node<id>`; named uniforms key by name/group/value so cloned subgraphs
+    deduplicate; deterministic read-only `VarNode`s emit module-scope `const name = ...;`;
   - **compute**: `buildWGSLComputeGraph` / `buildWGSLComputeGraphWithContext` traverse
     a compute root and emit `@compute` via `buildCode( isMaterial: false, ... )`.
   Remaining gaps in the traversal (still recorded in `WGSLNodeGraph.unsupported`):
-  - **Accessors / materials**: `BufferAttributeNode` (vertex/instance buffer
-    attributes), `BufferNode` / storage buffers / `UniformArrayNode` (buffer-uniform
-    bindings are parsed by the builder but the frame layer only creates uniform-buffer
-    + sampler + texture resources), storage textures (write/store chains), `ShadowNode`,
-    `LightsNode` / `ShadowNode` / `EnvironmentNode` / `PMREMNode`, the broader
-    lighting-model node family (only the standard Lambert graph above is traversed;
-    physical / toon / phong lighting models and normal-map / bump / anisotropy /
-    iridescence matrix graphs are not), and `MaterialNode` scopes beyond those
-    `MaterialNode.setup` already lowers.
-  - **Flow / functions**: `RangeNode` only lowers through its setup path;
-    `OverrideContextNode` / `SampleNode` closures, `FunctionNode` include nodes (only
-    raw include strings are emitted), and `LoopNode` body callbacks (a `body` node is
-    emitted; JS-style closures cannot be stored).
-  - **Caching**: the cache key is a structural key over the supported kinds (unknown
-    kinds fall back to the assigned id), so two independently constructed equivalent
-    subexpressions of unsupported kinds are not deduplicated; node hashes
-    (`getHash` / `hashNodes`) are not used.
+  - **Flow / functions**: `OverrideContextNode` traverses its `flow_node` with the
+    shader-stage context override, but the JS `Map` of target-node -> replacement
+    callbacks is stored only as a plain `Vec<Node>` (no target keys); `SampleNode`
+    closures and `LoopNode` JS-style body callbacks cannot be stored (a `body` node is
+    emitted instead); `FunctionNode` / `CodeNode` includes resolve bare polyfill names
+    through `WGSLNodeBuilder.include`, parse full `fn ...` includes with
+    `WGSLNodeFunction`, and emit raw declarations once;
+  - **Performance**: very large shared lighting graphs (e.g. the full
+    `evalIridescence` loop with unnamed `toVar` accumulators, or the full
+    sheen + iridescence physical model in one graph) traverse correctly in isolation
+    but can be slow because unnamed `toVar` chains are re-expanded; the tests cover
+    the individual iridescence sensitivity / sheen BRDF kernels and
+    clearcoat/anisotropy physical options;
   - **Material graph bridging**: `WebGPUFrame.buildMaterialGraph` (the descriptor
-    path used when `use_tsl_graph == false`) is unchanged and still does not walk
-    `Node` instances; `MeshStandardMaterial` uses the live traversal only through
-    `use_tsl_graph == true` (`buildTSLStandardMaterialGraph`).
+    path used when `use_tsl_graph == false` for `MeshBasicMaterial` /
+    `MeshStandardMaterial`) is kept for the hand-built descriptor output asserted by
+    `WebGPUFrame_tests`; the traversed path is used for `use_tsl_graph == true` and
+    for the `MeshStandardNodeMaterial` / `MeshPhysicalNodeMaterial` names.
 - **Async pipeline creation** — the `createRenderPipelineAsync` /
   `createComputePipelineAsync` hooks are called when `asyncMode == true`
   (`createRenderPipelineForObject(..., asyncMode)`), but they return a handle
@@ -389,6 +407,14 @@ What actually remains:
   nothing across calls. Re-running the builder re-creates resources (the backend
   itself caches uniform buffers, bind groups by cache key + version, and the
   bind-group layout cache).
+- **Audit-38 WGSL fixes** — `WGSLNodeBuilder.buildCode` now emits the module-scope
+  polyfill includes and generated `tsl_coord_*` wrap functions (unfilterable textures
+  no longer reference undefined `tsl_coord_...` declarations); `SetNode` places target
+  components at their named positions (`'y'`, `'z'`, `'yz'`, ...); texture formats use
+  `color_space_transfer(texture.colorSpace)` so sRGB textures bind as
+  `*-srgb`; `WebGPUFrame` derives `mip_levels` from `texture.mipmaps` and uploads each
+  cube face / array layer with `originZ`; the mock bind-group-entries record keeps a
+  16-bit first buffer size.
 - **Details that stay simpler than three.js** — array-camera render bundles and
   occlusion/timestamp resolve are present in hook form but untested against real
   device behaviour; external XR texture views, transient-attachment selection,
