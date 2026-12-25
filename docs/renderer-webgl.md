@@ -218,3 +218,71 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 ["gl_*", "three_*", "blood_*"] } }` line in `package.blood` (the `three_*`
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
+
+## Renderer status and remaining gaps (HEAD `70c5de0`)
+
+This file documents the FFI contract; the Blood-side implementation status of the
+WebGL renderer layer is:
+
+**Landed in w92 / audit-33 fixes (`57aa3cc`, `src/renderers/WebGLRendererPipeline.blood`,
+`webgl/*`):**
+
+- Attribute / index / VAO / render-target cache keys are interpolated per
+  geometry/attribute (`"${geometryId}/$name"`, …) instead of constant strings, and
+  `AttributeRef` carries a content fingerprint so changed data re-uploads and re-points
+  the VAO. Distinct geometries get distinct VAOs, cached across frames.
+- **Single draw path**: `renderObjectDraw` → `renderBufferDirectFull` is the only draw
+  path (indexed → `drawElements` / `drawElementsInstanced`, non-indexed →
+  `drawArrays` / `drawArraysInstanced`); no duplicate draw calls.
+- `WebGLTextures` upload/bind path and `scene.environment` resolution
+  (`WebGLEnvironments.getPmrem`) are wired; material map / environment uploads go
+  through `WebGLTextures`.
+- `InstancedMesh`: `updateGeometry` uploads `instanceMatrix`, sets the
+  `instanceMatrix` attribute and divisors, and draws with `drawElementsInstanced`.
+- `shadowMap.*` / `premultipliedAlpha` facade↔pipeline sync (`syncFromPipeline`),
+  plus VSM blur draws, custom `ShaderMaterial` / `RawShaderMaterial` program linking
+  (`registerShaderMaterial`), background mesh draws (`background` / `backgroundCube`
+  ShaderLib), `compile` / `compileAsync`, transmission target reuse, and
+  `Object3D.onBeforeRender` / `onAfterRender` hooks.
+- Tests: `AUDIT33_tests.blood` 11/11, `WebGLRendererFramePath_tests.blood` 4/4,
+  `WebGLRendererPipeline_tests.blood` 27/27; audit-35 measured the renderer area at
+  703 picked / 702 passed / 1 failed (only the `WGSLNodeBuilder` test).
+
+**Remaining gaps (audit-35 P0/P1, some still open after `70c5de0`):**
+
+- **Material sampler uniforms bind texture 0** — `refreshUniformsCommon` stores
+  textures as `Uniform(.I64(textureId))`, but `UniformInput.from_uniform` maps `.I64`
+  to `UniformInput.i64` (not `.tex`), so `replayTextureUnits` sees `v.tex == 0` and
+  binds `EMPTY_TEXTURE` for `map`, `normalMap`, `envMap`, … Only `texvec` uniforms
+  (shadow maps) carry real ids. `registerMesh` also does not derive `MaterialParams`
+  from the material's maps (`materialParamsForBase` copies only opacity/side/alphaTest).
+- **`scene.environment`** — substituted for every material kind (three.js only
+  Standard/Lambert/Phong), no PMREM/intensity/environmentRotation, and the
+  `TextureRef` is built with `from_texture` (kind `.Regular`, no images), so cube /
+  data / compressed textures never upload (`registerMaterialSlot` also flattens to a
+  base `Texture`).
+- **Background clear colour space** (A33-8) — `rp.colorSpace` / fog use
+  `.LinearSrgb` instead of `getUnlitUniformColorSpace`; output/fog colour space not
+  matched.
+- **Id-0 geometry registry** — the scene-graph registry is keyed by `object.id`, which
+  defaults to `0`; unregistered `"Mesh"`/`"Line"`/`"Points"`/`"Sprite"` objects (and
+  objects sharing id 0) fall back to the empty geometry / base material.
+- **Facade mirrors** — `WebGLRenderer` keeps a copy of the pipeline subsystems and
+  syncs back via `syncFromPipeline` after `render()`; facade fields set between
+  frames (`shadowMap.*`, clear colour, textures) rely on that mirror.
+- **`setAnimationLoop` host wiring** — `WebGLAnimation` needs the host rAF bridge
+  (`setCallbacks` with `requestFrame`/`cancelFrame`) and a host tick calling
+  `onAnimationFrame(time, frame)`; there is no built-in loop driver.
+- **BatchedMesh** — registered (`registerBatchedMesh`) but `renderBufferDirectFull`
+  has no batched multiDraw/indirect branch; it draws once as a normal mesh.
+- **Morph targets** — `WebGLMorphtargets.update` returns a synthetic texture id that is
+  never uploaded; skin/batching texture handles default to 0 until registered.
+- **InstancedMesh public registration** — no `registerInstancedMesh`; callers must
+  register the mesh and rewrite the registry entry (pipeline supports it).
+- **Misc** — `getProgram` hard-codes `precision = "highp"` and an empty
+  `ExtensionInfo`; rect-area LTC tables are not in `UniformsLib`; material arrays /
+  groups, custom sort comparators, `Material.onBeforeRender` / `scene.onBeforeRender`,
+  and program variants (full re-selection) stay simplified; `Gl` still misses 11
+  three.js `gl.*` names (queries, transform feedback, `getContextAttributes`,
+  `makeXRCompatible`, `getSupportedExtensions`); only a recording stub (no real GL
+  driver) has been exercised.

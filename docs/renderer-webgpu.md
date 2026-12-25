@@ -41,7 +41,7 @@ the same table later if Wasm FFI imports are preferred; the op list is the same.
 | `utils/WebGPUTimestampQueryPool.js` | `utils/WebGPUTimestampQueryPool.blood` | `getDuration` + index bookkeeping ported; query-set creation/resolve implemented hook-side — see below |
 | `nodes/WGSLNodeFunction.js` | `nodes/WGSLNodeFunction.blood` | ported (hand-written parser replacing the two regexps; `wgsl_type_lib`, `parse_wgsl`, `try_new`, `getCode`) |
 | `nodes/WGSLNodeParser.js` | `nodes/WGSLNodeParser.blood` | ported (`parseFunction` -> `WGSLNodeFunction`) |
-| `nodes/WGSLNodeBuilder.js` | `nodes/WGSLNodeBuilder.blood` | all tables + pure template helpers ported (17 `wgslPolyfill` sources, `wgslMethods`, `wgslTypeLib`, reserved keywords, diagnostics, struct/vertex/fragment/compute code templates); stateful builder stubbed |
+| `nodes/WGSLNodeBuilder.js` | `nodes/WGSLNodeBuilder.blood` | ported (2,487 lines): all tables + pure template helpers (17 `wgslPolyfill` sources, `wgslMethods`, `wgslTypeLib`, reserved keywords, diagnostics, struct/vertex/fragment/compute code templates) **and** the stateful descriptor-driven node-graph walk (`getPropertyName`, `getDeclarationName`, `getUniformFromNode` + bind-group arrays, node-data caches, `sortBindingGroups`, `flowShaderNode`/`buildFunctionCode`, `getSignature`, `format`, texture-dimension/gather records, `buildCode`); live three.js `NodeBuilder.setup`/`analyze` traversal over real nodes is replaced by `WGSLNodeInfo`/`WGSLUniform`/`WGSLFunctionNode` records |
 | `nodes/BasicNodeLibrary.js` | `nodes/BasicNodeLibrary.blood` | data tables ported (8 light-node registrations, 6 tone mappings) |
 | `nodes/StandardNodeLibrary.js` | `nodes/StandardNodeLibrary.blood` | data tables ported (13 material registrations, 6 tone mappings) |
 | `descriptors/*.js` (23 files) | `descriptors/*.blood` | all ported (`new`, `default`, `reset`, three.js defaults) |
@@ -205,55 +205,50 @@ Utility device-facing methods made real: `WebGPUPipelineUtils.createRenderPipeli
 `createDefaultSampler` / `destroySampler` (sampler cache + refcounts);
 `WebGPUUtils.submitCommand` / `submitEncoder`.
 
-## Remaining gaps (the old "Not ported" spec is superseded)
+## Remaining gaps (updated after w104, HEAD `70c5de0`)
 
-The former "Not ported — behaviour the glue / follow-up pass must implement"
-section listed `beginRender`/`finishRender`/`draw`, `beginCompute`/`compute`/
-`finishCompute` and the attribute/binding/pipeline/texture/pass/timestamp
-managers. **Those are now implemented in hook-driven form** (see "Lifecycle
-methods" and "Utility device-facing methods made real" above; verified against
-`WebGPUBackend.blood:631,663,909,950,1105,1126,1178,1195,1235,1270,1442` and
-the `webgpu/utils/*` line references). What actually remains:
+The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
+attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
+hook-driven form (see "Lifecycle methods" and "Utility device-facing methods made
+real"). w104 (`70c5de0`) additionally landed: binding-group sort, cube/image texture
+upload paths, the attribute manager, uniform-buffer manager and bind-group cache
+(`createBindings` / `updateBinding` / `layoutEntriesKey`), `_reportShaderDiagnostics`
+with the `copyExternalImageToTextureEx` / `getCompilationInfo` optional hooks,
+`WebGPUBackend.createProgramFromBuildCode` consuming `WGSLNodeBuilder.buildCode`, and
+`common.Renderer`'s `Animation` controller (`setAnimationLoop` / `getAnimationLoop` /
+`runAnimationFrame` / `updateFrame` sync). Verified after w104: **webgpu 177/178**,
+**common 156/156**.
 
-- **Real JS `wgpu_*` glue** — the browser-side implementation of the
-  `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no
-  `wgpu_*` import layer or wasm build exists yet).
-- **`WebGPURenderer` → `common.Renderer` pipeline wiring** — `WebGPURenderer`
-  constructs the backend and calls `init()`; `common.Renderer.init()` and
-  `Renderer.render()` → `pipelineRender()` exist (`src/renderers/common/Renderer.blood`),
-  and the default `drawingPipelineProject` hook walks a registered scene root
-  through `StandardDrawingPipeline`. What is still missing is a host
-  `WebGPUDeviceOps` implementation (default hooks are `.None`) so no WebGPU frame
-  is driven end to end through `beginRender` → `draw` → `finishRender`.
-- **Async pipeline creation** — three.js `createRenderPipelineAsync` /
-  promises are not modelled; pipelines are created synchronously via the
-  `createRenderPipeline` hook.
-- **Details that stay simpler than three.js** — render bundles for
-  array-camera layers, occlusion-query resolve (`resolveOccludedAsync`),
-  timestamp query resolve inside `finishRender`, external XR texture views,
-  transient-attachment selection, and full texture-usage/MSAA decisions in
-  `WebGPUTextureUtils`. The backend's records are plain maps keyed by id
-  (no `WeakMap` `backend.get`), and the exact three.js descriptor fields are
-  built only where the hook table accepts them.
-- **`WGSLNodeBuilder` code generation** — tables, templates and the descriptor-driven
-  stateful builder are ported (`getPropertyName` / `getDeclarationName`,
-  `getUniformFromNode` binding-group arrays, node-data caches, `sortBindingGroups`,
-  `flowShaderNode` / `buildFunctionCode` with `wgslCodeCache`, `getOutputType`,
-  `getSignature`, `format`, texture-dimension / gather `VarNode` records, `buildCode`).
-  `WebGPUBackend.createProgramFromBuilder` / `createProgramFromBuildCode` feed that
-  WGSL into `createShaderModule`, and `reportProgramDiagnostics` formats compilation
-  info via `WebGPUPipelineUtils._reportShaderDiagnostics`. What remains is the live
-  three.js node-graph traversal (`NodeBuilder.setup`/`analyze` over real nodes), which
-  is replaced here by `WGSLNodeInfo` / `WGSLUniform` / `WGSLFunctionNode` records.
-- **Upload / resource managers (round 3)** — image, data and cube texture uploads
-  (`uploadTextureData`, `uploadTextureImage`, `uploadCubeTexture` with `_flipMap` and
-  mip levels), attribute manager (integer widening, vec3 storage padding, merged update
-  ranges, vertex-buffer layouts + cache key), uniform-buffer manager (visibility label
-  `bindingBuffer<id>_<name>_(...)`), bind-group cache (`createBindings` / `updateBinding`
-  / `layoutEntriesKey`) and `_reportShaderDiagnostics` are implemented against the
-  `WebGPUDeviceOps` hooks (new optional hooks: `copyExternalImageToTextureEx`,
-  `getCompilationInfo`). `common.Renderer` now owns an `Animation` controller
-  (`setAnimationLoop` / `getAnimationLoop` / `runAnimationFrame` / `updateFrame` sync).
+What actually remains:
+
+- **Real JS `wgpu_*` glue (host-side)** — the browser-side implementation of the
+  `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no `wgpu_*`
+  import layer or wasm build exists yet). Default hooks are `.None`.
+- **End-to-end WebGPU frame** — `WebGPURenderer` constructs the backend and calls
+  `init()`; `common.Renderer.init()` / `render()` → `pipelineRender()` and the default
+  `drawingPipelineProject` hook exist, but with no host `WebGPUDeviceOps`
+  implementation no frame is driven end to end through `beginRender` → `draw` →
+  `finishRender`.
+- **Live node-graph traversal** — `WGSLNodeBuilder`'s stateful node-graph walk is
+  **descriptor-driven** (`WGSLNodeInfo` / `WGSLUniform` / `WGSLFunctionNode` records,
+  `getPropertyName`, `getDeclarationName`, `getUniformFromNode`, `sortBindingGroups`,
+  `flowShaderNode` / `buildFunctionCode`, `buildCode`); the live three.js
+  `NodeBuilder.setup`/`analyze` walk over real nodes is still the simplified
+  `three.nodes.NodeBuilder`, and the `createNodeBuilder` shell is not yet fed by a
+  real node graph.
+- **Async pipeline creation** — three.js `createRenderPipelineAsync` / promises are
+  not modelled; pipelines are created synchronously via the `createRenderPipeline`
+  hook (async hook slot available).
+- **Details that stay simpler than three.js** — array-camera render bundles and
+  occlusion/timestamp resolve are present in hook form but untested against real
+  device behaviour; external XR texture views, transient-attachment selection,
+  `canvasTarget.domElement.getContext('webgpu')` (glue-side) and full texture-usage /
+  MSAA decisions in `WebGPUTextureUtils` stay simplified. Backend records are plain
+  maps keyed by id (no `WeakMap` `backend.get`), and the exact three.js descriptor
+  fields are built only where the hook table accepts them.
+- **One known failing test in this area** — `WGSLNodeBuilder_tests.blood:1244`
+  (texture dimension and gather VarNode/ExpressionNode records) fails; 177 of 178
+  webgpu tests pass.
 
 ## Renderer wiring (`WebGPURenderer`)
 
@@ -275,10 +270,10 @@ Tests never need a device: pure tables are asserted directly, and
 `WebGPUBackend_tests.blood` installs fake hook functions
 (`fakeRequestAdapter`, `fakeRequestDevice`, `fakeDeviceHasFeature`, …) into
 `WebGPUDeviceOps` to exercise `init`, feature caching, the op wrappers and
-`dispose`. `WebGPUBackend_tests.blood` now has **28 test blocks** (86 blocks
-across the 8 `src/renderers/webgpu` test files) including a recording
-mock-device encoder → render pass → pipeline/bind group → buffer → draw → end
-→ finish trace assertion.
+`dispose`. `WebGPUBackend_tests.blood` now has **38 test blocks** (**178 blocks**
+across the 33 `src/renderers/webgpu` test files; 177/178 pass after w104)
+including a recording mock-device encoder → render pass → pipeline/bind group →
+buffer → draw → end → finish trace assertion.
 
 The old scratch recipe (a minimal package with `NodeFunction.get_code` losing
 its `NodeBuilder` param and a `src/utils.blood` stub) is stale: `common` types

@@ -1,6 +1,40 @@
 # Verification snapshot — `blood test` by area
 
-Snapshot taken 2026-12-25 on shared HEAD `bc736b4bd459c188189910a9620f909a25e97365` (results are identical on later HEADs — the two fixes below are now committed in `57aa3cc`), run in a fresh scratch copy, one `blood test` at a time, every run wrapped in `alarm`.
+Snapshot taken 2026-12-25 on shared HEAD `bc736b4bd459c188189910a9620f909a25e97365` (the two fixes below are now committed in `57aa3cc`), run in a fresh scratch copy, one `blood test` at a time, every run wrapped in `alarm`.
+
+## Post-sweep updates (later HEADs, up to `70c5de0`)
+
+The table below is the **w99 breadth sweep** and is kept as recorded; its per-area rows are
+stale in a few places on later HEADs (see AUDIT-35 spot-checks at the end of this
+section). Newer verified results, from landed commits and the audit ledger:
+
+- **w92 / audit-33 fixes** (`57aa3cc`): `src/renderers/AUDIT33_tests.blood` 11/11,
+  `WebGLRendererFramePath_tests.blood` 4/4, `WebGLRendererPipeline_tests.blood` 27/27.
+- **audit-35** (independent re-run on `6c146cb`): `src/renderers` **703 picked / 702
+  passed / 1 failed / 0 refused** (only `WGSLNodeBuilder` texture-dimension/gather
+  record test fails); `src/nodes` **511 picked / 507 passed / 1 failed / 3 refused**
+  (1 assert, the 3 `ClippingNode` refusals); `src/materials/nodes` 77/77; `src/core`
+  108/108. The FramePath G5 (viewport restore) row below now passes; the two
+  `PhysicalLightingModel` timeouts were not reproduced; the `PMREMNode` failure
+  (`MaterialX_tests.blood:71`) is a stale test asserting the old stub behaviour now
+  that `PMREMNode.setup` builds a graph.
+- **w95 / w98 nodes** (`6d66c99`, `1c8ea77`): real IES/Projector/RectArea attenuation,
+  `DynamicLightsNode.setupLightsNode`, `PMREMNode`, `PointShadow` filter,
+  `ClippingNode`, `Hash`/`RangeNode`, `UVUtils` callback, `MeshPhysical` anisotropy,
+  `LightsNode` routing; TSL lights / `CubeTexture.compare` / `UniformArray` / `Godrays`
+  29/29; the 12 new w95 test files 59/59 (except the 3 `ClippingNode` refusals, which
+  are a code defect: `ClippingNode` reads `NodeBuilder` fields that do not exist).
+- **w102 denoise** (landed in `70c5de0`): `DenoiseNode` material graphs
+  (temporal / prepare / filter / resolve + `setup`), `TemporalReprojectNode` and
+  `ReprojectedBeautyNode` — **Denoise/Reproject 46/46**.
+- **w104 webgpu** (`70c5de0`): binding-group sort, cube/image upload paths,
+  attribute/uniform-buffer/bind-group managers, shader diagnostics, `createProgram`
+  from WGSL `buildCode`, `Renderer` animation loop (+17 tests) — **webgpu 177/178**,
+  **common 156/156**.
+- **Pending at this docs refresh**: w103 (`sweepfix`), w105 (`a35fix` — audit-35 P0/P1
+  fixes), w106 (`loaders3`); their results are not folded into the numbers above.
+
+## Summary table (w99 sweep)
 
 Two fixes applied during this pass (both landed in shared HEAD during the sweep):
 
