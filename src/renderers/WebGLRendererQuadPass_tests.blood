@@ -253,19 +253,35 @@ test "WebGLPipeline: render() executes TemporalReprojectNode quad passes, textur
         assert p.nodeQuadDraws == 2u64
         assert p.textureCopies == 2u64
         assert p.nodeQuadShaders.len() == 2u64
-        // seed shader samples the beauty texture (renamed sampler) and writes gl_FragColor
+        // seed shader samples the beauty texture (renamed sampler) and emits the
+        // 2-output MRT seed (colour -> textures[0], frameWeight 1 -> textures[1])
         let seedFs = p.nodeQuadShaders[0].clone()
         assert seedFs.contains("// NODE_QUAD_FRAGMENT")
         assert seedFs.contains("uniform sampler2D nmTex")
-        assert seedFs.contains("gl_FragColor = ")
         assert seedFs.contains("nmTex")
+        assert seedFs.contains("layout(location = 0) out vec4 m0;")
+        assert seedFs.contains("layout(location = 1) out float m1;")
+        assert seedFs.contains("gl_FragColor = ") == false
         // resolve shader carries the resolve graph (variance-clip / frame-weight markers)
+        // and emits the real 2-output MRT resolve (colour -> textures[0], frameWeight ->
+        // textures[1]); the frame weight is no longer packed into the colour alpha lane
         let resolveFs = p.nodeQuadShaders[1].clone()
         assert resolveFs.contains("trMoment1")
         assert resolveFs.contains("trCurrentFrameCount")
-        assert resolveFs.contains("gl_FragColor = ")
-        // GL: two quad draws, depth blit + colour copyTexSubImage2D for normal copy
+        assert resolveFs.contains("layout(location = 0) out vec4 m0;")
+        assert resolveFs.contains("layout(location = 1) out float m1;")
+        assert resolveFs.contains("gl_FragColor = ") == false
+        assert resolveFs.contains("m0 = ") && resolveFs.contains("m1 = ")
+        assert resolveFs.contains("trHistoryColor.w") || resolveFs.contains("trHistoryColor.a")
+        // GL: two quad draws, MRT draw buffers for both 2-attachment targets,
+        // depth blit + colour copyTexSubImage2D for normal copy
         assert qp_count_kind(5i32) == 2u64
+        assert qp_count_kind(10i32) >= 2u64
+        let mutSawTwoDrawBuffers = false
+        for i in 0..GlRecQ.count().to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 10i32 && GlRecQ.a(i.to_i32()) == 2 { mutSawTwoDrawBuffers = true }
+        }
+        assert mutSawTwoDrawBuffers == true
         assert qp_count_kind(21i32) >= 1u64
         assert qp_count_kind(22i32) >= 1u64
         let node1 = p.temporalNodes[0].clone()
@@ -1037,5 +1053,401 @@ test "AUDIT43 P1-4: copyTextureToTexture supports separate srcLevel and dstLevel
         assert r.copyTextureToTexture(mut p, 840u64, 841u64, .None, .None, 1u64, 0u64) == true
         assert qp_count_kind(22i32) == 1u64
         assert qp_count_kind(21i32) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AUDIT-43 follow-ups (w153): Temporal resolve 2-output MRT + accumulate copies,
+// Denoise per-attachment target formats, MSAA resolve for quad targets.
+// ---------------------------------------------------------------------------
+
+priv fn qp_location_out_count(fs: str) -> u64 {
+    let lines = fs.split("\n")
+    let mutC = 0u64
+    for i in 0..lines.len() {
+        if lines[i].starts_with("layout(location = ") { mutC += 1u64 }
+    }
+    return mutC
+}
+
+test "AUDIT43 follow-up: TemporalReproject resolve is a 2-output MRT and accumulate copies both targets" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let normalTex = qp_tex(78u64, "Normal", 128.0, 64.0)
+        let depthTex = qp_tex(67u64, "Depth", 128.0, 64.0)
+        depthTex.isDepthTexture = true
+        depthTex.format = three.constants.DepthFormat
+        let beauty = three.nodes.TextureNode.new(.Some(qp_tex(56u64, "Beauty", 128.0, 64.0)), .None, .None, .None).node
+        let depth = three.nodes.TextureNode.new(.Some(depthTex.clone()), .None, .None, .None).node
+        let normal = three.nodes.TextureNode.new(.Some(normalTex.clone()), .None, .None, .None).node
+        let velocity = three.nodes.TextureNode.new(.Some(qp_tex(89u64, "Velocity", 128.0, 64.0)), .None, .None, .None).node
+        let n = three.examples.tsl.display.TemporalReprojectNode.new(beauty, depth, normal, velocity, 3u64, three.examples.tsl.display.TemporalReprojectOptions { accumulate: true })
+        let _t = n.setup(three.nodes.NodeBuilder.new())
+        let _nid = p.registerTemporalReprojectNode(n.clone())
+        let scene = three.scenes.Scene.new_default()
+        let camera = three.cameras.Camera.new()
+        camera.projectionMatrix.identity()
+        camera.matrixWorldInverse.identity()
+
+        // frame 1: restart -> seed + resolve into 2-attachment targets
+        GlRecQ.reset()
+        r.renderPipeline(mut p, mut scene.clone(), mut camera.clone())
+        let node1 = p.temporalNodes[0].clone()
+        let r0 = node1._resolveRenderTarget.textures[0u64]
+        let r1 = node1._resolveRenderTarget.textures[1u64]
+        let h0 = node1._historyRenderTarget.textures[0u64]
+        let h1 = node1._historyRenderTarget.textures[1u64]
+        let rw = node1._resolveRenderTarget.width
+        let rh = node1._resolveRenderTarget.height
+        assert rw > 1.0 && rh > 1.0
+        // registered resolve/history attachments: RGBA + Red (both HalfFloat) at the
+        // current target size (setSize ran inside updateBefore)
+        match p.resolveTextureRef(r0) {
+            .Some(tr) => {
+                assert tr.texture.format == three.constants.RGBAFormat
+                assert tr.texture.type == three.constants.HalfFloatType
+                assert tr.texture.source.width == rw && tr.texture.source.height == rh
+            },
+            .None => assert false
+        }
+        match p.resolveTextureRef(r1) {
+            .Some(tr) => {
+                assert tr.texture.format == three.constants.RedFormat
+                assert tr.texture.type == three.constants.HalfFloatType
+                assert tr.texture.source.width == rw && tr.texture.source.height == rh
+            },
+            .None => assert false
+        }
+        // resolve target framebuffer view carries both attachments with their formats
+        let mutSawResolveView = false
+        for i in 0..p.renderTargetViews.len() {
+            let v = p.renderTargetViews[i]
+            if v.textures.len() == 2u64 && v.textures[0].texture.id == r0 && v.textures[1].texture.id == r1 {
+                mutSawResolveView = true
+                assert v.textures[0].texture.format == three.constants.RGBAFormat
+                assert v.textures[1].texture.format == three.constants.RedFormat
+                assert v.textures[0].texture.type == three.constants.HalfFloatType
+                assert v.textures[1].texture.type == three.constants.HalfFloatType
+            }
+        }
+        assert mutSawResolveView == true
+        // both quad shaders (seed + resolve) are 2-location MRT programs
+        assert p.nodeQuadShaders.len() == 2u64
+        for i in 0..p.nodeQuadShaders.len() {
+            let fs = p.nodeQuadShaders[i].clone()
+            assert fs.contains("layout(location = 0) out vec4 m0;")
+            assert fs.contains("layout(location = 1) out float m1;")
+            assert qp_location_out_count(fs.clone()) == 2u64
+            assert fs.contains("gl_FragColor = ") == false
+        }
+        // the resolve samples the history frame-weight texture (reads frameWeight)
+        assert p.nodeQuadShaders[1].clone().contains("trSurfTap0Fw")
+        assert p.nodeQuadShaders[1].clone().contains("m1 = ")
+        assert qp_count_kind(10i32) >= 2u64 // drawBuffers(2) for seed + resolve targets
+
+        // frame 2: accumulate -> resolve then copy BOTH resolve textures into history
+        GlRecQ.reset()
+        r.renderPipeline(mut p, mut scene.clone(), mut camera.clone())
+        let node2 = p.temporalNodes[0].clone()
+        // accumulate: frame 1 (restart) already copies resolve -> history once, frame 2 adds one
+        assert node2.historyCopies == 2u64
+        // two full-size colour copies (resolve colour + resolve frame weight) at the
+        // target size
+        let mutFullColourCopies = 0u64
+        for i in 0..GlRecQ.count().to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 21i32 {
+                let packed = GlRecQ.obj(i.to_i32())
+                let w = (packed >> 16u64) & 0xffffu64
+                let h = packed & 0xffffu64
+                if w == rw.to_u64() && h == rh.to_u64() { mutFullColourCopies += 1u64 }
+            }
+        }
+        assert mutFullColourCopies == 2u64
+        // copied texture ids: resolve colour -> history colour, resolve frame weight -> history frame weight
+        let mutSawColorCopy = false
+        let mutSawFwCopy = false
+        for i in 0..p.copiedTextureSrc.len() {
+            if p.copiedTextureSrc[i] == r0 && p.copiedTextureDst[i] == h0 { mutSawColorCopy = true }
+            if p.copiedTextureSrc[i] == r1 && p.copiedTextureDst[i] == h1 { mutSawFwCopy = true }
+        }
+        assert mutSawColorCopy == true && mutSawFwCopy == true
+    }
+}
+
+test "AUDIT43 follow-up: Denoise target attachments are registered with per-attachment formats" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let d = three.nodes.TextureNode.new(.Some(qp_tex(41u64, "DenoiseInput", 64.0, 64.0)), .None, .None, .None)
+        // temporal + alpha + quality (not direct) -> prepare target exists with 2 outputs
+        let dn = three.examples.tsl.display.temporalDenoise(d.clone(), three.examples.tsl.display.DenoiseOptions {
+            depth: .Some(d.clone()),
+            cameraId: .Some(1u64),
+            velocity: .Some(d.clone()),
+            alpha: true,
+            quality: "quality"
+        })
+        let _s = dn.setup(three.nodes.NodeBuilder.new())
+        let _did = p.registerDenoiseNode(dn.clone())
+        let hist = dn._historyTargets ?? Vec.new()
+        assert hist.len() == 2u64
+        for ti in 0..2u64 {
+            let h = hist[ti]
+            assert h.textures.len() == 4u64
+            // color RGBA/Half, fast RGBA/Half, depth RG/Float, normal RG/Half
+            match p.resolveTextureRef(h.textures[0u64]) {
+                .Some(tr) => { assert tr.texture.format == three.constants.RGBAFormat && tr.texture.type == three.constants.HalfFloatType },
+                .None => assert false
+            }
+            match p.resolveTextureRef(h.textures[1u64]) {
+                .Some(tr) => { assert tr.texture.format == three.constants.RGBAFormat && tr.texture.type == three.constants.HalfFloatType },
+                .None => assert false
+            }
+            match p.resolveTextureRef(h.textures[2u64]) {
+                .Some(tr) => {
+                    assert tr.texture.format == three.constants.RGFormat && tr.texture.type == three.constants.FloatType
+                    assert tr.texture.name == "DenoiseNode.depth"
+                },
+                .None => assert false
+            }
+            match p.resolveTextureRef(h.textures[3u64]) {
+                .Some(tr) => {
+                    assert tr.texture.format == three.constants.RGFormat && tr.texture.type == three.constants.HalfFloatType
+                    assert tr.texture.name == "DenoiseNode.normal"
+                },
+                .None => assert false
+            }
+        }
+        // targets: value RGBA/Half, alpha RG/Half
+        let t0 = dn._targets[0].clone()
+        assert t0.textures.len() == 2u64
+        match p.resolveTextureRef(t0.textures[0u64]) {
+            .Some(tr) => assert tr.texture.format == three.constants.RGBAFormat,
+            .None => assert false
+        }
+        match p.resolveTextureRef(t0.textures[1u64]) {
+            .Some(tr) => {
+                assert tr.texture.format == three.constants.RGFormat && tr.texture.type == three.constants.HalfFloatType
+                assert tr.texture.name == "DenoiseNode.alpha"
+            },
+            .None => assert false
+        }
+        // prepare target: value RGBA/Half + alpha RG/Half (temporal -> values only)
+        match dn._prepareTarget.clone() {
+            .Some(pt) => {
+                assert pt.textures.len() == 2u64
+                match p.resolveTextureRef(pt.textures[0u64]) { .Some(tr) => assert tr.texture.format == three.constants.RGBAFormat, .None => assert false }
+                match p.resolveTextureRef(pt.textures[1u64]) { .Some(tr) => assert tr.texture.format == three.constants.RGFormat, .None => assert false }
+            },
+            .None => assert false
+        }
+        // render target (final output): output RGBA/Half
+        match dn._renderTarget.clone() {
+            .Some(rt) => match p.resolveTextureRef(rt.textures[0u64]) {
+                .Some(tr) => {
+                    assert tr.texture.format == three.constants.RGBAFormat && tr.texture.type == three.constants.HalfFloatType
+                    assert tr.texture.name == "DenoiseNode.output"
+                },
+                .None => assert false
+            },
+            .None => assert false
+        }
+
+        // run one frame: the temporal history pass target view uses the 4 per-attachment formats
+        let scene = three.scenes.Scene.new_default()
+        let camera = three.cameras.Camera.new()
+        camera.projectionMatrix.identity()
+        camera.matrixWorldInverse.identity()
+        GlRecQ.reset()
+        r.renderPipeline(mut p, mut scene.clone(), mut camera.clone())
+        // _renderTemporal swaps history targets before the temporal pass, so the pass
+        // draws into the target that was hs[1] at registration time.
+        let mutSawHistView = false
+        for i in 0..p.renderTargetViews.len() {
+            let v = p.renderTargetViews[i]
+            if v.textures.len() == 4u64 && v.textures[0].texture.id == hist[1].textures[0u64] {
+                mutSawHistView = true
+                assert v.textures[0].texture.format == three.constants.RGBAFormat
+                assert v.textures[1].texture.format == three.constants.RGBAFormat
+                assert v.textures[2].texture.format == three.constants.RGFormat
+                assert v.textures[2].texture.type == three.constants.FloatType
+                assert v.textures[3].texture.format == three.constants.RGFormat
+                assert v.textures[3].texture.type == three.constants.HalfFloatType
+            }
+        }
+        assert mutSawHistView == true
+        // the temporal shader is a 4-output MRT program (color, fast, depth, normal)
+        let temporalFs = p.nodeQuadShaders[0].clone()
+        assert qp_location_out_count(temporalFs) == 4u64
+
+        // non-temporal alpha: prepare = values + guides -> 4 attachments (value RGBA, alpha RG, depth RG/Float, normal RG/Half)
+        let p2 = WebGLPipeline.newWithContext(r.gl)
+        let d2 = three.nodes.TextureNode.new(.Some(qp_tex(42u64, "DenoiseAlphaInput", 64.0, 64.0)), .None, .None, .None)
+        let dn2 = three.examples.tsl.display.DenoiseNode.new(d2.clone(), three.examples.tsl.display.DenoiseOptions {
+            depth: .Some(d2.clone()),
+            cameraId: .Some(1u64),
+            alpha: true,
+            quality: "fast"
+        })
+        let _s2 = dn2.setup(three.nodes.NodeBuilder.new())
+        let _did2 = p2.registerDenoiseNode(dn2.clone())
+        match dn2._prepareTarget.clone() {
+            .Some(pt) => {
+                assert pt.textures.len() == 4u64
+                match p2.resolveTextureRef(pt.textures[0u64]) { .Some(tr) => assert tr.texture.format == three.constants.RGBAFormat, .None => assert false }
+                match p2.resolveTextureRef(pt.textures[1u64]) { .Some(tr) => assert tr.texture.format == three.constants.RGFormat, .None => assert false }
+                match p2.resolveTextureRef(pt.textures[2u64]) { .Some(tr) => { assert tr.texture.format == three.constants.RGFormat && tr.texture.type == three.constants.FloatType }, .None => assert false }
+                match p2.resolveTextureRef(pt.textures[3u64]) { .Some(tr) => { assert tr.texture.format == three.constants.RGFormat && tr.texture.type == three.constants.HalfFloatType }, .None => assert false }
+            },
+            .None => assert false
+        }
+        GlRecQ.reset()
+        r.renderPipeline(mut p2, mut scene.clone(), mut camera.clone())
+        // prepare pass is 4 outputs, alpha filter pass 2 outputs
+        assert qp_location_out_count(p2.nodeQuadShaders[0].clone()) == 4u64
+        assert qp_location_out_count(p2.nodeQuadShaders[1].clone()) == 2u64
+
+        // specular (roughness set) history normal guide is 'normalSpecular' -> RGBA/HalfFloat
+        let p3 = WebGLPipeline.newWithContext(r.gl)
+        let d3 = three.nodes.TextureNode.new(.Some(qp_tex(43u64, "DenoiseSpecInput", 64.0, 64.0)), .None, .None, .None)
+        let dn3 = three.examples.tsl.display.temporalDenoise(d3.clone(), three.examples.tsl.display.DenoiseOptions {
+            depth: .Some(d3.clone()),
+            cameraId: .Some(1u64),
+            velocity: .Some(d3.clone()),
+            roughness: .Some(d3.clone()),
+            hitDistance: .Some(d3.clone()),
+            quality: "fast"
+        })
+        let _s3 = dn3.setup(three.nodes.NodeBuilder.new())
+        let _did3 = p3.registerDenoiseNode(dn3.clone())
+        let hist3 = dn3._historyTargets ?? Vec.new()
+        match p3.resolveTextureRef(hist3[0].textures[3u64]) {
+            .Some(tr) => assert tr.texture.format == three.constants.RGBAFormat && tr.texture.name == "DenoiseNode.normalSpecular",
+            .None => assert false
+        }
+    }
+}
+
+test "AUDIT43 follow-up: MSAA quad target draws into the multisampled framebuffer and resolves via blitFramebuffer" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        let opts = three.core.RenderTargetOptions.new()
+        opts.count = 2u64
+        opts.depthBuffer = false
+        opts.samples = 4u64
+        opts.type = .Some(three.constants.HalfFloatType)
+        let rt = three.core.RenderTarget.new(32.0, 16.0, opts)
+        rt.textures[0u64] = 861u64
+        rt.textures[1u64] = 862u64
+        let rgba = qp_tex(861u64, "MsaaColour", 32.0, 16.0)
+        rgba.format = three.constants.RGBAFormat
+        rgba.type = three.constants.HalfFloatType
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(rgba))
+        let red = qp_tex(862u64, "MsaaFrameWeight", 32.0, 16.0)
+        red.format = three.constants.RedFormat
+        red.type = three.constants.HalfFloatType
+        p.registerTextureRef(three.webgl.TextureRef.from_texture(red))
+        let nm = three.materials.nodes.NodeMaterial.new()
+        nm.fragmentNode = .Some(three.nodes.output_struct([three.nodes.vec4_c(1.0, 0.0, 0.0, 1.0), three.nodes.float(0.5)]))
+        let qm = three.renderers.common.QuadMesh.new(nm.material.clone())
+        GlRecQ.reset()
+        assert p.renderNodeMaterialQuad(nm.clone(), rt.clone(), qm.clone(), 32.0, 16.0) == true
+        assert p.nodeQuadMultisampleResolves == 1u64
+        // the view was created multisampled: find its key and the multisampled framebuffer handle
+        let key = NODE_QUAD_TARGET_KEY_BASE + p.nextNodeQuadTargetKey - 1u64
+        let mutViewId = 0u64
+        let mutSamples = 0u64
+        match p.renderTargetViewIndex(key) {
+            .Some(vi) => { mutViewId = p.renderTargetViews[vi].id; mutSamples = p.renderTargetViews[vi].samples },
+            .None => assert false
+        }
+        assert mutSamples == 4u64
+        let msFb = three.webgl.WebGLTextures.getMultisampledFramebuffer(p.textures, mutViewId)
+        assert msFb != 0u64
+        let singleFb = three.webgl.WebGLTextures.getFramebuffer(p.textures, mutViewId, 0u64, 0u64)
+        assert singleFb != 0u64 && singleFb != msFb
+        // the drawArrays happened while the multisampled framebuffer was bound
+        let mutDrawFb = 0u64
+        let mutDraws = 0u64
+        let mutBlits = 0u64
+        let mutBlitMask = -1i32
+        let mutSawMsBind = false
+        let mutCurFb = 0u64
+        for i in 0..GlRecQ.count().to_u64() {
+            let k = GlRecQ.kind(i.to_i32())
+            if k == 1i32 {
+                mutCurFb = GlRecQ.obj(i.to_i32())
+                if mutCurFb == msFb { mutSawMsBind = true }
+            }
+            if k == 5i32 { mutDraws += 1u64; mutDrawFb = mutCurFb }
+            if k == 22i32 { mutBlits += 1u64; mutBlitMask = GlRecQ.a(i.to_i32()) }
+        }
+        assert mutSawMsBind == true
+        assert mutDraws == 1u64
+        assert mutDrawFb == msFb
+        // one blitFramebuffer resolve per colour attachment (2), COLOR_BUFFER_BIT
+        assert mutBlits == 2u64
+        assert mutBlitMask == 0x4000
+        // drawBuffers(2) for the multisampled framebuffer (both locations written)
+        let mutSawTwoDrawBuffers = false
+        for i in 0..GlRecQ.count().to_u64() {
+            if GlRecQ.kind(i.to_i32()) == 10i32 && GlRecQ.a(i.to_i32()) == 2 { mutSawTwoDrawBuffers = true }
+        }
+        assert mutSawTwoDrawBuffers == true
+        // returned target framebuffer is the single-sample (resolved) one
+        assert p.nodeQuadTargetFramebuffer == singleFb
+
+        // single-attachment MSAA target: one blit resolve
+        let p2 = WebGLPipeline.newWithContext(r.gl)
+        let opts2 = three.core.RenderTargetOptions.new()
+        opts2.count = 1u64
+        opts2.depthBuffer = false
+        opts2.samples = 4u64
+        let rt2 = three.core.RenderTarget.new(16.0, 16.0, opts2)
+        rt2.textures[0u64] = 863u64
+        let nm2 = three.materials.nodes.NodeMaterial.new()
+        nm2.fragmentNode = .Some(three.nodes.vec4_c(0.25, 0.5, 0.75, 1.0))
+        let qm2 = three.renderers.common.QuadMesh.new(nm2.material.clone())
+        GlRecQ.reset()
+        assert p2.renderNodeMaterialQuad(nm2.clone(), rt2.clone(), qm2, 16.0, 16.0) == true
+        assert p2.nodeQuadMultisampleResolves == 1u64
+        assert qp_count_kind(22i32) == 1u64
+        assert qp_count_kind(5i32) == 1u64
+    }
+}
+
+test "AUDIT43 follow-up: updateNodeFrameDisplayNodes does not double-bump render_id (RENDER nodes run every render)" {
+    provide { three.gl.Gl, three.webgl.TexGl.Live, GlRecQ } {
+        let r = WebGLRenderer.new_default()
+        let p = WebGLPipeline.newWithContext(r.gl)
+        // register a RENDER-type display node directly on the pipeline's node frame
+        let _added = p.nodeFrame.add_display_node(77u64, three.nodes.NodeUpdateType.RENDER)
+        p.displayNodeKinds.insert(77u64, "Noop")
+        // render 1: host already advanced render_id -> pipeline keeps it (no double bump)
+        p.nodeFrame.render_id = 10u64
+        let ran1 = r.updateNodeFrameDisplayNodes(mut p, .None)
+        assert p.nodeFrame.render_id == 10u64
+        // render 2: host did not bump -> pipeline advances exactly once
+        let ran2 = r.updateNodeFrameDisplayNodes(mut p, .None)
+        assert p.nodeFrame.render_id == 11u64
+        // render 3: host bumps again -> kept, not bumped twice
+        p.nodeFrame.render_id = 12u64
+        let ran3 = r.updateNodeFrameDisplayNodes(mut p, .None)
+        assert p.nodeFrame.render_id == 12u64
+        let _ = ran1
+        let _ = ran2
+        let _ = ran3
+        // the RENDER-type node was due on every render (none skipped by a double bump)
+        match p.nodeFrame.update_before_map.lookup(77u64) {
+            .Some(m) => assert m.render_id == 12u64,
+            .None => assert false
+        }
+        // a FRAME-type display node still runs via frame_id (nodeFrame.update bumps it once)
+        let _added2 = p.nodeFrame.add_display_node(78u64, three.nodes.NodeUpdateType.FRAME)
+        p.displayNodeKinds.insert(78u64, "Noop")
+        let _ = r.updateNodeFrameDisplayNodes(mut p, .None)
+        assert p.nodeFrame.render_id == 13u64
     }
 }

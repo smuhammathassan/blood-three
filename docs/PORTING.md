@@ -272,7 +272,9 @@ honest status of "ported but not yet working":
   recording surfaces**: `CubeMapGenerator` keeps the pure API and records the render
   plan while `fromTextureGpu` is the real GPU draw (used by PMREM/BackgroundBlur);
   `CubeRenderTarget.fromEquirectangularTextureGpu` is the real six-face conversion
-  (id-only overload returns false); `QuadMesh.renderNodeMaterial` is real while
+  (id-only overload returns false; w153 leaves the cube texture mapping at the JS
+  default `CubeReflectionMapping` regardless of the source equirect mapping);
+  `QuadMesh.renderNodeMaterial` is real while
   `QuadMesh.render(renderer)` only records the renderer id.
 - **AUDIT-42** (test-quality / vacuous-assertion audit, 893 test files / 4,276 blocks):
   suite is not mostly vacuous (67% ≥5 asserts); 6 zero-assert blocks, 187 one-assert

@@ -408,9 +408,17 @@ WebGL renderer layer is:
      samplers bound to their texture ids (original names with spaces/slashes are
      rewritten), `OutputStruct` graphs become MRT `layout(location = N) out` outputs
      with GLSL3, everything else writes `gl_FragColor`. The generated program is
-     registered as a `ShaderMaterial` and drawn with `drawFullscreenQuad` into
+     registered as a `ShaderMaterial` and drawn with `drawFullscreenQuadCount`
+     (`drawFullscreenQuad` + `WebGLState.drawBuffers( count )`, so every
+     `layout(location = N)` output is written) into
      `ensureNodeTargetFramebuffer( target )` (all `count` colour attachments + the
-     depth texture when present), restoring framebuffer / viewport / material caches.
+     depth texture when present, per-attachment format/type from the registered
+     texture descriptors), restoring framebuffer / viewport / material caches.
+     Multisampled node targets (`samples > 0`, no
+     `WEBGL_multisampled_render_to_texture`) draw into the multisampled framebuffer
+     and are resolved after the draw with `WebGLTextures.updateMultisampleRenderTarget`
+     (`blitFramebuffer COLOR_BUFFER_BIT` per attachment); counter
+     `p.nodeQuadMultisampleResolves`.
   2. `WebGLRenderer.copyTextureToTexture( p, srcTextureId, dstTextureId, srcRegion,
      dstPosition, level )` (pipeline wrapper without the renderer) — render-target /
      depth textures are copied GPU-side via the scratch `_srcFramebuffer` /
@@ -449,7 +457,21 @@ WebGL renderer layer is:
      swap state is applied by the state machine; counters: `p.displayPassesRun`,
      `p.displayQuadPasses`, `p.displayTextureCopies`, `p.displayHistorySwaps`,
      `p.nodeQuadDraws`, `p.nodeQuadShaders`, `p.textureCopies`,
-     `p.copiedTextureSrc/Dst`.
+     `p.copiedTextureSrc/Dst`, `p.nodeQuadMultisampleResolves`.
+     `registerTemporalReprojectNode` registers the history/resolve attachments
+     (RGBA/HalfFloat colour + RedFormat/HalfFloat frame weight) and
+     `TemporalReprojectNode.executePlan` refreshes their descriptors to the current
+     target size before the passes / copies; the seed and resolve materials are real
+     2-output MRT graphs (`OutputStruct( vec4 color, float frameWeight )`: colour ->
+     textures[0], frame weight -> textures[1]; accumulate copies both textures into
+     history). `registerDenoiseNode` / `refreshDenoiseNodeTargets` register every
+     Denoise target attachment with the format/type of its layout kind (JS
+     `createTarget`: `value`/`color`/`fast`/`output`/`normalSpecular` RGBA/HalfFloat,
+     `alpha`/`normal` RGFormat/HalfFloat, `depth` RGFormat/FloatType; temporal 4
+     outputs, alpha filter 2, prepare values (+ guides when non-temporal)).
+     `updateNodeFrameDisplayNodes` only bumps `nodeFrame.render_id` when the host has
+     not already advanced it for the current render (`p.lastDisplayRenderId`), so
+     RENDER-type display nodes are not skipped on alternating frames.
   4. `QuadMesh.renderNodeMaterial( pipeline, material_node, target, width, height )`
      binds the material and draws through `renderNodeMaterialQuad`; `QuadMesh.render`
      still only records the renderer id (AUDIT-41 item 7, unchanged). `Bindings.updateForRender` /
@@ -470,8 +492,12 @@ WebGL renderer layer is:
   near/far); the denoise second filter is triggered by an input-size change between
   frames (not by a pass-node resize during the same first frame); temporal reproject
   uses the CPU `Reprojection` state (no TSL history node graph); only the recording
-  stub (no real GL driver) has been exercised. **Generated quad shaders are not yet
-  valid GLSL for the reasons in AUDIT-43 P0-1/P0-2 (w148 in flight).**
+  stub (no real GL driver) has been exercised. Generated quad shaders now declare
+  every assigned temporary and emit Stack-wrapped `OutputStruct` graphs as MRT
+  (AUDIT-43 P0-1/P0-2 fixed by w148); w153 closed the remaining follow-ups (Temporal
+  resolve/seed 2-output MRT + full-size accumulate copies, Denoise per-attachment
+  target format registration, MSAA quad-target resolve, `CubeRenderTarget`
+  equirect mapping left at the cube default).
 - **PMREM background** — covered by the recording-stub test `PMREM background:
   ENVMAP_TYPE_PMREM define, PMREM handle bound at box draw, lod uniforms`
   (`WebGLRendererPmrem_tests.blood`): a PMREM cube `scene.backgroundTexture` is bound
