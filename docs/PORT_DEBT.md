@@ -88,6 +88,46 @@ measurable yet (GL is a recording stub).
       (lines 80, 87, 382, 383). All other suites pass (core 118, geometries 90,
       objects 103, webgl 244, common 170, webgpu 242, utils 101/103, lines 36,
       exporters 56, modifiers 22).
+  - **Status (w204-benchfix, 2026-12-26): Phase A f32 storage DONE — final.**
+    - Core attributes, readers/writers, all 16 geometry generators, objects
+      (InstancedMesh, Sprite, Line/LineSegments, BatchedMesh, QuadMesh,
+      Storage*BufferAttribute), renderer upload/hash (WebGLAttributes,
+      WebGLAttributeUtils, WebGPUFrame.attributeFloatBytes — native f32 bytes, no
+      per-element conversion), `BufferGeometry` (bounds/normals/toNonIndexed/
+      setFromPoints), helpers (`src/helpers/*`), `InterleavedBuffer` (+
+      InstancedInterleavedBuffer, LineSegments2), `unwrapUVs` /
+      `BufferGeometryUtils` interleave/deinterleave, loaders (OBJ, PLY, STL, VTK,
+      GLTF, Collada, LDraw, FBX, 3MF, etc. emit F32 float attributes) and
+      `GaussianSplatUtils` (`createGaussianSplatGeometry` F32) are all on F32
+      storage. Index arrays stay U16/U32.
+    - Bench side: `bench/loaders_bench.blood` `bench_obj_parse` gained `.F32` arms
+      (widen to f64) so the OBJ checksum depends on geometry values again
+      (`70609704.072`; it had collapsed to `2040.000` once loaders emitted F32).
+      Other loader rows checksum counts only and are unaffected. New post-Phase-A
+      checksums for geometry_utils_bench / exporters_bench / loaders_bench /
+      geometry_bench / raycast_bench / render_bench and the memory numbers are in
+      `bench/RESULTS.md` "Phase A f32 storage — bench checksum notes". The earlier
+      line above "Bench checksums unchanged" (w189) is superseded: float-valued
+      checksums now differ in the last digits from f32 rounding; integer/count rows
+      are unchanged.
+    - Memory: float attributes 8 → 4 B/elem (BoxGeometry 1×1×1 288 B vs 576 B;
+      SphereGeometry 32×16 69.8 KB vs 139.6 KB); loaders_bench OBJ bytes/op
+      967,150 → 902,374 (-6.7%).
+    - Remaining gaps (intentional / documented, not regressions):
+      1. `PLYLoader`: `double`/`float64` input stays `F64` (matches three.js
+         Float64Array for double properties).
+      2. `DRACOLoader`: normalized integer attribute types (non-Float32 DRACO
+         types) still use `F64` storage; Float32 attributes are native F32.
+      3. `USDComposer`: `skinIndex` is built as `F64` (integer joint indices;
+         three.js uses Uint16/Float32 depending on path) — left as F64.
+      4. Empty placeholder attributes created with `.F64(Vec.new<f64>())` in bench
+         fallbacks (`?? BufferAttribute.new_default(...)`) are placeholders only
+         (count 0) and never read.
+      5. Tests still asserting f64-exact values on f32 storage (owned by test
+         agent, not weakened here): helpers 6 (AxesHelper:20, CameraHelper:44/64/89,
+         GridHelper:27, PolarGridHelper:29), `BufferGeometryUtils_tests` lines
+         80/87/382/383, `ExtrudeGeometry_tests.blood:68`,
+         `LatheGeometry_tests.blood:56`.
 
 ## Phase B — real headless GL backend (`gl_egl.c`)
 - `src/renderers/gl/gl_stub.c` only records calls. Add an EGL surfaceless +
@@ -121,6 +161,13 @@ measurable yet (GL is a recording stub).
   `findObjectById` copies. Remaining: Linux VPS run, desktop GL 3.3 fallback,
   frame sharding; bench authors must keep `r.pipeline` inside the renderer for
   `setRenderTarget`/`render` on the real backend.
+  **Round 24 (w201-vps) / post-Phase-A check (w204-benchfix):** frame sharding on
+  this backend is done via `bench/render_orbit_bench.blood` + `tools/render_vps.sh`
+  and the Ubuntu runbook `docs/VPS.md` (see RESULTS.md Round 24; shards byte-identical
+  to sequential). `GlEgl_tests` 6/6 (real EGL) and `bench_render_cpu.main`
+  (checksum 55224318, 8464/65536 lit) / `bench_render_orbit.main` (4 frames 320x180)
+  re-verified after Phase A. Still open: actual Linux VPS run + desktop GL 3.3
+  fallback pass.
 
 ## Phase C — handles/ids + boxed NodeKind (remove value-copy storms)
 - `Node` is a ~768 B value struct with a giant inlined `NodeKind`; graph

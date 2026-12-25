@@ -3093,3 +3093,150 @@ warmup), troubleshooting (backend string, `THREE_GL_STUB=1`, EGL errors,
   `docs/VPS.md` (new), `bench/RESULTS.md` (this section),
   `docs/PORT_DEBT.md` (Phase E status), `docs/renderer-webgl.md` (one-line
   pointer to `docs/VPS.md`).
+
+## Phase A f32 storage — bench checksum notes (w204-benchfix, 2026-12-26)
+
+Phase A converted float `BufferAttribute` storage from `AttributeArray.F64(Vec<f64>)`
+to `AttributeArray.F32(Vec<f32>)` (Float32Array), matching three.js. This section
+records the bench side of that change; it is additive and does not rewrite the
+earlier rounds. Where an earlier round says "all checksums identical/matched", that
+was true *within* that round under the then-current storage (f64); the numeric
+checksums below are the post-Phase-A reference values.
+
+### `bench/loaders_bench.blood` — OBJ checksum fix
+
+`bench_obj_parse` only matched `.F64` for the `position` and `normal` arrays. After
+the loaders emit F32, those arms never fired and the OBJ checksum collapsed to
+`2040.000` (object/material counts only — geometry values no longer summed). Added
+`.F32(v)` arms that widen each element with `.to_f64()` before the same weighted sum
+as before; the `.F64` arms are kept for explicit double attributes. No integer /
+index handling changed. `OBJLoader.parse` checksum is back to a geometry-dependent
+`70609704.072`.
+
+The other loader rows (PLY ascii/binary, STL ascii/binary, VTK legacy/XML, TIFF,
+GLTF, Collada, LDraw) never matched `.F64`: their checksums are counts (vertices /
+indices / faces / nodes / bytes), so they are unchanged by the F32 storage switch.
+No `.F32` arm is needed there.
+
+### New checksums (identical across two consecutive runs of each binary)
+
+`loaders_bench` (`blood build --release bench_loaders.main`):
+
+| benchmark | checksum |
+|---|---:|
+| OBJLoader.parse (400v/900f ascii) | 70609704.072 |
+| PLYLoader.parse (ascii 400v/380f) | 2356200.000 |
+| PLYLoader.parse (binary 400v/380f) | 3927000.000 |
+| STLLoader.parse (ascii 300 facets) | 1377000.000 |
+| STLLoader.parse (binary 300 facets) | 4590000.000 |
+| VTKLoader.parse (legacy ascii 400v/380p) | 1570800.000 |
+| VTKLoader.parse (XML ascii 400v/380p) | 785400.000 |
+| TIFFLoader.parse (64x64 RGB uncompressed) | 41779200.000 |
+| GLTFLoader.parse_text (inline triangle) | 20400.000 |
+| ColladaLoader.parse (sample scene) | 5100.000 |
+| LDraw parse_ldraw_text (400 faces) | 612000.000 |
+
+OBJ row deterministic columns: allocs/op `998.085`, **bytes/op 967,150 → 902,374
+(-6.7%)** — F32 position/normal/uv arrays halve the loader's per-op heap bytes.
+(Alloc/bytes of the other rows are unchanged except where noted in PORT_DEBT; PLY
+double input stays F64.)
+
+`geometry_utils_bench` (`bench_geometry_utils.main`) — values read via
+`getX/getY/...` (f64 widened from f32), so the last digits move vs pre-Phase-A:
+
+| benchmark | checksum |
+|---|---:|
+| ExtrudeGeometry.default() | 1869720.933 |
+| ExtrudeGeometry square+hole bevel2 steps2 | 3459390.552 |
+| ExtrudeGeometry round no-bevel | 2856086.132 |
+| ExtrudeGeometry round+hole bevel2 | 8829575.667 |
+| LatheGeometry.default() | 2079182.790 |
+| LatheGeometry 16x32 | 5485030.416 |
+| TubeGeometry.default() (64x8) | 3050495.385 |
+| TorusKnotGeometry.default() (64x8) | 6066211.093 |
+| EdgesGeometry(Box 2^3, 1deg) | 469200.000 |
+| EdgesGeometry(Sphere 12x8, 1deg) | 1826576.429 |
+| WireframeGeometry(Sphere 12x8) | 1321288.215 |
+| ShapeUtils.triangulateShape(48gon+hole24) | 1968804.000 |
+| Earcut.triangulate(128-gon flat) | 38678400.000 |
+| Earcut.triangulate(64-gon+hole32 flat) | 29376000.000 |
+| Curve.getSpacedPoints(64) cached | 671670.000 |
+| Curve.getSpacedPoints(64) fresh CatmullRom | 335835.000 |
+| Curve.getPoints(64) open CatmullRom | 3356852.784 |
+| Shape.extractPoints(12) round+hole | 3216825.000 |
+| ShaderMaterial.to_copy | 331704.000 |
+| MeshStandardMaterial.to_copy | 443700.000 |
+| OrbitControls.update (damping) | 1156538.181 |
+
+`exporters_bench` (`bench_exporters.main`) — exporter output bytes/strings differ
+where f32-rounded vertex data is serialized (GLTF/OBJ/PLY/STL/USDZ/unwrapUVs);
+`getGeometryHash` hashes native f32 bits so it also moves:
+
+| benchmark | checksum |
+|---|---:|
+| GLTFExporter JSON (sphere 8x6) | 4646258.100 |
+| GLTFExporter GLB (sphere 8x6) | 3770970.600 |
+| OBJExporter box | 10862184.000 |
+| OBJExporter sphere 8x6 | 21003636.000 |
+| PLYExporter ascii sphere 8x6 | 16653616.500 |
+| PLYExporter binary sphere 8x6 | 16999422.000 |
+| STLExporter ascii sphere 8x6 | 48420318.000 |
+| STLExporter binary sphere 8x6 | 41752680.000 |
+| KTX2Exporter 16x16 RGBA8 | 13023992.400 |
+| EXRExporter 16x16 half ZIP | 1114821.750 |
+| EXRExporter 16x16 half RLE | 6874351.200 |
+| mergeVertices sphere 8x6 non-indexed | 62566.800 |
+| mergeGeometries 4 boxes | 497627.400 |
+| SceneOptimizer getGeometryHash sphere 8x6 | 747670.200 |
+| USDZExporter sphere 8x6 | 23934134.250 |
+| unwrapUVs box | 24516.720 |
+
+`geometry_bench` / `raycast_bench` / `render_bench` (all deterministic across two
+runs; only `SphereGeometry.computeVertexNormals` moved in the last digit because the
+normal accumulation now rounds each write to f32 like three.js):
+
+| benchmark | checksum |
+|---|---:|
+| geometry: BoxGeometry.new(1,1,1,1,1,1) | 24990000.000 |
+| geometry: BoxGeometry.new(2,2,2,8,8,8) | 49674000.000 |
+| geometry: SphereGeometry.default() (32x16) | 57222000.000 |
+| geometry: SphereGeometry.new(64x32) | 54697500.000 |
+| geometry: BoxGeometry(8^3).computeVertexNormals | 25500.000 |
+| geometry: SphereGeometry(32x16).computeVertexNormals | -999.730 (was -999.728) |
+| geometry: SphereGeometry(32x16).computeBoundingBox | 255000.000 |
+| geometry: SphereGeometry(32x16).computeBoundingSphere | 255000.010 |
+| geometry: mergeVertices(Box 4^3 non-indexed) | 1535100.000 |
+| raycast: Mesh.raycast box(4^3) hit | 102000.000 |
+| raycast: Mesh.raycast box(4^3) miss (bounding sphere) | 1020000.000 |
+| raycast: Mesh.raycast box(4^3) near miss (bounding box) | 255000.000 |
+| raycast: Mesh.raycast box(4^3) 16-ray grid | 897600.000 |
+| raycast: Mesh.raycast sphere(32x16) hit | 12827.911 |
+| raycast: Raycaster.intersectObject (no hook) | 1020000.000 |
+| render: projectObject+sort (100 meshes) | 100.000 |
+| render: projectObject+sort (1000 meshes) | 1000.000 |
+| render: renderObjects (list of 100 items) | 600.000 |
+| render: renderBufferDirectFull (1 draw) | 100.000 |
+
+### Memory savings (Phase A)
+
+- Float attribute arrays: **8 → 4 B per element** (F64 → F32). BoxGeometry 1×1×1:
+  72 floats = 288 B instead of 576 B; SphereGeometry 32×16: 17,450 floats = 69.8 KB
+  instead of 139.6 KB. Index arrays stay U16/U32.
+- Generators: all 16 `src/geometries/*` store position/normal/uv as F32; objects
+  (InstancedMesh instanceMatrix/instanceColor, Sprite, Line/LineSegments
+  lineDistance, BatchedMesh, QuadMesh, Storage*BufferAttribute) keep F32.
+- Helpers (`src/helpers/*`) build position/color as F32; `InterleavedBuffer.array`
+  is `Vec<f32>`; `BufferGeometryUtils.interleaveAttributes` / `deinterleaveAttribute`
+  and `unwrapUVs` produce F32 attributes.
+- Loaders emit F32 geometry (OBJ bytes/op 967,150 → 902,374, -6.7%); PLY `double`
+  input stays F64. See `docs/PORT_DEBT.md` Phase A for the remaining gaps (DRACO
+  normalized-int, USD skinIndex F64, empty placeholder F64 attributes).
+
+### Sanity after edits
+
+- `GlEgl_tests` (real EGL): 6/6 passed.
+- `bench_render_cpu.main` real: checksum `55224318`, `pixels_lit=8464/65536`
+  (matches Rounds 23/24); stub mode skipped, exit 0.
+- `bench_render_orbit.main` 4 frames 320x180 shadows on: 4 PPMs written, exit 0,
+  `combined_checksum=38648253870252`.
+- `bench/run.sh`: `bash -n` clean (targets unchanged).
