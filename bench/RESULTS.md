@@ -1333,3 +1333,134 @@ blood test src/examples/jsm/controls        95/95 passed
   by design.
 - **OrbitControls.update** is allocation-free; `_panUp` / `_pan` still clone `object.up`
   and `object.position` (Copy value types, no heap) on pointer pans.
+
+## Round 13 — exporters / utils / loader leftovers (w161-perf13)
+
+Baseline = fresh scratch copy of the shared repo at start (`blood run --release
+bench_exporters.main`, new `bench/exporters_bench.blood`); after = same scratch with the
+changes below. All 13 checksums identical (the benchmark checksums the exporter output).
+
+### Changes
+1. **`ExportCommon.blood`** — added `push_js_num` / `push_js_json_num`: the `js_num`
+   number formatting written straight into a `std.text.Builder` (`push_i64` for integers,
+   `std.text.push_f64_shortest` + `e+` fixup otherwise) with no intermediate `str` per
+   number.
+2. **`OBJExporter.blood`** — attributes/index read through `geometry.attributes.get_view`
+   / `geometry.index` (no deep attribute clones per `getAttribute`/`getIndex`); `v`/`vt`/
+   `vn`/`f` lines and face tokens (`obj_push_face_token`) written directly into the
+   builder with `push_js_num` (no per-face string concatenation).
+3. **`PLYExporter.blood`** — ascii path writes directly into one pre-sized builder (no
+   per-vertex `line = "${line} ..."` string rebuilding, no `ply_ascii_encode` strings);
+   header built with `push_str`/`push_u64`; binary path dispatches on a numeric type code
+   (`ply_type_code`) instead of string compares per component, pre-grows the output
+   `Bytes`; all attribute/index reads use views; `customPropertyMapping` reads use
+   `get_view`.
+4. **`STLExporter.blood`** — views for position/index; ascii face text written directly
+   with `push_js_num` (`stl_push_vec3`); output builder / `Bytes` pre-sized from the
+   triangle count.
+5. **`EXRExporter.blood`** — half-float conversion uses the shared `HalfFloatTables`
+   built **once per `parse`** (`exr_to_half` / `exr_from_half`; previously every sample
+   called `DataUtils.toHalfFloat`/`fromHalfFloat`, which rebuilds ~3 200 table entries per
+   call — the 16×16 benchmark dropped from ~4.5 ms to ~27 µs); `Vec.filled` instead of
+   per-byte push loops (`exr_reorganize`, `exr_reorder_and_predict`, deflate `head`/`prev`);
+   compression scratch buffer cloned once instead of always; Adler-32 reduced once per
+   4 KiB chunk instead of per byte; source pixels read through views (no `tex.source`
+   clone); `Bytes` pre-grown.
+6. **`KTX2Exporter.blood`** — DFD and KVD written straight into the output `Bytes`
+   (`ktx2_push_dfd` / `ktx2_push_kvd`, no temp `Vec<u8>`s); identifier pushed as a block;
+   pixel data and dimensions read through views (no `texture.source` clone); output
+   `Bytes` pre-grown to the exact level offset + length.
+7. **`GLTFExporter.blood`** — `gltf_process_accessor` encodes components directly into
+   `w.bin` (reserved to `byteLength`, no intermediate `data` Vec + copy), min/max
+   pre-sized; `gltf_write_json` reads the collected tables by index/view instead of
+   cloning every node/mesh/primitive/accessor/material/texture/image/camera/animation/skin
+   struct (the clones also cloned their `Vec`/`String` fields); mesh/node/scene processing
+   borrows primitives, attributes, materials, children and nodes instead of cloning them
+   (`gltf_push_attr` takes a borrow; single-group primitives move `attributes`/`targets`);
+   binary image data pushed straight into `w.bin` with inline padding; base64 encoder
+   writes bytes via `push_byte` into a pre-sized builder and streams into the JSON buffer
+   URI (`gltf_base64_into`); GLB assembled in one pass (`gltf_build_glb` no longer copies
+   JSON/BIN into two scratch Vecs and then into the output).
+8. **`USDZExporter.blood`** — `usdz_vector3_array_view` / `usdz_vector2_array` push
+   numbers with `push_js_num`; mesh builder uses attribute views (no position/normal/uv/
+   color clones); vertex counts/indices built with pre-sized builders and `push_u64`.
+9. **`BufferGeometryUtils.blood`** — `mergeGeometriesOpt` rewritten as a validate-then-
+   copy pass: per-attribute plans (tag/itemSize/normalized/gpuType/total), result arrays
+   allocated once and filled from geometry attribute views (`bgu_copy_views_into` has an
+   `F64` typed fast path) — no `bgu_clone_attribute` of every input attribute followed by
+   a second copy in `mergeAttributes`; morph targets merged the same way; merged index
+   pre-sized. `mergeVertices` builds a fresh result geometry (name/groups/bounds/drawRange
+   copied like `to_copy`, attributes remapped once) instead of `to_copy` deep-cloning all
+   attributes and then replacing them; attribute reads via views; index Vecs pre-sized.
+   `toTrianglesDrawMode` pre-sizes the new index Vec and uses views.
+10. **`SceneOptimizer.blood`** — `getAttributesSignature` / `getGeometryHash` read
+    attributes via `get_view` (no attribute array clone for itemSize/normalized/hash).
+11. **`MeshletGeometryUtils.blood`** — `buildMeshletsCpu` / `computeMeshletBoundsCpu`
+    use their slice inputs directly (no copies into fresh `Vec`s); `createMeshletsCpu`
+    reads position through `get_view`; bounds Vec pre-sized.
+12. **`GLTFLoader.blood`** — `gl_decode_data_uri` decodes base64 with arithmetic
+    (`gl_b64_val`) instead of a 64-entry linear alphabet scan per character, no payload
+    substring copy, output pre-sized; `gl_component_array` pre-sizes the typed output;
+    `gl_accessor_values` allocates with `Vec.filled`; `gl_buffer_view_bytes` returns a
+    slice copy.
+
+### exporters_bench — before → after (paired runs; ns/op median / best, allocs/op, bytes/op)
+
+| benchmark | before median / best (ns/op) | after median / best (ns/op) | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| GLTFExporter JSON (sphere 8x6) | 61 250 / 61 131 | 29 070 / 27 366 | **117 → 53** | **136 312 → 84 552** |
+| GLTFExporter GLB (sphere 8x6) | 25 479 / 25 388 | 24 393 / 22 539 | **112 → 53** | **112 808 → 71 240** |
+| OBJExporter box | 14 838 / 14 033 | 10 227 / 9 829 | **48 → 35** | 28 768 → 25 432 |
+| OBJExporter sphere 8x6 | 63 477 / 61 200 | 39 628 / 37 965 | **304 → 36** | **99 712 → 76 768** |
+| PLYExporter ascii sphere 8x6 | 53 058 / 50 554 | 30 237 / 29 133 | **487 → 31** | **270 280 → 41 726** |
+| PLYExporter binary sphere 8x6 | 18 060 / 17 900 | 9 384 / 9 379 | **173 → 31** | **214 624 → 32 696** |
+| STLExporter ascii sphere 8x6 | 63 059 / 60 054 | 54 475 / 52 192 | **496 → 29** | **165 256 → 108 584** |
+| STLExporter binary sphere 8x6 | 9 801 / 9 723 | 8 429 / 7 792 | **37 → 27** | **39 912 → 31 704** |
+| KTX2Exporter 16x16 RGBA8 | 483 / 481 | 292 / 272 | **9 → 3** | **4 872 → 3 608** |
+| EXRExporter 16x16 half ZIP | 4 599 055 / 4 484 994 | **27 541 / 27 332** | **57 → 11** | **1 066 872 → 543 856** |
+| EXRExporter 16x16 half RLE | 3 978 978 / 3 838 565 | **13 379 / 12 922** | **147 → 53** | 23 816 → 18 216 |
+| mergeVertices sphere 8x6 non-indexed | 9 989 / 9 313 | 9 539 / 9 524* | **29.1 → 20.1** | **92 652 → 45 764** |
+| mergeGeometries 4 boxes | 6 438 / 6 230 | 2 748 / 2 661 | **69.0 → 17.0** | **46 882 → 14 350** |
+
+\* mergeVertices timing is machine-load noisy (it measured 7 366 ns in an intermediate
+run); its deterministic columns improved (allocs -9/op, bytes -51%). Note each
+OBJ/PLY/STL row includes building the scene (geometry + material clone, ~10 µs floor);
+the export itself is a fraction of the row.
+
+Speed-ups: EXR ZIP **167×** time (half tables built once per parse) and RLE **297×**;
+mergeGeometries **2.3×** time, **4.1×** fewer allocs, **3.3×** fewer bytes; PLY ascii
+**1.75×** time, **15.7×** fewer allocs, **6.5×** fewer bytes; PLY binary **1.9×** time,
+**6.6×** fewer bytes; OBJ sphere **1.6×** time, **8.4×** fewer allocs; GLTF JSON **2.1×**
+time, **2.2×** fewer allocs; KTX2 **1.65×** time, 3 allocs/op; STL ascii allocs **17×**
+fewer, bytes -34%; mergeVertices bytes **-51%**, allocs -31%.
+
+### Tests (scratch copy with all Round 13 files)
+
+```
+blood test src/examples/jsm/exporters   55/55 passed
+blood test src/examples/jsm/utils       93/93 passed
+blood test src/examples/jsm/loaders    346/346 passed
+```
+
+### Remaining ideas
+- **STL ascii / OBJ / PLY ascii / USDZ** time is dominated by
+  `std.text.push_f64_shortest` for every coordinate (e.g. STL ascii is ~50 µs for 960
+  numbers); a faster shortest-float formatter in `std.text` (or reusing the JS `js_num`
+  fast path for integer-valued floats, already done) would help all text exporters.
+- **EXR** deflate `head`/`prev` are two `Vec<i64>` of 32 768 entries (512 KB per ZIP
+  call, the bulk of the remaining 544 KB); switching to `i32` halves that. The fixed-
+  Huffman LZ77 loop itself is the remaining ZIP time.
+- **GLTFExporter** still clones `mesh.weights`/`targetNames`, `scene.animations` channels,
+  `skin.joints`, and builds dedup keys with string interpolation (`gltf_process_material`
+  key is a 30-field `"${...}"` string). `gltf_process_image`/`texture` keys likewise.
+- **BufferGeometryUtils**: `mergeVertices` quantizes all attributes into an `f64`
+  intermediate (could hash directly), and `mergeGeometries` still re-validates attribute
+  sets with O(attrCount²) name scans (fine for typical 2–5 attributes).
+- **GLTFLoader**: `gl_accessor_values` still re-resolves the accessor/bufferView views
+  from `gl_load_accessor`; `gl_ext_v` still clones extension objects (`to_owned`) per
+  lookup; `gl_at` is still used in `gl_load_buffers` (one def clone per buffer).
+- **USDZExporter**: per-property `"${...}"` interpolation in `USDNode.addProperty` /
+  `addPropertyMeta` and `usdz_build_*` time-sample builders still allocate per line.
+- **unwrapUVs / SceneOptimizer / PLYLoader**: `unwrapUVs` reads `attributes.get` (clone)
+  for position/uv; `SceneOptimizer.getGeometryHash` string-interpolates hashes;
+  `PLYLoader.ply_get_desc` still clones descriptor strings/maps per element.
