@@ -1,13 +1,32 @@
 /// Port of three/examples/jsm/exporters/DRACOExporter.js (three.js r189dev).
 /// Draco mesh/point-cloud compression exporter.
 ///
-/// Port notes (gap):
-/// - The JS exporter is a thin wrapper around the external `draco_encoder` WASM module
-///   (`DracoEncoderModule`, `MeshBuilder`, `Encoder`, ...). That module is a JS/WASM
-///   dependency with no Blood equivalent, so the encoder itself is not ported here.
-/// - This file keeps the option struct, the encoding-method constants and the
-///   `createVertexColorSRGBArray` helper (ported); `parseAsync` returns `.None`
-///   ("draco_encoder unavailable") instead of encoding.
+/// Port notes (WASM boundary):
+/// - three.js's `parseAsync(object, options)` is a thin wrapper around the external
+///   `draco_encoder` WASM module (`DracoEncoderModule`, `MeshBuilder`,
+///   `PointCloudBuilder`, `Encoder`, `DracoInt8Array`). That module is not available
+///   in Blood. Everything the JS wrapper does BEFORE calling into the encoder is
+///   ported here as pure Blood and returns a self-contained `DRACOEncodeRecord`:
+///     * object-type validation (`Mesh` -> MeshBuilder, `Points` -> PointCloudBuilder,
+///       anything else -> "THREE.DRACOExporter: Unsupported object type.");
+///     * position attribute extraction (`POSITION`, id 0);
+///     * face index extraction (`geometry.index`) or the sequential 0..count-1 index
+///       generated when the geometry is non-indexed (JS uses Uint16Array below 65536
+///       vertices and Uint32Array above -> `indexIsU32`);
+///     * optional `NORMAL` (id 1) / `TEX_COORD` (id 3) attributes;
+///     * optional `COLOR` (id 2) attribute converted to sRGB via
+///       `createVertexColorSRGBArray`;
+///     * encoder settings: `encodeSpeed`, `decodeSpeed`, `encoderMethod` and the
+///       per-attribute quantization bits that are set (`quantizationSet[i]`).
+///   `DRACOExporter.encode(record)` is the WASM boundary: it calls the host hook set
+///   with `setEncoder(fn(DRACOEncodeRecord) -> Result<Vec<u8>, str>)`. Without a hook
+///   it returns `Err("THREE.DRACOExporter: required the draco_encoder to work.")`;
+///   an empty hook result maps to the JS "Draco encoding failed." error.
+/// - `DRACOExporter.parse_async(exporter, objectType, geometry, options)` =
+///   prepare + encode. The original static `parseAsync(geometry, options)` is kept
+///   and returns `.None` (no encoder module).
+/// - `parse()` was removed in three.js r189 (throws "parse() has been replaced by
+///   parseAsync()"); `DRACOExporter.parse()` mirrors that error as an `Err`.
 namespace three.examples.exporters
 
 pub const DRACO_MESH_SEQUENTIAL_ENCODING: u64 = 0u64
@@ -15,11 +34,26 @@ pub const DRACO_MESH_EDGEBREAKER_ENCODING: u64 = 1u64
 pub const DRACO_POINT_CLOUD_SEQUENTIAL_ENCODING: u64 = 0u64
 pub const DRACO_POINT_CLOUD_KD_TREE_ENCODING: u64 = 1u64
 
+// Geometry types (`DRACOExporter.POINT_CLOUD` / `TRIANGULAR_MESH`).
+pub const DRACO_GEOMETRY_POINT_CLOUD: u64 = 0u64
+pub const DRACO_GEOMETRY_TRIANGULAR_MESH: u64 = 1u64
+
+// Attribute type ids (`dracoEncoder.POSITION`, ...).
+pub const DRACO_ATTRIBUTE_INVALID: i64 = -1i64
+pub const DRACO_ATTRIBUTE_POSITION: u64 = 0u64
+pub const DRACO_ATTRIBUTE_NORMAL: u64 = 1u64
+pub const DRACO_ATTRIBUTE_COLOR: u64 = 2u64
+pub const DRACO_ATTRIBUTE_TEX_COORD: u64 = 3u64
+pub const DRACO_ATTRIBUTE_GENERIC: u64 = 4u64
+
 pub struct DRACOExporterOptions {
     pub decodeSpeed: u64 = 5u64
     pub encodeSpeed: u64 = 5u64
     pub encoderMethod: u64 = 1u64
     pub quantization: [f64; 5] = [16.0, 8.0, 8.0, 8.0, 8.0]
+    /// `options.quantization[i] !== undefined`: only set entries are passed to
+    /// `encoder.SetAttributeQuantization(i, bits)`.
+    pub quantizationSet: [bool; 5] = [true, true, true, true, true]
     pub exportUvs: bool = true
     pub exportNormals: bool = true
     pub exportColor: bool = false
@@ -29,22 +63,71 @@ pub fn DRACOExporterOptions.new() -> DRACOExporterOptions {
     return DRACOExporterOptions {}
 }
 
+/// One `builder.AddFloatAttribute*(dracoObject, id, count, itemSize, array)` call.
+pub struct DRACOEncodeAttribute {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub count: u64 = 0u64
+    pub itemSize: u64 = 0u64
+    pub array: Vec<f64> = Vec.new()
+}
+
+/// Pure-JS pre-encode preparation: everything the exporter hands to `draco_encoder`.
+pub struct DRACOEncodeRecord {
+    pub isMesh: bool = false
+    pub isPoints: bool = false
+    pub position: DRACOEncodeAttribute = DRACOEncodeAttribute {}
+    pub hasIndex: bool = false
+    pub index: Vec<u64> = Vec.new()
+    /// True when the JS wrapper synthesised the sequential face list because the
+    /// geometry had no index.
+    pub generatedIndex: bool = false
+    /// JS picks `Uint32Array` for > 65535 vertices, `Uint16Array` otherwise.
+    pub indexIsU32: bool = false
+    pub normals: Option<DRACOEncodeAttribute> = .None
+    pub uvs: Option<DRACOEncodeAttribute> = .None
+    pub color: Option<DRACOEncodeAttribute> = .None
+    pub encodeSpeed: u64 = 5u64
+    pub decodeSpeed: u64 = 5u64
+    pub encoderMethod: u64 = 1u64
+    pub quantization: [f64; 5] = [16.0, 8.0, 8.0, 8.0, 8.0]
+    pub quantizationSet: [bool; 5] = [true, true, true, true, true]
+}
+
+/// Host encoder hook: replaces `DracoEncoderModule` (WASM).
+pub struct DRACOExporter {
+    pub encoder: Option<fn(DRACOEncodeRecord) -> Result<Vec<u8>, str>> = .None
+}
+
+pub fn DRACOExporter.new() -> DRACOExporter { return DRACOExporter {} }
+pub fn DRACOExporter.default() -> DRACOExporter { return DRACOExporter {} }
+
+/// Attaches the host encoder hook (Blood-only, see header).
+pub fn DRACOExporter.setEncoder(mut e: DRACOExporter, f: fn(DRACOEncodeRecord) -> Result<Vec<u8>, str>) {
+    e.encoder = .Some(f)
+}
+
 /// `createVertexColorSRGBArray( attribute )`: working-space RGB(A) floats converted to sRGB.
 pub fn DRACOExporter.createVertexColorSRGBArray(attribute: three.core.BufferAttribute) -> Vec<f64> {
-    let array = Vec.new<f64>()
     let itemSize = attribute.itemSize
+    let array = Vec.new<f64>()
+    let total = attribute.count * itemSize
+    let k: u64 = 0u64
+    while k < total {
+        array.push(0.0)
+        k += 1u64
+    }
     let i: u64 = 0u64
     while i < attribute.count {
         let c = attr_color(attribute, i)
         three.math.workingToColorSpace(mut c, three.math.ColorSpace.Srgb)
         let base = i * itemSize
-        while array.len() <= base + 3u64 {
-            array.push(0.0)
+        if base + 2u64 < array.len() {
+            array[base] = c.r
+            array[base + 1u64] = c.g
+            array[base + 2u64] = c.b
         }
-        array[base] = c.r
-        array[base + 1u64] = c.g
-        array[base + 2u64] = c.b
-        if itemSize == 4u64 {
+        if itemSize == 4u64 && base + 3u64 < array.len() {
             array[base + 3u64] = attribute.getW(i)
         }
         i += 1u64
@@ -52,8 +135,179 @@ pub fn DRACOExporter.createVertexColorSRGBArray(attribute: three.core.BufferAttr
     return array
 }
 
+/// Raw typed-array contents of a `BufferAttribute` as doubles (JS passes `.array`).
+fn draco_attr_raw_array(attribute: three.core.BufferAttribute) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let n = attribute.array.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(attribute.array.get_f64(i))
+        i += 1u64
+    }
+    return out
+}
+
+fn draco_make_attribute(geometry: three.core.BufferGeometry, name: str, id: u64) -> Option<DRACOEncodeAttribute> {
+    let aOpt = geometry.getAttribute(name)
+    if aOpt is .None { return .None }
+    let a = match aOpt { .Some(v) => v, .None => return .None }
+    let rec = DRACOEncodeAttribute {}
+    rec.id = id
+    rec.name = name.clone()
+    rec.count = a.count
+    rec.itemSize = a.itemSize
+    rec.array = draco_attr_raw_array(a)
+    return .Some(rec)
+}
+
+/// MeshBuilder path: position + faces (index or sequential) + optional attributes.
+pub fn DRACOExporter.prepare_mesh(geometry: three.core.BufferGeometry, options: DRACOExporterOptions) -> Result<DRACOEncodeRecord, str> {
+    let posOpt = draco_make_attribute(geometry, "position", DRACO_ATTRIBUTE_POSITION)
+    if posOpt is .None {
+        return .Err("THREE.DRACOExporter: geometry has no position attribute.")
+    }
+    let rec = DRACOEncodeRecord {}
+    rec.isMesh = true
+    rec.position = (posOpt ?? DRACOEncodeAttribute {}).clone()
+    let vertices = rec.position
+    let facesOpt = geometry.getIndex()
+    if facesOpt is .Some(faces) {
+        // JS: builder.AddFacesToMesh( dracoObject, faces.count / 3, faces.array )
+        rec.hasIndex = true
+        rec.index = Vec.new<u64>()
+        let i: u64 = 0u64
+        while i < faces.array.len() {
+            rec.index.push(faces.array.get_f64(i).to_u64())
+            i += 1u64
+        }
+        rec.indexIsU32 = false
+        match faces.array {
+            .U32(_) => { rec.indexIsU32 = true }
+            .I32(_) => { rec.indexIsU32 = true }
+            _ => { rec.indexIsU32 = false }
+        }
+    } else {
+        // JS: faces[i] = i for i in 0..vertices.count
+        rec.hasIndex = true
+        rec.generatedIndex = true
+        rec.indexIsU32 = vertices.count > 65535u64
+        let i: u64 = 0u64
+        while i < vertices.count {
+            rec.index.push(i)
+            i += 1u64
+        }
+    }
+    if options.exportNormals {
+        rec.normals = draco_make_attribute(geometry, "normal", DRACO_ATTRIBUTE_NORMAL)
+    }
+    if options.exportUvs {
+        rec.uvs = draco_make_attribute(geometry, "uv", DRACO_ATTRIBUTE_TEX_COORD)
+    }
+    if options.exportColor {
+        let colorsOpt = geometry.getAttribute("color")
+        if colorsOpt is .Some(colors) {
+            let attr = DRACOEncodeAttribute {}
+            attr.id = DRACO_ATTRIBUTE_COLOR
+            attr.name = "color".clone()
+            attr.count = colors.count
+            attr.itemSize = colors.itemSize
+            attr.array = DRACOExporter.createVertexColorSRGBArray(colors)
+            rec.color = .Some(attr)
+        }
+    }
+    rec.encodeSpeed = options.encodeSpeed
+    rec.decodeSpeed = options.decodeSpeed
+    rec.encoderMethod = options.encoderMethod
+    rec.quantization = options.quantization.clone()
+    rec.quantizationSet = options.quantizationSet.clone()
+    return .Ok { value: rec }
+}
+
+/// PointCloudBuilder path: position + optional color.
+pub fn DRACOExporter.prepare_points(geometry: three.core.BufferGeometry, options: DRACOExporterOptions) -> Result<DRACOEncodeRecord, str> {
+    let posOpt = draco_make_attribute(geometry, "position", DRACO_ATTRIBUTE_POSITION)
+    if posOpt is .None {
+        return .Err("THREE.DRACOExporter: geometry has no position attribute.")
+    }
+    let rec = DRACOEncodeRecord {}
+    rec.isPoints = true
+    rec.position = (posOpt ?? DRACOEncodeAttribute {}).clone()
+    if options.exportColor {
+        let colorsOpt = geometry.getAttribute("color")
+        if colorsOpt is .Some(colors) {
+            let attr = DRACOEncodeAttribute {}
+            attr.id = DRACO_ATTRIBUTE_COLOR
+            attr.name = "color".clone()
+            attr.count = colors.count
+            attr.itemSize = colors.itemSize
+            attr.array = DRACOExporter.createVertexColorSRGBArray(colors)
+            rec.color = .Some(attr)
+        }
+    }
+    rec.encodeSpeed = options.encodeSpeed
+    rec.decodeSpeed = options.decodeSpeed
+    rec.encoderMethod = options.encoderMethod
+    rec.quantization = options.quantization.clone()
+    rec.quantizationSet = options.quantizationSet.clone()
+    return .Ok { value: rec }
+}
+
+/// `object.isMesh === true` -> prepare_mesh; `object.isPoints === true` -> prepare_points;
+/// anything else -> "THREE.DRACOExporter: Unsupported object type."
+pub fn DRACOExporter.prepare(
+    objectType: str,
+    geometry: three.core.BufferGeometry,
+    options: DRACOExporterOptions
+) -> Result<DRACOEncodeRecord, str> {
+    if objectType == "Mesh" { return DRACOExporter.prepare_mesh(geometry, options) }
+    if objectType == "Points" { return DRACOExporter.prepare_points(geometry, options) }
+    return .Err("THREE.DRACOExporter: Unsupported object type.")
+}
+
+/// WASM boundary: runs the host encoder hook on a prepared record.
+pub fn DRACOExporter.encode(e: DRACOExporter, record: DRACOEncodeRecord) -> Result<Vec<u8>, str> {
+    if e.encoder is .None {
+        return .Err("THREE.DRACOExporter: required the draco_encoder to work.")
+    }
+    let f = e.encoder ?? draco_no_encoder
+    let r = f(record)
+    match r {
+        .Ok(bytes) => {
+            if bytes.len() == 0u64 {
+                return .Err("THREE.DRACOExporter: Draco encoding failed.")
+            }
+            return .Ok { value: bytes.clone() }
+        }
+        .Err(err) => return .Err(err.clone())
+    }
+}
+
+fn draco_no_encoder(record: DRACOEncodeRecord) -> Result<Vec<u8>, str> {
+    return .Err("THREE.DRACOExporter: required the draco_encoder to work.")
+}
+
+/// `parseAsync(object, options)` with a host encoder hook (prepare + encode).
+pub fn DRACOExporter.parse_async(
+    e: DRACOExporter,
+    objectType: str,
+    geometry: three.core.BufferGeometry,
+    options: DRACOExporterOptions
+) -> Result<Vec<u8>, str> {
+    let prep = DRACOExporter.prepare(objectType, geometry, options)
+    match prep {
+        .Ok(rec) => return DRACOExporter.encode(e, rec.clone())
+        .Err(err) => return .Err(err.clone())
+    }
+}
+
+/// three.js `parse()` (removed in r189): always the "replaced by parseAsync()" error.
+pub fn DRACOExporter.parse() -> Result<Vec<u8>, str> {
+    return .Err("THREE.DRACOExporter: parse() has been replaced by parseAsync().")
+}
+
 /// three.js `parseAsync( object, options )` — requires the external `draco_encoder`
 /// WASM module, which is not available in Blood. Always returns `.None`.
+/// (Use `parse_async` with `setEncoder` for the hook-based form.)
 pub fn DRACOExporter.parseAsync(geometry: three.core.BufferGeometry, options: DRACOExporterOptions) -> Option<Vec<u8>> {
     let _ = geometry
     let _ = options

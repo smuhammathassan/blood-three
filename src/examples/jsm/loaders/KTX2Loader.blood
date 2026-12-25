@@ -11,9 +11,17 @@
 ///     `transcode: Option<fn(Vec<u8>, KTX2Container, KTX2TaskConfig) -> Result<KTX2TranscodeResult, str>>`
 ///   set with `setTranscoder(f)`. Without it, Basis (vkFormat UNDEFINED) buffers
 ///   return `Err("THREE.KTX2Loader: Basis transcoding requires a transcoder hook ...")`.
-/// - Zstd supercompression (KHR_SUPERCOMPRESSION_ZSTD) needs `ZSTDDecoder` (WASM) — not
-///   ported; `createRawTexture` returns `Err` for it unless the caller pre-inflates.
-///   KHR_SUPERCOMPRESSION_NONE raw textures work fully.
+/// - Zstd supercompression (KHR_SUPERCOMPRESSION_ZSTD) needs `ZSTDDecoder` (WASM) —
+///   replaced by a host hook: `zstdDecode: Option<fn(compressed: Vec<u8>,
+///   uncompressedByteLength: u64) -> Result<Vec<u8>, str>>` set with
+///   `setZstdDecoder(f)` (Blood-only). Without the hook `createRawTexture` returns
+///   `Err("... requires the ZSTDDecoder WASM (not ported; call
+///   KTX2Loader.setZstdDecoder with a host inflate hook).")`; with it, each level is
+///   inflated and the byte count is checked against `uncompressedByteLength`.
+///   KHR_SUPERCOMPRESSION_NONE raw textures work fully without any hook.
+/// - Host-side decode hooks summary: (1) Basis transcode via `setTranscoder` /
+///   `transcode` (replaces BasisWorker + basis_transcoder WASM), (2) Zstd level
+///   inflate via `setZstdDecoder` / `zstdDecode` (replaces ZSTDDecoder WASM).
 /// - `parse` / `load` return `KTX2TextureData` (mipmaps + width/height/depth + format,
 ///   type, colorSpace, minFilter, magFilter, generateMipmaps, normalized,
 ///   premultiplyAlpha, faceCount, layerCount) as an intermediate value instead of a
@@ -185,6 +193,9 @@ pub struct KTX2Loader {
     pub lastTaskKey: str = ""
     pub hasLastTask: bool = false
     pub transcode: Option<fn(Vec<u8>, KTX2Container, KTX2TaskConfig) -> Result<KTX2TranscodeResult, str>> = .None
+    /// Host Zstd decoder hook (replaces `ZSTDDecoder` WASM): receives the compressed
+    /// level bytes and the expected uncompressed byte length, returns raw bytes.
+    pub zstdDecode: Option<fn(Vec<u8>, u64) -> Result<Vec<u8>, str>> = .None
 }
 
 pub fn KTX2Loader.new(manager: three.loaders.LoadingManager) -> KTX2Loader {
@@ -207,6 +218,15 @@ pub fn KTX2Loader.setTranscoder(
     f: fn(Vec<u8>, KTX2Container, KTX2TaskConfig) -> Result<KTX2TranscodeResult, str>
 ) {
     l.transcode = .Some(f)
+}
+
+/// `setZstdDecoder( fn )` — attaches the host Zstd inflate hook used for
+/// KHR_SUPERCOMPRESSION_ZSTD raw textures (Blood-only; replaces ZSTDDecoder WASM).
+pub fn KTX2Loader.setZstdDecoder(
+    mut l: KTX2Loader,
+    f: fn(Vec<u8>, u64) -> Result<Vec<u8>, str>
+) {
+    l.zstdDecode = .Some(f)
 }
 
 pub fn KTX2Loader.setTranscoderPath(mut l: KTX2Loader, path: str) {
@@ -435,7 +455,7 @@ fn ktx2_is_power_of_two(value: u64) -> bool {
 // Raw (non-Basis) texture path
 // ---------------------------------------------------------------------------
 
-fn ktx2_create_raw_texture(container: KTX2Container) -> Result<KTX2TextureData, str> {
+fn ktx2_create_raw_texture(container: KTX2Container, zstd: Option<fn(Vec<u8>, u64) -> Result<Vec<u8>, str>>) -> Result<KTX2TextureData, str> {
     let vk = container.vkFormat
     let fmt = ktx2_format_map(vk)
     if fmt == 0i64 {
@@ -460,7 +480,19 @@ fn ktx2_create_raw_texture(container: KTX2Container) -> Result<KTX2TextureData, 
         if container.supercompressionScheme == KTX2_KHR_SUPERCOMPRESSION_NONE {
             mipmaps.push(KTX2Mipmap { data: level.levelData.clone(), width: levelWidth, height: levelHeight, depth: mut_levelDepth })
         } else if container.supercompressionScheme == KTX2_KHR_SUPERCOMPRESSION_ZSTD {
-            return .Err("THREE.KTX2Loader: KTX2 Zstd supercompression requires the ZSTDDecoder WASM (not ported).")
+            if zstd is .None {
+                return .Err("THREE.KTX2Loader: KTX2 Zstd supercompression requires the ZSTDDecoder WASM (not ported; call KTX2Loader.setZstdDecoder with a host inflate hook).")
+            }
+            let inflate = zstd ?? ktx2_no_zstd
+            match inflate(level.levelData.clone(), level.uncompressedByteLength) {
+                .Ok(raw) => {
+                    if level.uncompressedByteLength > 0u64 && raw.len() != level.uncompressedByteLength {
+                        return .Err("THREE.KTX2Loader: Zstd hook returned ${raw.len()} bytes, expected ${level.uncompressedByteLength}.")
+                    }
+                    mipmaps.push(KTX2Mipmap { data: raw.clone(), width: levelWidth, height: levelHeight, depth: mut_levelDepth })
+                }
+                .Err(e) => { return .Err(e.clone()) }
+            }
         } else {
             return .Err("THREE.KTX2Loader: Unsupported supercompressionScheme.")
         }
@@ -524,6 +556,10 @@ pub fn KTX2Loader.create_texture_from(l: KTX2Loader, result: KTX2TranscodeResult
     tex.colorSpace = ktx2_parse_color_space(container)
     tex.premultiplyAlpha = (result.dfdFlags & KTX2_KHR_DF_FLAG_ALPHA_PREMULTIPLIED.to_u64()) != 0u64
     return tex
+}
+
+fn ktx2_no_zstd(data: Vec<u8>, uncompressed: u64) -> Result<Vec<u8>, str> {
+    return .Err("THREE.KTX2Loader: KTX2 Zstd supercompression requires the ZSTDDecoder WASM (not ported; call KTX2Loader.setZstdDecoder with a host inflate hook).")
 }
 
 fn ktx2_no_transcoder(buffer: Vec<u8>, container: KTX2Container, cfg: KTX2TaskConfig) -> Result<KTX2TranscodeResult, str> {
@@ -616,7 +652,7 @@ pub fn KTX2Loader.parse(
     let needs_transcoder = container.vkFormat == KTX2_VK_FORMAT_UNDEFINED || (is_basis_hdr && !cfg.astcHDRSupported)
     let mut_tex: Result<KTX2TextureData, str> = .Err("")
     if !needs_transcoder {
-        mut_tex = ktx2_create_raw_texture(container)
+        mut_tex = ktx2_create_raw_texture(container, l.zstdDecode)
     } else {
         KTX2Loader.init(mut l)
         let dec = l.transcode ?? ktx2_no_transcoder

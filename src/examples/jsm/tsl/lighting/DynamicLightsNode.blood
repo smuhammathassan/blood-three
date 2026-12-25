@@ -12,10 +12,11 @@
 /// Special spot lights (with a `map` / projected texture, or custom shadow) and
 /// non-batchable lights (`canBatchLight` false: lights with custom `setup` /
 /// `setupLights` overrides, or unsupported classes) fall back to the standard per-light
-/// nodes. `setLights( lights )` fills `_builtinLights` (batched light ids) and keeps
-/// the remaining lights in the regular lights list; `setupLightsNode( builder )` builds
-/// one data node per type for the lights present; `get hasLights` reports whether any
-/// batched light is active.
+/// nodes. `setLights( lights )` mirrors three.js: non-batchable lights are stored in
+/// `_builtinLights`; batchable lights are grouped by type, one data node per type is
+/// created (`_dataNodes`), and **every** data node receives its type's light ids via
+/// `setLights` (`[]` for types with no active lights this call). The full light list is
+/// returned (three.js `super.setLights( lights )` returns `this`).
 ///
 /// Port notes:
 /// - `LightsNode` base is not a node struct in this port; its state is represented by
@@ -23,10 +24,10 @@
 /// - `_lightClassToType` and `_lightTypeToDataNode` maps become the helpers
 ///   `dynamic_lights_type_for_class( classTag )` and `dynamic_lights_data_node_type(
 ///   type )`; light classes are identified by their `three.js` type string here.
-/// - `setLights` keeps the Blood convention of storing batched light ids in
-///   `_builtinLights` (returning the non-batched remainder) and also creates one data
-///   node per batched type present (`_dataNodeNodes` / `_dataNodeTypes`), matching
-///   three.js `_dataNodes`.
+/// - `_dataNodeNodes` holds each data node's `three.nodes.Node` (appended to
+///   `setupLightsNode`); `_dataNodeStructs` holds the concrete data node structs so
+///   `setLights` can feed them (`DirectionalLightDataNode` / `PointLightDataNode` /
+///   `SpotLightDataNode` / `HemisphereLightDataNode`).
 /// - `setupLightsNode( builder, base_light_nodes )` appends each data node to the base
 ///   light-node list; `hasLights` is `_builtinLights.len() > 0 || _dataNodes.size > 0`.
 namespace three.examples.tsl.lighting
@@ -45,18 +46,28 @@ pub struct DynamicLightsOptions {
 
 pub fn DynamicLightsOptions.default() -> DynamicLightsOptions { return DynamicLightsOptions {} }
 
+/// Concrete data node struct held per batched light type.
+pub enum DynamicDataNode {
+    Directional(three.examples.tsl.lighting.data.DirectionalLightDataNode)
+    Point(three.examples.tsl.lighting.data.PointLightDataNode)
+    Spot(three.examples.tsl.lighting.data.SpotLightDataNode)
+    Hemisphere(three.examples.tsl.lighting.data.HemisphereLightDataNode)
+}
+
 pub struct DynamicLightsNode {
     pub isDynamicLightsNode: bool = true
     pub maxDirectionalLights: u64 = 8u64
     pub maxPointLights: u64 = 16u64
     pub maxSpotLights: u64 = 16u64
     pub maxHemisphereLights: u64 = 4u64
+    /// Non-batchable lights (fallback per-light path), matching three.js `_builtinLights`.
     pub _builtinLights: Vec<u64> = Vec.new()
     pub _builtinTypes: Vec<i64> = Vec.new()
     pub _dataNodeIds: Vec<u64> = Vec.new()
     // `_dataNodes` map: one data node per batched light type present (type name + node).
     pub _dataNodeTypes: Vec<str> = Vec.new()
     pub _dataNodeNodes: Vec<three.nodes.Node> = Vec.new()
+    pub _dataNodeStructs: Vec<DynamicDataNode> = Vec.new()
 }
 
 /// `new DynamicLightsNode( options = {} )`.
@@ -77,61 +88,157 @@ pub fn DynamicLightsNode.new_default() -> DynamicLightsNode {
 /// `DynamicLightsNode.type` — "DynamicLightsNode".
 pub fn DynamicLightsNode.type() -> str { return "DynamicLightsNode" }
 
-/// `customCacheKey()` — capacity layout + light count.
+/// `customCacheKey()` — capacity layout + data-node type names (three.js hashes the
+/// base cache key and the sorted `_dataNodes` keys).
 pub fn DynamicLightsNode.customCacheKey(n: DynamicLightsNode) -> f64 {
     let mut_h: u64 = 2166136261u64
-    let vals: [u64; 5] = [n.maxDirectionalLights, n.maxPointLights, n.maxSpotLights, n.maxHemisphereLights, n._builtinLights.len()]
+    let vals: [u64; 4] = [n.maxDirectionalLights, n.maxPointLights, n.maxSpotLights, n.maxHemisphereLights]
     let i: u64 = 0u64
-    while i < 5u64 {
+    while i < 4u64 {
         mut_h = ((mut_h ^ vals[i]) * 16777619u64) & 0xFFFFFFFFu64
         i += 1u64
+    }
+    for k in 0..n._dataNodeTypes.len() {
+        let name = n._dataNodeTypes[k]
+        let bytes = std.bytes.of_str(name)
+        let j: u64 = 0u64
+        while j < bytes.len() {
+            mut_h = ((mut_h ^ bytes[j].to_u64()) * 16777619u64) & 0xFFFFFFFFu64
+            j += 1u64
+        }
     }
     return mut_h.to_f64()
 }
 
-/// `setLights( lights )` — batches lights whose class is a known batchable type and
-/// whose `canBatchLight( light )` is true; the rest are returned as the non-batched
-/// remainder. `classTags` are the light type strings ("DirectionalLight", ...),
-/// `batchable` the per-light `canBatchLight` result.
+/// Ensure a data node exists for type `t` with the node's configured capacity.
+priv fn dynamic_lights_ensure_data_node(mut n: DynamicLightsNode, t: i64) {
+    let type_name = dynamic_lights_data_node_type(t)
+    let has_type: bool = false
+    let k: u64 = 0u64
+    while k < n._dataNodeTypes.len() {
+        if n._dataNodeTypes[k] == type_name { has_type = true }
+        k += 1u64
+    }
+    if has_type { return }
+    let max_count = if t == DYNAMIC_LIGHT_TYPE_DIRECTIONAL { n.maxDirectionalLights }
+        else if t == DYNAMIC_LIGHT_TYPE_POINT { n.maxPointLights }
+        else if t == DYNAMIC_LIGHT_TYPE_SPOT { n.maxSpotLights }
+        else if t == DYNAMIC_LIGHT_TYPE_HEMISPHERE { n.maxHemisphereLights }
+        else { 0u64 }
+    n._dataNodeTypes.push(type_name.clone())
+    if t == DYNAMIC_LIGHT_TYPE_DIRECTIONAL {
+        let d = three.examples.tsl.lighting.data.DirectionalLightDataNode.new(max_count)
+        n._dataNodeNodes.push(d.node.clone())
+        n._dataNodeStructs.push(.Directional(d))
+    } else if t == DYNAMIC_LIGHT_TYPE_POINT {
+        let d = three.examples.tsl.lighting.data.PointLightDataNode.new(max_count)
+        n._dataNodeNodes.push(d.node.clone())
+        n._dataNodeStructs.push(.Point(d))
+    } else if t == DYNAMIC_LIGHT_TYPE_SPOT {
+        let d = three.examples.tsl.lighting.data.SpotLightDataNode.new(max_count)
+        n._dataNodeNodes.push(d.node.clone())
+        n._dataNodeStructs.push(.Spot(d))
+    } else if t == DYNAMIC_LIGHT_TYPE_HEMISPHERE {
+        let d = three.examples.tsl.lighting.data.HemisphereLightDataNode.new(max_count)
+        n._dataNodeNodes.push(d.node.clone())
+        n._dataNodeStructs.push(.Hemisphere(d))
+    } else {
+        n._dataNodeNodes.push(three.nodes.Node.new(""))
+        n._dataNodeStructs.push(.Directional(three.examples.tsl.lighting.data.DirectionalLightDataNode.new(0u64)))
+    }
+}
+
+/// `setLights( lights )` — mirrors three.js:
+/// - `canBatchLight( light ) === false` → `_builtinLights.push( light )`;
+/// - batchable lights are grouped by `_lightClassToType` type;
+/// - a data node is created for every type that has batchable lights;
+/// - every data node receives `setLights( lightsByType.get(type) || [] )`.
+/// Returns the full light list (three.js `super.setLights( lights )`).
+/// `classTags` are the light type strings ("DirectionalLight", ...), `batchable` the
+/// per-light `canBatchLight` result.
 pub fn DynamicLightsNode.setLights(mut n: DynamicLightsNode, lights: Vec<u64>, classTags: Vec<str>, batchable: Vec<bool>) -> Vec<u64> {
     n._builtinLights.clear()
-    let rest: Vec<u64> = Vec.new()
-    let mut_counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    let mut_limits: [u64; 4] = [n.maxDirectionalLights, n.maxPointLights, n.maxSpotLights, n.maxHemisphereLights]
+    n._builtinTypes.clear()
+    let dirLights: Vec<u64> = Vec.new<u64>()
+    let ptLights: Vec<u64> = Vec.new<u64>()
+    let spotLights: Vec<u64> = Vec.new<u64>()
+    let hemiLights: Vec<u64> = Vec.new<u64>()
     let i: u64 = 0u64
     while i < lights.len() {
         let t = dynamic_lights_type_for_class(classTags[i])
         let canBatch = if i < batchable.len() { batchable[i] } else { false }
         if t >= 0i64 && canBatch {
-            let ti = t.to_u64()
-            if mut_counts[ti] < mut_limits[ti] {
-                n._builtinLights.push(lights[i])
-                n._builtinTypes.push(t)
-                let type_name = dynamic_lights_data_node_type(t)
-                let has_type: bool = false
-                let k: u64 = 0u64
-                while k < n._dataNodeTypes.len() {
-                    if n._dataNodeTypes[k] == type_name { has_type = true }
-                    k += 1u64
-                }
-                if has_type == false {
-                    n._dataNodeTypes.push(type_name.clone())
-                    n._dataNodeNodes.push(dynamic_lights_create_data_node(t, mut_limits[ti]))
-                }
-                mut_counts[ti] += 1u64
-                i += 1u64
-                continue
-            }
+            if t == DYNAMIC_LIGHT_TYPE_DIRECTIONAL { dirLights.push(lights[i]) }
+            if t == DYNAMIC_LIGHT_TYPE_POINT { ptLights.push(lights[i]) }
+            if t == DYNAMIC_LIGHT_TYPE_SPOT { spotLights.push(lights[i]) }
+            if t == DYNAMIC_LIGHT_TYPE_HEMISPHERE { hemiLights.push(lights[i]) }
+        } else {
+            n._builtinLights.push(lights[i])
+            n._builtinTypes.push(t)
         }
-        rest.push(lights[i])
         i += 1u64
     }
-    return rest
+    if dirLights.len() > 0u64 { dynamic_lights_ensure_data_node(mut n, DYNAMIC_LIGHT_TYPE_DIRECTIONAL) }
+    if ptLights.len() > 0u64 { dynamic_lights_ensure_data_node(mut n, DYNAMIC_LIGHT_TYPE_POINT) }
+    if spotLights.len() > 0u64 { dynamic_lights_ensure_data_node(mut n, DYNAMIC_LIGHT_TYPE_SPOT) }
+    if hemiLights.len() > 0u64 { dynamic_lights_ensure_data_node(mut n, DYNAMIC_LIGHT_TYPE_HEMISPHERE) }
+    // dataNode.setLights( lightsByType.get( typeName ) || [] ) for every data node
+    let k: u64 = 0u64
+    while k < n._dataNodeStructs.len() {
+        let type_name = if k < n._dataNodeTypes.len() { n._dataNodeTypes[k].clone() } else { "" }
+        let ids = if type_name == "DirectionalLightDataNode" { dirLights.clone() }
+            else if type_name == "PointLightDataNode" { ptLights.clone() }
+            else if type_name == "SpotLightDataNode" { spotLights.clone() }
+            else if type_name == "HemisphereLightDataNode" { hemiLights.clone() }
+            else { Vec.new<u64>() }
+        match n._dataNodeStructs[k].clone() {
+            .Directional(d) => {
+                let _ = d.setLightsVec(ids)
+                n._dataNodeNodes[k] = d.node.clone()
+                n._dataNodeStructs[k] = .Directional(d)
+            }
+            .Point(d) => {
+                let _ = d.setLightsVec(ids)
+                n._dataNodeNodes[k] = d.node.clone()
+                n._dataNodeStructs[k] = .Point(d)
+            }
+            .Spot(d) => {
+                let _ = d.setLightsVec(ids)
+                n._dataNodeNodes[k] = d.node.clone()
+                n._dataNodeStructs[k] = .Spot(d)
+            }
+            .Hemisphere(d) => {
+                let _ = d.setLightsVec(ids)
+                n._dataNodeNodes[k] = d.node.clone()
+                n._dataNodeStructs[k] = .Hemisphere(d)
+            }
+        }
+        k += 1u64
+    }
+    return lights.clone()
 }
 
-/// `getBuiltinLights()`.
+/// `getBuiltinLights()` — the non-batchable lights kept on the per-light path.
 pub fn DynamicLightsNode.getBuiltinLights(n: DynamicLightsNode) -> Vec<u64> {
     return n._builtinLights.clone()
+}
+
+/// Light ids stored on the data node for type `t` (empty when none).
+pub fn DynamicLightsNode.getTypeLights(n: DynamicLightsNode, t: i64) -> Vec<u64> {
+    let type_name = dynamic_lights_data_node_type(t)
+    let k: u64 = 0u64
+    while k < n._dataNodeTypes.len() && k < n._dataNodeStructs.len() {
+        if n._dataNodeTypes[k] == type_name {
+            match n._dataNodeStructs[k].clone() {
+                .Directional(d) => return d._lights.clone(),
+                .Point(d) => return d._lights.clone(),
+                .Spot(d) => return d._lights.clone(),
+                .Hemisphere(d) => return d._lights.clone()
+            }
+        }
+        k += 1u64
+    }
+    return Vec.new<u64>()
 }
 
 /// `get hasLights()` — `super.hasLights || this._dataNodes.size > 0`.

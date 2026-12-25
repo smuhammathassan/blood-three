@@ -27,9 +27,21 @@
 ///   itemSize)` (stride padding stays in the array, no de-interleaving) — documented
 ///   gap; callers that need a real interleaved buffer can read `stride` from their own
 ///   decoded `DRACOGeometryData`.
-/// - `preload()`, `_initDecoder()`, `_getWorker()`, `_releaseTask()`, `debug()`,
-///   `dispose()` keep their state effects (worker pool load bookkeeping,
-///   `workerSourceURL`, `decoderPending` flag) without spawning workers.
+/// - `preload()`, `_initDecoder()` (`initDecoder`), `_getWorker()` (`getWorker`),
+///   `_releaseTask()` (`releaseTask`), `debug()`, `dispose()` are implemented as a
+///   host-side worker-pool model: `initDecoder` selects the library urls (JS fallback
+///   `dep_js` when `decoderConfig.type == "js"`, otherwise the `js` + `wasm` pair),
+///   records them in `decoderLibraries`, sets `decoderPending` (idempotent while
+///   pending), and raises the JS "WebAssembly is required when using a custom decoder
+///   paths." error when `type == "js"` with no `dep_js`; `getWorker(taskCost)` picks
+///   the least-loaded worker or grows the pool up to `workerLimit` and adds the cost;
+///   `releaseTask(index, taskCost)` subtracts it and drops idle workers while the pool
+///   exceeds `workerLimit`. No worker/Blob/URL is ever spawned.
+/// - Error callbacks: `parseWithError(buffer, onLoad, onError)`,
+///   `decodeDracoFileWithError(..., onError)` and `loadWithError(url, onLoad, host,
+///   onError)` mirror the JS `onError` path (called with the error message on hook
+///   failure or host miss); `parse` / `decodeDracoFile` / `load` are the 0-error-callback
+///   short forms. `dispose()` also clears `decoderLibraries` and the task-cache state.
 namespace three.examples.loaders
 
 pub struct DRACODecoderPaths {
@@ -90,6 +102,9 @@ pub struct DRACOLoader {
     pub workerTaskLoads: Vec<u64> = Vec.new()
     pub workerNextTaskID: u64 = 1u64
     pub workerSourceURL: str = ""
+    /// Decoder library urls selected by the last `_initDecoder()` call (JS keeps
+    /// promises in `decoderPending`; Blood records the selection and sets the flag).
+    pub decoderLibraries: Vec<str> = Vec.new()
     pub defaultAttributeIDs: DRACOAttributeIDs = DRACOAttributeIDs {}
     pub defaultAttributeTypes: DRACOAttributeTypes = DRACOAttributeTypes {}
     pub lastTaskKey: str = ""
@@ -131,7 +146,6 @@ pub fn DRACOLoader.setDecoder(mut l: DRACOLoader, f: fn(Vec<u8>, DRACOTaskConfig
 /// `setDecoderPath( path )` for a string directory (LoaderUtils.resolveURL).
 pub fn DRACOLoader.setDecoderPath(mut l: DRACOLoader, path: str) {
     l.decoderPaths.js = "${path}draco_wasm_wrapper.js"
-    l.decoderPaths.js = "${path}draco_wasm_wrapper.js"
     l.decoderPaths.wasm = "${path}draco_decoder.wasm"
     l.decoderPaths.dep_js = .Some("${path}draco_decoder.js")
 }
@@ -153,9 +167,34 @@ pub fn DRACOLoader.setWorkerLimit(mut l: DRACOLoader, worker_limit: u64) {
     l.workerLimit = worker_limit
 }
 
+/// `_initDecoder()` — selects the decoder libraries and marks the decoder pending.
+/// Returns the number of libraries selected (1 for the JS fallback `dep_js`, 2 for
+/// the WASM pair `js` + `wasm`); calling it again while `decoderPending` is true
+/// returns 0 and leaves the selection untouched (JS returns the existing promise).
+/// With `decoderConfig.type == "js"` and no `dep_js` (custom decoder paths object)
+/// three.js throws "WebAssembly is required when using a custom decoder paths.".
+pub fn DRACOLoader.initDecoder(mut l: DRACOLoader) -> Result<u64, str> {
+    if l.decoderPending { return .Ok { value: 0u64 } }
+    let useJS = l.decoderConfig.type_ == "js"
+    let libs = Vec.new<str>()
+    if useJS {
+        if l.decoderPaths.dep_js is .None {
+            return .Err("THREE.DRACOLoader: WebAssembly is required when using a custom decoder paths.")
+        }
+        let dep = match l.decoderPaths.dep_js { .Some(v) => v.clone(), .None => "".clone() }
+        libs.push(dep)
+    } else {
+        libs.push(l.decoderPaths.js.clone())
+        libs.push(l.decoderPaths.wasm.clone())
+    }
+    l.decoderLibraries = libs.clone()
+    l.decoderPending = true
+    return .Ok { value: libs.len() }
+}
+
 /// `preload()` — marks the decoder pending (no WASM/Worker to load).
 pub fn DRACOLoader.preload(mut l: DRACOLoader) {
-    l.decoderPending = true
+    let _ = DRACOLoader.initDecoder(mut l)
 }
 
 fn draco_task_config_key(cfg: DRACOTaskConfig) -> str {
@@ -202,6 +241,52 @@ pub fn DRACOLoader.createGeometry(l: DRACOLoader, geometryData: DRACOGeometryDat
     return geometry
 }
 
+/// `_getWorker( taskID, taskCost )` — picks the least-loaded worker, creating a new
+/// one while `workerTaskLoads.len() < workerLimit`, and adds `taskCost` to its load.
+/// Returns the worker index (JS returns the DRACOWorker instance).
+pub fn DRACOLoader.getWorker(mut l: DRACOLoader, taskCost: u64) -> u64 {
+    if l.workerLimit == 0u64 { l.workerLimit = 1u64 }
+    let mut_idx: u64 = 0u64
+    if l.workerTaskLoads.len() < l.workerLimit {
+        l.workerTaskLoads.push(0u64)
+        mut_idx = l.workerTaskLoads.len() - 1u64
+    } else {
+        let mut_best = l.workerTaskLoads[0u64]
+        let i: u64 = 1u64
+        while i < l.workerTaskLoads.len() {
+            if l.workerTaskLoads[i] < mut_best {
+                mut_best = l.workerTaskLoads[i]
+                mut_idx = i
+            }
+            i += 1u64
+        }
+    }
+    l.workerTaskLoads[mut_idx] += taskCost
+    return mut_idx
+}
+
+/// `_releaseTask( worker, taskID )` — removes the task cost from the worker load and
+/// drops idle workers while the pool is larger than `workerLimit`.
+pub fn DRACOLoader.releaseTask(mut l: DRACOLoader, workerIndex: u64, taskCost: u64) {
+    if workerIndex >= l.workerTaskLoads.len() { return }
+    if l.workerTaskLoads[workerIndex] >= taskCost {
+        l.workerTaskLoads[workerIndex] -= taskCost
+    } else {
+        l.workerTaskLoads[workerIndex] = 0u64
+    }
+    if l.workerTaskLoads.len() > l.workerLimit {
+        let mut_i = l.workerTaskLoads.len()
+        while mut_i > l.workerLimit {
+            if l.workerTaskLoads[mut_i - 1u64] == 0u64 {
+                let _popped = l.workerTaskLoads.pop() ?? 0u64
+                mut_i -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
 /// `decodeGeometry( buffer, taskConfig )` — runs the decoder hook synchronously.
 pub fn DRACOLoader.decodeGeometry(mut l: DRACOLoader, buffer: Vec<u8>, taskConfig: DRACOTaskConfig) -> Result<three.core.BufferGeometry, str> {
     let taskKey = draco_task_config_key(taskConfig)
@@ -218,13 +303,10 @@ pub fn DRACOLoader.decodeGeometry(mut l: DRACOLoader, buffer: Vec<u8>, taskConfi
     l.hasLastTask = true
     let taskID = l.workerNextTaskID
     l.workerNextTaskID += 1u64
-    // worker pool bookkeeping (workerTaskLoads tracks per-worker _taskLoad)
-    if l.workerTaskLoads.len() < l.workerLimit {
-        l.workerTaskLoads.push(0u64)
-    }
-    let workerIndex = l.workerTaskLoads.len() - 1u64
-    l.workerTaskLoads[workerIndex] += buffer.len()
+    let taskCost = buffer.len()
+    let workerIndex = DRACOLoader.getWorker(mut l, taskCost)
     if l.decode is .None {
+        DRACOLoader.releaseTask(mut l, workerIndex, taskCost)
         return .Err("THREE.DRACOLoader: no decoder (WASM draco3d not ported; call DRACOLoader.setDecoder with a host decode hook).")
     }
     let dec = l.decode ?? draco_no_decoder
@@ -233,13 +315,13 @@ pub fn DRACOLoader.decodeGeometry(mut l: DRACOLoader, buffer: Vec<u8>, taskConfi
         .Ok(g) => {
             let ownedG = g.clone()
             let geom = DRACOLoader.createGeometry(l, ownedG)
-            l.workerTaskLoads[workerIndex] -= l.lastTaskBufferLength
+            DRACOLoader.releaseTask(mut l, workerIndex, taskCost)
             return .Ok { value: geom }
         }
         .Err(e) => {
             let msg: str = ""
             msg.push(e)
-            l.workerTaskLoads[workerIndex] -= l.lastTaskBufferLength
+            DRACOLoader.releaseTask(mut l, workerIndex, taskCost)
             return .Err(msg)
         }
     }
@@ -257,6 +339,18 @@ pub fn DRACOLoader.decodeDracoFile(
     attributeTypes: Option<DRACOAttributeTypes>,
     vertexColorSpace: str
 ) -> Result<three.core.BufferGeometry, str> {
+    return DRACOLoader.decodeDracoFileWithError(mut l, buffer, attributeIDs, attributeTypes, vertexColorSpace, .None)
+}
+
+/// `decodeDracoFile(..., onError)` — `onError(message)` runs when decoding fails.
+pub fn DRACOLoader.decodeDracoFileWithError(
+    mut l: DRACOLoader,
+    buffer: Vec<u8>,
+    attributeIDs: Option<DRACOAttributeIDs>,
+    attributeTypes: Option<DRACOAttributeTypes>,
+    vertexColorSpace: str,
+    onError: Option<fn(str)>
+) -> Result<three.core.BufferGeometry, str> {
     let cfg = DRACOTaskConfig {}
     cfg.useUniqueIDs = attributeIDs is .Some(_)
     if attributeIDs is .Some(ids) {
@@ -270,7 +364,11 @@ pub fn DRACOLoader.decodeDracoFile(
         cfg.attributeTypes = l.defaultAttributeTypes.clone()
     }
     cfg.vertexColorSpace = vertexColorSpace.clone()
-    return DRACOLoader.decodeGeometry(mut l, buffer, cfg)
+    let r = DRACOLoader.decodeGeometry(mut l, buffer, cfg)
+    if r is .Err(e) {
+        if onError is .Some(cb) { cb(e.clone()) }
+    }
+    return r
 }
 
 /// `parse( buffer, onLoad, onError )` — decodes with SRGBColorSpace vertex colors.
@@ -279,7 +377,18 @@ pub fn DRACOLoader.parse(
     buffer: Vec<u8>,
     onLoad: Option<fn(three.core.BufferGeometry)>
 ) -> Result<three.core.BufferGeometry, str> {
-    let r = DRACOLoader.decodeDracoFile(mut l, buffer, .None, .None, three.constants.SRGBColorSpace)
+    return DRACOLoader.parseWithError(mut l, buffer, onLoad, .None)
+}
+
+/// `parse( buffer, onLoad, onError )` with the error callback (JS defaults onError to
+/// a no-op and passes it to `decodeDracoFile(...).catch(onError)`).
+pub fn DRACOLoader.parseWithError(
+    mut l: DRACOLoader,
+    buffer: Vec<u8>,
+    onLoad: Option<fn(three.core.BufferGeometry)>,
+    onError: Option<fn(str)>
+) -> Result<three.core.BufferGeometry, str> {
+    let r = DRACOLoader.decodeDracoFileWithError(mut l, buffer, .None, .None, three.constants.SRGBColorSpace, onError)
     if r is .Ok(g) {
         if onLoad is .Some(cb) { cb(g.clone()) }
     }
@@ -293,18 +402,36 @@ pub fn DRACOLoader.load(
     onLoad: Option<fn(three.core.BufferGeometry)>,
     host: Option<fn(str) -> Option<Vec<u8>>>
 ) -> Result<three.core.BufferGeometry, str> {
+    return DRACOLoader.loadWithError(mut l, url, onLoad, host, .None)
+}
+
+/// `load( url, onLoad, onProgress, onError )` — `host` supplies the file bytes.
+pub fn DRACOLoader.loadWithError(
+    mut l: DRACOLoader,
+    url: str,
+    onLoad: Option<fn(three.core.BufferGeometry)>,
+    host: Option<fn(str) -> Option<Vec<u8>>>,
+    onError: Option<fn(str)>
+) -> Result<three.core.BufferGeometry, str> {
     let joined = "${l.loader.path}$url"
     let resolved = l.loader.manager.resolveURL(joined)
     l.loader.manager.itemStart(resolved)
     if host is .Some(h) {
         let got = h(resolved)
         if got is .Some(bytes) {
-            let r = DRACOLoader.parse(mut l, bytes, onLoad)
+            let r = DRACOLoader.parseWithError(mut l, bytes, onLoad, onError)
             if r is .Ok(_) {
                 l.loader.manager.itemEnd(resolved)
                 return r
             }
+            if r is .Err(e) {
+                if onError is .Some(cb) { cb(e.clone()) }
+            }
+        } else {
+            if onError is .Some(cb) { cb("THREE.DRACOLoader: load failed for ${resolved}") }
         }
+    } else {
+        if onError is .Some(cb) { cb("THREE.DRACOLoader: load failed for ${resolved}") }
     }
     l.loader.manager.itemError(resolved)
     l.loader.manager.itemEnd(resolved)
@@ -316,6 +443,10 @@ pub fn DRACOLoader.dispose(mut l: DRACOLoader) {
     l.workerTaskLoads = Vec.new()
     l.workerSourceURL = ""
     l.decoderPending = false
+    l.decoderLibraries = Vec.new()
+    l.hasLastTask = false
+    l.lastTaskKey = ""
+    l.lastTaskBufferLength = 0u64
 }
 
 /// `debug()` — returns the per-worker task loads (three.js logs them).
