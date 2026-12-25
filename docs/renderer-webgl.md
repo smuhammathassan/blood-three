@@ -383,8 +383,13 @@ WebGL renderer layer is:
   2. `copyTextureToTexture( srcTextureId, dstTextureId )` for `accumulate` resolve→history
      and previous-depth/normal copies (a `copyTexSubImage2D` / `blitFramebuffer` path;
      only the WebGL-fallback backend has `copyTextureToTexture`, the recording pipeline
-     has none). Until then the previous normal/depth nodes stay bound to the current
-     textures and the host must copy.
+     has none). The previous-normal / previous-depth nodes are bound to distinct previous
+     textures (TemporalReprojectNode ids: history 1/2, resolve 3/4, previous depth 5,
+     previous normal 6; DenoiseNode targets get consecutive ids from `dn_with_ids`), so
+     the planned copies are never self-copies — until a renderer copy exists the host
+     must execute them. Note `DenoiseNode.updateBefore(w, h)` runs with no camera
+     (jitter/view-height/footprint/previous-matrix updates are skipped); use
+     `updateBeforeWithCamera` when a camera snapshot is available.
   3. Renderer-state save/restore (`RendererUtils.resetRendererState` /
      `restoreRendererState`) and per-pass `setRenderTarget` / viewport around the plan.
   Adding this is a new renderer feature (not a minimal hook), so the pipeline was left

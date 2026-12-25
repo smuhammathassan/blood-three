@@ -212,7 +212,34 @@ pub fn temporal_reproject_rt_default() -> three.core.RenderTarget {
     opts.depthBuffer = false
     opts.type = .Some(three.constants.HalfFloatType)
     opts.count = 2u64
-    return three.core.RenderTarget.new(1.0, 1.0, opts)
+    return tr_with_ids(three.core.RenderTarget.new(1.0, 1.0, opts), 1u64)
+}
+
+/// Assign consecutive texture ids starting at `base` to a target's texture slots
+/// (same idea as DenoiseNode's `dn_with_ids`: RenderTarget.new leaves them 0, which
+/// would make every pass/copy plan report the same id).
+pub fn tr_with_ids(move rt: three.core.RenderTarget, base: u64) -> three.core.RenderTarget {
+    let i = 0u64
+    while i < rt.textures.len() {
+        rt.textures[i] = base + i
+        i += 1u64
+    }
+    return rt.clone()
+}
+
+/// Fixed texture-id layout of one TemporalReprojectNode (unique per role):
+/// history 1/2, resolve 3/4, previous depth 5, previous normal 6.
+pub const TR_HISTORY_TEX_BASE: u64 = 1u64
+pub const TR_RESOLVE_TEX_BASE: u64 = 3u64
+pub const TR_PREV_DEPTH_TEX_ID: u64 = 5u64
+pub const TR_PREV_NORMAL_TEX_ID: u64 = 6u64
+
+/// `texture.clone()`: a distinct Texture (fresh id) copying name/format/source of `src`.
+pub fn tr_clone_tex(src: three.textures.Texture, id: u64) -> three.textures.Texture {
+    let t = three.textures.Texture.default()
+    t.to_copy(src)
+    t.id = id
+    return t
 }
 
 /// `new TemporalReprojectNode( beautyNode, depthNode, normalNode, velocityNode, camera, options = {} )`.
@@ -244,14 +271,16 @@ pub fn TemporalReprojectNode.new(beautyNode: three.nodes.Node, depthNode: three.
         previousCameraViewMatrix: mat.clone(),
         previousCameraProjectionMatrix: mat.clone(),
         previousCameraProjectionMatrixInverse: mat.clone(),
-        cameraWorldPosition: three.nodes.uniform(.Vec3(three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }), "vec3")
+        cameraWorldPosition: three.nodes.uniform(.Vec3(three.math.Vector3 { x: 0.0, y: 0.0, z: 0.0 }), "vec3"),
+        _historyRenderTarget: temporal_reproject_rt_default(),
+        _resolveRenderTarget: tr_with_ids(temporal_reproject_rt_default(), TR_RESOLVE_TEX_BASE)
     }
     // JS constructor: _historyTextureNode = texture( historyTarget.textures[0] ),
     // _historyFrameWeightNode = texture( historyTarget.textures[1] ),
     // _previousNormalTexture = normalNode.value.clone(), _previousNormalNode =
     // texture( _previousNormalTexture ), then _syncHistoryTextureBinding().
     let prevDepth = three.textures.Texture.default()
-    prevDepth.id = 0u64
+    prevDepth.id = TR_PREV_DEPTH_TEX_ID
     prevDepth.name = "Reprojection / Previous Depth"
     prevDepth.isRenderTargetTexture = true
     prevDepth.format = three.constants.DepthFormat
@@ -265,11 +294,14 @@ pub fn TemporalReprojectNode.new(beautyNode: three.nodes.Node, depthNode: three.
     mutDepthNode.sync()
     n._previousDepthNode = mutDepthNode
 
+    // JS `_previousNormalTexture = normalNode.value.clone()`: a DISTINCT texture (not the
+    // current normal texture), so the normal -> previous copy is not a self-copy and the
+    // previous-normal feedback samples last frame's normals.
     let prevNormal = match tr_node_texture(normalNode.clone()) {
-        .Some(nt) => nt.clone(),
+        .Some(nt) => tr_clone_tex(nt, TR_PREV_NORMAL_TEX_ID),
         .None => {
             let d = three.textures.Texture.default()
-            d.id = 0u64
+            d.id = TR_PREV_NORMAL_TEX_ID
             d.name = "Reprojection / Previous Normal"
             d.isRenderTargetTexture = true
             d.generateMipmaps = false
@@ -460,10 +492,10 @@ pub fn TemporalReprojectNode.updateBefore(mut n: TemporalReprojectNode, width: f
     let swapped = false
     if needsRestart {
         plan.needsRestart = true
-        // previous normal texture := clone of the current normal texture
+        // previous normal texture := clone of the current normal texture (distinct id)
         let prev = match tr_node_texture(n.normalNode.clone()) {
-            .Some(nt) => nt.clone(),
-            .None => tr_rt_texture(0u64, "Reprojection / Previous Normal", width, height, three.constants.RGBAFormat)
+            .Some(nt) => tr_clone_tex(nt, TR_PREV_NORMAL_TEX_ID),
+            .None => tr_rt_texture(TR_PREV_NORMAL_TEX_ID, "Reprojection / Previous Normal", width, height, three.constants.RGBAFormat)
         }
         n._previousNormalTexture = .Some(prev.clone())
         let mutPN = n._previousNormalNode.clone()
@@ -551,29 +583,8 @@ pub fn TemporalReprojectNode.updateBefore(mut n: TemporalReprojectNode, width: f
     }
     n._reprojection = rp
 
-    // copyTextureToTexture( normalNode.value, _previousNormalTexture )
-    plan.copyNormalToPrevious = true
-    n.previousNormalCopies += 1u64
-    match tr_node_texture(n.normalNode.clone()) {
-        .Some(nt) => {
-            let srcId = nt.id
-            n._previousNormalTexture = .Some(nt.clone())
-            let mutPN2 = n._previousNormalNode.clone()
-            mutPN2.value = .Some(nt)
-            mutPN2.sync()
-            n._previousNormalNode = mutPN2
-            let dstId = match n._previousNormalTexture.clone() { .Some(t) => t.id, .None => 0u64 }
-            plan.copies.push(TemporalReprojectTextureCopy {
-                kind: "normalToPrevious",
-                srcTexture: srcId,
-                dstTexture: dstId,
-                srcTargetKind: "input",
-                dstTargetKind: "previousNormal"
-            })
-        }
-        .None => {}
-    }
-    // copyTextureToTexture( depthNode.value, _previousDepthTexture ) (Reprojection.update)
+    // Reprojection.update: copyTextureToTexture( depthNode.value, _previousDepthTexture )
+    // (JS runs the depth copy before the normal copy).
     plan.copyDepthToPrevious = true
     n.previousDepthCopies += 1u64
     let depthSrcId = match tr_node_texture(n.depthNode.clone()) { .Some(dt) => dt.id, .None => 0u64 }
@@ -584,6 +595,25 @@ pub fn TemporalReprojectNode.updateBefore(mut n: TemporalReprojectNode, width: f
         srcTargetKind: "input",
         dstTargetKind: "previousDepth"
     })
+    // copyTextureToTexture( normalNode.value, _previousNormalTexture ): dst is the
+    // distinct previous-normal texture (bound to `_previousNormalNode`), never the
+    // current normal texture and never reassigned here.
+    plan.copyNormalToPrevious = true
+    n.previousNormalCopies += 1u64
+    match tr_node_texture(n.normalNode.clone()) {
+        .Some(nt) => {
+            let srcId = nt.id
+            let dstId = match n._previousNormalTexture.clone() { .Some(t) => t.id, .None => TR_PREV_NORMAL_TEX_ID }
+            plan.copies.push(TemporalReprojectTextureCopy {
+                kind: "normalToPrevious",
+                srcTexture: srcId,
+                dstTexture: dstId,
+                srcTargetKind: "input",
+                dstTargetKind: "previousNormal"
+            })
+        }
+        .None => {}
+    }
     return plan
 }
 

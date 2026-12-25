@@ -945,8 +945,12 @@ Status by area, with the remaining partial ports called out:
   normal→previous, depth→previous), and `DenoisePassPlan.passes`
   (`DenoiseQuadPass`: temporal/prepare/filter/resolve, target kind, colour/aux
   texture ids, `step`, `final`, `direct`, `blurDeviation`) with `lastPlan` and
-  pass counters. Render-target texture ids are now unique per target (ping-pong and
-  history swaps are observable). The quad draws / texture copies themselves remain
+  pass counters. `DenoiseNode` assigns unique non-zero texture ids per render target
+  (`dn_with_ids`), so ping-pong and history swaps are observable; `TemporalReprojectNode`
+  now does the same (history 1/2, resolve 3/4, previous depth 5, previous normal 6 —
+  unique per node role, so history ≠ resolve and the normal→previous copy writes to a
+  distinct previous-normal texture, never onto the current normal). The quad draws /
+  texture copies themselves remain
   host-driven: Blood has no working display quad-pass executor (see
   [renderer-webgl.md](renderer-webgl.md) "Display-node quad passes" for the exact
   renderer API needed).
