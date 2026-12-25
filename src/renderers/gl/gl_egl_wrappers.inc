@@ -81,29 +81,6 @@ void gl_blitFramebuffer(GlContext ctx, int32_t src_x0, int32_t src_y0, int32_t s
     if (gl_api.glBlitFramebuffer) gl_api.glBlitFramebuffer((GLint)src_x0, (GLint)src_y0, (GLint)src_x1, (GLint)src_y1, (GLint)dst_x0, (GLint)dst_y0, (GLint)dst_x1, (GLint)dst_y1, (GLint)mask, (GLint)filter);
 }
 
-void gl_bufferDataSize(GlContext ctx, int32_t target, int64_t size, int32_t usage) {
-    if (!gl_backend_active_real()) { gl_stub_bufferDataSize(ctx, target, size, usage); return; }
-    if (gl_api.glBufferDataSize) gl_api.glBufferDataSize((GLint)target, (int64_t)size, (GLint)usage);
-}
-
-uint64_t gl_canvas(GlContext ctx) {
-    if (!gl_backend_active_real()) return (uint64_t)gl_stub_canvas(ctx);
-    if (!gl_api.glCanvas) return (uint64_t)0;
-    return (uint64_t)gl_api.glCanvas();
-}
-
-int32_t gl_canvasHeight(GlContext ctx) {
-    if (!gl_backend_active_real()) return (int32_t)gl_stub_canvasHeight(ctx);
-    if (!gl_api.glCanvasHeight) return (int32_t)0;
-    return (int32_t)gl_api.glCanvasHeight();
-}
-
-int32_t gl_canvasWidth(GlContext ctx) {
-    if (!gl_backend_active_real()) return (int32_t)gl_stub_canvasWidth(ctx);
-    if (!gl_api.glCanvasWidth) return (int32_t)0;
-    return (int32_t)gl_api.glCanvasWidth();
-}
-
 void gl_clear(GlContext ctx, int32_t mask) {
     if (!gl_backend_active_real()) { gl_stub_clear(ctx, mask); return; }
     if (gl_api.glClear) gl_api.glClear((GLint)mask);
@@ -136,7 +113,7 @@ void gl_clearColor(GlContext ctx, double red, double green, double blue, double 
 
 void gl_clearDepth(GlContext ctx, double depth) {
     if (!gl_backend_active_real()) { gl_stub_clearDepth(ctx, depth); return; }
-    if (gl_api.glClearDepth) gl_api.glClearDepth((GLfloat)depth);
+    if (gl_api.glClearDepth) gl_api.glClearDepth((double)depth);
 }
 
 void gl_clearStencil(GlContext ctx, int32_t s) {
@@ -357,24 +334,6 @@ int32_t gl_getError(GlContext ctx) {
     return (int32_t)gl_api.glGetError();
 }
 
-int64_t gl_getProgramParameter(GlContext ctx, uint64_t program, int32_t pname) {
-    if (!gl_backend_active_real()) return (int64_t)gl_stub_getProgramParameter(ctx, program, pname);
-    if (!gl_api.glGetProgramParameter) return (int64_t)0;
-    return (int64_t)gl_api.glGetProgramParameter((GLuint)program, (GLint)pname);
-}
-
-int64_t gl_getShaderParameter(GlContext ctx, uint64_t shader, int32_t pname) {
-    if (!gl_backend_active_real()) return (int64_t)gl_stub_getShaderParameter(ctx, shader, pname);
-    if (!gl_api.glGetShaderParameter) return (int64_t)0;
-    return (int64_t)gl_api.glGetShaderParameter((GLuint)shader, (GLint)pname);
-}
-
-int32_t gl_isContextLost(GlContext ctx) {
-    if (!gl_backend_active_real()) return (int32_t)gl_stub_isContextLost(ctx);
-    if (!gl_api.glIsContextLost) return (int32_t)0;
-    return (int32_t)gl_api.glIsContextLost();
-}
-
 void gl_lineWidth(GlContext ctx, double width) {
     if (!gl_backend_active_real()) { gl_stub_lineWidth(ctx, width); return; }
     if (gl_api.glLineWidth) gl_api.glLineWidth((GLfloat)width);
@@ -470,19 +429,9 @@ void gl_uniform1f(GlContext ctx, uint64_t location, double x) {
     if (gl_api.glUniform1f) gl_api.glUniform1f((GLint)(int32_t)(location - 1u), (GLfloat)x);
 }
 
-void gl_uniform1fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform1fv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform1fv) gl_api.glUniform1fv((GLint)(int32_t)(location - 1u), (const GLfloat*)v);
-}
-
 void gl_uniform1i(GlContext ctx, uint64_t location, int32_t x) {
     if (!gl_backend_active_real()) { gl_stub_uniform1i(ctx, location, x); return; }
     if (gl_api.glUniform1i) gl_api.glUniform1i((GLint)(int32_t)(location - 1u), (GLint)x);
-}
-
-void gl_uniform1iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform1iv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform1iv) gl_api.glUniform1iv((GLint)(int32_t)(location - 1u), (const GLint*)v);
 }
 
 void gl_uniform1ui(GlContext ctx, uint64_t location, uint32_t v) {
@@ -490,19 +439,9 @@ void gl_uniform1ui(GlContext ctx, uint64_t location, uint32_t v) {
     if (gl_api.glUniform1ui) gl_api.glUniform1ui((GLint)(int32_t)(location - 1u), (GLuint)v);
 }
 
-void gl_uniform1uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform1uiv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform1uiv) gl_api.glUniform1uiv((GLint)(int32_t)(location - 1u), (const GLuint*)v);
-}
-
 void gl_uniform2f(GlContext ctx, uint64_t location, double x, double y) {
     if (!gl_backend_active_real()) { gl_stub_uniform2f(ctx, location, x, y); return; }
     if (gl_api.glUniform2f) gl_api.glUniform2f((GLint)(int32_t)(location - 1u), (GLfloat)x, (GLfloat)y);
-}
-
-void gl_uniform2fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform2fv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform2fv) gl_api.glUniform2fv((GLint)(int32_t)(location - 1u), (const GLfloat*)v);
 }
 
 void gl_uniform2i(GlContext ctx, uint64_t location, int32_t x, int32_t y) {
@@ -510,19 +449,9 @@ void gl_uniform2i(GlContext ctx, uint64_t location, int32_t x, int32_t y) {
     if (gl_api.glUniform2i) gl_api.glUniform2i((GLint)(int32_t)(location - 1u), (GLint)x, (GLint)y);
 }
 
-void gl_uniform2iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform2iv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform2iv) gl_api.glUniform2iv((GLint)(int32_t)(location - 1u), (const GLint*)v);
-}
-
 void gl_uniform2ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y) {
     if (!gl_backend_active_real()) { gl_stub_uniform2ui(ctx, location, x, y); return; }
     if (gl_api.glUniform2ui) gl_api.glUniform2ui((GLint)(int32_t)(location - 1u), (GLuint)x, (GLuint)y);
-}
-
-void gl_uniform2uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform2uiv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform2uiv) gl_api.glUniform2uiv((GLint)(int32_t)(location - 1u), (const GLuint*)v);
 }
 
 void gl_uniform3f(GlContext ctx, uint64_t location, double x, double y, double z) {
@@ -530,19 +459,9 @@ void gl_uniform3f(GlContext ctx, uint64_t location, double x, double y, double z
     if (gl_api.glUniform3f) gl_api.glUniform3f((GLint)(int32_t)(location - 1u), (GLfloat)x, (GLfloat)y, (GLfloat)z);
 }
 
-void gl_uniform3fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform3fv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform3fv) gl_api.glUniform3fv((GLint)(int32_t)(location - 1u), (const GLfloat*)v);
-}
-
 void gl_uniform3i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z) {
     if (!gl_backend_active_real()) { gl_stub_uniform3i(ctx, location, x, y, z); return; }
     if (gl_api.glUniform3i) gl_api.glUniform3i((GLint)(int32_t)(location - 1u), (GLint)x, (GLint)y, (GLint)z);
-}
-
-void gl_uniform3iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform3iv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform3iv) gl_api.glUniform3iv((GLint)(int32_t)(location - 1u), (const GLint*)v);
 }
 
 void gl_uniform3ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z) {
@@ -550,19 +469,9 @@ void gl_uniform3ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uin
     if (gl_api.glUniform3ui) gl_api.glUniform3ui((GLint)(int32_t)(location - 1u), (GLuint)x, (GLuint)y, (GLuint)z);
 }
 
-void gl_uniform3uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform3uiv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform3uiv) gl_api.glUniform3uiv((GLint)(int32_t)(location - 1u), (const GLuint*)v);
-}
-
 void gl_uniform4f(GlContext ctx, uint64_t location, double x, double y, double z, double w) {
     if (!gl_backend_active_real()) { gl_stub_uniform4f(ctx, location, x, y, z, w); return; }
     if (gl_api.glUniform4f) gl_api.glUniform4f((GLint)(int32_t)(location - 1u), (GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w);
-}
-
-void gl_uniform4fv(GlContext ctx, uint64_t location, float* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform4fv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform4fv) gl_api.glUniform4fv((GLint)(int32_t)(location - 1u), (const GLfloat*)v);
 }
 
 void gl_uniform4i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_t z, int32_t w) {
@@ -570,39 +479,14 @@ void gl_uniform4i(GlContext ctx, uint64_t location, int32_t x, int32_t y, int32_
     if (gl_api.glUniform4i) gl_api.glUniform4i((GLint)(int32_t)(location - 1u), (GLint)x, (GLint)y, (GLint)z, (GLint)w);
 }
 
-void gl_uniform4iv(GlContext ctx, uint64_t location, int32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform4iv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform4iv) gl_api.glUniform4iv((GLint)(int32_t)(location - 1u), (const GLint*)v);
-}
-
 void gl_uniform4ui(GlContext ctx, uint64_t location, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
     if (!gl_backend_active_real()) { gl_stub_uniform4ui(ctx, location, x, y, z, w); return; }
     if (gl_api.glUniform4ui) gl_api.glUniform4ui((GLint)(int32_t)(location - 1u), (GLuint)x, (GLuint)y, (GLuint)z, (GLuint)w);
 }
 
-void gl_uniform4uiv(GlContext ctx, uint64_t location, uint32_t* v, size_t v_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniform4uiv(ctx, location, v, v_len); return; }
-    if (gl_api.glUniform4uiv) gl_api.glUniform4uiv((GLint)(int32_t)(location - 1u), (const GLuint*)v);
-}
-
 void gl_uniformBlockBinding(GlContext ctx, uint64_t program, int32_t block_index, int32_t block_binding) {
     if (!gl_backend_active_real()) { gl_stub_uniformBlockBinding(ctx, program, block_index, block_binding); return; }
     if (gl_api.glUniformBlockBinding) gl_api.glUniformBlockBinding((GLuint)program, (GLint)block_index, (GLint)block_binding);
-}
-
-void gl_uniformMatrix2fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniformMatrix2fv(ctx, location, transpose, value, value_len); return; }
-    if (gl_api.glUniformMatrix2fv) gl_api.glUniformMatrix2fv((GLint)(int32_t)(location - 1u), (GLboolean)transpose, (const GLfloat*)value);
-}
-
-void gl_uniformMatrix3fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniformMatrix3fv(ctx, location, transpose, value, value_len); return; }
-    if (gl_api.glUniformMatrix3fv) gl_api.glUniformMatrix3fv((GLint)(int32_t)(location - 1u), (GLboolean)transpose, (const GLfloat*)value);
-}
-
-void gl_uniformMatrix4fv(GlContext ctx, uint64_t location, int32_t transpose, float* value, size_t value_len) {
-    if (!gl_backend_active_real()) { gl_stub_uniformMatrix4fv(ctx, location, transpose, value, value_len); return; }
-    if (gl_api.glUniformMatrix4fv) gl_api.glUniformMatrix4fv((GLint)(int32_t)(location - 1u), (GLboolean)transpose, (const GLfloat*)value);
 }
 
 void gl_useProgram(GlContext ctx, uint64_t program) {

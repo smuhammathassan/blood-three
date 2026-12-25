@@ -19,18 +19,14 @@
     X(void, glBlendFuncSeparate, (GLint a0, GLint a1, GLint a2, GLint a3)) \
     X(void, glBlitFramebuffer, (GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLint a8, GLint a9)) \
     X(void, glBufferData, (GLenum a0, GLsizeiptr a1, const void* a2, GLenum a3)) \
-    X(void, glBufferDataSize, (GLint a0, GLsizeiptr a1, GLint a2)) \
     X(void, glBufferSubData, (GLenum a0, GLintptr a1, GLsizeiptr a2, const void* a3)) \
-    X(GLuint, glCanvas, (void)) \
-    X(GLint, glCanvasHeight, (void)) \
-    X(GLint, glCanvasWidth, (void)) \
     X(void, glClear, (GLint a0)) \
     X(void, glClearBufferfi, (GLint a0, GLint a1, GLfloat a2, GLint a3)) \
     X(void, glClearBufferfv, (GLint a0, GLint a1, const GLfloat* a2)) \
     X(void, glClearBufferiv, (GLint a0, GLint a1, const GLint* a2)) \
     X(void, glClearBufferuiv, (GLint a0, GLint a1, const GLuint* a2)) \
     X(void, glClearColor, (GLfloat a0, GLfloat a1, GLfloat a2, GLfloat a3)) \
-    X(void, glClearDepth, (GLfloat a0)) \
+    X(void, glClearDepth, (GLdouble a0)) \
     X(void, glClearStencil, (GLint a0)) \
     X(GLenum, glClientWaitSync, (void* a0, GLbitfield a1, uint64_t a2)) \
     X(void, glClipControl, (GLenum a0, GLenum a1)) \
@@ -92,12 +88,10 @@
     X(void, glGetFloatv, (GLenum a0, GLfloat* a1)) \
     X(void, glGetIntegerv, (GLenum a0, GLint* a1)) \
     X(void, glGetProgramInfoLog, (GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3)) \
-    X(int64_t, glGetProgramParameter, (GLuint a0, GLint a1)) \
     X(void, glGetProgramiv, (GLuint a0, GLenum a1, GLint* a2)) \
     X(void, glGetQueryObjectiv, (GLuint a0, GLenum a1, GLint* a2)) \
     X(void, glGetQueryObjectuiv, (GLuint a0, GLenum a1, GLuint* a2)) \
     X(void, glGetShaderInfoLog, (GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3)) \
-    X(int64_t, glGetShaderParameter, (GLuint a0, GLint a1)) \
     X(void, glGetShaderPrecisionFormat, (GLenum a0, GLenum a1, GLint* a2, GLint* a3)) \
     X(void, glGetShaderSource, (GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3)) \
     X(void, glGetShaderiv, (GLuint a0, GLenum a1, GLint* a2)) \
@@ -106,7 +100,6 @@
     X(GLuint, glGetUniformBlockIndex, (GLuint a0, const GLchar* a1)) \
     X(GLint, glGetUniformLocation, (GLuint a0, const GLchar* a1)) \
     X(void, glInvalidateFramebuffer, (GLenum a0, GLsizei a1, const GLenum* a2)) \
-    X(GLint, glIsContextLost, (void)) \
     X(void, glLineWidth, (GLfloat a0)) \
     X(void, glLinkProgram, (GLuint a0)) \
     X(void, glMultiDrawArrays, (GLenum a0, const GLint* a1, const GLsizei* a2, GLsizei a3)) \
@@ -132,33 +125,33 @@
     X(void, glTexSubImage3D, (GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLint a8, GLint a9, const void* a10)) \
     X(void, glTransformFeedbackVaryings, (GLuint a0, GLsizei a1, const GLchar* const* a2, GLenum a3)) \
     X(void, glUniform1f, (GLint a0, GLfloat a1)) \
-    X(void, glUniform1fv, (GLint a0, const GLfloat* a1)) \
+    X(void, glUniform1fv, (GLint a0, GLsizei a1, const GLfloat* a2)) \
     X(void, glUniform1i, (GLint a0, GLint a1)) \
-    X(void, glUniform1iv, (GLint a0, const GLint* a1)) \
+    X(void, glUniform1iv, (GLint a0, GLsizei a1, const GLint* a2)) \
     X(void, glUniform1ui, (GLint a0, GLuint a1)) \
-    X(void, glUniform1uiv, (GLint a0, const GLuint* a1)) \
+    X(void, glUniform1uiv, (GLint a0, GLsizei a1, const GLuint* a2)) \
     X(void, glUniform2f, (GLint a0, GLfloat a1, GLfloat a2)) \
-    X(void, glUniform2fv, (GLint a0, const GLfloat* a1)) \
+    X(void, glUniform2fv, (GLint a0, GLsizei a1, const GLfloat* a2)) \
     X(void, glUniform2i, (GLint a0, GLint a1, GLint a2)) \
-    X(void, glUniform2iv, (GLint a0, const GLint* a1)) \
+    X(void, glUniform2iv, (GLint a0, GLsizei a1, const GLint* a2)) \
     X(void, glUniform2ui, (GLint a0, GLuint a1, GLuint a2)) \
-    X(void, glUniform2uiv, (GLint a0, const GLuint* a1)) \
+    X(void, glUniform2uiv, (GLint a0, GLsizei a1, const GLuint* a2)) \
     X(void, glUniform3f, (GLint a0, GLfloat a1, GLfloat a2, GLfloat a3)) \
-    X(void, glUniform3fv, (GLint a0, const GLfloat* a1)) \
+    X(void, glUniform3fv, (GLint a0, GLsizei a1, const GLfloat* a2)) \
     X(void, glUniform3i, (GLint a0, GLint a1, GLint a2, GLint a3)) \
-    X(void, glUniform3iv, (GLint a0, const GLint* a1)) \
+    X(void, glUniform3iv, (GLint a0, GLsizei a1, const GLint* a2)) \
     X(void, glUniform3ui, (GLint a0, GLuint a1, GLuint a2, GLuint a3)) \
-    X(void, glUniform3uiv, (GLint a0, const GLuint* a1)) \
+    X(void, glUniform3uiv, (GLint a0, GLsizei a1, const GLuint* a2)) \
     X(void, glUniform4f, (GLint a0, GLfloat a1, GLfloat a2, GLfloat a3, GLfloat a4)) \
-    X(void, glUniform4fv, (GLint a0, const GLfloat* a1)) \
+    X(void, glUniform4fv, (GLint a0, GLsizei a1, const GLfloat* a2)) \
     X(void, glUniform4i, (GLint a0, GLint a1, GLint a2, GLint a3, GLint a4)) \
-    X(void, glUniform4iv, (GLint a0, const GLint* a1)) \
+    X(void, glUniform4iv, (GLint a0, GLsizei a1, const GLint* a2)) \
     X(void, glUniform4ui, (GLint a0, GLuint a1, GLuint a2, GLuint a3, GLuint a4)) \
-    X(void, glUniform4uiv, (GLint a0, const GLuint* a1)) \
+    X(void, glUniform4uiv, (GLint a0, GLsizei a1, const GLuint* a2)) \
     X(void, glUniformBlockBinding, (GLuint a0, GLint a1, GLint a2)) \
-    X(void, glUniformMatrix2fv, (GLint a0, GLboolean a1, const GLfloat* a2)) \
-    X(void, glUniformMatrix3fv, (GLint a0, GLboolean a1, const GLfloat* a2)) \
-    X(void, glUniformMatrix4fv, (GLint a0, GLboolean a1, const GLfloat* a2)) \
+    X(void, glUniformMatrix2fv, (GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)) \
+    X(void, glUniformMatrix3fv, (GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)) \
+    X(void, glUniformMatrix4fv, (GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)) \
     X(void, glUseProgram, (GLuint a0)) \
     X(void, glVertexAttrib1fv, (GLint a0, const GLfloat* a1)) \
     X(void, glVertexAttrib2fv, (GLint a0, const GLfloat* a1)) \
@@ -188,18 +181,14 @@ typedef struct GlApi {
     void (*glBlendFuncSeparate)(GLint a0, GLint a1, GLint a2, GLint a3);
     void (*glBlitFramebuffer)(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLint a8, GLint a9);
     void (*glBufferData)(GLenum a0, GLsizeiptr a1, const void* a2, GLenum a3);
-    void (*glBufferDataSize)(GLint a0, GLsizeiptr a1, GLint a2);
     void (*glBufferSubData)(GLenum a0, GLintptr a1, GLsizeiptr a2, const void* a3);
-    GLuint (*glCanvas)(void);
-    GLint (*glCanvasHeight)(void);
-    GLint (*glCanvasWidth)(void);
     void (*glClear)(GLint a0);
     void (*glClearBufferfi)(GLint a0, GLint a1, GLfloat a2, GLint a3);
     void (*glClearBufferfv)(GLint a0, GLint a1, const GLfloat* a2);
     void (*glClearBufferiv)(GLint a0, GLint a1, const GLint* a2);
     void (*glClearBufferuiv)(GLint a0, GLint a1, const GLuint* a2);
     void (*glClearColor)(GLfloat a0, GLfloat a1, GLfloat a2, GLfloat a3);
-    void (*glClearDepth)(GLfloat a0);
+    void (*glClearDepth)(GLdouble a0);
     void (*glClearStencil)(GLint a0);
     GLenum (*glClientWaitSync)(void* a0, GLbitfield a1, uint64_t a2);
     void (*glClipControl)(GLenum a0, GLenum a1);
@@ -261,12 +250,10 @@ typedef struct GlApi {
     void (*glGetFloatv)(GLenum a0, GLfloat* a1);
     void (*glGetIntegerv)(GLenum a0, GLint* a1);
     void (*glGetProgramInfoLog)(GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3);
-    int64_t (*glGetProgramParameter)(GLuint a0, GLint a1);
     void (*glGetProgramiv)(GLuint a0, GLenum a1, GLint* a2);
     void (*glGetQueryObjectiv)(GLuint a0, GLenum a1, GLint* a2);
     void (*glGetQueryObjectuiv)(GLuint a0, GLenum a1, GLuint* a2);
     void (*glGetShaderInfoLog)(GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3);
-    int64_t (*glGetShaderParameter)(GLuint a0, GLint a1);
     void (*glGetShaderPrecisionFormat)(GLenum a0, GLenum a1, GLint* a2, GLint* a3);
     void (*glGetShaderSource)(GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3);
     void (*glGetShaderiv)(GLuint a0, GLenum a1, GLint* a2);
@@ -275,7 +262,6 @@ typedef struct GlApi {
     GLuint (*glGetUniformBlockIndex)(GLuint a0, const GLchar* a1);
     GLint (*glGetUniformLocation)(GLuint a0, const GLchar* a1);
     void (*glInvalidateFramebuffer)(GLenum a0, GLsizei a1, const GLenum* a2);
-    GLint (*glIsContextLost)(void);
     void (*glLineWidth)(GLfloat a0);
     void (*glLinkProgram)(GLuint a0);
     void (*glMultiDrawArrays)(GLenum a0, const GLint* a1, const GLsizei* a2, GLsizei a3);
@@ -301,33 +287,33 @@ typedef struct GlApi {
     void (*glTexSubImage3D)(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLint a8, GLint a9, const void* a10);
     void (*glTransformFeedbackVaryings)(GLuint a0, GLsizei a1, const GLchar* const* a2, GLenum a3);
     void (*glUniform1f)(GLint a0, GLfloat a1);
-    void (*glUniform1fv)(GLint a0, const GLfloat* a1);
+    void (*glUniform1fv)(GLint a0, GLsizei a1, const GLfloat* a2);
     void (*glUniform1i)(GLint a0, GLint a1);
-    void (*glUniform1iv)(GLint a0, const GLint* a1);
+    void (*glUniform1iv)(GLint a0, GLsizei a1, const GLint* a2);
     void (*glUniform1ui)(GLint a0, GLuint a1);
-    void (*glUniform1uiv)(GLint a0, const GLuint* a1);
+    void (*glUniform1uiv)(GLint a0, GLsizei a1, const GLuint* a2);
     void (*glUniform2f)(GLint a0, GLfloat a1, GLfloat a2);
-    void (*glUniform2fv)(GLint a0, const GLfloat* a1);
+    void (*glUniform2fv)(GLint a0, GLsizei a1, const GLfloat* a2);
     void (*glUniform2i)(GLint a0, GLint a1, GLint a2);
-    void (*glUniform2iv)(GLint a0, const GLint* a1);
+    void (*glUniform2iv)(GLint a0, GLsizei a1, const GLint* a2);
     void (*glUniform2ui)(GLint a0, GLuint a1, GLuint a2);
-    void (*glUniform2uiv)(GLint a0, const GLuint* a1);
+    void (*glUniform2uiv)(GLint a0, GLsizei a1, const GLuint* a2);
     void (*glUniform3f)(GLint a0, GLfloat a1, GLfloat a2, GLfloat a3);
-    void (*glUniform3fv)(GLint a0, const GLfloat* a1);
+    void (*glUniform3fv)(GLint a0, GLsizei a1, const GLfloat* a2);
     void (*glUniform3i)(GLint a0, GLint a1, GLint a2, GLint a3);
-    void (*glUniform3iv)(GLint a0, const GLint* a1);
+    void (*glUniform3iv)(GLint a0, GLsizei a1, const GLint* a2);
     void (*glUniform3ui)(GLint a0, GLuint a1, GLuint a2, GLuint a3);
-    void (*glUniform3uiv)(GLint a0, const GLuint* a1);
+    void (*glUniform3uiv)(GLint a0, GLsizei a1, const GLuint* a2);
     void (*glUniform4f)(GLint a0, GLfloat a1, GLfloat a2, GLfloat a3, GLfloat a4);
-    void (*glUniform4fv)(GLint a0, const GLfloat* a1);
+    void (*glUniform4fv)(GLint a0, GLsizei a1, const GLfloat* a2);
     void (*glUniform4i)(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4);
-    void (*glUniform4iv)(GLint a0, const GLint* a1);
+    void (*glUniform4iv)(GLint a0, GLsizei a1, const GLint* a2);
     void (*glUniform4ui)(GLint a0, GLuint a1, GLuint a2, GLuint a3, GLuint a4);
-    void (*glUniform4uiv)(GLint a0, const GLuint* a1);
+    void (*glUniform4uiv)(GLint a0, GLsizei a1, const GLuint* a2);
     void (*glUniformBlockBinding)(GLuint a0, GLint a1, GLint a2);
-    void (*glUniformMatrix2fv)(GLint a0, GLboolean a1, const GLfloat* a2);
-    void (*glUniformMatrix3fv)(GLint a0, GLboolean a1, const GLfloat* a2);
-    void (*glUniformMatrix4fv)(GLint a0, GLboolean a1, const GLfloat* a2);
+    void (*glUniformMatrix2fv)(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3);
+    void (*glUniformMatrix3fv)(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3);
+    void (*glUniformMatrix4fv)(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3);
     void (*glUseProgram)(GLuint a0);
     void (*glVertexAttrib1fv)(GLint a0, const GLfloat* a1);
     void (*glVertexAttrib2fv)(GLint a0, const GLfloat* a1);
@@ -381,16 +367,8 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glBlitFramebuffer) gl_api_missing++;
     gl_api.glBufferData = (void (*)(GLenum, GLsizeiptr, const void*, GLenum))load(NULL, "glBufferData");
     if (!gl_api.glBufferData) gl_api_missing++;
-    gl_api.glBufferDataSize = (void (*)(GLint, GLsizeiptr, GLint))load(NULL, "glBufferDataSize");
-    if (!gl_api.glBufferDataSize) gl_api_missing++;
     gl_api.glBufferSubData = (void (*)(GLenum, GLintptr, GLsizeiptr, const void*))load(NULL, "glBufferSubData");
     if (!gl_api.glBufferSubData) gl_api_missing++;
-    gl_api.glCanvas = (GLuint (*)(void))load(NULL, "glCanvas");
-    if (!gl_api.glCanvas) gl_api_missing++;
-    gl_api.glCanvasHeight = (GLint (*)(void))load(NULL, "glCanvasHeight");
-    if (!gl_api.glCanvasHeight) gl_api_missing++;
-    gl_api.glCanvasWidth = (GLint (*)(void))load(NULL, "glCanvasWidth");
-    if (!gl_api.glCanvasWidth) gl_api_missing++;
     gl_api.glClear = (void (*)(GLint))load(NULL, "glClear");
     if (!gl_api.glClear) gl_api_missing++;
     gl_api.glClearBufferfi = (void (*)(GLint, GLint, GLfloat, GLint))load(NULL, "glClearBufferfi");
@@ -403,7 +381,7 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glClearBufferuiv) gl_api_missing++;
     gl_api.glClearColor = (void (*)(GLfloat, GLfloat, GLfloat, GLfloat))load(NULL, "glClearColor");
     if (!gl_api.glClearColor) gl_api_missing++;
-    gl_api.glClearDepth = (void (*)(GLfloat))load(NULL, "glClearDepth");
+    gl_api.glClearDepth = (void (*)(GLdouble))load(NULL, "glClearDepth");
     if (!gl_api.glClearDepth) gl_api_missing++;
     gl_api.glClearStencil = (void (*)(GLint))load(NULL, "glClearStencil");
     if (!gl_api.glClearStencil) gl_api_missing++;
@@ -527,8 +505,6 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glGetIntegerv) gl_api_missing++;
     gl_api.glGetProgramInfoLog = (void (*)(GLuint, GLsizei, GLsizei*, GLchar*))load(NULL, "glGetProgramInfoLog");
     if (!gl_api.glGetProgramInfoLog) gl_api_missing++;
-    gl_api.glGetProgramParameter = (int64_t (*)(GLuint, GLint))load(NULL, "glGetProgramParameter");
-    if (!gl_api.glGetProgramParameter) gl_api_missing++;
     gl_api.glGetProgramiv = (void (*)(GLuint, GLenum, GLint*))load(NULL, "glGetProgramiv");
     if (!gl_api.glGetProgramiv) gl_api_missing++;
     gl_api.glGetQueryObjectiv = (void (*)(GLuint, GLenum, GLint*))load(NULL, "glGetQueryObjectiv");
@@ -537,8 +513,6 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glGetQueryObjectuiv) gl_api_missing++;
     gl_api.glGetShaderInfoLog = (void (*)(GLuint, GLsizei, GLsizei*, GLchar*))load(NULL, "glGetShaderInfoLog");
     if (!gl_api.glGetShaderInfoLog) gl_api_missing++;
-    gl_api.glGetShaderParameter = (int64_t (*)(GLuint, GLint))load(NULL, "glGetShaderParameter");
-    if (!gl_api.glGetShaderParameter) gl_api_missing++;
     gl_api.glGetShaderPrecisionFormat = (void (*)(GLenum, GLenum, GLint*, GLint*))load(NULL, "glGetShaderPrecisionFormat");
     if (!gl_api.glGetShaderPrecisionFormat) gl_api_missing++;
     gl_api.glGetShaderSource = (void (*)(GLuint, GLsizei, GLsizei*, GLchar*))load(NULL, "glGetShaderSource");
@@ -555,8 +529,6 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glGetUniformLocation) gl_api_missing++;
     gl_api.glInvalidateFramebuffer = (void (*)(GLenum, GLsizei, const GLenum*))load(NULL, "glInvalidateFramebuffer");
     if (!gl_api.glInvalidateFramebuffer) gl_api_missing++;
-    gl_api.glIsContextLost = (GLint (*)(void))load(NULL, "glIsContextLost");
-    if (!gl_api.glIsContextLost) gl_api_missing++;
     gl_api.glLineWidth = (void (*)(GLfloat))load(NULL, "glLineWidth");
     if (!gl_api.glLineWidth) gl_api_missing++;
     gl_api.glLinkProgram = (void (*)(GLuint))load(NULL, "glLinkProgram");
@@ -607,59 +579,59 @@ static void gl_api_load(GlLoadFn load) {
     if (!gl_api.glTransformFeedbackVaryings) gl_api_missing++;
     gl_api.glUniform1f = (void (*)(GLint, GLfloat))load(NULL, "glUniform1f");
     if (!gl_api.glUniform1f) gl_api_missing++;
-    gl_api.glUniform1fv = (void (*)(GLint, const GLfloat*))load(NULL, "glUniform1fv");
+    gl_api.glUniform1fv = (void (*)(GLint, GLsizei, const GLfloat*))load(NULL, "glUniform1fv");
     if (!gl_api.glUniform1fv) gl_api_missing++;
     gl_api.glUniform1i = (void (*)(GLint, GLint))load(NULL, "glUniform1i");
     if (!gl_api.glUniform1i) gl_api_missing++;
-    gl_api.glUniform1iv = (void (*)(GLint, const GLint*))load(NULL, "glUniform1iv");
+    gl_api.glUniform1iv = (void (*)(GLint, GLsizei, const GLint*))load(NULL, "glUniform1iv");
     if (!gl_api.glUniform1iv) gl_api_missing++;
     gl_api.glUniform1ui = (void (*)(GLint, GLuint))load(NULL, "glUniform1ui");
     if (!gl_api.glUniform1ui) gl_api_missing++;
-    gl_api.glUniform1uiv = (void (*)(GLint, const GLuint*))load(NULL, "glUniform1uiv");
+    gl_api.glUniform1uiv = (void (*)(GLint, GLsizei, const GLuint*))load(NULL, "glUniform1uiv");
     if (!gl_api.glUniform1uiv) gl_api_missing++;
     gl_api.glUniform2f = (void (*)(GLint, GLfloat, GLfloat))load(NULL, "glUniform2f");
     if (!gl_api.glUniform2f) gl_api_missing++;
-    gl_api.glUniform2fv = (void (*)(GLint, const GLfloat*))load(NULL, "glUniform2fv");
+    gl_api.glUniform2fv = (void (*)(GLint, GLsizei, const GLfloat*))load(NULL, "glUniform2fv");
     if (!gl_api.glUniform2fv) gl_api_missing++;
     gl_api.glUniform2i = (void (*)(GLint, GLint, GLint))load(NULL, "glUniform2i");
     if (!gl_api.glUniform2i) gl_api_missing++;
-    gl_api.glUniform2iv = (void (*)(GLint, const GLint*))load(NULL, "glUniform2iv");
+    gl_api.glUniform2iv = (void (*)(GLint, GLsizei, const GLint*))load(NULL, "glUniform2iv");
     if (!gl_api.glUniform2iv) gl_api_missing++;
     gl_api.glUniform2ui = (void (*)(GLint, GLuint, GLuint))load(NULL, "glUniform2ui");
     if (!gl_api.glUniform2ui) gl_api_missing++;
-    gl_api.glUniform2uiv = (void (*)(GLint, const GLuint*))load(NULL, "glUniform2uiv");
+    gl_api.glUniform2uiv = (void (*)(GLint, GLsizei, const GLuint*))load(NULL, "glUniform2uiv");
     if (!gl_api.glUniform2uiv) gl_api_missing++;
     gl_api.glUniform3f = (void (*)(GLint, GLfloat, GLfloat, GLfloat))load(NULL, "glUniform3f");
     if (!gl_api.glUniform3f) gl_api_missing++;
-    gl_api.glUniform3fv = (void (*)(GLint, const GLfloat*))load(NULL, "glUniform3fv");
+    gl_api.glUniform3fv = (void (*)(GLint, GLsizei, const GLfloat*))load(NULL, "glUniform3fv");
     if (!gl_api.glUniform3fv) gl_api_missing++;
     gl_api.glUniform3i = (void (*)(GLint, GLint, GLint, GLint))load(NULL, "glUniform3i");
     if (!gl_api.glUniform3i) gl_api_missing++;
-    gl_api.glUniform3iv = (void (*)(GLint, const GLint*))load(NULL, "glUniform3iv");
+    gl_api.glUniform3iv = (void (*)(GLint, GLsizei, const GLint*))load(NULL, "glUniform3iv");
     if (!gl_api.glUniform3iv) gl_api_missing++;
     gl_api.glUniform3ui = (void (*)(GLint, GLuint, GLuint, GLuint))load(NULL, "glUniform3ui");
     if (!gl_api.glUniform3ui) gl_api_missing++;
-    gl_api.glUniform3uiv = (void (*)(GLint, const GLuint*))load(NULL, "glUniform3uiv");
+    gl_api.glUniform3uiv = (void (*)(GLint, GLsizei, const GLuint*))load(NULL, "glUniform3uiv");
     if (!gl_api.glUniform3uiv) gl_api_missing++;
     gl_api.glUniform4f = (void (*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat))load(NULL, "glUniform4f");
     if (!gl_api.glUniform4f) gl_api_missing++;
-    gl_api.glUniform4fv = (void (*)(GLint, const GLfloat*))load(NULL, "glUniform4fv");
+    gl_api.glUniform4fv = (void (*)(GLint, GLsizei, const GLfloat*))load(NULL, "glUniform4fv");
     if (!gl_api.glUniform4fv) gl_api_missing++;
     gl_api.glUniform4i = (void (*)(GLint, GLint, GLint, GLint, GLint))load(NULL, "glUniform4i");
     if (!gl_api.glUniform4i) gl_api_missing++;
-    gl_api.glUniform4iv = (void (*)(GLint, const GLint*))load(NULL, "glUniform4iv");
+    gl_api.glUniform4iv = (void (*)(GLint, GLsizei, const GLint*))load(NULL, "glUniform4iv");
     if (!gl_api.glUniform4iv) gl_api_missing++;
     gl_api.glUniform4ui = (void (*)(GLint, GLuint, GLuint, GLuint, GLuint))load(NULL, "glUniform4ui");
     if (!gl_api.glUniform4ui) gl_api_missing++;
-    gl_api.glUniform4uiv = (void (*)(GLint, const GLuint*))load(NULL, "glUniform4uiv");
+    gl_api.glUniform4uiv = (void (*)(GLint, GLsizei, const GLuint*))load(NULL, "glUniform4uiv");
     if (!gl_api.glUniform4uiv) gl_api_missing++;
     gl_api.glUniformBlockBinding = (void (*)(GLuint, GLint, GLint))load(NULL, "glUniformBlockBinding");
     if (!gl_api.glUniformBlockBinding) gl_api_missing++;
-    gl_api.glUniformMatrix2fv = (void (*)(GLint, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix2fv");
+    gl_api.glUniformMatrix2fv = (void (*)(GLint, GLsizei, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix2fv");
     if (!gl_api.glUniformMatrix2fv) gl_api_missing++;
-    gl_api.glUniformMatrix3fv = (void (*)(GLint, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix3fv");
+    gl_api.glUniformMatrix3fv = (void (*)(GLint, GLsizei, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix3fv");
     if (!gl_api.glUniformMatrix3fv) gl_api_missing++;
-    gl_api.glUniformMatrix4fv = (void (*)(GLint, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix4fv");
+    gl_api.glUniformMatrix4fv = (void (*)(GLint, GLsizei, GLboolean, const GLfloat*))load(NULL, "glUniformMatrix4fv");
     if (!gl_api.glUniformMatrix4fv) gl_api_missing++;
     gl_api.glUseProgram = (void (*)(GLuint))load(NULL, "glUseProgram");
     if (!gl_api.glUseProgram) gl_api_missing++;

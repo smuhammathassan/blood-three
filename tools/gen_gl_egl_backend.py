@@ -40,7 +40,19 @@ SPECIAL = {
     "gl_multiDrawArraysWEBGL", "gl_multiDrawElementsWEBGL", "gl_clipControlEXT",
     "gl_framebufferTexture2DMultisampleEXT",
     "gl_renderbufferStorageMultisampleEXT", "gl_getTranslatedShaderSource",
+    # uniform arrays: real GL takes an explicit element count (derived from the
+    # slice length) that the WebGL-style stub signature does not pass
+    "gl_uniform1fv", "gl_uniform1iv", "gl_uniform1uiv", "gl_uniform2fv",
+    "gl_uniform2iv", "gl_uniform2uiv", "gl_uniform3fv", "gl_uniform3iv",
+    "gl_uniform3uiv", "gl_uniform4fv", "gl_uniform4iv", "gl_uniform4uiv",
+    "gl_uniformMatrix2fv", "gl_uniformMatrix3fv", "gl_uniformMatrix4fv",
+    # stub-only helpers / WebGL overloads with no same-named GL entry point
+    "gl_getProgramParameter", "gl_getShaderParameter", "gl_canvas",
+    "gl_canvasWidth", "gl_canvasHeight", "gl_isContextLost", "gl_bufferDataSize",
 }
+
+# Real GL takes GLdouble for glClearDepth (the stub passes a double too).
+DOUBLE_PARAMS = {("gl_clearDepth", "depth")}
 
 # Real GL prototypes used by the hand-written special wrappers. Kept in sync
 # with gl_egl_special.c (anything missing shows up as an unresolved symbol).
@@ -89,6 +101,21 @@ SPECIAL_GL = [
     "void glRenderbufferStorageMultisample(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4)",
     "void glReadPixels(GLint a0, GLint a1, GLsizei a2, GLsizei a3, GLenum a4, GLenum a5, void* a6)",
     "void glPixelStorei(GLenum a0, GLint a1)",
+    "void glUniform1fv(GLint a0, GLsizei a1, const GLfloat* a2)",
+    "void glUniform1iv(GLint a0, GLsizei a1, const GLint* a2)",
+    "void glUniform1uiv(GLint a0, GLsizei a1, const GLuint* a2)",
+    "void glUniform2fv(GLint a0, GLsizei a1, const GLfloat* a2)",
+    "void glUniform2iv(GLint a0, GLsizei a1, const GLint* a2)",
+    "void glUniform2uiv(GLint a0, GLsizei a1, const GLuint* a2)",
+    "void glUniform3fv(GLint a0, GLsizei a1, const GLfloat* a2)",
+    "void glUniform3iv(GLint a0, GLsizei a1, const GLint* a2)",
+    "void glUniform3uiv(GLint a0, GLsizei a1, const GLuint* a2)",
+    "void glUniform4fv(GLint a0, GLsizei a1, const GLfloat* a2)",
+    "void glUniform4iv(GLint a0, GLsizei a1, const GLint* a2)",
+    "void glUniform4uiv(GLint a0, GLsizei a1, const GLuint* a2)",
+    "void glUniformMatrix2fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)",
+    "void glUniformMatrix3fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)",
+    "void glUniformMatrix4fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3)",
     "void glFinish(void)",
     "void glFlush(void)",
 ]
@@ -167,6 +194,8 @@ def gl_arg(ctype, pname, fname):
             return "(GLint)(int32_t)(location - 1u)"
         return "(GLuint)%s" % pname
     if ctype == "double":
+        if (fname, pname) in DOUBLE_PARAMS:
+            return "(double)%s" % pname
         return "(GLfloat)%s" % pname
     if ctype == "float*":
         return "(const GLfloat*)%s" % pname
@@ -231,6 +260,8 @@ def main():
                 t = "void*"
             if ctype == "int64_t" and pname == "offset" and (n.startswith("gl_vertexAttrib") or n.startswith("gl_drawElements")):
                 t = "const void*"
+            if (n, pname) in DOUBLE_PARAMS:
+                t = "GLdouble"
             gplist.append((t, pname))
         protos[greal] = (gret, greal, gplist)
         generated.append((n, ret, plist, greal, field))

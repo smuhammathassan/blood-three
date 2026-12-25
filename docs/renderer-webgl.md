@@ -679,3 +679,175 @@ Remaining gaps:
 - `gl_stub.c` records uniform values and draws but returns zeros for queries (no
   driver state); `gl_glue.js` is the real WebGL2 implementation and is not exercised
   natively.
+
+## Phase B — native headless GL backend (`gl_backend.c`)
+
+The `three.gl.Gl` extern service no longer has to be served by a browser: the
+package links `src/renderers/gl/gl_backend.c` (instead of `gl_stub.c`), a single
+translation unit that implements every `gl_*` symbol with a runtime switch:
+
+- **real backend** — an EGL surfaceless context (`EGL_PLATFORM_SURFACELESS_MESA`)
+  on Mesa llvmpipe (OpenGL ES 3.0 first, desktop GL 3.3 core second). `libEGL`
+  and `libGLESv2`/`libGL` are `dlopen()`ed on first use and every GL entry point
+  is resolved with `dlsym`/`eglGetProcAddress`, so there is **no link-time
+  dependency on EGL/GL** and the same binary builds and runs on macOS.
+- **recording stub** — `gl_stub.c`, included unchanged with its entry points
+  renamed to `gl_stub_*` by the generated `gl_stub_rename.h`; every wrapper
+  forwards to it when the real backend is not active, so the recorded events,
+  handles, reflection and uniform tracking are identical to before Phase B.
+
+### Files
+
+| file | role |
+|---|---|
+| `src/renderers/gl/gl_backend.c` | the only C source in `package.blood`; includes the pieces below in order |
+| `src/renderers/gl/gl_stub.c` | recording stub (unchanged logic) |
+| `src/renderers/gl/gl_stub_rename.h` / `gl_stub_unrename.h` | generated `#define gl_x gl_stub_x` / `#undef` for all 173 service symbols + `gl_rec_reset` |
+| `src/renderers/gl/gl_egl_types.h` | GL/EGL typedefs and constants (no system GL headers) |
+| `src/renderers/gl/gl_egl_api.inc` | generated `GlApi` function-pointer table + `gl_api_load()` |
+| `src/renderers/gl/gl_egl_state.c` | EGL display/context creation, env selection, backend name/reason, `three_gl_init/shutdown/backend_*` |
+| `src/renderers/gl/gl_egl_special.c` | hand-written wrappers for string/struct/handle/pointer+offset/WebGL-only ops |
+| `src/renderers/gl/gl_egl_wrappers.inc` | generated simple dispatch wrappers (120 ops) |
+| `src/renderers/gl/gl_egl_helpers.c` | `three_gl_read_pixels_rgba`, `three_gl_write_ppm`, `gl_rec_reset` override |
+| `src/renderers/gl/GlEgl.blood` | `extern service three.gl.GlEgl` exposing the `three_gl_*` helpers to Blood |
+| `src/renderers/gl/GlEgl_tests.blood` | dispatch / fallback / readback tests |
+| `tools/gen_gl_egl_backend.py` | regenerates the four generated files from `gl_stub.c` |
+| `bench/render_cpu_bench.blood` | `bench_render_cpu.main`: renders 64 boxes into a 256x256 `WebGLRenderTarget`, reads back, writes PPM |
+
+After changing `gl_stub.c` (or the Gl service) run
+`python3 tools/gen_gl_egl_backend.py` and re-check the generated wrappers.
+
+### Backend selection
+
+Selection happens once, on the first `gl_*` call (or explicitly through
+`three_gl_init` / `GlEgl.init` / `GlEgl.backend_available`):
+
+| env | effect |
+|---|---|
+| `THREE_GL_STUB=1` | force the recording stub |
+| `THREE_GL_BACKEND=stub` | force the recording stub |
+| `THREE_GL_BACKEND=egl` | try EGL; if it cannot be initialised, fall back to the stub (reason reported by `three_gl_backend_reason`) |
+| unset / `auto` | try EGL when `libEGL` loads, else the stub |
+| `THREE_GL_DRIVER=llvmpipe` | exported as `GALLIUM_DRIVER` before EGL init (Mesa picks llvmpipe automatically on surfaceless) |
+| `LP_NUM_THREADS=N` | read by Mesa llvmpipe directly (worker threads; default = cores) |
+
+`gl_rec_reset()` (called by every stub regression test) always switches to the
+recording stub, so existing renderer tests keep asserting recorded events even
+on a Linux box that has Mesa installed. `GlEgl.backend_force(mode)` selects
+`0 = auto`, `1 = stub`, `2 = EGL` at runtime and returns 1 when EGL is active.
+
+`GlEgl.backend_name()` reports `stub` or
+`egl:gles3:<GL_RENDERER> | <GL_VERSION> | <GL_VENDOR>`; `GlEgl.backend_reason()`
+reports why EGL was not used (`libEGL not found`, `eglInitialize failed (...)`,
+`THREE_GL_STUB=1`, ...).
+
+### Semantics of the real backend
+
+- **Objects/handles**: GL names (shaders, programs, buffers, textures, FBOs,
+  RBOs, VAOs, queries) are 32-bit; they are passed through zero-extended to
+  `u64` (`0` stays null).
+- **Uniform locations**: a real GL location can be `0`, which Blood reserves for
+  `null`. `gl_getUniformLocation` returns `loc + 1` (0 when GL returns `-1`) and
+  the `gl_uniform*` / `gl_uniformMatrix*` wrappers subtract 1 again.
+- **FBO rendering**: `WebGLRenderer` already creates and binds its own
+  framebuffers (`WebGLRenderTarget` views) and sets the viewport; the EGL
+  context is created surfaceless (`EGL_KHR_surfaceless_context`, or a 1x1
+  pbuffer fallback), so there is no default-framebuffer swapchain. Render into a
+  `WebGLRenderTarget` and read back with `readRenderTargetPixels` or
+  `three_gl_read_pixels_rgba`.
+- **Strings** are copied to NUL-terminated C strings (`shaderSource`,
+  `bindAttribLocation`, `getAttribLocation`, `getUniformLocation`,
+  `getUniformBlockIndex`, `transformFeedbackVaryings`, `getExtension*`); info
+  logs and shader sources are copied back into the caller's buffer and return
+  the bytes written.
+- **Reflection**: `getProgramParameter`/`getShaderParameter` use
+  `glGetProgramiv`/`glGetShaderiv`; `getActiveAttrib`/`getActiveUniform` use
+  `glGetActiveAttrib`/`glGetActiveUniform` (512-byte name buffer);
+  `getShaderPrecisionFormat` fills `PrecisionFormat`.
+- **Extensions**: `gl_getExtension` returns a handle for a small whitelist
+  (`EXT_color_buffer_float`, `EXT_color_buffer_half_float`,
+  `OES_texture_float_linear`, `OES_texture_half_float_linear`, `EXT_float_blend`,
+  `EXT_texture_filter_anisotropic`, `WEBGL_multi_draw`, `EXT_clip_control`,
+  `KHR_parallel_shader_compile`, `WEBGL_debug_renderer_info`,
+  `WEBGL_debug_shaders`, `OES_vertex_array_object`, `EXT_blend_minmax`,
+  `EXT_frag_depth`) and 0 for everything else. `gl_getExtensionEnum` knows
+  `MAX_TEXTURE_MAX_ANISOTROPY_EXT`, `COMPRESSED_RGBA_S3TC_DXT5_EXT`,
+  `LOWER_LEFT_EXT`, `UPPER_LEFT_EXT`, `VERTEX_ARRAY_BINDING_OES`.
+  `EXT_multisampled_render_to_texture` is intentionally not offered (llvmpipe
+  has no MSAA path worth enabling here); multisample renderbuffers fall back to
+  `glRenderbufferStorageMultisample` / `glRenderbufferStorage`.
+- **No DOM**: `canvas`/`canvasWidth`/`canvasHeight` return 0, `isContextLost`
+  returns 0, `texImage2DSource`/`texSubImage2DSource`/`texElementSubImage2D`
+  and `getTranslatedShaderSource` are no-ops, `makeXRCompatible` returns 0,
+  `getContextAttributes` reports `antialias = 0`.
+- **Optional GL entry points** are null-checked: GLES 3.0 lacks
+  `glGetBufferSubData` (3.1+), `glMultiDrawArrays/glMultiDrawElements`
+  (desktop GL 1.4), `glClipControl` (GL 4.5 / EXT), and
+  `glFramebufferTexture2DMultisample` (ARB); the corresponding WebGL ops become
+  safe no-ops when the resolved API lacks them.
+- **Queries / sync**: `createQuery` uses `glGenQueries`; `getQueryParameter`
+  uses `glGetQueryObjectuiv` (or `iv`); `fenceSync`/`clientWaitSync`/`deleteSync`
+  keep a 64-entry handle table for `GLsync` pointers.
+- **Readback helpers** (`GlEgl`): `read_pixels_rgba(x, y, w, h, out)` sets
+  `GL_PACK_ALIGNMENT = 1` and calls `glReadPixels(RGBA, UNSIGNED_BYTE)` on the
+  bound framebuffer (returns 0 on the stub backend or a short buffer).
+  `write_ppm(path, w, h, pixels, flip_y)` writes a binary PPM (`P6`) from RGBA8
+  pixels (pure writer, works on any backend; `flip_y != 0` turns GL's bottom-up
+  rows into PPM's top-down order).
+
+### Running on Linux (VPS / PC) with Mesa llvmpipe
+
+```sh
+# Debian/Ubuntu: EGL loader, Mesa drivers (llvmpipe/swrast), GLVND GL, GLES
+sudo apt-get install -y libegl1 libgl1 libgl1-mesa-dri libgles2
+
+cd blood-three
+export PATH="$HOME/.blood/bin:$PATH"
+# auto-detects EGL when libEGL.so.1 is present; force it explicitly for clarity:
+export THREE_GL_BACKEND=egl
+export GALLIUM_DRIVER=llvmpipe
+export LP_NUM_THREADS=$(nproc)
+
+# Phase B bench: 64 boxes -> 256x256 WebGLRenderTarget, 1 compile frame + 5 steady
+# frames, readback, PPM written to ./three_render_cpu.ppm
+blood run --release bench_render_cpu.main
+# or: bench/run.sh rendercpu
+
+# Real-backend dispatch/readback tests (plus the stub fallback tests):
+blood test src/renderers/gl/GlEgl_tests.blood
+
+# Existing stub regression tests must stay green (gl_rec_reset forces the stub):
+THREE_GL_STUB=1 blood test src/renderers/webgl
+THREE_GL_STUB=1 blood test src/renderers/WebGLRendererPipeline_tests.blood
+```
+
+`dlopen` needs `libEGL.so.1` (glvnd) and `libGLESv2.so.2` (preferred: three.js
+WebGL2 shaders are `#version 300 es`) or `libGL.so.1` / `libOpenGL.so.0`; on
+glibc >= 2.34 `dlopen` lives in libc, older distros need `-ldl` in the link
+flags. The bench prints the backend name from `GL_RENDERER` / `GL_VERSION`
+(e.g. `egl:gles3:Mesa llvmpipe (LLVM 15.0.7, 256 bits) | OpenGL ES 3.2 Mesa ... | Mesa`),
+frame-1 ms (shader compile + uploads + draw), steady median/best ms, readback
+ms, lit-pixel count and a pixel checksum. A non-zero `pixels_lit` and checksum
+confirm real rasterization; `frame1_ms` is dominated by llvmpipe's GLSL→LLVM
+JIT and is the number the shader warm-cache work should target.
+
+### Limitations / known gaps
+
+- No MSAA: llvmpipe's multisample support is not used (`samples > 0` render
+  targets fall back to single-sample storage via the multisample RBO path);
+  `antialias` is reported false.
+- No DOM element texture sources (image/video/canvas uploads are no-ops), no
+  default-framebuffer presentation/swap, no `WEBGL_debug_shaders` translation.
+- `WEBGL_multi_draw` is only functional when the GL library exports
+  `glMultiDrawArrays`/`glMultiDrawElements` (desktop GL), not on GLES3.
+- Single-threaded use only: one implicit context, no per-`GlContext` handle
+  mapping (the `ctx` argument is ignored), no locking around the stub tables or
+  the GL state; `three_gl_shutdown` tears the context down (also via `atexit`).
+- Shader JIT startup cost on llvmpipe is large and per-process (no Mesa shader
+  cache is configured; `MESA_SHADER_CACHE_*` / `LP_NUM_THREADS` tuning is left
+  to the caller).
+- Verified on macOS (no Mesa): `gl_backend.c` compiles clean with
+  `-Wall -Wextra`, `GlEgl.backend_available() == 0`, reason `libEGL not found`,
+  stub recording identical, all renderer tests green, bench exits 0 with
+  "stub backend unavailable". The EGL/llvmpipe path itself has not been executed
+  on this machine and needs the Linux run above for end-to-end verification.

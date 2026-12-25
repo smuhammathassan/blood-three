@@ -16,6 +16,7 @@ typedef int GLint;
 typedef unsigned int GLuint;
 typedef int GLsizei;
 typedef float GLfloat;
+typedef double GLdouble;
 typedef char GLchar;
 typedef unsigned char GLubyte;
 typedef int64_t GLint64;

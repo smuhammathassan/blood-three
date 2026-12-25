@@ -23,6 +23,48 @@ measurable yet (GL is a recording stub).
 - Expected: ~2× less geometry memory, 2× SIMD lanes, no conversion on upload.
 - Tests derived from three.js must assert f32-rounded values where three.js
   stores Float32Array; no weakening elsewhere.
+- **Status (w189): storage + readers + generators landed.**
+  - `AttributeArray.F32(Vec<f32>)` added; `AttributeArray` helpers (`len`, `get_f64`,
+    `set_f64`, `kind`), `BufferAttribute.from_f64` and `Float32BufferAttribute.new` /
+    `.new_default` / `.new_count` build native f32 attributes (values rounded to f32).
+    `F64(Vec<f64>)` kept for explicit double attributes; all F64 paths unchanged.
+  - `applyMatrix4` / `applyNormalMatrix` / `transformDirection` gained native F32 fast
+    paths (math in f64, store rounded to f32, like three.js JS numbers ↔ Float32Array).
+  - Upload/hash hot paths read native f32 bytes with no per-element conversion:
+    `WebGLAttributes` (`attributeFingerprint`, `attributeArrayBytes`, bytes/GL type),
+    `WebGLAttributeUtils` (`subArrayBytes`, `attributeBytes`, bytes/GL type),
+    `WebGPUFrame.attributeFloatBytes`. Fingerprints of an F32 attribute and an F64
+    attribute holding the same f32-rounded values are identical (F64 hashes the
+    narrowed f32 bits, as before).
+  - `BufferGeometry`: bounding box/sphere, `computeVertexNormals` (indexed/non-indexed
+    accumulation rounds each write to f32 like three.js Float32Array), in-place
+    `normalizeNormals`, `toNonIndexed`, `setFromPoints` (new position is F32),
+    new `normal`/`tangent` attributes are F32, fast paths handle F32.
+  - Generators: all `src/geometries/*.blood` (Box, Capsule, Circle, Cylinder, Edges,
+    Extrude, Lathe, Plane, Polyhedron, Ring, Shape, Sphere, Torus, TorusKnot, Tube,
+    Wireframe) store position/normal/uv as F32; index arrays stay U16/U32.
+  - Objects/renderer helpers: `InstancedMesh` instanceMatrix/instanceColor, `Sprite`
+    geometry, `Line`/`LineSegments` lineDistance, `BatchedMesh` zero arrays keep the
+    source array kind (F32), `QuadMesh` quad geometry, `StorageBufferAttribute` /
+    `StorageInstancedBufferAttribute` default float allocations are F32, `RenderObject`
+    array kind name, `GLSLNodeBuilder.getTypeFromAttribute`, `Mesh.raycast` F32 fast
+    path (narrows to f64 once per raycast).
+  - Examples updated for the new variant (no behaviour change on F64 inputs):
+    `BufferGeometryUtils` (F32 tag 0, F64 tag 7, F32 alloc/copy fast path),
+    `GLTFExporter` (F32 component type + typed fast path), `ExportCommon.attr_is_float`,
+    `SceneOptimizer.attributeToHash`, `EdgeSplitModifier` grow, `SimplifyModifier` alloc.
+  - Memory: float attribute arrays are now `4 B/elem` instead of `8 B/elem` (e.g.
+    BoxGeometry 1×1×1: 72 floats = 288 B instead of 576 B; SphereGeometry 32×16:
+    17 450 floats = 69.8 KB instead of 139.6 KB). Bench checksums unchanged.
+  - Remaining: `src/helpers/*` still build position/color attributes as F64 (converting
+    them makes 6 helper tests fail on exact f64 equality: AxesHelper_tests:20,
+    CameraHelper_tests:44/64/89, GridHelper_tests:27, PolarGridHelper_tests:29 — these
+    need f32-rounded expectations first). `InterleavedBuffer.array` is still `Vec<f64>`.
+    Two geometry tests assert f64-exact values that differ by f32 rounding and are left
+    unchanged for the independent test agent: `ExtrudeGeometry_tests.blood:68`
+    (`|z + 0.2|` = 2.98e-9 vs 1e-9 tol for z = depth+bevelThickness = 1.2) and
+    `LatheGeometry_tests.blood:56` (normal −0.7071067811865476 vs f32
+    −0.70710677, tol 1e-9).
 
 ## Phase B — real headless GL backend (`gl_egl.c`)
 - `src/renderers/gl/gl_stub.c` only records calls. Add an EGL surfaceless +
@@ -31,6 +73,10 @@ measurable yet (GL is a recording stub).
   is absent so macOS tests keep working).
 - Enables measuring real CPU rasterization on a PC / Contabo VPS and the
   llvmpipe tuning work (`LP_NUM_THREADS`, shader warm cache, frame sharding).
+- **Status:** implemented in `src/renderers/gl/gl_backend.c` (dlopen EGL
+  surfaceless + GLES3/GL3.3, stub fallback, `GlEgl` helpers, `bench_render_cpu`);
+  see `docs/renderer-webgl.md` "Phase B — native headless GL backend". Verified
+  for compile + stub fallback on macOS; EGL/llvmpipe path needs the Linux VPS run.
 
 ## Phase C — handles/ids + boxed NodeKind (remove value-copy storms)
 - `Node` is a ~768 B value struct with a giant inlined `NodeKind`; graph
