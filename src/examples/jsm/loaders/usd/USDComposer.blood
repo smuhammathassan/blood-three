@@ -322,6 +322,9 @@ pub struct USDComposer {
     pub shadersByMaterialPath: std.Map<str, Vec<str>> = std.Map.new()
     pub geomSubsetsByMeshPath: std.Map<str, Vec<str>> = std.Map.new()
     pub assets: std.Map<str, UsdaDocument> = std.Map.new()
+    /// Raw bytes of external layers for `@file@` references, keyed by resolved or
+    /// authored path (`.usda` text or `.usdc` crate bytes).
+    pub files: std.Map<str, Vec<u8>> = std.Map.new()
     pub externalVariantSelections: std.Map<str, str> = std.Map.new()
     pub basePath: str = ""
     pub fps: f64 = 24.0
@@ -1175,60 +1178,359 @@ fn usd_apply_pattern(indices: Vec<f64>, pattern: Vec<f64>) -> Vec<f64> {
     return out
 }
 
-/// Fan triangulation of `faceVertexIndices` by `faceVertexCounts`.
-/// Returns `(indices, pattern)` where `pattern[i]` is the index into the original
-/// face-vertex list for triangulated vertex `i`.
-fn usd_triangulate(indices: Vec<f64>, counts: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
-    let tri = Vec.new<f64>()
-    let pattern = Vec.new<f64>()
+/// Result of `usd_triangulate`: flat triangle vertex indices, the face-vertex
+/// `pattern` (index into the original `faceVertexIndices` per triangle vertex) and
+/// the triangle range produced by each original face.
+pub struct UsdTriangulation {
+    pub indices: Vec<f64> = Vec.new()
+    pub pattern: Vec<f64> = Vec.new()
+    /// Triangles produced per original face (0 for a skipped hole face).
+    pub faceTriangleCounts: Vec<u64> = Vec.new()
+    /// First triangle index produced by each original face.
+    pub faceTriangleOffset: Vec<u64> = Vec.new()
+}
+
+/// Newell normal + tangent basis of a 3D polygon contour (`_triangulateNGon`).
+/// Returns `(tangent.xyz, bitangent.xyz)`.
+fn usd_ngon_basis(points: Vec<f64>, contour: Vec<u64>) -> (f64, f64, f64, f64, f64, f64) {
+    let mut_nx = 0.0
+    let mut_ny = 0.0
+    let mut_nz = 0.0
+    let n = contour.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a = contour[i]
+        let b = contour[(i + 1u64) % n]
+        let mut_ax = 0.0
+        let mut_ay = 0.0
+        let mut_az = 0.0
+        let mut_bx = 0.0
+        let mut_by = 0.0
+        let mut_bz = 0.0
+        if a * 3u64 + 2u64 < points.len() {
+            mut_ax = points[a * 3u64]
+            mut_ay = points[a * 3u64 + 1u64]
+            mut_az = points[a * 3u64 + 2u64]
+        }
+        if b * 3u64 + 2u64 < points.len() {
+            mut_bx = points[b * 3u64]
+            mut_by = points[b * 3u64 + 1u64]
+            mut_bz = points[b * 3u64 + 2u64]
+        }
+        mut_nx += (mut_ay - mut_by) * (mut_az + mut_bz)
+        mut_ny += (mut_az - mut_bz) * (mut_ax + mut_bx)
+        mut_nz += (mut_ax - mut_bx) * (mut_ay + mut_by)
+        i += 1u64
+    }
+    let nLen = std.f64.sqrt(mut_nx * mut_nx + mut_ny * mut_ny + mut_nz * mut_nz)
+    if nLen > 0.0 {
+        mut_nx /= nLen
+        mut_ny /= nLen
+        mut_nz /= nLen
+    }
+    let mut_tx: f64 = 0.0
+    let mut_ty: f64 = 1.0
+    let mut_tz: f64 = 0.0
+    if mut_ny.abs() > 0.9 {
+        mut_tx = 1.0
+        mut_ty = 0.0
+        mut_tz = 0.0
+    }
+    // bitangent = cross(normal, tangent).normalize()
+    let mut_bx = mut_ny * mut_tz - mut_nz * mut_ty
+    let mut_by = mut_nz * mut_tx - mut_nx * mut_tz
+    let mut_bz = mut_nx * mut_ty - mut_ny * mut_tx
+    let bLen = std.f64.sqrt(mut_bx * mut_bx + mut_by * mut_by + mut_bz * mut_bz)
+    if bLen > 0.0 {
+        mut_bx /= bLen
+        mut_by /= bLen
+        mut_bz /= bLen
+    }
+    // tangent = cross(bitangent, normal).normalize()
+    let mut_t2x = mut_by * mut_nz - mut_bz * mut_ny
+    let mut_t2y = mut_bz * mut_nx - mut_bx * mut_nz
+    let mut_t2z = mut_bx * mut_ny - mut_by * mut_nx
+    let tLen = std.f64.sqrt(mut_t2x * mut_t2x + mut_t2y * mut_t2y + mut_t2z * mut_t2z)
+    if tLen > 0.0 {
+        mut_t2x /= tLen
+        mut_t2y /= tLen
+        mut_t2z /= tLen
+    }
+    return (mut_t2x, mut_t2y, mut_t2z, mut_bx, mut_by, mut_bz)
+}
+
+fn usd_project_to_2d(
+    points: Vec<f64>,
+    idx: u64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    bx: f64,
+    by: f64,
+    bz: f64
+) -> three.math.Vector2 {
+    if idx * 3u64 + 2u64 >= points.len() { return three.math.Vector2.new(0.0, 0.0) }
+    let px = points[idx * 3u64]
+    let py = points[idx * 3u64 + 1u64]
+    let pz = points[idx * 3u64 + 2u64]
+    return three.math.Vector2.new(px * tx + py * ty + pz * tz, px * bx + py * by + pz * bz)
+}
+
+/// `_triangulateNGon(faceIndices, points)`: earcut triangulation of one 3D n-gon
+/// projected to 2D. Returns vertex-index triples (indices into `points`).
+fn usd_triangulate_ngon(points: Vec<f64>, faceIndices: Vec<u64>) -> Vec<[u64; 3]> {
+    let out = Vec.new<[u64; 3]>()
+    if faceIndices.len() < 3u64 { return out }
+    let basis = usd_ngon_basis(points.clone(), faceIndices.clone())
+    let contour2D = Vec.with_capacity<three.math.Vector2>(faceIndices.len())
+    let i: u64 = 0u64
+    while i < faceIndices.len() {
+        contour2D.push(usd_project_to_2d(points.clone(), faceIndices[i], basis.0, basis.1, basis.2, basis.3, basis.4, basis.5))
+        i += 1u64
+    }
+    let noHoles = Vec.new<Vec<three.math.Vector2>>()
+    let triangles = three.extras.ShapeUtils.triangulateShape(contour2D.view_of(), noHoles.view_of())
+    let t: u64 = 0u64
+    while t < triangles.len() {
+        let tri = triangles[t]
+        t += 1u64
+        if tri[0u64] < faceIndices.len() && tri[1u64] < faceIndices.len() && tri[2u64] < faceIndices.len() {
+            out.push([faceIndices[tri[0u64]], faceIndices[tri[1u64]], faceIndices[tri[2u64]]])
+        }
+    }
+    return out
+}
+
+/// `_triangulateNGonWithHoles(outerIndices, holeContours, points)`: earcut
+/// triangulation of a 3D polygon with holes projected to 2D.
+fn usd_triangulate_ngon_with_holes(points: Vec<f64>, outerIndices: Vec<u64>, holeContours: Vec<Vec<u64>>) -> Vec<[u64; 3]> {
+    let out = Vec.new<[u64; 3]>()
+    if outerIndices.len() < 3u64 { return out }
+    let basis = usd_ngon_basis(points.clone(), outerIndices.clone())
+    let outer2D = Vec.with_capacity<three.math.Vector2>(outerIndices.len())
+    let allIndices = Vec.with_capacity<u64>(outerIndices.len())
+    let i: u64 = 0u64
+    while i < outerIndices.len() {
+        outer2D.push(usd_project_to_2d(points.clone(), outerIndices[i], basis.0, basis.1, basis.2, basis.3, basis.4, basis.5))
+        allIndices.push(outerIndices[i])
+        i += 1u64
+    }
+    let holes2D = Vec.with_capacity<Vec<three.math.Vector2>>(holeContours.len())
+    let h: u64 = 0u64
+    while h < holeContours.len() {
+        let hc = holeContours[h].clone()
+        let hole2D = Vec.with_capacity<three.math.Vector2>(hc.len())
+        let j: u64 = 0u64
+        while j < hc.len() {
+            hole2D.push(usd_project_to_2d(points.clone(), hc[j], basis.0, basis.1, basis.2, basis.3, basis.4, basis.5))
+            allIndices.push(hc[j])
+            j += 1u64
+        }
+        holes2D.push(hole2D)
+        h += 1u64
+    }
+    let triangles = three.extras.ShapeUtils.triangulateShape(outer2D.view_of(), holes2D.view_of())
+    let t: u64 = 0u64
+    while t < triangles.len() {
+        let tri = triangles[t]
+        t += 1u64
+        if tri[0u64] < allIndices.len() && tri[1u64] < allIndices.len() && tri[2u64] < allIndices.len() {
+            out.push([allIndices[tri[0u64]], allIndices[tri[1u64]], allIndices[tri[2u64]]])
+        }
+    }
+    return out
+}
+
+/// `_triangulateIndicesWithPattern(indices, counts, points, holeMap)`: triangulates
+/// `faceVertexIndices` by `faceVertexCounts` (triangles / quads verbatim, n-gons via
+/// earcut, `primvars:arnold:polygon_holes` pairs `[holeFace, parentFace, ...]`
+/// triangulated with their parent and skipped as standalone faces).
+pub fn usd_triangulate(points: Vec<f64>, indices: Vec<f64>, counts: Vec<f64>, polygonHoles: Vec<f64>) -> UsdTriangulation {
+    let out = UsdTriangulation {}
+    // Face offset lookup for accessing hole face data.
+    let faceOffsets = Vec.with_capacity<u64>(counts.len())
+    let mut_offsetAccum: u64 = 0u64
+    let fo: u64 = 0u64
+    while fo < counts.len() {
+        faceOffsets.push(mut_offsetAccum)
+        mut_offsetAccum += counts[fo].to_u64()
+        fo += 1u64
+    }
+    // Hole map: holeFaces set + parentFaceIdx -> [holeFaceIdx, ...].
+    let holeFaces = Vec.with_capacity<bool>(counts.len())
+    let hz: u64 = 0u64
+    while hz < counts.len() { holeFaces.push(false); hz += 1u64 }
+    let parentToHoles = std.Map.new<u64, Vec<u64>>()
+    let hi: u64 = 0u64
+    while hi + 1u64 < polygonHoles.len() {
+        let holeFaceF = polygonHoles[hi]
+        let parentFaceF = polygonHoles[hi + 1u64]
+        hi += 2u64
+        if holeFaceF < 0.0 || parentFaceF < 0.0 { continue }
+        let holeFaceIdx = holeFaceF.to_u64()
+        let parentFaceIdx = parentFaceF.to_u64()
+        if holeFaceIdx < holeFaces.len() { holeFaces[holeFaceIdx] = true }
+        let existingOpt = parentToHoles.get_cloned(parentFaceIdx)
+        if existingOpt is .Some(existing) {
+            let mut_list = existing
+            mut_list.push(holeFaceIdx)
+            parentToHoles.insert(parentFaceIdx, mut_list)
+        } else {
+            let newList = Vec.new<u64>()
+            newList.push(holeFaceIdx)
+            parentToHoles.insert(parentFaceIdx, newList)
+        }
+    }
     let mut_offset: u64 = 0u64
     let f: u64 = 0u64
     while f < counts.len() {
         let count = counts[f].to_u64()
-        if count == 3u64 {
+        out.faceTriangleOffset.push(out.indices.len() / 3u64)
+        if f < holeFaces.len() && holeFaces[f] {
+            // Hole faces are triangulated with their parent face.
+            out.faceTriangleCounts.push(0u64)
+            mut_offset += count
+            f += 1u64
+            continue
+        }
+        let holesOpt = parentToHoles.get_cloned(f)
+        let mut_holes = Vec.new<u64>()
+        if holesOpt is .Some(hlist) { mut_holes = hlist }
+        if mut_holes.len() > 0u64 && points.len() > 0u64 {
+            // Triangulate face with holes using a vertex -> face-vertex mapping.
+            let vertexToFaceVertex = std.Map.new<u64, u64>()
+            let faceIndices = Vec.with_capacity<u64>(count)
+            let j: u64 = 0u64
+            while j < count {
+                let src = mut_offset + j
+                let mut_v: u64 = 0u64
+                if src < indices.len() && indices[src] >= 0.0 { mut_v = indices[src].to_u64() }
+                faceIndices.push(mut_v)
+                vertexToFaceVertex.insert(mut_v, src)
+                j += 1u64
+            }
+            let holeContours = Vec.with_capacity<Vec<u64>>(mut_holes.len())
+            let hk: u64 = 0u64
+            while hk < mut_holes.len() {
+                let holeFaceIdx = mut_holes[hk]
+                hk += 1u64
+                let mut_holeCount: u64 = 0u64
+                if holeFaceIdx < counts.len() { mut_holeCount = counts[holeFaceIdx].to_u64() }
+                let mut_holeOffset: u64 = 0u64
+                if holeFaceIdx < faceOffsets.len() { mut_holeOffset = faceOffsets[holeFaceIdx] }
+                let holeIndices = Vec.with_capacity<u64>(mut_holeCount)
+                let j2: u64 = 0u64
+                while j2 < mut_holeCount {
+                    let src2 = mut_holeOffset + j2
+                    let mut_v2: u64 = 0u64
+                    if src2 < indices.len() && indices[src2] >= 0.0 { mut_v2 = indices[src2].to_u64() }
+                    holeIndices.push(mut_v2)
+                    vertexToFaceVertex.insert(mut_v2, src2)
+                    j2 += 1u64
+                }
+                holeContours.push(holeIndices)
+            }
+            let tris = usd_triangulate_ngon_with_holes(points.clone(), faceIndices, holeContours)
+            let t: u64 = 0u64
+            while t < tris.len() {
+                let tri = tris[t]
+                t += 1u64
+                out.indices.push(tri[0u64].to_f64())
+                out.indices.push(tri[1u64].to_f64())
+                out.indices.push(tri[2u64].to_f64())
+                out.pattern.push((vertexToFaceVertex.get_cloned(tri[0u64]) ?? 0u64).to_f64())
+                out.pattern.push((vertexToFaceVertex.get_cloned(tri[1u64]) ?? 0u64).to_f64())
+                out.pattern.push((vertexToFaceVertex.get_cloned(tri[2u64]) ?? 0u64).to_f64())
+            }
+            out.faceTriangleCounts.push(tris.len())
+        } else if count == 3u64 {
             let j: u64 = 0u64
             while j < 3u64 {
                 let src = mut_offset + j
-                tri.push(if src < indices.len() { indices[src] } else { 0.0 })
-                pattern.push(src.to_f64())
+                out.indices.push(if src < indices.len() { indices[src] } else { 0.0 })
+                out.pattern.push(src.to_f64())
                 j += 1u64
             }
+            out.faceTriangleCounts.push(1u64)
         } else if count == 4u64 {
             let a = mut_offset
             let b = mut_offset + 1u64
             let cc = mut_offset + 2u64
             let d = mut_offset + 3u64
-            tri.push(if a < indices.len() { indices[a] } else { 0.0 })
-            tri.push(if b < indices.len() { indices[b] } else { 0.0 })
-            tri.push(if cc < indices.len() { indices[cc] } else { 0.0 })
-            tri.push(if a < indices.len() { indices[a] } else { 0.0 })
-            tri.push(if cc < indices.len() { indices[cc] } else { 0.0 })
-            tri.push(if d < indices.len() { indices[d] } else { 0.0 })
-            pattern.push(a.to_f64())
-            pattern.push(b.to_f64())
-            pattern.push(cc.to_f64())
-            pattern.push(a.to_f64())
-            pattern.push(cc.to_f64())
-            pattern.push(d.to_f64())
+            out.indices.push(if a < indices.len() { indices[a] } else { 0.0 })
+            out.indices.push(if b < indices.len() { indices[b] } else { 0.0 })
+            out.indices.push(if cc < indices.len() { indices[cc] } else { 0.0 })
+            out.indices.push(if a < indices.len() { indices[a] } else { 0.0 })
+            out.indices.push(if cc < indices.len() { indices[cc] } else { 0.0 })
+            out.indices.push(if d < indices.len() { indices[d] } else { 0.0 })
+            out.pattern.push(a.to_f64())
+            out.pattern.push(b.to_f64())
+            out.pattern.push(cc.to_f64())
+            out.pattern.push(a.to_f64())
+            out.pattern.push(cc.to_f64())
+            out.pattern.push(d.to_f64())
+            out.faceTriangleCounts.push(2u64)
         } else if count > 4u64 {
-            let j: u64 = 1u64
-            while j < count - 1u64 {
-                let a = mut_offset
-                let b = mut_offset + j
-                let cc = mut_offset + j + 1u64
-                tri.push(if a < indices.len() { indices[a] } else { 0.0 })
-                tri.push(if b < indices.len() { indices[b] } else { 0.0 })
-                tri.push(if cc < indices.len() { indices[cc] } else { 0.0 })
-                pattern.push(a.to_f64())
-                pattern.push(b.to_f64())
-                pattern.push(cc.to_f64())
-                j += 1u64
+            if points.len() > 0u64 {
+                // Ear-clipping for convex / concave n-gons.
+                let faceIndices = Vec.with_capacity<u64>(count)
+                let j: u64 = 0u64
+                while j < count {
+                    let src = mut_offset + j
+                    let mut_v: u64 = 0u64
+                    if src < indices.len() && indices[src] >= 0.0 { mut_v = indices[src].to_u64() }
+                    faceIndices.push(mut_v)
+                    j += 1u64
+                }
+                let tris = usd_triangulate_ngon(points.clone(), faceIndices.clone())
+                let t: u64 = 0u64
+                while t < tris.len() {
+                    let tri = tris[t]
+                    t += 1u64
+                    out.indices.push(tri[0u64].to_f64())
+                    out.indices.push(tri[1u64].to_f64())
+                    out.indices.push(tri[2u64].to_f64())
+                    let l0 = usd_vec_index_of_u64(faceIndices.clone(), tri[0u64])
+                    let l1 = usd_vec_index_of_u64(faceIndices.clone(), tri[1u64])
+                    let l2 = usd_vec_index_of_u64(faceIndices.clone(), tri[2u64])
+                    out.pattern.push((mut_offset + l0).to_f64())
+                    out.pattern.push((mut_offset + l1).to_f64())
+                    out.pattern.push((mut_offset + l2).to_f64())
+                }
+                out.faceTriangleCounts.push(tris.len())
+            } else {
+                // Fallback to fan triangulation without vertex positions.
+                let j: u64 = 1u64
+                while j < count - 1u64 {
+                    let a = mut_offset
+                    let b = mut_offset + j
+                    let cc = mut_offset + j + 1u64
+                    out.indices.push(if a < indices.len() { indices[a] } else { 0.0 })
+                    out.indices.push(if b < indices.len() { indices[b] } else { 0.0 })
+                    out.indices.push(if cc < indices.len() { indices[cc] } else { 0.0 })
+                    out.pattern.push(a.to_f64())
+                    out.pattern.push(b.to_f64())
+                    out.pattern.push(cc.to_f64())
+                    j += 1u64
+                }
+                out.faceTriangleCounts.push(count - 2u64)
             }
+        } else {
+            out.faceTriangleCounts.push(0u64)
         }
         mut_offset += count
         f += 1u64
     }
-    return (tri, pattern)
+    return out
+}
+
+fn usd_vec_index_of_u64(v: Vec<u64>, x: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == x { return i }
+        i += 1u64
+    }
+    return 0u64
 }
 
 fn usd_compute_vertex_normals(points: Vec<f64>, indices: Vec<f64>) -> Vec<f64> {
@@ -1415,9 +1717,11 @@ pub fn USDComposer._buildGeometry(c: USDComposer, attrs: std.Map<str, UsdaAttrVa
     let mut_pattern = usd_identity_pattern(faceVertexIndices.len())
     let mut_hasPattern = false
     if faceVertexCounts.len() > 0u64 {
-        let r = usd_triangulate(faceVertexIndices, faceVertexCounts)
-        mut_indices = r.0
-        mut_pattern = r.1
+        // Arnold polygon holes: [holeFaceIdx, parentFaceIdx, ...]
+        let polygonHoles = usd_attr_nums(attrs, "primvars:arnold:polygon_holes") ?? Vec.new<f64>()
+        let r = usd_triangulate(points.clone(), faceVertexIndices, faceVertexCounts, polygonHoles)
+        mut_indices = r.indices
+        mut_pattern = r.pattern
         mut_hasPattern = true
     }
     let mut_positions = points.clone()
@@ -1531,21 +1835,14 @@ pub fn usd_build_geometry_with_subsets(
     let faceVertexCounts = usd_attr_nums(attrs, "faceVertexCounts") ?? Vec.new<f64>()
     if faceVertexCounts.len() == 0u64 { return geometry }
 
-    let triRes = usd_triangulate(faceVertexIndices.clone(), faceVertexCounts.clone())
-    let origIndices = triRes.0
-    let triPattern = triRes.1
+    let polygonHoles = usd_attr_nums(attrs, "primvars:arnold:polygon_holes") ?? Vec.new<f64>()
+    let triRes = usd_triangulate(points.clone(), faceVertexIndices.clone(), faceVertexCounts.clone(), polygonHoles)
+    let origIndices = triRes.indices
+    let triPattern = triRes.pattern
     let triangleCount = origIndices.len() / 3u64
-
-    // face -> first triangle offset
-    let faceTriangleOffset = Vec.with_capacity<u64>(faceVertexCounts.len())
-    let mut_triangleAcc: u64 = 0u64
-    let f: u64 = 0u64
-    while f < faceVertexCounts.len() {
-        faceTriangleOffset.push(mut_triangleAcc)
-        let count = faceVertexCounts[f].to_u64()
-        if count >= 3u64 { mut_triangleAcc += count - 2u64 }
-        f += 1u64
-    }
+    // face -> first triangle offset / triangle count (hole faces have 0 triangles)
+    let faceTriangleOffset = triRes.faceTriangleOffset
+    let faceTriangleCounts = triRes.faceTriangleCounts
 
     // triangle -> subset index (-1 = no subset)
     let triangleToSubset = Vec.with_capacity<i64>(triangleCount)
@@ -1560,10 +1857,10 @@ pub fn usd_build_geometry_with_subsets(
             i += 1u64
             if faceIdx < 0.0 || faceIdx.to_u64() >= faceVertexCounts.len() { continue }
             let fi = faceIdx.to_u64()
-            let count = faceVertexCounts[fi].to_u64()
-            if count < 3u64 { continue }
+            if fi >= faceTriangleCounts.len() { continue }
+            let triCount = faceTriangleCounts[fi]
+            if triCount == 0u64 { continue }
             let triStart = faceTriangleOffset[fi]
-            let triCount = count - 2u64
             let mut_t: u64 = 0u64
             while mut_t < triCount {
                 if triStart + mut_t < triangleCount { triangleToSubset[triStart + mut_t] = si.to_i64() }
