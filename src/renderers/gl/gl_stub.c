@@ -26,6 +26,8 @@ static uint64_t gl_rec_next_fbo = 1;
 static uint64_t gl_rec_next_rbo = 1;
 static uint64_t gl_rec_next_tex = 1;
 static int32_t gl_rec_armed = 0;
+static int32_t gl_num_shaders = 0;
+static int32_t gl_num_programs = 0;
 static void gl_rec_reset_values(void);
 
 static void gl_rec_push(int32_t kind, int32_t a, int32_t b, int32_t c, int64_t d, uint64_t obj) {
@@ -34,7 +36,7 @@ static void gl_rec_push(int32_t kind, int32_t a, int32_t b, int32_t c, int64_t d
         e->kind = kind; e->a = a; e->b = b; e->c = c; e->d = d; e->obj = obj;
     }
 }
-void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_source_used = 0; gl_rec_source_event_count = 0; gl_rec_reset_values(); }
+void gl_rec_reset(void) { gl_rec_len = 0; gl_rec_armed = 1; gl_rec_next_fbo = 1; gl_rec_next_rbo = 1; gl_rec_next_tex = 1; gl_rec_source_used = 0; gl_rec_source_event_count = 0; gl_num_shaders = 0; gl_num_programs = 0; gl_rec_reset_values(); }
 int32_t gl_rec_count(void) { return gl_rec_len; }
 int32_t gl_rec_kind(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].kind : 0; }
 int32_t gl_rec_a(int32_t i) { return (i >= 0 && i < gl_rec_len) ? gl_rec_events[i].a : 0; }
@@ -98,9 +100,7 @@ typedef struct {
 } GlProgramRec;
 
 static GlShaderRec gl_shaders[GL_MAX_SHADERS];
-static int32_t gl_num_shaders = 0;
 static GlProgramRec gl_programs[GL_MAX_PROGRAMS];
-static int32_t gl_num_programs = 0;
 static double gl_rec_last_clear[4] = { -1.0, -1.0, -1.0, -1.0 };
 
 typedef struct { char name[GL_NAME_MAX]; int32_t count; double vals[16]; } GlUniformValue;
