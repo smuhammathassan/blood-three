@@ -1,5 +1,124 @@
 # Verification snapshot — `blood test` by area
 
+## Verified sweep v2 (w114, HEAD `3610f98`)
+
+Fresh full sweep taken 2026-12-25 in a new scratch copy of shared HEAD `3610f98` (clean
+tree), one `blood test <area>` at a time, each wrapped in `perl -e 'alarm 240; exec @ARGV'`,
+`--format=compact`. Every area ran whole-directory (including `src/nodes`, `jsm/loaders`,
+`jsm/tsl`, `src/renderers`) — no per-file batching, no timeouts, no OOMs except one
+environmental kill on `jsm/webxr` (see note). **1029 row-files / 889 distinct test files,
+4893 picked / 4876 passed / 9 failed / 8 refused / 0 skipped** (679 of the passes were
+cached verdicts from earlier runs in the same scratch; `picked = passed + failed + refused`).
+
+| area | files | picked | executed | passed | failed | refused | skipped | cached | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| src/math | 24 | 249 | 249 | 249 | 0 | 0 | 0 | 0 | |
+| src/core | 14 | 108 | 108 | 108 | 0 | 0 | 0 | 0 | |
+| src/objects | 14 | 103 | 103 | 103 | 0 | 0 | 0 | 0 | |
+| src/cameras | 6 | 36 | 36 | 36 | 0 | 0 | 0 | 0 | |
+| src/scenes | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | |
+| src/lights | 11 | 35 | 35 | 35 | 0 | 0 | 0 | 0 | |
+| src/geometries | 22 | 89 | 89 | 89 | 0 | 0 | 0 | 0 | |
+| src/materials | 39 | 115 | 115 | 115 | 0 | 0 | 0 | 0 | incl. nodes (77 cached) |
+| src/materials/nodes | 20 | 77 | 0 | 77 | 0 | 0 | 0 | 77 | cached from materials run |
+| src/textures | 17 | 60 | 60 | 60 | 0 | 0 | 0 | 0 | w103 fixes hold |
+| src/animation | 8 | 86 | 86 | 86 | 0 | 0 | 0 | 0 | |
+| src/loaders | 18 | 52 | 52 | 52 | 0 | 0 | 0 | 0 | |
+| src/extras | 26 | 110 | 110 | 110 | 0 | 0 | 0 | 0 | |
+| src/helpers | 13 | 59 | 59 | 59 | 0 | 0 | 0 | 0 | |
+| src/audio | 5 | 24 | 24 | 24 | 0 | 0 | 0 | 0 | |
+| src/renderers | 137 | 756 | 752 | 749 | 3 | 4 | 0 | 0 | incl. subdirs; w112 WIP regressions, see below |
+| src/renderers/webgl | 28 | 232 | 3 | 232 | 0 | 0 | 0 | 229 | cached from renderers run |
+| src/renderers/common | 50 | 161 | 15 | 160 | 0 | 1 | 0 | 145 | 1 refused: RendererPipeline test |
+| src/renderers/webgpu | 37 | 191 | 4 | 185 | 3 | 3 | 0 | 184 | 3 failed + 3 refused (same root as above) |
+| src/renderers/webgpu/nodes | 5 | 47 | 3 | 44 | 3 | 0 | 0 | 44 | WGSLNodeGraph_tests:69,97,131 |
+| src/nodes | 158 | 513 | 513 | 513 | 0 | 0 | 0 | 0 | w103 ClippingNode/MaterialX refusals gone |
+| src/examples/jsm/animation | 2 | 5 | 5 | 5 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/capabilities | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/controls | 9 | 95 | 95 | 95 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/csm | 4 | 20 | 20 | 20 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/curves | 5 | 26 | 26 | 26 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/effects | 4 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/environments | 3 | 8 | 8 | 8 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/exporters | 8 | 55 | 55 | 55 | 0 | 0 | 0 | 0 | +1 file / +4 tests vs w99 |
+| src/examples/jsm/generators | 7 | 36 | 36 | 36 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/geometries | 8 | 27 | 27 | 27 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/gpgpu | 3 | 12 | 12 | 12 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/helpers | 14 | 74 | 74 | 74 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/inspector | 15 | 135 | 135 | 135 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/interaction | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/interactive | 2 | 8 | 8 | 8 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/lighting | 2 | 15 | 15 | 15 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/lights | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/lines | 7 | 36 | 36 | 36 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/loaders | 57 | 309 | 309 | 309 | 0 | 0 | 0 | 0 | whole-dir 45 s; +16 tests vs w99 |
+| src/examples/jsm/materials | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/math | 11 | 39 | 39 | 39 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/misc | 17 | 63 | 63 | 63 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/modifiers | 4 | 22 | 22 | 22 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/objects | 13 | 59 | 59 | 59 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/offscreen | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/physics | 3 | 10 | 10 | 10 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/pipelines | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/postprocessing | 25 | 77 | 77 | 77 | 0 | 0 | 0 | 0 | w103 fixes hold |
+| src/examples/jsm/renderers | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/shaders | 35 | 41 | 41 | 41 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/textures | 1 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/transpiler | 2 | 24 | 24 | 24 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/tsl | 73 | 402 | 402 | 402 | 0 | 0 | 0 | 0 | whole-dir 96 s; +14 tests vs w99 |
+| src/examples/jsm/utils | 15 | 88 | 88 | 88 | 0 | 0 | 0 | 0 | |
+| src/examples/jsm/webxr | 14 | 30 | 30 | 30 | 0 | 0 | 0 | 0 | first attempt OOM-killed (rc 137); immediate retry 30/30 |
+| **TOTAL** | **1029** | **4893** | **4206** | **4876** | **9** | **8** | **0** | **679** | 889 distinct test files |
+
+Notes:
+- `files` is the per-row sum, matching the w99 convention (`src/renderers` and
+  `src/materials` rows include their subdirectories, whose rows are cached re-runs);
+  the distinct number of test files covered is **889**. Not covered (as in w99):
+  top-level `src/Three_tests.blood`, `src/utils_tests.blood`,
+  `src/examples/jsm/Addons_tests.blood`, `src/examples/demo/SceneDemo_tests.blood`,
+  and `src/examples/jsm/libs` (no tests there).
+- `executed` is lower than `picked` because the parent-directory runs already executed
+  the subdirectory tests and the subdirectory rows then re-listed them as `cached`.
+- The shared repo moved several times while this sweep ran (`3610f98` → `cf82aa2` →
+  `83e64ce`; w115-pmrem2, w117-bgequirect, and WGSLNodeGraph follow-ups landed). The
+  numbers above are the consistent snapshot at `3610f98`.
+
+### Remaining failures at `3610f98` (9)
+
+All 9 are in the w112-webgpunodes WIP commit (`0d545b3`/`3610f98`), not in w103 areas:
+
+| area | test | location | detail |
+|---|---|---|---|
+| renderers / webgpu / webgpu/nodes | WGSLNodeGraph traverses a real TSL material graph into WGSL | src/renderers/webgpu/nodes/WGSLNodeGraph_tests.blood:69 | assert failed |
+| renderers / webgpu / webgpu/nodes | WGSLNodeGraph emits WGSL math/operator/var/assign flow from real nodes | src/renderers/webgpu/nodes/WGSLNodeGraph_tests.blood:97 | assert failed |
+| renderers / webgpu / webgpu/nodes | WGSLNodeGraph reports unsupported node kinds | src/renderers/webgpu/nodes/WGSLNodeGraph_tests.blood:131 | assert `0 < 1` |
+
+### Remaining refusals at `3610f98` (8 rows = 4 distinct tests, seen in renderers + subdirs)
+
+| area | tests | file:line | reason |
+|---|---:|---|---|
+| renderers/common | 1 | src/renderers/webgpu/WebGPUFrame.blood:547:5 (view borrowed at :447:18) | `[access] rejected view_escapes`: `frameMaterialGraphFromNodeGraph` returns `out` while a view borrows it (`let allocs = graph.builder.bindingAllocations.clone()`); refused: `RendererPipeline backend fallbacks drive WebGPUBackend for a one-object frame` |
+| renderers/webgpu | 3 | same | same; refused: `TSL material graph traverses real nodes and emits WGSL via buildCode`, `full WebGPU frame with live TSL node-graph material (mock device)`, `full WebGPU frame: Box + MeshBasicMaterial + MeshStandardMaterial + 2 lights` |
+
+### Post-sweep re-check at `cf82aa2` (renderers subtree only)
+
+After the WGSLNodeGraph follow-ups landed, the five renderers rows were re-run in the
+same scratch re-synced to `cf82aa2` (clean tree):
+
+| area | picked | passed | failed | refused | notes |
+|---|---:|---:|---:|---:|---|
+| src/renderers | 772 | 772 | 0 | 0 | whole-dir |
+| src/renderers/webgpu | 201 | 201 | 0 | 0 | |
+| src/renderers/webgpu/nodes | 55 | 55 | 0 | 0 | WGSLNodeGraph tests now pass |
+| src/renderers/common | 161 | 161 | 0 | 0 | view_escapes refusal gone |
+| src/renderers/webgl | 232 | 232 | 0 | 0 | |
+
+So at `cf82aa2` the whole renderers subtree is **772/772 passed, 0 failed, 0 refused**;
+all other rows above are from `3610f98` and unchanged by that delta. Shared HEAD was
+already at `83e64ce` by the time this section was written.
+
+---
+
 Snapshot taken 2026-12-25 on shared HEAD `bc736b4bd459c188189910a9620f909a25e97365` (the two fixes below are now committed in `57aa3cc`), run in a fresh scratch copy, one `blood test` at a time, every run wrapped in `alarm`.
 
 ## Post-sweep updates (later HEADs, up to `70c5de0`)
