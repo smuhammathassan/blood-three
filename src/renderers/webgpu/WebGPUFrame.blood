@@ -87,6 +87,27 @@ pub struct WebGPUUniformGroupDesc {
     pub byte_length: u64 = 0
 }
 
+/// One TSL texture binding in a material graph: its group, sampler/texture binding
+/// indices, resolved layout facts and the source `Texture` (for upload).
+pub struct WebGPUTextureBindingDesc {
+    pub group_name: str = ""
+    pub group: u64 = 0
+    pub node_id: u64 = 0
+    pub name: str = ""
+    pub has_sampler: bool = false
+    pub sampler_binding: u64 = 0
+    /// `filtering` | `non-filtering` | `comparison`
+    pub sampler_type: str = "filtering"
+    pub texture_binding: u64 = 0
+    /// `float` | `unfilterable-float` | `depth` | `sint` | `uint`
+    pub sample_type: str = "float"
+    /// `2d` | `2d-array` | `cube` | `cube-array` | `3d`
+    pub view_dimension: str = "2d"
+    pub texture_dimension: str = "2d"
+    pub format: str = "rgba8unorm"
+    pub texture: Option<three.textures.Texture> = .None
+}
+
 /// Result of `buildMaterialGraph`: the builder with allocated uniform groups, the
 /// stage inputs for `buildCode`, and the uniform groups in bind-group order.
 pub struct WebGPUMaterialGraph {
@@ -96,6 +117,10 @@ pub struct WebGPUMaterialGraph {
     pub fragment: WGSLStageInput = WGSLStageInput {}
     pub groups: Vec<WebGPUUniformGroupDesc> = Vec.new()
     pub group_names: Vec<str> = Vec.new()
+    /// Binding index of the uniform-buffer member of each group (parallel to `groups`).
+    pub group_buffer_bindings: Vec<u64> = Vec.new()
+    /// TSL texture bindings (sampler + texture layout entries / bind group entries / uploads).
+    pub texture_bindings: Vec<WebGPUTextureBindingDesc> = Vec.new()
     pub attribute_names: Vec<str> = Vec.new()
     pub attribute_types: Vec<str> = Vec.new()
     pub light_count: u64 = 0
@@ -122,6 +147,10 @@ pub struct WebGPUSceneObjectHandles {
     pub index_format: str = ""
     pub vertex_count: u64 = 0
     pub index_count: u64 = 0
+    /// TSL texture resources created for the frame (ids, GPU handles, sampler handles).
+    pub texture_ids: Vec<u64> = Vec.new()
+    pub texture_handles: Vec<u64> = Vec.new()
+    pub sampler_handles: Vec<u64> = Vec.new()
 }
 
 // ---------------------------------------------------------------------------
@@ -333,11 +362,15 @@ pub fn buildMaterialGraph(material: str, lights: Vec<WebGPUDirectionalLight>, ma
 // Live TSL node graph -> WGSLNodeBuilder stage inputs
 // ---------------------------------------------------------------------------
 
-/// Demo texture for the TSL graph (`texture( map )`).
+/// Demo texture for the TSL graph (`texture( map )`): a 2x2 RGBA8 DataTexture-style
+/// source with 16 upload bytes so the frame path exercises texture upload end to end.
 pub fn tslDemoTexture() -> three.textures.Texture {
     let t = three.textures.Texture.default()
     t.name = "map"
     t.type = three.constants.UnsignedByteType
+    let data: Vec<u8> = Vec.new()
+    for i in 0..16u64 { data.push((i * 16u64 + 16u64).to_u8()) }
+    t.source = three.textures.TextureSource.new(data, 2.0, 2.0)
     return t
 }
 
@@ -404,22 +437,44 @@ pub fn buildTSLMaterialGraph(material_id: u64, map: Option<three.textures.Textur
         out.attribute_types.push(graph.vertex.attributes[ai].type_name.clone())
     }
 
-    // uniform-buffer groups in binding-group order (texture bindings share the group
-    // but are not uniform buffers)
+    return frameMaterialGraphFromNodeGraph(mut out, graph)
+}
+
+/// Fills `out.groups` (packed uniform buffers), `out.group_names`,
+/// `out.group_buffer_bindings` and `out.texture_bindings` from a traversed
+/// `WGSLNodeGraph` (builder binding allocations + recorded texture values).
+fn frameMaterialGraphFromNodeGraph(mut out: WebGPUMaterialGraph, graph: WGSLNodeGraph) -> WebGPUMaterialGraph {
+    let allocs = graph.builder.bindingAllocations.clone()
     let groupCount = graph.group_names.len()
     for gi in 0..groupCount {
         for k in 0..graph.group_names.len() {
             let name = graph.group_names[k].clone()
             let idx = graph.builder.bindingsIndexes.lookup(name.clone()) ?? WGSLBindingsIndex {}
-            if idx.group == gi && graph.builder.uniformGroups.contains(name) == true {
-                let ug = graph.builder.uniformGroups.lookup(name.clone()) ?? WGSLUniformGroup {}
-                // vertex visibility when the vertex stage declares a uniform of this group
-                let inVertex = false
-                for ui in 0..graph.vertex.uniforms.len() {
-                    if graph.vertex.uniforms[ui].group_name == name { inVertex = true }
+            if idx.group != gi { continue }
+            let has_group = graph.builder.uniformGroups.contains(name) == true
+            let has_texture = false
+            for a in 0..allocs.len() {
+                if allocs[a].group_name == name && (allocs[a].kind == "texture" || allocs[a].kind == "sampler") { has_texture = true }
+            }
+            if has_group == false && has_texture == false { continue }
+            // vertex visibility when the vertex stage declares a uniform / texture of this group
+            let inVertex = false
+            for ui in 0..graph.vertex.uniforms.len() {
+                if graph.vertex.uniforms[ui].group_name == name { inVertex = true }
+            }
+            for a in 0..allocs.len() {
+                if allocs[a].group_name == name && allocs[a].stage == "vertex" { inVertex = true }
+            }
+            let visibility = if inVertex == true { GPUShaderStage_VERTEX | GPUShaderStage_FRAGMENT } else { GPUShaderStage_FRAGMENT }
+            let group = WebGPUUniformGroupDesc { name: name.clone(), order: gi.to_i64(), visibility: visibility }
+            let mut_buffer_binding = 0u64
+            for a in 0..allocs.len() {
+                if allocs[a].group_name == name && allocs[a].kind == "uniformsGroup" {
+                    mut_buffer_binding = allocs[a].binding
                 }
-                let visibility = if inVertex == true { GPUShaderStage_VERTEX | GPUShaderStage_FRAGMENT } else { GPUShaderStage_FRAGMENT }
-                let group = WebGPUUniformGroupDesc { name: name.clone(), order: gi.to_i64(), visibility: visibility }
+            }
+            if has_group == true {
+                let ug = graph.builder.uniformGroups.lookup(name.clone()) ?? WGSLUniformGroup {}
                 for mi in 0..ug.members.len() {
                     let m = ug.members[mi].clone()
                     let val = graph.member_values.lookup("${name}.${m.name}") ?? three.nodes.NodeValue.Null
@@ -427,12 +482,120 @@ pub fn buildTSLMaterialGraph(material_id: u64, map: Option<three.textures.Textur
                     group.members.push(uniformMember(m.name.clone(), m.type_name.clone(), values))
                 }
                 packUniformGroup(mut group)
-                out.groups.push(group.clone())
-                out.group_names.push(name)
             }
+            out.groups.push(group.clone())
+            out.group_names.push(name.clone())
+            out.group_buffer_bindings.push(mut_buffer_binding)
         }
     }
+
+    // texture bindings (sampler + texture entries, layout facts, upload source)
+    for a in 0..allocs.len() {
+        let al = allocs[a].clone()
+        if al.kind != "texture" { continue }
+        let info = al.texture ?? WGSLTextureInfo {}
+        let tb = WebGPUTextureBindingDesc {
+            group_name: al.group_name.clone(),
+            group: al.group,
+            node_id: al.nodeId,
+            name: al.name.clone(),
+            texture_binding: al.binding,
+            has_sampler: false,
+            sampler_binding: 0u64,
+            sampler_type: "filtering",
+            sample_type: "float",
+            view_dimension: "2d",
+            texture_dimension: "2d",
+            format: "rgba8unorm"
+        }
+        for s in 0..allocs.len() {
+            let sal = allocs[s].clone()
+            if sal.kind == "sampler" && sal.group_name == al.group_name && sal.nodeId == al.nodeId {
+                tb.has_sampler = true
+                tb.sampler_binding = sal.binding
+            }
+        }
+        let sample = textureSampleType(info.isDepthTexture, info.primarySamples, info.compatibilityMode, info.compareFunction.is_some(), info.type_, info.normalized, info.float32Filterable)
+        match sample {
+            .Some(s) => { tb.sample_type = s.clone() },
+            .None => { tb.sample_type = GPUTextureSampleType_Float.clone() }
+        }
+        let vdim = textureViewDimension(info.isCubeTexture, info.isArrayTexture, info.isDataArrayTexture, info.isCompressedArrayTexture, info.isData3DTexture || info.is3DTexture)
+        match vdim {
+            .Some(v) => { tb.view_dimension = v.clone() },
+            .None => { tb.view_dimension = GPUTextureViewDimension_TwoD.clone() }
+        }
+        let stype = samplerBindingType(info.isDepthTexture, info.compareFunction.is_some(), info.isSampleCompareNode, info.textureCompareCompatibility)
+        match stype {
+            .Some(st) => { tb.sampler_type = st.clone() },
+            .None => { tb.sampler_type = GPUSamplerBindingType_Filtering.clone() }
+        }
+        tb.texture_dimension = if tb.view_dimension == GPUTextureViewDimension_ThreeD { GPUTextureDimension_ThreeD.clone() } else { GPUTextureDimension_TwoD.clone() }
+        match graph.texture_values.lookup(al.nodeId) {
+            .Some(tex) => {
+                let fmt = getFormat(TextureFormatInfo { format: tex.format, type: tex.type, normalized: tex.normalized, transfer: "", isCompressedTexture: false, isCompressedArrayTexture: false }, true)
+                match fmt {
+                    .Some(f) => { tb.format = f.clone() },
+                    .None => { tb.format = "rgba8unorm".clone() }
+                }
+                tb.texture = .Some(tex.clone())
+            },
+            .None => {}
+        }
+        out.texture_bindings.push(tb.clone())
+    }
     return out
+}
+
+/// Builds a `MeshStandardMaterial`-style graph through the live traversal (instead
+/// of the hand-built `buildMaterialGraph` descriptor): object group
+/// (`modelViewMatrix`, `projectionMatrix`, `normalMatrix`, `material_color`), frame
+/// group (`ambientLightColor`, `light<i>Direction`, `light<i>Color`) and a Lambert
+/// sum over the directional lights, with `vNormal` as a real varying.
+pub fn buildTSLStandardMaterialGraph(material_id: u64, lights: Vec<WebGPUDirectionalLight>, color: [f64; 3]) -> WebGPUMaterialGraph {
+    let props = three.nodes.MaterialProps {}
+    props.color = three.math.Color.new(color[0], color[1], color[2])
+    let ctx = three.nodes.NodeContext {}
+    ctx.material_props = .Some(props)
+
+    let nb = three.nodes.NodeBuilder.new()
+    nb.geometry_attributes.insert("position", "vec3")
+    nb.geometry_attributes.insert("normal", "vec3")
+    nb.geometry_attributes.insert("uv", "vec2")
+
+    let obj = three.nodes.object_group()
+    let frame = three.nodes.frame_group()
+    let mv = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("modelViewMatrix").setGroup(obj)
+    let proj = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("projectionMatrix").setGroup(obj)
+    let normalMatrix = three.nodes.uniform(.Mat3(three.math.Matrix3.IDENTITY), "mat3").setName("normalMatrix").setGroup(obj)
+    let pos = three.nodes.positionLocal()
+    let clip = proj.mul(mv).mul(three.nodes.vec4_w(pos, three.nodes.float(1.0))).toVarName("mvPosition")
+    let vNormal = normalMatrix.mul(three.nodes.normalLocal(nb)).toVaryingName("vNormal")
+    let vertex_root = clip.add(three.nodes.vec4_w(vNormal.mul(three.nodes.float(0.0)), three.nodes.float(0.0)))
+
+    let normal = vNormal.normalize()
+    let diffuse = three.nodes.materialColor().node
+    let ambient = three.nodes.uniform(.Color(three.math.Color.new(0.02, 0.02, 0.02)), "color").setName("ambientLightColor").setGroup(frame)
+    let lighting = ambient.mul(diffuse)
+    for i in 0..lights.len() {
+        let light = lights[i].clone()
+        let dir = normalize3(light.direction)
+        let dirNode = three.nodes.uniform(.Vec3(three.math.Vector3.new(dir[0], dir[1], dir[2])), "vec3").setName("light${i}Direction").setGroup(frame)
+        let colNode = three.nodes.uniform(.Color(three.math.Color.new(light.color[0] * light.intensity, light.color[1] * light.intensity, light.color[2] * light.intensity)), "color").setName("light${i}Color").setGroup(frame)
+        let ndl = normal.dot(dirNode).max(three.nodes.float(0.0))
+        lighting = lighting.add(diffuse.mul(colNode).mul(ndl))
+    }
+
+    let graph = buildWGSLNodeGraphWithContext(vertex_root, lighting, material_id, ctx)
+    let out = WebGPUMaterialGraph { material: "MeshStandardMaterial", light_count: lights.len() }
+    out.builder = graph.builder.clone()
+    out.vertex = graph.vertex.clone()
+    out.fragment = graph.fragment.clone()
+    for ai in 0..graph.vertex.attributes.len() {
+        out.attribute_names.push(graph.vertex.attributes[ai].name.clone())
+        out.attribute_types.push(graph.vertex.attributes[ai].type_name.clone())
+    }
+    return frameMaterialGraphFromNodeGraph(mut out, graph)
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +647,9 @@ pub fn addWebGPUSceneObject(mut p: three.renderers.common.RendererPipeline, obj:
     let isStandard = obj.material == "MeshStandardMaterial"
 
     // 1. material graph -> WGSL (buildCode runs once, both stage programs created)
-    let graph = if obj.use_tsl_graph == true {
+    let graph = if obj.use_tsl_graph == true && isStandard == true {
+        buildTSLStandardMaterialGraph(obj.material_id, lights.clone(), [obj.r, obj.g, obj.b])
+    } else if obj.use_tsl_graph == true {
         buildTSLMaterialGraph(obj.material_id, .Some(tslDemoTexture()), [obj.r, obj.g, obj.b], [1.0, 0.5, 0.25])
     } else {
         buildMaterialGraph(obj.material.clone(), lights.clone(), obj.material_id, obj.r, obj.g, obj.b, obj.a)
@@ -492,19 +657,40 @@ pub fn addWebGPUSceneObject(mut p: three.renderers.common.RendererPipeline, obj:
     let vertex_input = graph.vertex.clone()
     let fragment_input = graph.fragment.clone()
     let groups = graph.groups.clone()
+    let group_buffer_bindings = graph.group_buffer_bindings.clone()
+    let texture_bindings = graph.texture_bindings.clone()
     handles.group_names = graph.group_names.clone()
     let (vp, fp) = p.webgpuBackend.createProgramPairFromBuildCode(obj.vertex_program_id, obj.fragment_program_id, obj.material.clone(), move graph.builder, true, getSignature(), "", vertex_input, fragment_input, WGSLStageInput {}, 1u64, 1u64, 1u64)
     handles.vertex_shader = vp.code.clone()
     handles.fragment_shader = fp.code.clone()
 
-    // 2. bind group layouts (one uniform buffer at binding 0 per group)
+    // 2. bind group layouts: uniform buffer entry + sampler/texture entries per group
     let layouts: Vec<u64> = Vec.new()
     for gi in 0..groups.len() {
         let group = groups[gi].clone()
+        let buffer_binding = if gi < group_buffer_bindings.len() { group_buffer_bindings[gi] } else { 0u64 }
+        let has_texture = false
+        for ti in 0..texture_bindings.len() {
+            if texture_bindings[ti].group_name == group.name { has_texture = true }
+        }
         let entries: Vec<WebGPULayoutEntryDesc> = Vec.new()
-        entries.push(WebGPULayoutEntryDesc { binding: 0u64, visibility: group.visibility, kind: "buffer", buffer_type: "uniform" })
+        if group.byte_length > 0u64 || has_texture == false {
+            entries.push(WebGPULayoutEntryDesc { binding: buffer_binding, visibility: group.visibility, kind: "buffer", buffer_type: "uniform" })
+        }
+        for ti in 0..texture_bindings.len() {
+            let tb = texture_bindings[ti].clone()
+            if tb.group_name != group.name { continue }
+            if tb.has_sampler == true {
+                entries.push(WebGPULayoutEntryDesc { binding: tb.sampler_binding, visibility: group.visibility, kind: "sampler", sampler_type: tb.sampler_type.clone() })
+            }
+            entries.push(WebGPULayoutEntryDesc { binding: tb.texture_binding, visibility: group.visibility, kind: "texture", sample_type: tb.sample_type.clone(), view_dimension: tb.view_dimension.clone() })
+        }
         let key = "layout:${layoutEntriesKey(entries)}"
-        let layout = p.webgpuBackend.createUniformBindGroupLayout(key, group.order.to_u64(), [0u64], [group.visibility])
+        let layout = if has_texture == true {
+            p.webgpuBackend.createBindGroupLayoutWithEntries(key, group.order.to_u64(), entries)
+        } else {
+            p.webgpuBackend.createUniformBindGroupLayout(key, group.order.to_u64(), [buffer_binding], [group.visibility])
+        }
         layouts.push(layout)
         handles.layout_handles.push(layout)
     }
@@ -513,6 +699,10 @@ pub fn addWebGPUSceneObject(mut p: three.renderers.common.RendererPipeline, obj:
     let buffers: Vec<u64> = Vec.new()
     for gi in 0..groups.len() {
         let group = groups[gi].clone()
+        if group.byte_length == 0u64 {
+            buffers.push(0u64)
+            continue
+        }
         let buffer_id = obj.uniform_buffer_id + gi
         let desc = WebGPUUniformBufferDesc { id: buffer_id, name: group.name.clone(), byte_length: group.byte_length, visibility: group.visibility }
         let buffer = p.webgpuBackend.createUniformBuffer(desc)
@@ -522,12 +712,70 @@ pub fn addWebGPUSceneObject(mut p: three.renderers.common.RendererPipeline, obj:
         handles.uniform_buffers.push(buffer)
     }
 
-    // 4. bind groups (cache key + version)
+    // 3b. TSL texture resources: create texture + view + sampler, upload bytes
+    let texture_handles: Vec<u64> = Vec.new()
+    let sampler_handles: Vec<u64> = Vec.new()
+    for ti in 0..texture_bindings.len() {
+        let tb = texture_bindings[ti].clone()
+        let tex_id = obj.uniform_buffer_id + 100u64 + ti
+        let width: u32 = 1u32
+        let height: u32 = 1u32
+        let depth: u32 = 1u32
+        let data: Vec<u8> = Vec.new()
+        match tb.texture.clone() {
+            .Some(tex) => {
+                if tex.source.width > 0.0 { width = tex.source.width.to_u32() }
+                if tex.source.height > 0.0 { height = tex.source.height.to_u32() }
+                if tex.source.depth > 0.0 { depth = tex.source.depth.to_u32() }
+                data = tex.source.data.clone()
+            },
+            .None => {}
+        }
+        if tb.view_dimension == GPUTextureViewDimension_Cube || tb.view_dimension == GPUTextureViewDimension_CubeArray { depth = 6u32 }
+        let usage = GPUTextureUsage_TEXTURE_BINDING | GPUTextureUsage_COPY_DST | GPUTextureUsage_COPY_SRC
+        let desc = WebGPUTextureDesc { label: tb.name.clone(), width: width, height: height, depth: depth, mip_levels: 1u32, samples: 1u32, dimension: tb.texture_dimension.clone(), format: tb.format.clone(), usage: usage, view_dimension: tb.view_dimension.clone() }
+        let gpu = p.webgpuBackend.initTexture(tex_id, desc)
+        let tdata = p.webgpuBackend.getTextureData(tex_id)
+        if gpu != 0u64 && data.len() > 0u64 {
+            let bpp = getBytesPerTexel(tb.format.clone())
+            if bpp == 0u32 { bpp = 4u32 }
+            let bytes_per_row = bpp * width
+            let _ = p.webgpuBackend.updateTexture(tex_id, data, 0u32, 0u32, bytes_per_row, height, width, height)
+        }
+        texture_handles.push(tdata.view)
+        sampler_handles.push(tdata.sampler)
+        handles.texture_ids.push(tex_id)
+        handles.texture_handles.push(tdata.view)
+        handles.sampler_handles.push(tdata.sampler)
+    }
+
+    // 4. bind groups (cache key + version): buffer + sampler + texture entries
     for gi in 0..groups.len() {
         let group = groups[gi].clone()
         let bind_group_id = obj.bind_group_id + gi
         let cache_key = "bindGroup:${obj.material}:${obj.material_id}:${group.name}"
-        let handle = p.webgpuBackend.createUniformBindGroup(bind_group_id, cache_key, obj.version, group.order.to_u64(), [buffers[gi]], [group.byte_length])
+        let buffer_binding = if gi < group_buffer_bindings.len() { group_buffer_bindings[gi] } else { 0u64 }
+        let has_texture = false
+        for ti in 0..texture_bindings.len() {
+            if texture_bindings[ti].group_name == group.name { has_texture = true }
+        }
+        let handle = if has_texture == true {
+            let entries: Vec<WebGPUBindGroupEntryDesc> = Vec.new()
+            if group.byte_length > 0u64 {
+                entries.push(WebGPUBindGroupEntryDesc { binding: buffer_binding, kind: "buffer", handle: buffers[gi], size: group.byte_length })
+            }
+            for ti in 0..texture_bindings.len() {
+                let tb = texture_bindings[ti].clone()
+                if tb.group_name != group.name { continue }
+                if tb.has_sampler == true {
+                    entries.push(WebGPUBindGroupEntryDesc { binding: tb.sampler_binding, kind: "sampler", handle: sampler_handles[ti], size: 0u64 })
+                }
+                entries.push(WebGPUBindGroupEntryDesc { binding: tb.texture_binding, kind: "texture", handle: texture_handles[ti], size: 0u64 })
+            }
+            p.webgpuBackend.createBindGroupWithEntries(bind_group_id, cache_key, obj.version, group.order.to_u64(), entries)
+        } else {
+            p.webgpuBackend.createUniformBindGroup(bind_group_id, cache_key, obj.version, group.order.to_u64(), [buffers[gi]], [group.byte_length])
+        }
         handles.bind_group_ids.push(bind_group_id)
         handles.bind_group_handles.push(handle)
     }
