@@ -2219,3 +2219,105 @@ blood test src/examples/jsm/loaders    346/346 passed
 - **USDZExporter**: `usdz_build_header_timed` / material & texture property strings still
   use `"${...}"` interpolation; `usdz_build_scene` builds `"${usdz_build_header()}\n${meshObject.toString()}"`
   (two extra strings per file); `USDZNode.toString` Builder starts without capacity.
+
+## Round 19 — WebGPU graph construction + WGSLNodeGraph / cached render leftovers
+
+### What was changed
+- **`src/nodes/PhysicalLightingModel.blood` + `src/nodes/LightsNode.blood`**
+  - Fixed the MeshPhysical (clearcoat + sheen + iridescence + anisotropy) construction
+    blowup. Blood `Node` is a recursive value type: reusing a node in an expression
+    deep-copies its whole subtree, and `evalIridescence` reused `R12` / `R23` / `T121` /
+    `Rs` / `Cm` / `I` inside the spectral series loop, multiplying the `dotNV` graph
+    exponentially (12 M allocs / 12 GB for iridescence alone; >43 GB for all features).
+  - `evalIridescenceNamed(..., prefix)` now binds each shared intermediate once to a
+    named variable (`Stack` statement) and references it via tiny `expression_typed`
+    nodes; unique prefixes (`irD` / `irM`) keep the two evaluations in one function
+    scope distinct. `evalIridescence` keeps its 5-arg API.
+  - `PhysicalLightingModel` carries a `preamble: Vec<Node>` of named declarations for
+    the iridescence terms (dotNV, Fresnel dielectric/metallic, F0 dielectric/metallic);
+    `lights_graph_from_entries_with_model` / `LightsNode.setup` wrap the final graph in
+    a `Stack` with that preamble (`lighting_model_attach_preamble`). Standard /
+    anisotropy graphs have an empty preamble and emit byte-identical WGSL.
+  - Removed full-model deep clones in the lighting-model dispatch: `start` / `indirect`
+    take `move` model instances, `finish` borrows the model and moves
+    `context.outgoing_light` out; `setup_direct_light` / `setup_direct_rect_area_light`
+    move `ctx.model` out and back instead of `ctx.model.clone()` (which copied all
+    model Node fields, including the big DFG / multi-scattering terms, per light).
+- **`src/renderers/webgpu/nodes/WGSLNodeGraph.blood`**
+  - Removed all 48 `g.builder.clone()` sites: mutating builder calls use
+    `move g.builder` / `g.builder = move wb`; read-only calls (`format`,
+    `getType`, `getTypeFromLength`, `getDataFromNode`, `generateArrayDeclaration`,
+    `generateTextureSize`, …) use `g.builder` directly. This avoids deep-copying the
+    `WGSLNodeBuilder` maps on every node.
+  - `graphBuildOperator` / `graphBuildMath` / `graphBuildSplit` / `graphBuildJoin` /
+    `graphBuildConditional` now take the borrowed `NodeKind` fields directly and call
+    the existing `*_fields` helpers instead of constructing `OperatorNode` /
+    `MathNode` / `SplitNode` / `JoinNode` / `ConditionalNode` wrappers with
+    `graphBaseNode(n)` + per-field clones per node.
+- **`src/renderers/webgpu/WebGPUBackend.blood` + `src/renderers/common/RendererPipeline.blood`**
+  - `beginRender` / `draw` / `_draw` / `finishRender` / `drawInto` / `updateViewport` /
+    `updateScissor` take the render-context record out of `b.renderContexts`
+    (`takeRenderContextData`, no deep clone of its Vecs) and put it back after
+    mutating; `drawInto` no longer clones `currentSets` (writes in place for the
+    active pass / bundle set); `renderBundles` / bundle vectors are `.clear()`ed
+    instead of reallocated.
+  - `Renderer._renderScene`: mutates the `RenderContext` fields in place instead of
+    clone-mutate-assign (3 blocks), passes the context to `backend_begin_render` /
+    `backend_finish_render` directly (no `rcForBackend` clones), and passes
+    `renderList` to `RenderLists.put` without an outer `.clone()`.
+- **`bench/webgpu_bench.blood`**: added
+  `WGSLNodeGraph+buildCode physical all (clearcoat+sheen+iridescence+anisotropy, 2 lights)`
+  (`physical_all_graph`, 2 iters). It previously OOM'd (>4 GB) during construction.
+
+### webgpu_bench — Round 16 → Round 19 (ns/op is machine-load noisy; allocs/bytes are exact)
+| benchmark | Round 16 median (allocs/op, bytes/op) | Round 19 median (allocs/op, bytes/op) | checksum |
+|---|---:|---:|---:|
+| WGSLNodeGraph+buildCode basic textured | 167 574 (1 062, 514 832) | 196 800 (657, 353 072) | 2302142040 (same) |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 74 533 910 (443 082, 419 735 161) | 44 519 403 (218 138, 202 135 513) | 2193220830 (same) |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 94 424 583 (507 505, 476 411 797) | 50 949 073 (242 482, 220 629 837) | 1462186720 (same) |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | OOM (>4 GB during construction) | 347 720 417 (1 422 334, 1 196 191 174) | 732094510 (new) |
+| WebGPUFrame buildTSLMaterialGraph | 197 116 (1 197, 534 504) | 282 730 (778, 372 296) | 2302144080 (same) |
+| WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 332 297 (2 069, 1 005 216) | 358 605 (1 096, 507 528) | 17823901515 (same) |
+| WebGPUFrame render (draw token sequence, cached) | 5 031 (72.0, 8 012) | 9 390 (54.9, 6 203) | 1020 (same) |
+| WebGPUFrame addWebGPUSceneObject (TSL textured) | 244 204 (1 565, 632 712) | 451 448 (1 146, 470 504) | 227250288 (same) |
+| WebGPUFrame program creation (v+f) | 8 543 (22.53, 14 457) | 12 161 (22.33, 14 377) | 24928800 (same) |
+
+The new all-features graph completes in ~0.35 s with 1.42 M allocs / 1.2 GB total bytes
+allocated and **peak RSS ≈ 0.95 GB** for the whole bench process (was >4 GB OOM).
+Graph construction alone: iridescence 5.2 s / 12.2 M allocs / 12 GB → ~0.05 s / ~64 k
+allocs / ~70 MB; all-features 43.5 s / 44 M allocs / 43 GB → ~0.04–0.2 s / ~0.24–0.4 M
+allocs / ~0.24–0.4 GB (warm). Standard construction 20.6 ms / 112 k allocs → ~6–12 ms /
+~64–86 k allocs. All existing checksums are **byte-identical**; the only new checksum is
+the added all-features case.
+
+### Tests (fresh scratch copy with Round 19 files)
+```
+blood test src/renderers/webgpu/nodes src/renderers/webgpu/utils                105/105 passed
+blood test src/renderers/webgpu/WebGPUFrame_tests.blood \
+  WebGPUFrame_tsl_tests.blood WebGPUMockDevice_tests.blood                      18/18 passed
+blood test src/renderers/webgpu/WebGPUBackend_tests.blood \
+  WebGPUBackend_upload_tests.blood src/renderers/webgpu/descriptors             116/116 passed
+blood test src/nodes/LightingModels_tests.blood LightsGraph_tests.blood \
+  LightsNode_tests.blood                                                        40/40 passed
+```
+
+### Remaining ideas
+- **Node representation**: every `Node` clone is a deep copy of a 768 B `NodeKind` cell
+  (`NodeValue::Mat3/Mat4` inline makes `Node` ~300 B and `Operator` ~768 B). Boxing the
+  large `NodeValue` variants / shrinking `Node` would cut every remaining copy across
+  `src/nodes` and WGSLNodeGraph; a shared/borrowed node handle would remove the
+  value-copy cost entirely (largest structural win left).
+- **WGSLNodeGraph**: `graphNodeKeyDepthSlow` still builds nested interpolated strings
+  (~22k allocs on the standard graph); a bytes-builder / numeric hash key would remove
+  them. `graphBaseNode(n)` wrappers remain for `PMREM`, `Range`, `Member`,
+  `ArrayElement`, `Bitcast` (lower frequency). `graphCountUsageChildren` still
+  duplicates `Node.children()`.
+- **WebGPUFrame render**: cached frame is now ~55 allocs/frame; the remainder is
+  mostly `Renderer._renderScene` (`renderList` clone from `RenderLists.get`, the
+  `opaque/transparent/transparentDoublePass` Vec clones, `RenderList.begin()` new Vecs)
+  and `drawInto`'s per-draw `Info`/record work. Passing borrowed `RenderList` views and
+  reusing cleared Vecs in `RenderList.begin()` are the next targets.
+- **PhysicalLightingModel**: standard graphs still deep-copy the DFG / multi-scattering
+  terms at every light use; binding those via the same preamble would cut standard
+  construction another ~4× but changes the emitted WGSL (inlines vs named variables),
+  so it was left out to keep existing checksums identical.
