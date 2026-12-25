@@ -338,3 +338,104 @@ blood test src/core src/animation src/objects src/renderers/webgl \
            src/renderers/WebGLRendererPipeline_tests.blood src/math
   ok listed=0 picked=800 executed=798 passed=800 failed=0 skipped=0 refused=0 cached=2
 ```
+
+## Round 4 — remaining renderer hot spots (hash lookups, borrowed attributes, fixed uniform payloads)
+
+Bench: `bench/render_bench.blood` (now also a 1000-mesh `projectObject` case).
+Before column = HEAD sources (Round 2 state) with the new bench file, same machine.
+The machine was loaded during the final after-run; the quiet paired run is shown
+for time and the deterministic allocs/bytes for allocations. Checksums identical
+before/after (100 / 1000 / 600 / 100).
+
+### What was changed (formulas untouched)
+
+1. **`WebGLPipeline` id → index hash maps** (`src/renderers/WebGLRendererPipeline.blood`):
+   `objectIndex` / `materialIndex` / `geometryIndex` / `materialParamsIndex` /
+   `materialPropsIndex` / `lightInputIndex` / `renderTargetViewIndex` were linear scans
+   of the registry vectors per object per frame (O(N²) for N meshes). The vectors stay
+   in the same order (index values unchanged); `std.Map<u64, u64>` index maps are
+   maintained by every `upsert*` / `registerRenderTargetView` and the lookups read them.
+2. **Version-gated attribute uploads without clones**
+   (`webgl/WebGLAttributes.blood`, `webgl/WebGLGeometries.blood`, `webgl/WebGLObjects.blood`):
+   `WebGLAttributes.updateBorrowed` checks the cached `BufferData.version` against
+   `attribute.version` first and only clones + serializes when the attribute actually
+   changed (the previous path cloned every attribute, including its whole array, then
+   threw the clone away when the version matched). `WebGLGeometries.update` iterates
+   `attributes.keys_view()` + `get_view` (no `entries()` copy, no `attr.clone()`).
+   `WebGLObjects` keeps numeric `geometryFrames` / `objectFrames` / `skeletonFrames`
+   maps on the hot path (no `"g$id"` string allocations per call; `updateMap` kept for
+   compatibility and cleared by `dispose`). `updateObjectGeometryById` calls
+   `objects.updateGeometry` with a borrowed geometry view instead of cloning the
+   geometry, and `renderBufferDirectFull` uses `WebGLBindingStates.setupBorrowed`
+   (hasIndex + indexVersion) + `updateBorrowed` for the index / wireframe buffer.
+3. **No per-draw geometry/material clones**
+   (`WebGLRendererPipeline.blood`): `renderObjects` reads materials through
+   `materialsById.get_view`, resolves geometry once via `geometriesById.get_view`, and
+   calls `renderObjectsDraw` → `renderObjectDraw` (object found once per item instead
+   of twice). `renderObject` borrows the geometry view. `renderBufferDirectFull` reads
+   `geometry.index` / `position` count through views (`get_view`) instead of copying
+   the index / position attributes. `setProgram` reads the `PipelineObject` registry
+   entry through `get_view` (was `pipelineObjectOf` → full PipelineObject copy with
+   geometry + material per draw), passes the geometry borrow to `getProgram` (was
+   `geometry.clone()`), removes the redundant `cloneProps` in the version-change and
+   refresh-material branches, and `getProgram` upserts the property bag once
+   (`applyCommonMaterialProps`) instead of three clones of the uniform map.
+4. **Fixed-size uniform payloads** (`webgl/WebGLUniforms.blood`): `UniformInput` gains
+   a stack `fixed: [f64; 16]` + `has_fixed`, with `vec2_fixed` / `vec3_fixed` /
+   `mat3_fixed` / `mat4_fixed` constructors. `mat4Input` / `mat3Input` / `vec3Input`
+   and the sprite `center` use them (no `Vec<f64>` per uniform set); the `V3f` / `V4f`
+   / `M3` / `M4` setters read the fixed payload directly and compare against the
+   cached value, calling `to_f32_fixed` (single `Vec<f32>` for the GL call) on change.
+5. **Binding program cache**: `WebGLPipeline.bindingPrograms` caches the
+   `BindingProgram` (program id + attribute locations) per program index; built once
+   from `programDrawInfoAt` instead of cloning the attribute map per draw.
+
+### render_bench — before → after (ns/op; quiet paired run)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| projectObject (100 meshes) | 22 788 / 19 164 | 7 604 / 6 847 | 11.59 → 11.59 | 44 956 → 45 032 |
+| projectObject (1000 meshes) | 2 215 767 / 1 104 260 | 205 263 / 189 208 | 1 016.4 → 1 016.6 | 1 229 138 → 1 231 946 |
+| renderObjects (100 items) | 9 884 048 / 8 496 750 | 475 954 / 452 919 | **9 904.8 → 4 493.5** | **3 444 799 → 1 736 944** |
+| renderBufferDirectFull (1 draw) | 25 527 / 2 900 | 1 679 / 1 670 | **23.81 → 7.61** | 9 313 → 7 927 |
+
+Speed-ups (median): projectObject 100 meshes **3.0×**, 1000 meshes **10.8×** (best 5.8×;
+the old linear registry scans are O(N²)), renderObjects **20.8×**, renderBufferDirectFull
+**15.2×**. (Final loaded re-run: projectObject 1000 median 3.75 ms / best 815 µs,
+renderObjects median 7.31 ms / best 5.17 ms, renderBufferDirect median 3.74 µs /
+best 2.52 µs — all allocs/bytes and checksums identical.)
+
+### Remaining hot spots
+
+- `renderObjects` still costs ~45 allocs/item: ~4 from `shallowCopyObject3D`
+  (uuid/name/type/rotation.order string clones) and ~37 from `setProgram`'s
+  `refreshMaterial` path when the item's material differs from the previous draw
+  (bench list cycles 8 materials): `propsUniformsOf` copies the uniform map,
+  `materialParamsForBase` builds a `MaterialParams`, `WebGLUniforms.upload` clones
+  each `Uniform` value (`values.lookup` + `UniformInput.from_uniform`), plus
+  `propsMeta` cloning `cacheKey` / `outputColorSpace` on every `setProgram`.
+  Sorting by material id in real scenes makes that path once per material.
+- `renderBufferDirectFull`'s remaining 7.6 allocs are mostly `propsMeta` (2 string
+  clones) × 2 + `upsertProps` per draw and `programDrawInfoAt` on first program use;
+  a dirty-checked in-place props update would remove most of them.
+- `projectObject` (1000 meshes) still does ~1 alloc/mesh (render list item push path)
+  and the per-attribute `attributeKey(geometryId, name)` strings in
+  `WebGLGeometries.update` (4 attributes × 4 geometries = ~8 allocs/frame at 100
+  meshes, 11.6 allocs/frame); a numeric attribute-cache key would remove them.
+- `WebGLBindingStates.needsUpdateInfo` still builds `keys_view()` per draw and
+  `saveCacheInfo` copies the program attribute map on state changes.
+
+### Tests (scratch copy with Round 4 files)
+
+```
+blood test src/renderers/webgl src/renderers/WebGLRenderer_tests.blood \
+           src/renderers/WebGLRendererPipeline_tests.blood \
+           src/renderers/WebGLRendererTargetShadow_tests.blood
+  listed=0 picked=263 executed=262 passed=261 failed=1 skipped=0 refused=1
+```
+The single failure ("in-frame render binds the transmission target through the live
+pipeline", WebGLRendererPipeline_tests.blood:451) and the one refusal
+(`setProgramAt` in WebGLRendererShadowGpu_tests / pipeline tests) reproduce identically
+with the HEAD sources (other agents' in-flight renderer changes), and
+WebGLRendererShadowGpu_tests.blood currently references an undefined `shadowTargetView`
+in the shared tree; neither is caused by this round.
