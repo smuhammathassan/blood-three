@@ -8,8 +8,11 @@
 # roots and subdirectories), counts the three.js .js files and the Blood
 # source files (*.blood, excluding *_tests.blood) in the mirrored Blood
 # directory (three/src/X -> src/X, three/examples/jsm/X -> src/examples/jsm/X).
-# A three.js file is MISSING when the Blood directory has no .blood file with
-# the same basename. Prints a table with totals and the list of missing files.
+# A three.js file is matched when a Blood source file with the same basename
+# exists anywhere in the same area (three/src -> src/ excluding src/examples,
+# three/examples/jsm -> src/examples/jsm), so files the port keeps in a flat
+# directory (e.g. src/nodes, src/extras) still count as ported. Files with no
+# counterpart are MISSING. Prints a table with totals and the missing list.
 # Exits 0.
 
 set -u
@@ -38,7 +41,15 @@ echo "blood port:        $REPO_DIR"
 echo
 
 TMP_MISSING=$(mktemp "${TMPDIR:-/tmp}/coverage-missing.XXXXXX") || exit 1
-trap 'rm -f "$TMP_MISSING"' EXIT INT TERM
+TMP_SRC_NAMES=$(mktemp "${TMPDIR:-/tmp}/coverage-src.XXXXXX") || exit 1
+TMP_JSM_NAMES=$(mktemp "${TMPDIR:-/tmp}/coverage-jsm.XXXXXX") || exit 1
+trap 'rm -f "$TMP_MISSING" "$TMP_SRC_NAMES" "$TMP_JSM_NAMES"' EXIT INT TERM
+
+# Basenames of Blood source files per area (tests excluded).
+find "$REPO_DIR/src" -path "$REPO_DIR/src/examples" -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -exec basename {} \; > "$TMP_SRC_NAMES"
+if [ -d "$REPO_DIR/src/examples/jsm" ]; then
+    find "$REPO_DIR/src/examples/jsm" -type f -name '*.blood' ! -name '*_tests.blood' -exec basename {} \; > "$TMP_JSM_NAMES"
+fi
 
 TOTAL_THREE=0
 TOTAL_BLOOD=0
@@ -53,8 +64,8 @@ DIRS=$( (cd "$THREE_DIR" && find src examples/jsm -type d) | LC_ALL=C sort)
 
 for three_rel in $DIRS; do
     case "$three_rel" in
-        src/*) blood_rel="$three_rel" ;;
-        examples/jsm*) blood_rel="src/$three_rel" ;;
+        src/*) blood_rel="$three_rel"; names="$TMP_SRC_NAMES" ;;
+        examples/jsm*) blood_rel="src/$three_rel"; names="$TMP_JSM_NAMES" ;;
         *) continue ;;
     esac
 
@@ -76,7 +87,7 @@ for three_rel in $DIRS; do
     for js in $js_list; do
         n_three=$((n_three + 1))
         base=${js%.js}
-        if [ -f "$blood_dir/$base.blood" ]; then
+        if grep -Fxq "$base.blood" "$names"; then
             n_matched=$((n_matched + 1))
         else
             n_missing=$((n_missing + 1))
