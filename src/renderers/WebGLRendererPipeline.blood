@@ -807,11 +807,46 @@ pub fn WebGLPipeline.shaderMaterialOf(p: WebGLPipeline, id: u64) -> Option<three
     return .None
 }
 
+/// True when two `defines` maps hold the same keys and values.
+priv fn pl_string_maps_equal(a: std.Map<str, str>, b: std.Map<str, str>) -> bool {
+    let ka = a.keys_view()
+    let kb = b.keys_view()
+    if ka.len() != kb.len() { return false }
+    for i in 0..ka.len() {
+        let k = ka[i].clone()
+        let av = a.get(k.clone()) ?? ""
+        match b.lookup(k.clone()) {
+            .Some(bv) => {
+                if av != bv { return false }
+            }
+            .None => return false
+        }
+    }
+    return true
+}
+
 /// Insert or replace a custom `ShaderMaterial` / `RawShaderMaterial` (keyed by
 /// `sm.material.id`). Also registers its base `Material` and `MaterialParams`.
 pub fn WebGLPipeline.upsertShaderMaterial(mut p: WebGLPipeline, move sm: three.materials.ShaderMaterial) {
     let mid = sm.material.id
     let base = sm.material.clone()
+    // Program invalidation: when an existing registration is replaced with different GLSL
+    // sources, defines, glslVersion or material type, bump the material version so
+    // `setProgram` calls `getProgram` again and the program cache key (which includes
+    // defines + custom shader stage ids) recompiles the program.
+    match p.shaderMaterialIndex(mid) {
+        .Some(i) => {
+            if i < p.shaderMaterials.len() {
+                let old = p.shaderMaterials[i].clone()
+                let mutChanged = old.vertexShader != sm.vertexShader || old.fragmentShader != sm.fragmentShader
+                if !pl_string_maps_equal(old.defines, sm.defines) { mutChanged = true }
+                if old.glslVersion != sm.glslVersion { mutChanged = true }
+                if old.material.type != sm.material.type { mutChanged = true }
+                if mutChanged { base.needsUpdate() }
+            }
+        }
+        .None => {}
+    }
     p.upsertMaterial(move base)
     let mp = three.webgl.MaterialParams.fromShader(sm.clone())
     p.upsertMaterialParams(mid, move mp)
@@ -1805,7 +1840,10 @@ pub fn WebGLRenderer.renderObjectsDraw(
     match p.materialIndex(materialId) {
         .Some(mi) => {
             match p.materialsById.get_view(mi) {
-                .Some(baseMaterial) => { r.renderObjectDraw(mut p, item, baseMaterial, geometry, mut object, scene, camera) }
+                .Some(baseMaterial) => {
+                    let matCopy = copyMaterial(baseMaterial)
+                    r.renderObjectDraw(mut p, item, matCopy, geometry, mut object, scene, camera)
+                }
                 .None => {
                     let baseMaterial = three.materials.Material.new()
                     r.renderObjectDraw(mut p, item, baseMaterial, geometry, mut object, scene, camera)
@@ -4261,24 +4299,42 @@ pub fn WebGLRenderer.renderOutputBegin(mut r: WebGLRenderer, mut p: WebGLPipelin
     or.renderTargetWidth = r._width
     or.renderTargetHeight = r._height
     let started = p.output.begin(mut or, false)
+    let beginTone = or.toneMapping
     p.outputRenderer = or
     if !started { return false }
     p.outputBegan = true
     // WebGLOutput.begin: `renderer.toneMapping = NoToneMapping` during the scene render.
-    r.toneMapping = or.toneMapping
+    r.toneMapping = beginTone
     if !p.output.hasRenderPass() {
         // WebGLOutput.begin: `renderer.setRenderTarget( targetScene )`. Allocate the
         // targetScene framebuffer/texture (output key 1) and make it current so scene
         // materials compile with linear color space + NoToneMapping.
         let target = p.output.targetScene.clone()
         let fb = ensureOutputTargetFramebuffer(mut p, target.clone(), 1u64)
-        let wrapper = WebGLRenderTarget.new_default()
-        wrapper.target.to_copy(target)
-        wrapper.id = OUTPUT_TARGET_KEY_BASE + 1u64
+        let wrapper = outputRenderTargetWrapper(target, 1u64)
         r.setRenderTargetInternal(mut p, .Some(wrapper), 0u64, 0u64)
         p.outputSceneFramebuffer = fb
     }
     return true
+}
+
+/// Owned `WebGLRenderTarget` snapshot of a core `RenderTarget` used as the renderer's
+/// current render target for the output pass. Keyed by `OUTPUT_TARGET_KEY_BASE + keyId`
+/// so `renderTargetKey` resolves the registered output view/framebuffer. Holds no views
+/// into the pipeline (safe to store on the renderer across the frame).
+pub fn outputRenderTargetWrapper(rt: three.core.RenderTarget, keyId: u64) -> WebGLRenderTarget {
+    let w = WebGLRenderTarget.new_default()
+    w.target.width = rt.width
+    w.target.height = rt.height
+    w.target.depth = rt.depth
+    w.target.viewport.to_copy(rt.viewport)
+    w.target.scissor.to_copy(rt.scissor)
+    w.target.scissorTest = rt.scissorTest
+    w.target.depthBuffer = rt.depthBuffer
+    w.target.stencilBuffer = rt.stencilBuffer
+    w.target.samples = rt.samples
+    w.id = OUTPUT_TARGET_KEY_BASE + keyId
+    return w
 }
 
 /// Texture id sampled for an output buffer: the target's own texture id when set,
@@ -4395,12 +4451,13 @@ pub fn WebGLRenderer.renderOutputEnd(mut r: WebGLRenderer, mut p: WebGLPipeline,
     let prevTime = p.output.lastTime
     let or = p.outputRenderer
     let passes = p.output.end(mut or, time)
+    let endTone = or.toneMapping
     p.outputRenderer = or
     p.outputPasses = passes.clone()
     // same formula as WebGLOutput.end: (time - lastTime) / 1000 (seconds)
     p.outputDeltaTime = (time - prevTime) / 1000.0
     // WebGLOutput.end: `renderer.toneMapping = _savedToneMapping` (saved by begin).
-    if began { r.toneMapping = or.toneMapping }
+    if began { r.toneMapping = endTone }
     let outCam = three.cameras.Camera.new()
     outCam.object.id = FULLSCREEN_OBJECT_ID + 20u64
     outCam.projectionMatrix.identity()
@@ -4444,9 +4501,7 @@ pub fn WebGLRenderer.renderOutputEnd(mut r: WebGLRenderer, mut p: WebGLPipeline,
         // effect passes render into a render target: make it the current render target so
         // the pass material compiles with linear output + NoToneMapping (tone mapping is
         // applied only by the final composite).
-        let wrapper = WebGLRenderTarget.new_default()
-        wrapper.target.to_copy(writeTarget)
-        wrapper.id = OUTPUT_TARGET_KEY_BASE + mutWriteKey
+        let wrapper = outputRenderTargetWrapper(writeTarget, mutWriteKey)
         r.setRenderTargetInternal(mut p, .Some(wrapper), 0u64, 0u64)
         p.outputFramebufferBinds += 1u64
         r.drawFullscreenQuad(mut p, quadGeo.clone(), mat, outCam.clone(), outScene.clone(), outObj.clone(), fb, writeTarget.width, writeTarget.height)
@@ -4734,6 +4789,4 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
     }
     if poppedState == 0u64 && poppedList == 0u64 { }
     r.info = p.info.clone()
-    // mirror the pipeline's WebGLOutput onto the facade (`renderer.output`).
-    r.output = p.output.clone()
 }
