@@ -1,14 +1,16 @@
 /// Port of three/examples/jsm/transpiler/WGSLEncoder.js (three.js r189dev).
 /// Emits WGSL source from a transpiler AST.
 ///
-/// Port status: SURFACE (documented gap).
-/// - The emitter methods (`emit`, `emitExpression`, `emitTextureAccess`,
-///   `emitBody`, `emitConditional`, `emitFor`, `emitWhile`, `emitSwitch`,
-///   `emitVariables`, `emitStructDefinition`, `emitFunction`, `emitComment`,
-///   `emitExtraLine`) build WGSL strings from the AST with per-function state and
-///   are not ported.
-/// - PORTED: the type map (`getWgslType`) and the builtin function map
-///   (`wgslFunctionName`), which are pure lookups used by `emitExpression`.
+/// Port notes:
+/// - JS `WGSLEncoder` class state (`tab`, `functions`, `uniforms`, `varyings`,
+///   `structs`, `polyfills`, `groupIndex`) lives on the `WGSLEncoder` struct; the arena
+///   `Ast` is passed to every emit call (`emit`, `emitExpression`, `emitFunction`, ...).
+/// - Uniforms / varyings are collected in a first pass in `emit()`; `emitExpression`
+///   still pushes to `uniforms` / `varyings` and returns `""` like the JS.
+/// - `mod_<types>` polyfills and `emitTextureAccess` follow the JS source verbatim.
+/// - `emitFunction` marks a reassigned parameter's local copy with a dummy entry in
+///   `linker.assignments` so `emitVariables` picks `var` (JS sets `assignments: [true]`).
+/// - Errors cannot throw: the first unknown-node failure sets `failed` / `error`.
 namespace three.examples.transpiler
 
 /// `typeMap`: GLSL type -> WGSL type.
@@ -66,4 +68,792 @@ pub fn wgslFunctionName(name: str) -> str {
     if name == "intBitsToFloat" { return "bitcast<f32>" }
     if name == "uintBitsToFloat" { return "bitcast<f32>" }
     return name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Encoder state
+// ---------------------------------------------------------------------------
+
+pub struct WGSLVar {
+    pub name: str = ""
+    pub type: str = ""
+}
+
+pub struct WGSLNamed {
+    pub name: str = ""
+    pub node: u64 = 0u64
+}
+
+pub struct WGSLPolyfillEntry {
+    pub name: str = ""
+    pub code: str = ""
+}
+
+/// JS `WGSLEncoder` instance state. The arena `Ast` is passed to every emit call.
+pub struct WGSLEncoder {
+    pub tab: str = ""
+    pub functions: Vec<WGSLNamed> = Vec.new()
+    pub uniforms: Vec<WGSLVar> = Vec.new()
+    pub varyings: Vec<WGSLVar> = Vec.new()
+    pub structs: Vec<WGSLNamed> = Vec.new()
+    pub polyfills: Vec<WGSLPolyfillEntry> = Vec.new()
+    pub groupIndex: u64 = 0u64
+    pub failed: bool = false
+    pub error: str = ""
+}
+
+pub fn WGSLEncoder.new() -> WGSLEncoder {
+    return WGSLEncoder {}
+}
+
+/// Convenience: `new WGSLEncoder().emit(ast)`.
+pub fn encodeWGSL(ast: Ast) -> str {
+    let e = WGSLEncoder.new()
+    let root = tslFindProgram(ast) ?? 0u64
+    return WGSLEncoder.emit(mut e, ast, root)
+}
+
+fn wgslFail(mut e: WGSLEncoder, msg: str) -> str {
+    if !e.failed {
+        e.failed = true
+        e.error = msg.clone()
+    }
+    return ""
+}
+
+fn wgslContainsVar(vars: [WGSLVar], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < vars.len() {
+        if vars[i].name == name { return true }
+        i += 1u64
+    }
+    return false
+}
+
+fn wgslFindPolyfill(e: WGSLEncoder, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.polyfills.len() {
+        if e.polyfills[i].name == name { return .Some(i) }
+        i += 1u64
+    }
+    return .None
+}
+
+fn wgslTrimEnd(s: str) -> str {
+    let b = s.len()
+    while b > 0u64 && gd_is_space(s.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    return s[0..b].clone()
+}
+
+/// `getWgslType(type)`: the type map (also exposed as the free `getWgslType` above).
+pub fn WGSLEncoder.getWgslType(e: WGSLEncoder, type: str) -> str {
+    return getWgslType(type)
+}
+
+/// `emitTextureAccess(node)`.
+pub fn WGSLEncoder.emitTextureAccess(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_name = ""
+    let mut_params = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .FunctionCall { name, params } => {
+            mut_name = name
+            mut_params = params
+        },
+        _ => { return "" }
+    }
+    let wgslFn = wgslFunctionName(mut_name.clone())
+    let textureName = if mut_params.len() > 0u64 { wgslEmitExpression(mut e, ast, mut_params[0]) } else { "" }
+    let uv = if mut_params.len() > 1u64 { wgslEmitExpression(mut e, ast, mut_params[1]) } else { "" }
+    let samplerName = "${textureName}_sampler"
+    let mut_code = ""
+    if mut_name == "texture" || mut_name == "texture2D" || mut_name == "texture3D" || mut_name == "textureCube" {
+        if mut_params.len() == 3u64 {
+            let bias = wgslEmitExpression(mut e, ast, mut_params[2])
+            mut_code = "textureSampleBias(${textureName}, ${samplerName}, ${uv}, ${bias})"
+        } else {
+            mut_code = "${wgslFn}(${textureName}, ${samplerName}, ${uv})"
+        }
+    } else if mut_name == "textureLod" {
+        let lod = if mut_params.len() > 2u64 { wgslEmitExpression(mut e, ast, mut_params[2]) } else { "" }
+        mut_code = "${wgslFn}(${textureName}, ${samplerName}, ${uv}, ${lod})"
+    } else if mut_name == "textureGrad" {
+        let ddx = if mut_params.len() > 2u64 { wgslEmitExpression(mut e, ast, mut_params[2]) } else { "" }
+        let ddy = if mut_params.len() > 3u64 { wgslEmitExpression(mut e, ast, mut_params[3]) } else { "" }
+        mut_code = "${wgslFn}(${textureName}, ${samplerName}, ${uv}, ${ddx}, ${ddy})"
+    } else if mut_name == "texelFetch" {
+        let coords = wgslEmitExpression(mut e, ast, mut_params[1])
+        let lodFetch = if mut_params.len() > 2u64 { wgslEmitExpression(mut e, ast, mut_params[2]) } else { "0" }
+        mut_code = "${wgslFn}(${textureName}, ${coords}, ${lodFetch})"
+    }
+    return mut_code
+}
+
+/// `emitExpression(node)`.
+pub fn wgslEmitExpression(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let code = ""
+    match ast.nodes[node].kind.clone() {
+        .Accessor { property } => {
+            let mut_isNonTextureUniform = false
+            let ui: u64 = 0u64
+            while ui < e.uniforms.len() {
+                if e.uniforms[ui].name == property {
+                    if !e.uniforms[ui].type.contains("texture") {
+                        mut_isNonTextureUniform = true
+                    }
+                }
+                ui += 1u64
+            }
+            if mut_isNonTextureUniform {
+                return "uniforms.${property}"
+            }
+            code = property
+        },
+        .Number { value, type } => {
+            code = numToStr(value)
+            if type == "float" && !code.contains(".") {
+                code = "${code}.0"
+            }
+        },
+        .Operator { op, left, right } => {
+            let l = wgslEmitExpression(mut e, ast, left)
+            let r = wgslEmitExpression(mut e, ast, right)
+            code = "${l} ${op} ${r}"
+            let mut_wrap = false
+            match ast.nodes[node].parent {
+                .Some(parent) => {
+                    let mut_parentIsOperator = false
+                    match ast.nodes[parent].kind {
+                        .Operator { .. } => { mut_parentIsOperator = true },
+                        _ => {}
+                    }
+                    if !ast.isAssignment(parent) && mut_parentIsOperator {
+                        mut_wrap = true
+                    }
+                },
+                .None => {}
+            }
+            if mut_wrap {
+                code = "( ${code} )"
+            }
+        },
+        .FunctionCall { name, params } => {
+            let fnName = wgslFunctionName(name.clone())
+            if fnName == "mod" {
+                let snippets = Vec.new<str>()
+                let types = Vec.new<str>()
+                let pi: u64 = 0u64
+                while pi < params.len() {
+                    snippets.push(wgslEmitExpression(mut e, ast, params[pi]))
+                    types.push(ast.getType(params[pi]) ?? "")
+                    pi += 1u64
+                }
+                let t0 = if types.len() > 0u64 { types[0].clone() } else { "" }
+                let t1 = if types.len() > 1u64 { types[1].clone() } else { "" }
+                let modFnName = "mod_${std.text.join(types.clone(), "_")}"
+                if wgslFindPolyfill(e, modFnName.clone()) is .None {
+                    let body = "fn ${modFnName}( x: ${getWgslType(t0.clone())}, y: ${getWgslType(t1.clone())} ) -> ${getWgslType(t0.clone())} {\n\treturn x - y * floor( x / y );\n}"
+                    e.polyfills.push(WGSLPolyfillEntry { name: modFnName.clone(), code: body })
+                }
+                code = "${modFnName}( ${std.text.join(snippets, ", ")} )"
+            } else if fnName.starts_with("bitcast") {
+                let pstrs = Vec.new<str>()
+                let types = Vec.new<str>()
+                let pi: u64 = 0u64
+                while pi < params.len() {
+                    pstrs.push(wgslEmitExpression(mut e, ast, params[pi]))
+                    types.push(ast.getType(params[pi]) ?? "")
+                    pi += 1u64
+                }
+                let pjoined = std.text.join(pstrs, ",")
+                let t0 = if types.len() > 0u64 { types[0].clone() } else { "" }
+                if t0.contains("vec2") || t0.contains("vec3") || t0.contains("vec4") {
+                    let conversionType = fnName[8u64..fnName.len() - 1u64].clone()
+                    let vectorType = t0[t0.len() - 1u64..t0.len()].clone()
+                    code = "bitcast<${vectorType}<${conversionType}>>"
+                } else {
+                    code = fnName.clone()
+                }
+                code = "${code}( ${pjoined} )"
+            } else if fnName == "array" {
+                let pstrs = Vec.new<str>()
+                let pi: u64 = 0u64
+                while pi < params.len() {
+                    pstrs.push(wgslEmitExpression(mut e, ast, params[pi]))
+                    pi += 1u64
+                }
+                let joined = std.text.join(pstrs, ", ")
+                let mut_elemType = ""
+                if params.len() > 0u64 {
+                    mut_elemType = ast.getType(params[0]) ?? ""
+                }
+                if params.len() > 0u64 && mut_elemType != "" {
+                    code = "array<${getWgslType(mut_elemType)}, ${params.len()}>( ${joined} )"
+                } else {
+                    code = "array( ${joined} )"
+                }
+            } else if fnName.starts_with("texture") {
+                code = e.emitTextureAccess(ast, node)
+            } else {
+                let pstrs = Vec.new<str>()
+                let pi: u64 = 0u64
+                while pi < params.len() {
+                    pstrs.push(wgslEmitExpression(mut e, ast, params[pi]))
+                    pi += 1u64
+                }
+                if getWgslType(fnName.clone()) != fnName {
+                    code = getWgslType(fnName.clone())
+                } else {
+                    code = fnName.clone()
+                }
+                if pstrs.len() > 0u64 {
+                    code = "${code}( ${std.text.join(pstrs, ", ")} )"
+                } else {
+                    code = "${code}()"
+                }
+            }
+        },
+        .Return { value } => {
+            code = "return"
+            match value {
+                .Some(v) => {
+                    let vs = wgslEmitExpression(mut e, ast, v)
+                    code = "${code} ${vs}"
+                },
+                .None => {}
+            }
+        },
+        .Discard => { code = "discard" },
+        .Break => {
+            let mut_parentIsSwitchCase = false
+            match ast.nodes[node].parent {
+                .Some(parent) => {
+                    if tslIsSwitchCase(ast, parent) { mut_parentIsSwitchCase = true }
+                },
+                .None => {}
+            }
+            if !mut_parentIsSwitchCase {
+                code = "break"
+            }
+        },
+        .Continue => { code = "continue" },
+        .AccessorElements { object, elements } => {
+            code = wgslEmitExpression(mut e, ast, object)
+            let i: u64 = 0u64
+            while i < elements.len() {
+                let el = elements[i]
+                match ast.nodes[el].kind.clone() {
+                    .StaticElement { value } => {
+                        let vs = wgslEmitExpression(mut e, ast, value)
+                        code = "${code}.${vs}"
+                    },
+                    .DynamicElement { value } => {
+                        let vs = wgslEmitExpression(mut e, ast, value)
+                        code = "${code}[${vs}]"
+                    },
+                    _ => {}
+                }
+                i += 1u64
+            }
+        },
+        .For { .. } => { code = wgslEmitFor(mut e, ast, node) },
+        .While { .. } => { code = wgslEmitWhile(mut e, ast, node) },
+        .Switch { .. } => { code = wgslEmitSwitch(mut e, ast, node) },
+        .VariableDeclaration { .. } => { code = wgslEmitVariables(mut e, ast, node) },
+        .Uniform { type, name } => {
+            e.uniforms.push(WGSLVar { name: name, type: type })
+            return ""
+        },
+        .Varying { type, name } => {
+            e.varyings.push(WGSLVar { name: name, type: type })
+            return ""
+        },
+        .StructDefinition { .. } => { code = wgslEmitStructDefinition(mut e, ast, node) },
+        .Ternary { cond, left, right } => {
+            let condStr = wgslEmitExpression(mut e, ast, cond)
+            let leftStr = wgslEmitExpression(mut e, ast, left)
+            let rightStr = wgslEmitExpression(mut e, ast, right)
+            code = "select( ${rightStr}, ${leftStr}, ${condStr} )"
+        },
+        .Conditional { .. } => { code = wgslEmitConditional(mut e, ast, node) },
+        .Unary { op, expression, .. } => {
+            let expr = wgslEmitExpression(mut e, ast, expression)
+            if op == "++" || op == "--" {
+                let opChar = if op == "++" { "+" } else { "-" }
+                code = "${expr} = ${expr} ${opChar} 1"
+            } else {
+                code = "${op}${expr}"
+            }
+        },
+        .Comment { comment } => { code = comment },
+        _ => {
+            return wgslFail(mut e, "THREE.WGSLEncoder: Unknown AST node type")
+        }
+    }
+    return code
+}
+
+/// `emitExtraLine(statement, body)`.
+fn wgslEmitExtraLine(ast: Ast, statement: u64, body: [u64]) -> str {
+    match tslBodyIndex(body, statement) {
+        .Some(index) => {
+            if index == 0u64 { return "" }
+            let previous = body[index - 1u64]
+            match ast.nodes[statement].kind {
+                .Return { .. } => { return "\n" },
+                _ => {}
+            }
+            let lastExp = ast.isExpression(previous)
+            let currExp = ast.isExpression(statement)
+            if lastExp != currExp || (!lastExp && !currExp) { return "\n" }
+            return ""
+        },
+        .None => { return "" }
+    }
+}
+
+/// `emitComment(statement, body)`.
+fn wgslEmitComment(e: WGSLEncoder, ast: Ast, statement: u64, body: [u64]) -> str {
+    let comment = ""
+    match ast.nodes[statement].kind.clone() {
+        .Comment { comment: c } => { comment = c },
+        _ => { return "" }
+    }
+    let mut_output = ""
+    match tslBodyIndex(body, statement) {
+        .Some(index) => {
+            if index > 0u64 && ast.isExpression(body[index - 1u64]) {
+                mut_output.push("\n")
+            }
+            mut_output.push(e.tab)
+            mut_output.push(tslStrReplace(comment, "\n", "\n${e.tab}"))
+            mut_output.push("\n")
+            if index + 1u64 < body.len() && ast.isExpression(body[index + 1u64]) {
+                mut_output.push("\n")
+            }
+        },
+        .None => {
+            mut_output.push(e.tab)
+            mut_output.push(comment)
+            mut_output.push("\n")
+        }
+    }
+    return mut_output
+}
+
+/// `emitBody(body)`.
+pub fn wgslEmitBody(mut e: WGSLEncoder, ast: Ast, body: [u64]) -> str {
+    let code = ""
+    e.tab.push("\t")
+    let i: u64 = 0u64
+    while i < body.len() {
+        let statement = body[i]
+        code.push(wgslEmitExtraLine(ast, statement, body))
+        if tslIsComment(ast, statement) {
+            code.push(wgslEmitComment(e, ast, statement, body))
+            i += 1u64
+            continue
+        }
+        let statementCode = wgslEmitExpression(mut e, ast, statement)
+        if statementCode != "" {
+            code.push(e.tab)
+            code.push(statementCode)
+            if !statementCode.ends_with("}") && !statementCode.ends_with("{") {
+                code.push(";")
+            }
+            code.push("\n")
+        }
+        i += 1u64
+    }
+    if e.tab.len() > 0u64 {
+        e.tab = e.tab[0..e.tab.len() - 1u64].clone()
+    }
+    if code.len() > 0u64 {
+        return code[0..code.len() - 1u64].clone()
+    }
+    return code
+}
+
+/// `emitConditional(node)`.
+fn wgslEmitConditional(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let condStr = ""
+    let body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .Conditional { cond, body: b, .. } => {
+            match cond {
+                .Some(c) => { condStr = wgslEmitExpression(mut e, ast, c) },
+                .None => {}
+            }
+            body = b
+        },
+        _ => { return "" }
+    }
+    let bodyStr = wgslEmitBody(mut e, ast, body.view_of())
+    let mut_ifStr = "if ( ${condStr} ) {\n\n${bodyStr}\n\n${e.tab}}"
+    let mut_current = node
+    let guard: u64 = 0u64
+    while guard < 4096u64 {
+        guard += 1u64
+        let mut_elseId: Option<u64> = .None
+        match ast.nodes[mut_current].kind.clone() {
+            .Conditional { elseConditional, .. } => { mut_elseId = elseConditional },
+            _ => { break }
+        }
+        match mut_elseId {
+            .Some(ec) => {
+                mut_current = ec
+                match ast.nodes[ec].kind.clone() {
+                    .Conditional { cond, body: eb, .. } => {
+                        let elseBodyStr = wgslEmitBody(mut e, ast, eb.view_of())
+                        match cond {
+                            .Some(c) => {
+                                let elseCondStr = wgslEmitExpression(mut e, ast, c)
+                                mut_ifStr = "${mut_ifStr} else if ( ${elseCondStr} ) {\n\n${elseBodyStr}\n\n${e.tab}}"
+                            },
+                            .None => {
+                                mut_ifStr = "${mut_ifStr} else {\n\n${elseBodyStr}\n\n${e.tab}}"
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            .None => { break }
+        }
+    }
+    return mut_ifStr
+}
+
+/// `emitFor(node)`.
+fn wgslEmitFor(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_initId: u64 = 0u64
+    let mut_condId: u64 = 0u64
+    let mut_afterId: u64 = 0u64
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .For { initialization, condition, afterthought, body } => {
+            mut_initId = initialization ?? 0u64
+            mut_condId = condition ?? 0u64
+            mut_afterId = afterthought ?? 0u64
+            mut_body = body
+        },
+        _ => { return "" }
+    }
+    let init = wgslEmitExpression(mut e, ast, mut_initId)
+    let cond = wgslEmitExpression(mut e, ast, mut_condId)
+    let after = wgslEmitExpression(mut e, ast, mut_afterId)
+    let body = wgslEmitBody(mut e, ast, mut_body.view_of())
+    return "for ( ${init}; ${cond}; ${after} ) {\n\n${body}\n\n${e.tab}}"
+}
+
+/// `emitWhile(node)`.
+fn wgslEmitWhile(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_condition = 0u64
+    let mut_body = Vec.new<u64>()
+    let mut_doWhile = false
+    match ast.nodes[node].kind.clone() {
+        .While { condition, body, doWhile } => {
+            mut_condition = condition
+            mut_body = body
+            mut_doWhile = doWhile
+        },
+        _ => { return "" }
+    }
+    let cond = wgslEmitExpression(mut e, ast, mut_condition)
+    let body = wgslEmitBody(mut e, ast, mut_body.view_of())
+    if mut_doWhile {
+        return "loop {\n\n${body}\n\n${e.tab}\tcontinuing {\n${e.tab}\t\tbreak if ( ! ( ${cond} ) );\n${e.tab}\t}\n${e.tab}}"
+    }
+    return "while ( ${cond} ) {\n\n${body}\n\n${e.tab}}"
+}
+
+/// `emitSwitch(node)`.
+fn wgslEmitSwitch(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let mut_disc = 0u64
+    let mut_cases = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .Switch { discriminant, cases } => {
+            mut_disc = discriminant
+            mut_cases = cases
+        },
+        _ => { return "" }
+    }
+    let discriminant = wgslEmitExpression(mut e, ast, mut_disc)
+    let mut_switchStr = "switch ( ${discriminant} ) {\n\n"
+    e.tab.push("\t")
+    let ci: u64 = 0u64
+    while ci < mut_cases.len() {
+        let caseId = mut_cases[ci]
+        match ast.nodes[caseId].kind.clone() {
+            .SwitchCase { body, conditions, isDefault } => {
+                let bodyStr = wgslEmitBody(mut e, ast, body.view_of())
+                if isDefault {
+                    mut_switchStr.push("${e.tab}default: {\n\n${bodyStr}\n\n${e.tab}}\n\n")
+                } else {
+                    let condStrs = Vec.new<str>()
+                    match conditions {
+                        .Some(cs) => {
+                            let k: u64 = 0u64
+                            while k < cs.len() {
+                                condStrs.push(wgslEmitExpression(mut e, ast, cs[k]))
+                                k += 1u64
+                            }
+                        },
+                        .None => {}
+                    }
+                    mut_switchStr.push("${e.tab}case ${std.text.join(condStrs, ", ")}: {\n\n${bodyStr}\n\n${e.tab}}\n\n")
+                }
+            },
+            _ => {}
+        }
+        ci += 1u64
+    }
+    if e.tab.len() > 0u64 {
+        e.tab = e.tab[0..e.tab.len() - 1u64].clone()
+    }
+    mut_switchStr.push("${e.tab}}")
+    return mut_switchStr
+}
+
+/// `emitVariables(node)`: a comma chain becomes `;\n<tab>`-separated declarations.
+pub fn wgslEmitVariables(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    let declarations = Vec.new<str>()
+    let mut_current = node
+    let guard: u64 = 0u64
+    while guard < 4096u64 {
+        guard += 1u64
+        let mut_type = ""
+        let mut_name = ""
+        let mut_value: Option<u64> = .None
+        let mut_next: Option<u64> = .None
+        match ast.nodes[mut_current].kind.clone() {
+            .VariableDeclaration { type, name, value, next, .. } => {
+                mut_type = type
+                mut_name = name
+                mut_value = value
+                mut_next = next
+            },
+            _ => { break }
+        }
+        let wtype = getWgslType(mut_type.clone())
+        let mut_valueStr = ""
+        match mut_value {
+            .Some(v) => {
+                let vs = wgslEmitExpression(mut e, ast, v)
+                mut_valueStr = " = ${vs}"
+            },
+            .None => {}
+        }
+        let mut_keyword = "let"
+        if ast.nodes[mut_current].linker.assignments.len() > 0u64 {
+            mut_keyword = "var"
+        } else {
+            match mut_value {
+                .Some(v) => {
+                    if ast.isNumericExpression(v) {
+                        mut_keyword = "const"
+                    }
+                },
+                .None => {}
+            }
+        }
+        let mut_typeStr = ": ${wtype}"
+        match mut_value {
+            .Some(v) => {
+                match ast.nodes[v].kind.clone() {
+                    .FunctionCall { name, .. } => {
+                        if name == "array" {
+                            mut_typeStr = ""
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            .None => {}
+        }
+        declarations.push("${mut_keyword} ${mut_name}${mut_typeStr}${mut_valueStr}")
+        match mut_next {
+            .Some(nx) => { mut_current = nx },
+            .None => { break }
+        }
+    }
+    return std.text.join(declarations, ";\n${e.tab}")
+}
+
+/// `emitStructDefinition(node)`.
+fn wgslEmitStructDefinition(mut e: WGSLEncoder, ast: Ast, node: u64) -> str {
+    match ast.nodes[node].kind.clone() {
+        .StructDefinition { name, members } => {
+            let mut_structString = "struct ${name} {\n"
+            let i: u64 = 0u64
+            while i < members.len() {
+                let member = members[i]
+                mut_structString.push("${e.tab}\t${member.name}: ${getWgslType(member.type)}")
+                if i != members.len() - 1u64 {
+                    mut_structString.push(",\n")
+                } else {
+                    mut_structString.push("\n")
+                }
+                i += 1u64
+            }
+            mut_structString.push("${e.tab}}")
+            return mut_structString
+        },
+        _ => {}
+    }
+    return ""
+}
+
+/// `emitFunction(node)`.
+pub fn wgslEmitFunction(mut e: WGSLEncoder, mut ast: Ast, node: u64) -> str {
+    let mut_name = ""
+    let mut_type = ""
+    let mut_params = Vec.new<u64>()
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[node].kind.clone() {
+        .FunctionDeclaration { name, type, params, body } => {
+            mut_name = name
+            mut_type = type
+            mut_params = params
+            mut_body = body
+        },
+        _ => { return "" }
+    }
+    let returnType = getWgslType(mut_type)
+    let params = Vec.new<str>()
+    let pi: u64 = 0u64
+    while pi < mut_params.len() {
+        let pid = mut_params[pi]
+        match ast.nodes[pid].kind.clone() {
+            .FunctionParameter { type: ptype, name: pname, qualifier, .. } => {
+                let paramType = getWgslType(ptype.clone())
+                let mut_isPtr = false
+                match qualifier {
+                    .Some(q) => {
+                        if q == "inout" || q == "out" { mut_isPtr = true }
+                    },
+                    .None => {}
+                }
+                if mut_isPtr {
+                    params.push("${pname}: ptr<function, ${paramType}>")
+                } else if ast.nodes[pid].linker.assignments.len() > 0u64 {
+                    let immutableParamName = "${pname}_in"
+                    params.push("${immutableParamName}: ${paramType}")
+                    let acc = ast.accessor(immutableParamName)
+                    let mv = ast.variableDeclaration(ptype, pname, .Some(acc), .None, false)
+                    ast.nodes[mv].linker.assignments.push(0u64)
+                    let nb = Vec.new<u64>()
+                    nb.push(mv)
+                    let bi: u64 = 0u64
+                    while bi < mut_body.len() {
+                        nb.push(mut_body[bi])
+                        bi += 1u64
+                    }
+                    mut_body = nb
+                } else {
+                    params.push("${pname}: ${paramType}")
+                }
+            },
+            _ => {}
+        }
+        pi += 1u64
+    }
+    let paramsStr = if params.len() > 0u64 { " ${std.text.join(params, ", ")} " } else { "" }
+    let returnStr = if returnType != "" && returnType != "void" { " -> ${returnType}" } else { "" }
+    let bodyStr = wgslEmitBody(mut e, ast, mut_body.view_of())
+    return "fn ${mut_name}(${paramsStr})${returnStr} {\n\n${bodyStr}\n\n${e.tab}}"
+}
+
+/// `emit(ast)`: header, polyfill dependencies, uniform/varying structs, functions.
+pub fn WGSLEncoder.emit(mut e: WGSLEncoder, astIn: Ast, root: u64) -> str {
+    let ast = astIn.clone()
+    let mut_body = Vec.new<u64>()
+    match ast.nodes[root].kind.clone() {
+        .Program { body } => { mut_body = body },
+        _ => { return "" }
+    }
+    let mut_header = "// Three.js Transpiler r${three.constants.REVISION}\n\n"
+    let mut_globals = ""
+    let mut_functions = ""
+    let mut_dependencies = ""
+    let i: u64 = 0u64
+    while i < mut_body.len() {
+        let st = mut_body[i]
+        match ast.nodes[st].kind.clone() {
+            .FunctionDeclaration { name, .. } => { e.functions.push(WGSLNamed { name: name, node: st }) },
+            .Uniform { type, name } => { e.uniforms.push(WGSLVar { name: name, type: type }) },
+            .Varying { type, name } => { e.varyings.push(WGSLVar { name: name, type: type }) },
+            _ => {}
+        }
+        i += 1u64
+    }
+    if e.uniforms.len() > 0u64 {
+        let mut_bindingIndex: u64 = 0u64
+        let uniformStructMembers = Vec.new<str>()
+        let textureGlobals = Vec.new<str>()
+        let ui: u64 = 0u64
+        while ui < e.uniforms.len() {
+            let u = e.uniforms[ui]
+            if u.type.contains("texture") {
+                textureGlobals.push("@group(${e.groupIndex}) @binding(${mut_bindingIndex}) var ${u.name}: ${getWgslType(u.type.clone())};")
+                mut_bindingIndex += 1u64
+                textureGlobals.push("@group(${e.groupIndex}) @binding(${mut_bindingIndex}) var ${u.name}_sampler: sampler;")
+                mut_bindingIndex += 1u64
+            } else {
+                uniformStructMembers.push("\t${u.name}: ${getWgslType(u.type.clone())},")
+            }
+            ui += 1u64
+        }
+        if uniformStructMembers.len() > 0u64 {
+            mut_globals.push("struct Uniforms {\n")
+            mut_globals.push(std.text.join(uniformStructMembers, "\n"))
+            mut_globals.push("\n};\n")
+            mut_globals.push("@group(${e.groupIndex}) @binding(${mut_bindingIndex}) var<uniform> uniforms: Uniforms;\n\n")
+            mut_bindingIndex += 1u64
+        }
+        mut_globals.push(std.text.join(textureGlobals, "\n"))
+        mut_globals.push("\n\n")
+    }
+    if e.varyings.len() > 0u64 {
+        mut_globals.push("struct Varyings {\n")
+        let mut_location: u64 = 0u64
+        let vi: u64 = 0u64
+        while vi < e.varyings.len() {
+            let v = e.varyings[vi]
+            mut_globals.push("\t@location(${mut_location}) ${v.name}: ${getWgslType(v.type.clone())},\n")
+            mut_location += 1u64
+            vi += 1u64
+        }
+        mut_globals.push("};\n\n")
+    }
+    let i2: u64 = 0u64
+    while i2 < mut_body.len() {
+        let statement = mut_body[i2]
+        mut_functions.push(wgslEmitExtraLine(ast, statement, mut_body.view_of()))
+        let mut_kind = 0u64 // 1 fn, 2 comment, 3 uniform, 4 varying, 5 expr
+        match ast.nodes[statement].kind {
+            .FunctionDeclaration { .. } => { mut_kind = 1u64 },
+            .Comment { .. } => { mut_kind = 2u64 },
+            .Uniform { .. } => { mut_kind = 3u64 },
+            .Varying { .. } => { mut_kind = 4u64 },
+            _ => { mut_kind = 5u64 }
+        }
+        if mut_kind == 1u64 {
+            mut_functions.push(wgslEmitFunction(mut e, mut ast, statement))
+            mut_functions.push("\n")
+        } else if mut_kind == 2u64 {
+            mut_functions.push(wgslEmitComment(e, ast, statement, mut_body.view_of()))
+        } else if mut_kind == 5u64 {
+            mut_functions.push(wgslEmitExpression(mut e, ast, statement))
+            mut_functions.push(";\n")
+        }
+        i2 += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < e.polyfills.len() {
+        mut_dependencies = "${e.polyfills[pi].code}\n\n"
+        pi += 1u64
+    }
+    return "${mut_header}${mut_dependencies}${mut_globals}${wgslTrimEnd(mut_functions)}\n"
 }

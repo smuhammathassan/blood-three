@@ -28,13 +28,31 @@
 ///   flip, vertex-colour/flat-shading clones) is simplified: line/points primitives get
 ///   LineBasicMaterial / PointsMaterial built from the resolved material; meshes keep the
 ///   resolved material (base Material `vertexColors` is not toggled).
-/// - Skinning: skins are parsed as joint node indices + inverse bind matrices
-///   (`GLTFSkin`), but SkinnedMesh binding, Bone flags and node skinning are not applied.
-/// - Morph targets (`primitive.targets`), `EXT_mesh_gpu_instancing`, `EXT_meshopt_compression`,
-///   `KHR_meshopt_compression`, `KHR_texture_basisu`, `EXT_texture_avif` (source fallback
-///   only), `KHR_draco_mesh_compression` (not decoded; error recorded), texture image
-///   decoding, KTX2, plugins / `register`, `setDRACOLoader` (opaque ids), `parseAsync`,
-///   `load` and `userData`/`extras` are not ported (documented gaps).
+/// - Skinning: `skins[]` are parsed as joint node indices + inverse bind matrices; joints
+///   become `Bone` objects (node object type "Bone"), `GLTFSkin.skeleton` holds a
+///   `three.objects.Skeleton` built from `Bone`s + inverse bind matrices, and a node with
+///   `mesh` + `skin` gets a `three.objects.SkinnedMesh` (geometry with skinIndex/skinWeight
+///   from JOINTS_0/WEIGHTS_0, normalized skin weights, bound to the skeleton with the
+///   identity bind matrix) as its scene object (`GLTFNode.skinned_mesh`).
+/// - Morph targets: `primitive.targets` -> `geometry.morphAttributes` (position / normal /
+///   color, missing target accessors fall back to the base attribute) with
+///   `morphTargetsRelative = true`; `mesh.weights` -> `GLTFPrimitive.morph_target_influences`
+///   and `mesh.extras.targetNames` -> `morph_target_dictionary`.
+/// - `EXT_mesh_gpu_instancing`: a node with the extension and a triangle mesh gets a
+///   `three.objects.InstancedMesh` (instanceMatrix composed from TRANSLATION/ROTATION/SCALE
+///   accessors) as its scene object (`GLTFNode.instanced_mesh`); only the first primitive
+///   of a multi-primitive mesh is instanced.
+/// - `KHR_draco_mesh_compression`, `KHR_texture_basisu`, `EXT_meshopt_compression` /
+///   `KHR_meshopt_compression`: not decoded; an error is recorded unless a plugin for the
+///   extension is registered with `GLTFLoader.register` (`GLTFPlugin.on_extension`). A
+///   registered plugin's callback is invoked with the extension name and may return a
+///   non-empty message (recorded in `errors`).
+/// - `load(url)` fetches through the `host` hook (`url -> bytes`) and parses; `parseAsync`
+///   is a synchronous alias of `parse_binary`. `setImageDecoder(fn(bytes) ->
+///   Option<TextureSource>)` replaces the raw-bytes TextureSource (width/height 0) with the
+///   decoded source when provided.
+/// - KTX2, `setDRACOLoader` / `setKTX2Loader` / `setMeshoptDecoder` (opaque ids, no actual
+///   decoding), `userData`/`extras` are not ported (documented gaps).
 /// - `KHR_mesh_quantization` is a no-op (quantized integer accessors are read as their raw
 ///   component values, like three.js without the normalized shader path).
 /// - CUBICSPLINE animation samplers are converted to LINEAR tracks by keeping the value
@@ -72,6 +90,9 @@ pub const GLTF_EXT_EXT_TEXTURE_WEBP: str = "EXT_texture_webp"
 pub const GLTF_EXT_KHR_TEXTURE_BASISU: str = "KHR_texture_basisu"
 pub const GLTF_EXT_EXT_MATERIALS_BUMP: str = "EXT_materials_bump"
 pub const GLTF_EXT_KHR_MATERIALS_IRIDESCENCE_T: str = "KHR_materials_iridescence"
+pub const GLTF_EXT_EXT_MESH_GPU_INSTANCING: str = "EXT_mesh_gpu_instancing"
+pub const GLTF_EXT_EXT_MESHOPT_COMPRESSION: str = "EXT_meshopt_compression"
+pub const GLTF_EXT_KHR_MESHOPT_COMPRESSION: str = "KHR_meshopt_compression"
 
 pub const GLTF_MODE_POINTS: u64 = 0u64
 pub const GLTF_MODE_LINES: u64 = 1u64
@@ -94,6 +115,10 @@ pub struct GLTFNode {
     pub skin: Option<u64> = .None
     pub children: Vec<u64> = Vec.new()
     pub is_bone: bool = false
+    /// `SkinnedMesh` built for a node with `mesh` + `skin` (three.js node object).
+    pub skinned_mesh: Option<three.objects.SkinnedMesh> = .None
+    /// `InstancedMesh` built for a node with `EXT_mesh_gpu_instancing`.
+    pub instanced_mesh: Option<three.objects.InstancedMesh> = .None
 }
 
 /// Typed glTF material table entry.
@@ -153,6 +178,10 @@ pub struct GLTFPrimitive {
     pub geometry: three.core.BufferGeometry = three.core.BufferGeometry.new()
     pub material_index: Option<u64> = .None
     pub material: three.materials.Material = three.materials.Material.new()
+    /// `updateMorphTargets(mesh, meshDef)`: per-target weights (`mesh.weights`, else zeros).
+    pub morph_target_influences: Vec<f64> = Vec.new()
+    /// `extras.targetNames` -> morph target name -> index.
+    pub morph_target_dictionary: std.Map<str, u64> = std.Map.new()
 }
 
 /// One glTF mesh (one primitive -> `primitives.len() == 1`; several -> a group in three.js).
@@ -179,6 +208,18 @@ pub enum GLTFLight {
 pub struct GLTFSkin {
     pub joints: Vec<u64> = Vec.new()
     pub inverseBindMatrices: Vec<f64> = Vec.new()
+    /// `Bone` values built from the joint node definitions.
+    pub bones: Vec<three.objects.Bone> = Vec.new()
+    /// `new Skeleton(bones, boneInverses)` (inverse bind matrices, identities when absent).
+    pub skeleton: Option<three.objects.Skeleton> = .None
+}
+
+fn gl_clone_skin(s: GLTFSkin) -> GLTFSkin {
+    let out = GLTFSkin { joints: s.joints.clone(), inverseBindMatrices: s.inverseBindMatrices.clone(), bones: s.bones.clone() }
+    if s.skeleton is .Some(sk) {
+        out.skeleton = .Some(three.objects.Skeleton.cloneSkeleton(sk))
+    }
+    return out
 }
 
 /// Result of parsing a glTF document.
@@ -536,6 +577,17 @@ pub struct GLTFParser {
     pub errors: Vec<str> = Vec.new()
     pub extensionsUsed: Vec<str> = Vec.new()
     pub default_material: three.materials.Material = three.materials.Material.new()
+    pub skins: Vec<GLTFSkin> = Vec.new()
+    pub image_decoder: Option<fn(Vec<u8>) -> Option<three.textures.TextureSource>> = .None
+    pub plugins: Vec<GLTFPlugin> = Vec.new()
+}
+
+/// Registered extension plugin (`GLTFLoader.register`). Blood has no closures: a plugin is
+/// a name plus an optional function pointer called with the extension name; a non-empty
+/// return value is recorded in `GLTFResult.errors`.
+pub struct GLTFPlugin {
+    pub name: str = ""
+    pub on_extension: Option<fn(str) -> str> = .None
 }
 
 fn gl_sanitize_node_name(original: str) -> str {
@@ -758,10 +810,17 @@ fn gl_load_texture(p: GLTFParser, texture_index: u64) -> Option<three.textures.T
     tex.wrapS = gl_wrap_from_webgl(gl_opt_u64(sampler, "wrapS"), three.constants.RepeatWrapping)
     tex.wrapT = gl_wrap_from_webgl(gl_opt_u64(sampler, "wrapT"), three.constants.RepeatWrapping)
     tex.generateMipmaps = tex.minFilter != three.constants.NearestFilter && tex.minFilter != three.constants.LinearFilter
-    // image bytes
+    // image bytes (decoded through the optional image-decoding hook when set)
     let bytes = gl_texture_source_bytes(p, sourceDef)
     if bytes.len() > 0u64 {
-        tex.source = three.textures.TextureSource.new(bytes, 0.0, 0.0)
+        if p.image_decoder is .Some(decoder) {
+            match decoder(bytes.clone()) {
+                .Some(src) => { tex.source = src }
+                .None => { tex.source = three.textures.TextureSource.new(bytes, 0.0, 0.0) }
+            }
+        } else {
+            tex.source = three.textures.TextureSource.new(bytes, 0.0, 0.0)
+        }
     }
     return .Some(tex)
 }
@@ -1149,8 +1208,73 @@ fn gl_build_primitive_geometry(p: GLTFParser, primDef: three.loaders.JsonValue) 
             geom.setIndex(move idxAttr)
         }
     }
+    if primDef.get("targets") is .Some(targets) {
+        if targets.is_null() == false {
+            gl_add_morph_targets(mut geom, targets, p)
+        }
+    }
     gl_compute_bounds(mut geom, p, primDef)
     return geom
+}
+
+fn gl_clone_attribute(attr: three.core.BufferAttribute) -> three.core.BufferAttribute {
+    let out = three.core.BufferAttribute.new_default(.F64(Vec.new<f64>()), 1u64)
+    out.to_copy(attr)
+    return out
+}
+
+/// `addMorphTargets(geometry, primitiveDef.targets, parser)`: targets -> morphAttributes
+/// (position / normal / color); a target missing an accessor falls back to the base attribute.
+fn gl_add_morph_targets(mut geom: three.core.BufferGeometry, targets: three.loaders.JsonValue, p: GLTFParser) {
+    let n = targets.len()
+    if n == 0u64 { return }
+    let hasPos = false
+    let hasNorm = false
+    let hasCol = false
+    for i in 0..n {
+        let t = targets.at(i) ?? three.loaders.JsonValue.Null
+        if t.has("POSITION") { hasPos = true }
+        if t.has("NORMAL") { hasNorm = true }
+        if t.has("COLOR_0") { hasCol = true }
+    }
+    if !hasPos && !hasNorm && !hasCol { return }
+    if hasPos {
+        let list = Vec.new<three.core.BufferAttribute>()
+        for i in 0..n {
+            let t = targets.at(i) ?? three.loaders.JsonValue.Null
+            if gl_opt_u64(t, "POSITION") is .Some(acc) {
+                if gl_load_accessor(p.json, p.buffers, acc) is .Some(a) { list.push(a) }
+            } else if geom.getAttribute("position") is .Some(base) {
+                list.push(gl_clone_attribute(base))
+            }
+        }
+        geom.morphAttributes.insert("position".clone(), move list)
+    }
+    if hasNorm {
+        let list = Vec.new<three.core.BufferAttribute>()
+        for i in 0..n {
+            let t = targets.at(i) ?? three.loaders.JsonValue.Null
+            if gl_opt_u64(t, "NORMAL") is .Some(acc) {
+                if gl_load_accessor(p.json, p.buffers, acc) is .Some(a) { list.push(a) }
+            } else if geom.getAttribute("normal") is .Some(base) {
+                list.push(gl_clone_attribute(base))
+            }
+        }
+        geom.morphAttributes.insert("normal".clone(), move list)
+    }
+    if hasCol {
+        let list = Vec.new<three.core.BufferAttribute>()
+        for i in 0..n {
+            let t = targets.at(i) ?? three.loaders.JsonValue.Null
+            if gl_opt_u64(t, "COLOR_0") is .Some(acc) {
+                if gl_load_accessor(p.json, p.buffers, acc) is .Some(a) { list.push(a) }
+            } else if geom.getAttribute("color") is .Some(base) {
+                list.push(gl_clone_attribute(base))
+            }
+        }
+        geom.morphAttributes.insert("color".clone(), move list)
+    }
+    geom.morphTargetsRelative = true
 }
 
 fn gl_default_material() -> GLTFMaterial {
@@ -1282,6 +1406,24 @@ fn gl_load_mesh(mut p: GLTFParser, mesh_index: u64) -> Option<GLTFMesh> {
             material_index: materialIndex,
             material: baseMat
         }
+        // updateMorphTargets(mesh, meshDef): influences from meshDef.weights, names from extras.targetNames
+        let targetCount = gl_arr_len(primDef, "targets")
+        if targetCount > 0u64 {
+            for k in 0..targetCount { prim.morph_target_influences.push(0.0) }
+            let w = gl_f64_array(meshDef.get("weights"))
+            for k in 0..w.len() {
+                if k < prim.morph_target_influences.len() { prim.morph_target_influences[k] = w[k] }
+            }
+            if meshDef.get("extras") is .Some(extras) {
+                if extras.get("targetNames") is .Some(tn) {
+                    if tn.as_arr() is .Some(arr) && arr.len() == targetCount {
+                        for k in 0..arr.len() {
+                            prim.morph_target_dictionary.insert(arr[k].as_str() ?? "", k)
+                        }
+                    }
+                }
+            }
+        }
         out.primitives.push(prim)
         // record Draco-compressed primitives as an unsupported gap
         if gl_has_ext(primDef, GLTF_EXT_KHR_DRACO) {
@@ -1381,7 +1523,30 @@ fn gl_load_skin(p: GLTFParser, skin_index: u64) -> Option<GLTFSkin> {
             s.inverseBindMatrices = vals
         }
     }
+    // Bones from the joint node definitions + Skeleton(bones, boneInverses)
+    let bones = Vec.new<three.objects.Bone>()
+    let boneInverses = Vec.new<three.math.Matrix4>()
+    for i in 0..s.joints.len() {
+        bones.push(gl_make_joint_bone(p, s.joints[i]))
+        let m = three.math.Matrix4.IDENTITY
+        if (i + 1u64) * 16u64 <= s.inverseBindMatrices.len() {
+            m.fromArray(s.inverseBindMatrices, i * 16u64)
+        }
+        boneInverses.push(m)
+    }
+    s.bones = bones.clone()
+    s.skeleton = .Some(three.objects.Skeleton.new(move bones, move boneInverses))
     return .Some(s)
+}
+
+/// Builds a `Bone` from a glTF joint node (name + TRS/matrix).
+fn gl_make_joint_bone(p: GLTFParser, node_index: u64) -> three.objects.Bone {
+    let b = three.objects.Bone.new_default()
+    let nodeDef = gl_at(p.json, "nodes", node_index) ?? return b
+    let rawName = nodeDef.get_str("name", "")
+    if rawName != "" { b.object.name = gl_sanitize_node_name(rawName) }
+    gl_apply_node_transform(mut b.object, nodeDef)
+    return b
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,13 +1577,155 @@ fn gl_apply_node_transform(mut node: three.core.Object3D, nodeDef: three.loaders
     }
 }
 
+/// True when `node_index` is listed in any `skins[].joints` (three.js `_markDefs`).
+fn gl_node_is_joint(p: GLTFParser, node_index: u64) -> bool {
+    let skinDefs = gl_arr_at(p.json, "skins")
+    for s in 0..skinDefs.len() {
+        let skinDef = skinDefs.at(s) ?? three.loaders.JsonValue.Null
+        let joints = gl_arr_at(skinDef, "joints")
+        for k in 0..joints.len() {
+            if joints.at(k) is .Some(jv) {
+                if (jv.as_u64() ?? 0u64) == node_index { return true }
+            }
+        }
+    }
+    return false
+}
+
+/// `EXT_mesh_gpu_instancing.createNodeMesh(nodeIndex)` (first primitive of the mesh):
+/// builds an `InstancedMesh` with instanceMatrix composed from TRANSLATION/ROTATION/SCALE.
+fn gl_build_instanced_mesh(p: GLTFParser, node_index: u64) -> Option<three.objects.InstancedMesh> {
+    let nodeDef = gl_at(p.json, "nodes", node_index) ?? return .None
+    if !gl_has_ext(nodeDef, GLTF_EXT_EXT_MESH_GPU_INSTANCING) { return .None }
+    let meshIndex = gl_opt_u64(nodeDef, "mesh") ?? return .None
+    let meshDef = gl_at(p.json, "meshes", meshIndex) ?? return .None
+    let prims = gl_arr_at(meshDef, "primitives")
+    if prims.len() == 0u64 { return .None }
+    for k in 0..prims.len() {
+        let pd = prims.at(k) ?? three.loaders.JsonValue.Null
+        let mode = gl_opt_u64(pd, "mode") ?? GLTF_MODE_TRIANGLES
+        if mode != GLTF_MODE_TRIANGLES && mode != GLTF_MODE_TRIANGLE_STRIP && mode != GLTF_MODE_TRIANGLE_FAN {
+            return .None
+        }
+    }
+    let extDef = gl_ext(nodeDef, GLTF_EXT_EXT_MESH_GPU_INSTANCING)
+    let attributesDef = extDef.get("attributes") ?? return .None
+    let transOpt = gl_opt_u64(attributesDef, "TRANSLATION")
+    let rotOpt = gl_opt_u64(attributesDef, "ROTATION")
+    let scaleOpt = gl_opt_u64(attributesDef, "SCALE")
+    let colorOpt = gl_opt_u64(attributesDef, "_COLOR_0")
+    let countOpt = if transOpt is .Some(_) { transOpt } else if rotOpt is .Some(_) { rotOpt } else if scaleOpt is .Some(_) { scaleOpt } else { .None }
+    let firstAcc = countOpt ?? return .None
+    let count = (gl_at(p.json, "accessors", firstAcc) ?? return .None).get_u64("count", 0u64)
+    let trans = if transOpt is .Some(a) { gl_load_accessor(p.json, p.buffers, a) } else { .None }
+    let rot = if rotOpt is .Some(a) { gl_load_accessor(p.json, p.buffers, a) } else { .None }
+    let scl = if scaleOpt is .Some(a) { gl_load_accessor(p.json, p.buffers, a) } else { .None }
+    // first primitive geometry + resolved material
+    let primDef = prims.at(0u64) ?? three.loaders.JsonValue.Null
+    let mode = gl_opt_u64(primDef, "mode") ?? GLTF_MODE_TRIANGLES
+    let mat: GLTFMaterial = if gl_opt_u64(primDef, "material") is .Some(mi) {
+        gl_load_material(p, mi) ?? gl_default_material()
+    } else {
+        gl_default_material()
+    }
+    let geometry = gl_build_primitive_geometry(p, primDef)
+    let baseMat = gl_finalize_primitive_material(mat, mode)
+    let im = three.objects.InstancedMesh.new(geometry, baseMat, count)
+    for i in 0..count {
+        let pos = three.math.Vector3.ZERO
+        let quat = three.math.Quaternion.IDENTITY
+        let sc = three.math.Vector3.ONE
+        if trans is .Some(a) {
+            pos.set(a.getX(i), a.getY(i), a.getZ(i))
+        }
+        if rot is .Some(a) {
+            quat.set(a.getX(i), a.getY(i), a.getZ(i), a.getW(i))
+        }
+        if scl is .Some(a) {
+            sc.set(a.getX(i), a.getY(i), a.getZ(i))
+        }
+        let m = three.math.Matrix4.IDENTITY
+        m.compose(pos, quat, sc)
+        three.objects.InstancedMesh.setMatrixAt(mut im, i, m)
+    }
+    if colorOpt is .Some(a) {
+        if gl_load_accessor(p.json, p.buffers, a) is .Some(ca) {
+            let vals = ca.array
+            match vals {
+                .F64(v) => {
+                    im.instanceColor = .Some(three.core.InstancedBufferAttribute.new_default(.F64(v), ca.itemSize, ca.normalized))
+                }
+                _ => {}
+            }
+        }
+    }
+    return .Some(im)
+}
+
+/// `loadSkin` + `createNodeMesh`: a node with `mesh` + `skin` gets a `SkinnedMesh` from the
+/// first primitive (skinIndex/skinWeight attached, weights normalized, bound to the skin's
+/// Skeleton with the identity bind matrix).
+fn gl_build_skinned_mesh(p: GLTFParser, node_index: u64) -> Option<three.objects.SkinnedMesh> {
+    let nodeDef = gl_at(p.json, "nodes", node_index) ?? return .None
+    let meshIndex = gl_opt_u64(nodeDef, "mesh") ?? return .None
+    let skinIndex = gl_opt_u64(nodeDef, "skin") ?? return .None
+    if skinIndex >= p.skins.len() { return .None }
+    let skel = match p.skins[skinIndex].skeleton {
+        .Some(sk) => sk
+        .None => return .None
+    }
+    let meshDef = gl_at(p.json, "meshes", meshIndex) ?? return .None
+    let prims = gl_arr_at(meshDef, "primitives")
+    if prims.len() == 0u64 { return .None }
+    let primDef = prims.at(0u64) ?? three.loaders.JsonValue.Null
+    let mode = gl_opt_u64(primDef, "mode") ?? GLTF_MODE_TRIANGLES
+    let mat: GLTFMaterial = if gl_opt_u64(primDef, "material") is .Some(mi) {
+        gl_load_material(p, mi) ?? gl_default_material()
+    } else {
+        gl_default_material()
+    }
+    let geometry = gl_build_primitive_geometry(p, primDef)
+    let baseMat = gl_finalize_primitive_material(mat, mode)
+    let sm = three.objects.SkinnedMesh.new(geometry, baseMat)
+    let targetCount = gl_arr_len(primDef, "targets")
+    if targetCount > 0u64 {
+        let infl = Vec.new<f64>()
+        for k in 0..targetCount { infl.push(0.0) }
+        let w = gl_f64_array(meshDef.get("weights"))
+        for k in 0..w.len() {
+            if k < infl.len() { infl[k] = w[k] }
+        }
+        sm.mesh.morphTargetInfluences = .Some(infl)
+    }
+    three.objects.SkinnedMesh.normalizeSkinWeights(mut sm)
+    three.objects.SkinnedMesh.bindWithMatrix(mut sm, three.objects.Skeleton.cloneSkeleton(skel), three.math.Matrix4.IDENTITY)
+    return .Some(sm)
+}
+
 /// Builds the `Object3D` subtree for `nodeIndex` (children attached recursively).
+/// Joint nodes become `Bone` objects; a node with `mesh` + `skin` gets a bound
+/// `SkinnedMesh` as its object; a node with `EXT_mesh_gpu_instancing` gets an `InstancedMesh`.
 fn gl_build_node_object(mut p: GLTFParser, node_index: u64) -> three.core.Object3D {
     let nodeDef = gl_at(p.json, "nodes", node_index) ?? return three.core.Object3D.new_default()
     let o = three.core.Object3D.new_default()
     let rawName = nodeDef.get_str("name", "")
     if rawName != "" {
         o.name = gl_create_unique_name(mut p, rawName)
+    }
+    // skinning: node has mesh + skin -> SkinnedMesh bound to the skin's Skeleton
+    let meshOpt = gl_opt_u64(nodeDef, "mesh")
+    let skinOpt = gl_opt_u64(nodeDef, "skin")
+    if meshOpt is .Some(_) && skinOpt is .Some(_) {
+        if gl_build_skinned_mesh(p, node_index) is .Some(sm) {
+            o = sm.mesh.object
+        }
+    } else if meshOpt is .Some(_) && gl_has_ext(nodeDef, GLTF_EXT_EXT_MESH_GPU_INSTANCING) {
+        // EXT_mesh_gpu_instancing
+        if gl_build_instanced_mesh(p, node_index) is .Some(im) {
+            o = im.mesh.object
+        }
+    } else if gl_node_is_joint(p, node_index) {
+        o.type = "Bone".clone()
     }
     gl_apply_node_transform(mut o, nodeDef)
     let childrenDef = gl_arr_at(nodeDef, "children")
@@ -1462,6 +1769,14 @@ fn gl_load_nodes(mut p: GLTFParser) -> Vec<GLTFNode> {
                 let ji = jv.as_u64() ?? 0u64
                 if ji < out.len() { out[ji].is_bone = true }
             }
+        }
+    }
+    // node payloads: skinned meshes and gpu-instanced meshes
+    for i in 0..out.len() {
+        if out[i].mesh is .Some(_) && out[i].skin is .Some(_) {
+            out[i].skinned_mesh = gl_build_skinned_mesh(p, i)
+        } else if out[i].mesh is .Some(_) && gl_has_ext(gl_at(p.json, "nodes", i) ?? three.loaders.JsonValue.Null, GLTF_EXT_EXT_MESH_GPU_INSTANCING) {
+            out[i].instanced_mesh = gl_build_instanced_mesh(p, i)
         }
     }
     return out
@@ -1591,6 +1906,10 @@ pub struct GLTFLoader {
     pub ktx2Loader: Option<str> = .None
     pub meshoptDecoder: Option<str> = .None
     pub host: Option<fn(str) -> Option<Vec<u8>>> = .None
+    /// Image decoding hook: encoded image bytes -> TextureSource (width/height set).
+    pub image_decoder: Option<fn(Vec<u8>) -> Option<three.textures.TextureSource>> = .None
+    /// Registered extension plugins (`register`).
+    pub plugins: Vec<GLTFPlugin> = Vec.new()
 }
 
 pub fn GLTFLoader.new(manager: three.loaders.LoadingManager) -> GLTFLoader {
@@ -1621,6 +1940,41 @@ pub fn GLTFLoader.setHost(mut l: GLTFLoader, host: fn(str) -> Option<Vec<u8>>) {
     l.host = .Some(host)
 }
 
+/// Image decoding hook: `fn(bytes) -> Option<TextureSource>` with width/height filled in.
+pub fn GLTFLoader.setImageDecoder(mut l: GLTFLoader, decoder: fn(Vec<u8>) -> Option<three.textures.TextureSource>) {
+    l.image_decoder = .Some(decoder)
+}
+
+/// `register(callback)`: adds a plugin for a custom extension (ignored if the name exists).
+pub fn GLTFLoader.register(mut l: GLTFLoader, plugin: GLTFPlugin) {
+    for i in 0..l.plugins.len() {
+        if l.plugins[i].name == plugin.name { return }
+    }
+    l.plugins.push(plugin)
+}
+
+/// `unregister(callback)`: removes a plugin by extension name.
+pub fn GLTFLoader.unregister(mut l: GLTFLoader, name: str) {
+    let kept = Vec.new<GLTFPlugin>()
+    for i in 0..l.plugins.len() {
+        if l.plugins[i].name != name { kept.push(l.plugins[i].clone()) }
+    }
+    l.plugins = kept
+}
+
+fn gl_find_plugin(plugins: Vec<GLTFPlugin>, name: str) -> Option<GLTFPlugin> {
+    for i in 0..plugins.len() {
+        if plugins[i].name == name { return .Some(plugins[i].clone()) }
+    }
+    return .None
+}
+
+/// Extensions that need a decoder (Draco / KTX2-BasisU / meshopt) and therefore an error
+/// when no plugin is registered for them.
+fn gl_ext_needs_decoder(name: str) -> bool {
+    return name == GLTF_EXT_KHR_DRACO || name == GLTF_EXT_KHR_TEXTURE_BASISU || name == GLTF_EXT_EXT_MESHOPT_COMPRESSION || name == GLTF_EXT_KHR_MESHOPT_COMPRESSION
+}
+
 /// Main pipeline: parses an already-decoded `three.loaders.JsonValue` glTF document (with optional GLB
 /// BIN chunk bytes). Equivalent to `parse(data, path, onLoad, onError)` without callbacks.
 pub fn GLTFLoader.parse_with_bin(l: GLTFLoader, move json: three.loaders.JsonValue, path: str, move bin: Vec<u8>) -> Option<GLTFResult> {
@@ -1629,11 +1983,36 @@ pub fn GLTFLoader.parse_with_bin(l: GLTFLoader, move json: three.loaders.JsonVal
     let version = asset.get_str("version", "")
     if version == "" { return .None }
     if version.byte(0) < 50u8 { return .None } // '2'
-    let p = GLTFParser { json: json.clone(), path: path.clone(), bin: bin.clone(), host: l.host }
+    let p = GLTFParser { json: json.clone(), path: path.clone(), bin: bin.clone(), host: l.host, image_decoder: l.image_decoder }
+    for i in 0..l.plugins.len() {
+        p.plugins.push(l.plugins[i].clone())
+    }
     let extUsed = gl_arr_at(json, "extensionsUsed")
     for i in 0..extUsed.len() {
         if extUsed.at(i) is .Some(ev) {
             p.extensionsUsed.push(ev.as_str() ?? "")
+        }
+    }
+    // extension plugins / decoder requirements
+    for i in 0..p.extensionsUsed.len() {
+        let ext = p.extensionsUsed[i].clone()
+        match gl_find_plugin(p.plugins.clone(), ext.clone()) {
+            .Some(pl) => {
+                match pl.on_extension {
+                    .Some(f) => {
+                        let msg = f(ext.clone())
+                        if msg != "" { p.errors.push(msg) }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {
+                if gl_ext_needs_decoder(ext.clone()) {
+                    let b = std.text.Builder.new()
+                    b.push_str("GLTFLoader: extension $ext is not supported without a registered plugin/decoder.")
+                    p.errors.push(b.to_str())
+                }
+            }
         }
     }
     gl_load_buffers(mut p)
@@ -1643,6 +2022,16 @@ pub fn GLTFLoader.parse_with_bin(l: GLTFLoader, move json: three.loaders.JsonVal
         json: json.clone(),
         bin: bin.clone(),
         errors: p.errors.clone()
+    }
+    // skins (before nodes: node skinning needs the Skeleton)
+    let skinCount = gl_arr_len(json, "skins")
+    for i in 0..skinCount {
+        if gl_load_skin(p, i) is .Some(s) {
+            p.skins.push(s)
+        }
+    }
+    for i in 0..p.skins.len() {
+        result.skins.push(gl_clone_skin(p.skins[i]))
     }
     // textures (eager)
     let texCount = gl_arr_len(json, "textures")
@@ -1685,13 +2074,6 @@ pub fn GLTFLoader.parse_with_bin(l: GLTFLoader, move json: three.loaders.JsonVal
     let lights = gl_load_lights(mut p)
     for i in 0..lights.len() {
         result.lights.push(lights[i].clone())
-    }
-    // skins
-    let skinCount = gl_arr_len(json, "skins")
-    for i in 0..skinCount {
-        if gl_load_skin(p, i) is .Some(s) {
-            result.skins.push(s)
-        }
     }
     // scenes
     let sceneCount = gl_arr_len(json, "scenes")
@@ -1738,4 +2120,33 @@ pub fn GLTFLoader.parse_binary(l: GLTFLoader, data: [u8], path: str) -> Option<G
     }
     let text = std.text.from_utf8(bytes) catch { _ => return .None }
     return l.parse_text(text, path)
+}
+
+/// `parseAsync(data, path)`: synchronous alias of `parse_binary` (Blood has no Promises).
+pub fn GLTFLoader.parseAsync(l: GLTFLoader, data: [u8], path: str) -> Option<GLTFResult> {
+    return l.parse_binary(data, path)
+}
+
+/// `load(url)`: fetches `url` through the `host` hook (`url -> bytes`) and parses it with the
+/// directory of `url` as the resource path. Returns `None` when no host is set or the fetch fails.
+pub fn GLTFLoader.load(l: GLTFLoader, url: str) -> Option<GLTFResult> {
+    let host = match l.host {
+        .Some(h) => h
+        .None => return .None
+    }
+    let bytes = host(url.clone()) ?? return .None
+    let slash: i64 = -1i64
+    let ui: u64 = 0u64
+    while ui < url.len() {
+        if url.byte(ui) == 47u8 { slash = ui.to_i64() }
+        ui += 1u64
+    }
+    let path = if slash >= 0i64 { url[0u64..(slash.to_u64() + 1u64)] } else { "" }
+    return l.parse_binary(bytes, path)
+}
+
+/// `load(url, host)`: `load` with an explicit host callback (stored on the loader).
+pub fn GLTFLoader.loadWithHost(mut l: GLTFLoader, url: str, host: fn(str) -> Option<Vec<u8>>) -> Option<GLTFResult> {
+    l.host = .Some(host)
+    return l.load(url)
 }
