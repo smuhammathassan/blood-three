@@ -292,7 +292,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated after w109; WGSL round 3 w120, w143, w147 status)
+## Remaining gaps (updated after w109; WGSL round 3 w120, w151, w147; docs refresh round 4 at HEAD `ee9e3bc`)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -311,8 +311,19 @@ landed in w112/w116 (`nodes/WGSLNodeGraph.blood`); the former
 `WebGPUFrame.blood:547` `view_escapes` refusal is fixed. **Sweep v3 (w145, `07043cc`
 dirty tree)**: webgpu 233 blocks / nodes 76 blocks / common 167 blocks; the 3
 WebGPU-area failures at that snapshot (DFG_LUT single binding, distinct WGSL texture
-names, `WebGPURenderer` API surface) were fixed by **w143 `wgslfix`** (WGSLNodeGraph
-31/31) except the API surface, which **w147 `webgpufix`** is fixing (in flight).
+names, `WebGPURenderer` API surface) were **all fixed**: DFG_LUT stable texture id +
+WGSL texture identity dedupe (single binding) and suffixed colliding texture names by
+**w151 `wgslreapply`** (`WGSLNodeGraph` 31/31, `WebGPUFrame_tsl` 10/10,
+`WGSLNodeBuilder` 29/29, `WebGPUBackend` 39/39), and the API surface by **w147
+`webgpufix`** (landed: `setAnimationLoop` / `setAnimationLoopHost` / `dispose`
+delegate to the embedded common `Renderer`; the animation-loop test expectation was
+corrected to frame 3; `WGSLNodeGraph` O(n²) clone removal cut its test from 75 s to
+1.5 s). Current blocks at HEAD: webgpu 239, webgpu/nodes 76, common 169. No full
+sweep has been re-run since v3; the post-v3 TSL fixes (w159 discarded assigns, w167
+`ConditionalNode` statement branches + real Denoise accumulations, w169 `curlNoise`/
+`Discard`/`TAAUtils`/POM/HHW/`VolumetricLightingModel`/`StackNode` statement
+`Operator`/`Math`) also affect the node graphs the traversal walks. **Audit-46 is in
+flight**.
 
 What actually remains:
 
@@ -444,18 +455,21 @@ What actually remains:
   - cube render target `depthBuffer = false` in the equirect path remains a
     documented WebGL-side deviation (no visual effect; see
     [renderer-webgl.md](renderer-webgl.md)).
-- **AUDIT-43 (WebGL quad-pass shader validity, P0/P1)** — not a WebGPU area, but
+- **AUDIT-43 / 44 / 45 (WebGL quad-pass shader validity)** — not a WebGPU area, but
   listed here because the same generated-shader tests live in the WebGPU frame
-  suites: open at HEAD `304a3d6`, being fixed by **w148** (in flight); details in
-  [renderer-webgl.md](renderer-webgl.md).
-- **Known failing test** — none in the WebGPU area after w143; the one remaining
-  sweep-v3 failure (`WebGPURenderer API surface`: setAnimationLoop / host bridge /
-  dispose delegate to common Renderer, `WebGPUBackend_tests.blood`) is owned by
-  **w147 `webgpufix`** (in flight at HEAD `304a3d6`). `WebGPURenderer.blood` already
-  has `setAnimationLoop`/`getAnimationLoop`/`setAnimationLoopHost`/`dispose`
-  methods delegating to the embedded common renderer; the failing assertion at
-  `07043cc` is `r.common.info.frame == 1` after one `runAnimationFrame` tick
-  (`3 != 1`), i.e. the frame counter advances too far per tick.
+  suites: **all fixed** — w148 (`b.vars` declarations, Stack-wrapped `OutputStruct`
+  → MRT), w153 (Temporal 2-output MRT resolve, Denoise formats, MSAA resolve), w156
+  (audit-44: `saturate`→`clamp`, `uv`→`vUv`, `b.vars` dedupe, loop header order, gnd
+  order, Denoise tap ids, `tr_uniform` 1,289→20 uniforms; glslc 0 errors), w167
+  (audit-45: `ConditionalNode` statement branches emitted as real statements, real
+  Denoise accumulations, resolve 434→297 KB); details in
+  [renderer-webgl.md](renderer-webgl.md). **Audit-46** in flight.
+- **Known failing test** — none in the WebGPU area: the last sweep-v3 failure
+  (`WebGPURenderer API surface`, `WebGPUBackend_tests.blood`, `3 != 1` frame counter
+  after one tick) was fixed by **w147 `webgpufix`**; `WebGPURenderer.blood` has
+  `setAnimationLoop`/`getAnimationLoop`/`setAnimationLoopHost`/`dispose` delegating
+  to the embedded common renderer, and the animation-loop test now expects frame 3.
+  w151 re-applied the DFG_LUT / distinct-texture-name fixes. No full sweep since v3.
 - **PMREM / equirect background / background blur** — landed on the WebGL renderer
   pipeline (`src/extras/PMREMGenerator.blood`, `BackgroundBlurGenerator.blood`,
   `WebGLRendererPipeline.backgroundBlurEntries` / `backgroundCubeEntries`, w111/w115/

@@ -829,9 +829,13 @@ simplified kinds (`WGSLNodeGraph.unsupported`): `OverrideContextNode` target
 callbacks (no closure map), `SampleNode`/`LoopNode` JS-style body callbacks (plain
 body node emitted), very large shared lighting graphs can be slow (unnamed `toVar`
 chains re-expanded), node hashes; the descriptor path (`use_tsl_graph == false`)
-still does not walk `Node`s. **w147 (`webgpufix`, in flight)**: `WebGPURenderer` API
+still does not walk `Node`s. **w147 (`webgpufix`, landed)**: `WebGPURenderer` API
 surface — `setAnimationLoop`/`setAnimationLoopHost`/`dispose` delegate to the
-embedded common `Renderer` (last sweep-v3 failure).
+embedded common `Renderer` (last sweep-v3 failure; animation-loop test now expects
+frame 3). **w151 (`wgslreapply`)**: DFG_LUT stable texture id + distinct WGSL
+texture names. **w157**: `CubeRenderTarget.bindRenderer`/`unbindRenderer` make the
+id-only equirect overload delegate to the real six-face GPU conversion when a
+pipeline is bound.
 
 **Mock device + end-to-end frame (w109):** `WebGPUMockDevice.blood` records every
 `WebGPUDeviceOps` call (descriptors, buffers, bind groups, pipelines, draws, submits);

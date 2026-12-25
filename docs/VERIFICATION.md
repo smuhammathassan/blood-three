@@ -2,22 +2,59 @@
 
 ## Verified sweep v3 (w145, HEAD `07043cc`)
 
-> **Post-snapshot status (docs refresh round 3, HEAD `304a3d6` + working tree):** all 5
-> distinct failures recorded in sweep v3 were fixed after the snapshot, and are no
-> longer current:
+> **Post-snapshot status (docs refresh round 4, HEAD `ee9e3bc`, 2026-12-26):** all 5
+> distinct failures recorded in sweep v3 were fixed after the snapshot, and none is
+> current:
 > 1. `WebGLRenderer: compile compiles scene materials once and honours targetScene` —
 >    fixed in `304a3d6` (compile pipeline pushes `targetScene` lights into the target
 >    render state before scene lights); `WebGLRenderer_tests` 16/16.
 > 2. `DFG_LUT single texture binding` (`WebGPUFrame_tsl_tests`) — fixed by
->    `w151-wgslreapply` (re-applied the w143 fix that was lost in scratch; WGSLNodeGraph 31/31, WebGPUFrame_tsl 10/10, WebGPUBackend 39/39).
-> 3. `WGSLNodeGraph distinct WGSL texture names` — fixed by `w151-wgslreapply` (same re-applied fix).
+>    `w151-wgslreapply` (DFG_LUT stable texture id + WGSL texture identity dedupe;
+>    WGSLNodeGraph 31/31, WebGPUFrame_tsl 10/10, WGSLNodeBuilder 29/29, WebGPUBackend
+>    39/39).
+> 3. `WGSLNodeGraph distinct WGSL texture names` — fixed by `w151-wgslreapply`
+>    (colliding texture names suffixed).
 > 4. `WebGPURenderer API surface (setAnimationLoop / host bridge / dispose)` —
->    `w147-webgpufix` in flight at the time of this refresh; not yet landed on `main`.
+>    fixed by `w147-webgpufix` (landed: methods delegate to the embedded common
+>    `Renderer`; `WebGPUBackend` animation-loop expectation updated to frame 3).
 > 5. `EffectComposer.setSize/setPixelRatio buffer aliasing` — fixed by `w142-ppfix`
 >    (in `304a3d6`; Postprocessing 39/39).
 >
-> The sweep v3 tables below are kept as recorded at `07043cc` (dirty tree). Test files
-> and blocks have grown since (895 test files / 4,369 blocks; see README "Status").
+> The sweep v3 tables below are kept **as recorded at `07043cc` (dirty tree)** — they
+> are historical, not a current run. **No full re-sweep has been run since v3.** Test
+> files and blocks have grown since: 898 test files / 4,580 blocks at HEAD `ee9e3bc`
+> (sweep v3 covered 891 of the then-895 files / 4,369 blocks). Post-v3 test waves
+> (independent tests, not weakened):
+> - **w144** — 59 test files / 66 new tests (36 shader GLSL exact-match, 19
+>   postprocessing pass render-path via GL stub, 5 node/TSL emitted-GLSL); exposed the
+>   `CubeTexturePass` placeholder `Object3D` bug (fixed w152).
+> - **w150** — `src/renderers/ShaderValidity_tests.blood` (1,835 lines, 9 tests +
+>   negative controls): GLSL/WGSL validator that compiles/validates emitted shaders;
+>   exposed the `saturate`/`uv`/loop-order bugs fixed in w156.
+> - **w154** — 21 files / 100 tests / 807 asserts (TSL display type-only → emitted
+>   GLSL, `traceLinear`, nodes tone mapping/bicubic/hemisphere, utils); exposed
+>   `PixelationPassNode` addAssign + `traceLinear` loop bugs (fixed w155).
+> - **w162** — 50 test files (examples/jsm objects, NURBS, geometries, 24 webgpu
+>   descriptor round-trip tests, cameras/math `fromBufferAttribute`); no real bugs
+>   exposed.
+> - **w164** — 19 files / 42 new tests verifying the w159 TSL fixes +
+>   `ReprojectedBeauty.reproject`; exposed 9 real bugs (curlNoise sign/imul, Discard
+>   both-branch, TAAUtils condition/id, POM truncation, HHW step constants,
+>   VolumetricLightingModel target identity/offsetNode) — fixed by w169.
+>
+> Latest per-area runs recorded in commit messages at/after HEAD (not a full sweep):
+> w167 `ConditionalNode` 5/5, Denoise 17/17, TemporalReproject 17/17,
+> `ShaderValidity` 9/9, QuadPass 24/24, glslc 0 errors; w168 exporters 55/55, utils
+> 93/93, loaders 346/346; w169 70/70; w163 postprocessing 105/105, webgl 239/239,
+> 147 more pass; w156 QuadPass + ShaderValidity 32/32, 222 more pass; w155 79/79 +
+> 41/41; w158 478/478. Recomputed block counts at HEAD: nodes 539, tsl 466,
+> postprocessing 105, webgpu 239, common 169, extras 122, utils 93, renderers
+> (recursive) 873, jsm total 1,992.
+>
+> **Weak spots**: no sweep v4 yet (the "all green" claim rests on sweep v3 + per-area
+> runs in commit messages); the machine is a shared 8 GB Mac, so areas are tested in
+> scratch copies one at a time; the recording GL stub / `MockWebGPUDevice` are the
+> only backends exercised.
 
 Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
 `07043cc` **with its working-tree changes** (dirty files at copy time:

@@ -219,7 +219,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `304a3d6` + working tree changes)
+## Renderer status and remaining gaps (HEAD `ee9e3bc`, docs refresh round 4)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is:
@@ -337,20 +337,49 @@ WebGL renderer layer is:
 - **`304a3d6`**: `compilePipeline` targetScene light push order fixed
   (`WebGLRenderer_tests` 16/16), `EffectComposer` buffer aliasing / `FullScreenQuad.render`
   / `setRenderTarget` auto view in postprocessing (39/39).
-- **AUDIT-43 (open at HEAD `304a3d6`, w148 in flight)** — the quad-pass API is
-  landed and tested, but the generated shaders still have two P0 validity bugs:
-  **P0-1** `buildNodeQuadShader` emits `b.flow_code`/uniforms/varyings/structs but
-  never declares `b.vars`, so `nodeVarN` temporaries are assigned but undeclared
-  (invalid GLSL on a real driver); **P0-2** Denoise passes whose output struct is
-  wrapped in a `StackNode` are emitted as single-output `gl_FragColor` instead of
-  MRT (`layout(location = N) out`); **P1-1** `renderNodeMaterialQuad` skips textures
-  with id 0 (`if t.id == 0 { continue }`), leaving a literal `sampler2D` in the
-  shader; **P1-2** synthetic quad material ids start at 1 and share the pipeline's
-  material-id tables with real materials; **P1-3** MRT attachments all use
-  `target.texture_options.format` ignoring per-texture formats. The QuadPass tests
-  only check shader substrings and `hasMrt || hasSingle`, so they pass despite these.
-  w148 is fixing them (declare `b.vars`, unwrap Stack-wrapped `OutputStruct` to MRT,
-  id-0 binding, id-table isolation, per-attachment formats).
+- **AUDIT-43 (fixed)** — the quad-pass API is landed and tested; the generated
+  shaders had two P0 validity bugs (fixed by **w148**): **P0-1** `buildNodeQuadShader`
+  emitted `b.vars`-less `nodeVarN` temporaries; **P0-2** Denoise passes whose output
+  struct was wrapped in a `StackNode` were emitted as single-output `gl_FragColor`
+  instead of MRT (`layout(location = N) out`); **P1-1** texture id 0 skipped
+  (`renderNodeMaterialQuad`); **P1-2** synthetic quad material ids shared the
+  pipeline's material-id tables; **P1-3** MRT attachments all used
+  `target.texture_options.format`. **w153** closed the follow-ups: TemporalReproject
+  resolve/seed are real 2-output MRT graphs (`OutputStruct( vec4 color, float
+  frameWeight )`) with full-size accumulate copies, Denoise registers per-attachment
+  target formats (`RGFormat` for `alpha`/`normal`/`depth`, `FloatType` for `depth`;
+  temporal 4 outputs, alpha filter 2, prepare values + guides), MSAA quad targets are
+  resolved after the draw (`p.nodeQuadMultisampleResolves`), and `CubeRenderTarget`'s
+  equirect mapping is left at the cube default. The QuadPass tests were strengthened
+  (24 blocks) and `ShaderValidity_tests` (w150) validates emitted shader text.
+- **AUDIT-44 (fixed by w156 `quadglslfix`)** — real quad-shader checker + negative
+  control over emitted display-node GLSL: `saturate` is not valid GLSL → `clamp`;
+  the `uv` varying is `vUv`; duplicated `b.vars` declarations deduped; loop header
+  emitted before the body; gnd declarations ordered before use; valid Denoise tap
+  ids; `tr_uniform` creates stable ids (1,289→20 uniforms instead of one uniform per
+  call); synthetic id alignment. glslc-validated **all display + standard shaders:
+  0 errors**. QuadPass + ShaderValidity 32/32.
+- **AUDIT-45 (fixed by w167 `condfix`)** — glslc pass over all display + standard
+  shaders: 0 compile errors; **P0** `ConditionalNode` statement branches (assign /
+  var / stack / loop / nested if used as an `If()` body) were emitted as `// return`
+  comments → now emitted as real statements inside `if`/`else`; Denoise
+  variance/filter/resolve accumulations are real accumulations; **P1** resolve shader
+  434 KB → 297 KB (named `trNeighbor`/`trNeighborC` vars instead of re-expanded
+  neighbour expressions); gnd validity test added (ConditionalNode 5/5, Denoise
+  17/17, Temporal 17/17, ShaderValidity 9/9, QuadPass 24/24).
+- **w157 `stubfix`** — `QuadMesh.render` is real (draws through
+  `renderNodeMaterialQuad`; `QuadMesh.renderCommon` goes through `renderScene`);
+  `CubeRenderTarget.bindRenderer`/`unbindRenderer` attach a pipeline so the id-only
+  `fromEquirectangularTexture(renderer_id, texture_id)` overload delegates to the
+  real six-face GPU conversion (without a bound pipeline it returns `false`);
+  `CubeMapGenerator.fromTextureWith`/`renderWith`/`compile*With` and
+  `PMREMGenerator.*With` are real renderer/pipeline entry points.
+- **w163 perf round 14** — texture upload ~9× faster (allocs 8.3× fewer, bytes 2.4×
+  fewer: no image-data clones, no property-bag clones, xxh64 source fingerprint),
+  `WebGLUniforms.upload` 2.4× faster (allocs 18.6× fewer, bytes 13× fewer),
+  `EffectComposer.render_dt` ~13% faster; `WebGLRendererFramePath_tests` and related
+  suites 147/147.
+- **Audit-46** — **in flight** at this snapshot.
 
 **Remaining gaps (after w110 + w111 + audit-36 fixes):**
 
@@ -497,7 +526,11 @@ WebGL renderer layer is:
   (AUDIT-43 P0-1/P0-2 fixed by w148); w153 closed the remaining follow-ups (Temporal
   resolve/seed 2-output MRT + full-size accumulate copies, Denoise per-attachment
   target format registration, MSAA quad-target resolve, `CubeRenderTarget`
-  equirect mapping left at the cube default).
+  equirect mapping left at the cube default); w156 (audit-44) fixed `saturate`→
+  `clamp`, `uv`→`vUv`, `b.vars` dedupe, loop header order, gnd declaration order,
+  Denoise tap ids and `tr_uniform` bloat (1,289→20 uniforms); w167 (audit-45) fixed
+  `ConditionalNode` statement branches, real Denoise accumulations and the resolve
+  shader size (434→297 KB).
 - **PMREM background** — covered by the recording-stub test `PMREM background:
   ENVMAP_TYPE_PMREM define, PMREM handle bound at box draw, lod uniforms`
   (`WebGLRendererPmrem_tests.blood`): a PMREM cube `scene.backgroundTexture` is bound
@@ -508,8 +541,8 @@ WebGL renderer layer is:
 - **Misc** — material arrays / groups, custom sort comparators,
   `Material.onBeforeRender` / `scene.onBeforeRender`, and program variants (full
   re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; only
-  the recording stub (no real GL driver) has been exercised; AUDIT-43 P0/P1
-  (quad-pass shader validity) open at `304a3d6`, w148 in flight.
+  the recording stub (no real GL driver) has been exercised; AUDIT-43/44/45 are
+  fixed (w148/w153/w156/w167), AUDIT-46 in flight.
 
 ### `scene.environment` / PMREM — implemented (w111)
 
