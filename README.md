@@ -174,7 +174,7 @@ Detailed per-family audit findings are in the session audit ledger
   `run.sh` (release-mode micro-benchmarks, own `three_bench` package via
   `workspace.blood`).
 - **Docs**: [docs/renderer-webgpu.md](docs/renderer-webgpu.md) (WebGPU split, hook
-  table, not-ported managers), `blood-lint.json` (allowed lint rules), refreshed
+  table, lifecycle methods, remaining gaps), `blood-lint.json` (allowed lint rules), refreshed
   [docs/PORTING.md](docs/PORTING.md), and the audit ledger `AUDIT*.md` in the session
   scratch dir.
 
@@ -235,8 +235,8 @@ ffi: .Some { value: Ffi {
 - **[docs/renderer-webgl-glue-notes.md](docs/renderer-webgl-glue-notes.md)** — what
   `web/gl_glue.js`, `web/demo.html`, `web/build.sh` implement and what was verified.
 - **[docs/renderer-webgpu.md](docs/renderer-webgpu.md)** — WebGPU backend split:
-  ported pure Blood vs `WebGPUDeviceOps` hook table vs documented-but-not-ported
-  managers.
+  ported pure Blood vs `WebGPUDeviceOps` hook table vs hook-driven lifecycle and
+  resource managers, plus the remaining gaps.
 - **[src/nodes/NODES_CORE.md](src/nodes/NODES_CORE.md)** — TSL node core design:
   one `Node` struct + `NodeKind` enum replacing the class hierarchy, `NodeBuilder`,
   `NodeValue`, id rules and known gaps.
@@ -289,14 +289,20 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
   drawElements for indexed draws (audit bug, still open), light uniforms are not
   wired in `setProgram`, and single material per object / no `onBeforeRender` /
   Color-only background / no output effect passes.
-- **Node graph gaps.** TSL expressions do generate GLSL end-to-end (`NodeKind` arms,
-  `TSLGenerate_tests`), but programs are not assembled: `build_node` never calls
-  `setup()`, `TextureNode` has no `generate`, there is no shader assembly /
-  `NodeMaterial.build`, `LightsNode`/lighting models emit no graph, `ShadowNode`/
-  `ShadowFilterNode` are placeholders, `MaterialX` is CPU-only, `TSLCore` is ~15%
-  and `StackNode`/closure builders are omitted. TSL display/lighting addon nodes are
-  CPU/scalar helpers, not node graphs; `tsl/lighting` (8) and `tsl/shadows` (2) are
-  missing. `NodeValue` has no Matrix2 variant.
+- **Node graph gaps.** TSL expressions generate GLSL end-to-end (`NodeKind` arms,
+  `TSLGenerate_tests`), and `NodeBuilder.build_node` now runs per-node `setup`
+  (`NodeBuilder.blood:11-14, 477-493`), `TextureNode.generate` exists
+  (`TextureNode.blood:216`), and `NodeMaterial.build` exists
+  (`NodeMaterial.blood:410`, vertex/fragment graph + GLSL result). Still missing:
+  `build_node` does not invoke `LightsNode`'s `setup` override
+  (`LightsNode.blood:535`), so light/lighting-model graphs are not wired in;
+  `ShadowNode`/`ShadowFilterNode` are placeholders; `MaterialX` is CPU-only;
+  `TSLCore` is ~15% and `StackNode`/closure builders are omitted; the `NodeValue`
+  enum has no `Matrix2` variant (the `src/math/Matrix2.blood` type exists). TSL
+  addon nodes: `tsl/display` 46/49 present (3 missing: `StereoPassNode`, `TAAUNode`,
+  `TransitionNode`; present ones are mostly CPU/scalar helpers, not full pass
+  graphs), `tsl/shadows` 2 missing (`TileShadowNode`, `TileShadowNodeHelper`),
+  `WebGLNodesHandler` missing; `tsl/lighting` (+ `lighting/data` 5) is complete.
 - **`copy()` is `to_copy()`; `clone()` is Blood's built-in** for `Copy` types
   (`@derive(Copy)` math structs). `Color.copy` is `Color.copyFrom`. `Euler` holds
   `order: str` and is not `Copy`.
@@ -331,25 +337,28 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
    bind render targets, implement `compile`/`compileAsync` and the shadow-map pass,
    then the `three.renderers.common` `Renderer.render()` / `Pipelines` / `Bindings` /
    `RenderObject` bodies so a frame records end to end against `three.gl.Gl`.
-2. **Node graph assembly** — make `build_node` call `setup()`, add
-   `TextureNode.generate`, shader assembly + `NodeMaterial.build`, `LightsNode`/
-   lighting-model graphs, real `ShadowNode`/`ShadowFilterNode`; then the TSL addon
-   nodes (`tsl/lighting` 8, `tsl/display` remaining 24, `tsl/shadows` 2,
-   `WebGLNodesHandler`).
-3. **WebGPU backend lifecycle** — implement the documented pass/compute/copy/resource
-   managers behind `WebGPUDeviceOps` hooks (`docs/renderer-webgpu.md` "Not ported"),
-   and finish the WebGL fallback backend's hook bodies.
-4. **Remaining addon gaps** — loaders: DRACO, KTX2, SVG, TTF, TIFF, UltraHDR, VOX,
-   VRML, 3DM, MaterialX (loader + subdir), collada, `lwo` IFF/LWO2, `usd/USDLoader`;
-   `modifiers` (Simplify/EdgeSplit/Tessellate), `misc` (Sculptor family,
-   MD2CharacterComplex), `generators/CityGenerator`, `pipelines` (MeshletBatch,
-   createMeshlets, draw/resolve passes), `gpgpu` compute kernels, `lighting` GPU
-   entry points, `transpiler` encoders/decoder, `physics` engines via hooks, `libs/`.
-5. **Wasm JS glue & entry** — `web/gl_glue.js` exists (173 ops) but the wasm build
-   needs `wasm-ld` (LLVM lld) and an `@export` entry in `src/` (`web/build.sh` looks
-   for `three_webgl_demo`/`three_demo`/`three_main`/`blood_main`/`main`); then the
-   WebGPU glue (`wgpu_*` / `WebGPUDeviceOps`), and optionally a native renderer on
-   Blood's `pkg/gpu`.
+2. **Node graph assembly** — wire `LightsNode`/lighting-model graphs into
+   `build_node` (its `setup` exists but is not called), real
+   `ShadowNode`/`ShadowFilterNode`, and `WGSLNodeBuilder` codegen; then the remaining
+   TSL addon nodes (`tsl/display` 3, `tsl/shadows` 2, `WebGLNodesHandler`).
+3. **WebGPU** — the hook-driven lifecycle (render/compute/copy/resource managers)
+   is implemented in `WebGPUBackend.blood` + `webgpu/utils/*`; what remains is the
+   real JS `wgpu_*` glue for `WebGPUDeviceOps`, the `WebGPURenderer` →
+   `common.Renderer.render()` pipeline wiring, async pipeline creation, and the
+   WebGL-fallback backend's lifecycle hooks + glue side.
+4. **Remaining addon gaps** — loaders: `collada/ColladaComposer`,
+   `lwo/IFFParser` + `lwo/LWO2Parser`; `libs/` (20 vendored JS files);
+   `pipelines` (MeshletBatch, createMeshlets, draw/resolve passes), `gpgpu` compute
+   kernels, `lighting` GPU entry points, `transpiler` encoders/decoder, `physics`
+   engines via hooks, `utils` GPU/worker stubs, `exporters` KTX2/DRACO/EXR gap stubs.
+   (DRACO, KTX2, SVG, TTF, TIFF, UltraHDR, VOX, VRML, 3DM, MaterialX*, USD*,
+   Simplify/EdgeSplit/Tessellate, Sculptor family, MD2CharacterComplex and
+   CityGenerator now exist.)
+5. **Wasm JS glue & build** — the entry exists (`src/web/WebDemo.blood`,
+   `@export("three_webgl_demo")`) and `web/gl_glue.js` covers all 173 ops; the wasm
+   build still needs `wasm-ld` (LLVM lld) and a wasm32-capable clang (`BLOOD_CC` /
+   `BLOOD_WASM_LD`, see `web/build.sh`). Then the WebGPU glue (`wgpu_*` /
+   `WebGPUDeviceOps`), and optionally a native renderer on Blood's `pkg/gpu`.
 6. **GPU-dependent generators** — replace the placeholder `PMREMGenerator` /
    `CubeMapGenerator` / `BackgroundBlurGenerator` (both `extras` and
    `renderers/common/extras`) TSL fragment graphs and render passes once the node
@@ -372,10 +381,12 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
   targets), `shaders/`, `webgl/`, `common/`, `webgl-fallback/`, `webgpu/`, `webxr/`,
   and the Blood-only `gl/` FFI service (`Gl.blood` + `gl_stub.c`).
 - `src/nodes/` — TSL node system (see `src/nodes/NODES_CORE.md`).
-- `src/examples/jsm/` — addons (36 subdirs: controls, loaders, exporters,
-  postprocessing, tsl, inspector, …); `src/examples/demo/` — `SceneDemo` smoke test.
+- `src/examples/jsm/` — addons (35 subdirs: controls, loaders, exporters,
+  postprocessing, tsl, inspector, …; plus root `Addons.blood`); `src/examples/demo/`
+  — `SceneDemo` smoke test; `src/web/WebDemo.blood` — wasm entry.
 - `web/` — `gl_glue.js`, `demo.html`, `build.sh` (Wasm host glue).
 - `bench/` — release-mode micro-benchmarks (`workspace.blood` member `three_bench`).
-- `CONVENTIONS.md`, `docs/` (`PORTING.md`, `renderer-webgl.md`,
+- `tools/coverage.sh` — regenerates `docs/COVERAGE.md` (`THREE_DIR=/path/to/three`).
+- `CONVENTIONS.md`, `docs/` (`PORTING.md`, `COVERAGE.md`, `renderer-webgl.md`,
   `renderer-webgl-glue-notes.md`, `renderer-webgpu.md`), `package.blood`,
-  `blood-lint.json`.
+  `workspace.blood`, `blood-lint.json`.

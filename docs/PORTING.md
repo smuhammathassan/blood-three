@@ -5,10 +5,10 @@ This file records, per module, how much of three.js **r189dev** is ported, how m
 tests exist, the notable deviations, which files are surface-only stubs, and what the
 independent audits found.
 
-All numbers below are a **snapshot** taken 2026-12-25 after the main parallel porting
-wave (HEAD `555e879` plus a few in-flight edits). They drift upward; the commands at
-the bottom of this file recompute them. Test counts are both `*_tests.blood` files and
-`test "..." { }` blocks.
+All numbers below are a **snapshot** taken **2026-12-25 07:47 WIB, HEAD `3e42f3c`**
+(the repo was still being modified while the docs were refreshed, so a few files of
+drift are expected; re-run the commands at the bottom of this file). Test counts are
+both `*_tests.blood` files and `test "..." { }` blocks.
 
 ## Summary
 
@@ -33,21 +33,33 @@ the bottom of this file recompute them. Test counts are both `*_tests.blood` fil
 | `src/renderers/gl` | — | 1 + `gl_stub.c` | 1 | 2 | 321 | Blood-only FFI contract (173 `gl_*` ops) |
 | `src/renderers/shaders` | 132 | 5 | 5 | 21 | 8,038 | ported (bundled) |
 | `src/renderers/webgl` | 30 | 30 | 28 | 232 | 13,343 | partial (GL via `three.gl.Gl`) |
-| `src/renderers/common` | 72 (incl. 9 nodes + 3 extras) | 73 (incl. 9 nodes + 3 extras) | 47 | 144 | 11,858 | partial |
+| `src/renderers/common` | 72 (incl. 9 nodes + 3 extras) | 73 (incl. 9 nodes + 3 extras) | 47 | 147 | 12,173 | partial |
 | `src/renderers/webgl-fallback` | 12 | 13 | 6 | 45 | 6,100 | partial (backend + buffer renderer + GLSLNodeBuilder + utils) |
-| `src/renderers/webgpu` | 39 | 39 | 8 | 66 | 3,922 | partial (pure parts ported, backend surface/hooks) |
+| `src/renderers/webgpu` | 39 | 39 | 8 | 86 | 5,281 | partial (pure parts + hook-driven backend lifecycle implemented; WGSLNodeBuilder codegen + JS `wgpu_*` glue missing) |
 | `src/renderers/webxr` | 3 | 3 | 1 | 10 | 1,023 | stubbed/partial (state only) |
-| `src/nodes` | 225 | 226 | 134 | 417 | 22,741 | partial/ported (see `NODES_CORE.md`) |
-| `src/examples/jsm` (36 subdirs) | 489 across 37 subdirs + `Addons.js` | 410 | 263 | 1,224 | 105,689 | partial |
+| `src/nodes` | 225 | 226 | 134 | 417 | 23,033 | partial/ported (see `NODES_CORE.md`) |
+| `src/examples/jsm` (35 subdirs + `Addons.blood`) | 489 across 36 subdirs + `Addons.js` | 469 | 317 | 1,473 | 132,828 | partial |
 | `src/examples/demo` (Blood-only) | — | 1 | 1 | 8 | 213 | smoke test |
+| `src/web` (Blood-only) | — | 1 | 0 | 0 | 90 | wasm entry `WebDemo.blood` (`@export("three_webgl_demo")`) |
 
-Repo totals at snapshot: **1,042** source files + **686** test files = **1,728**
-`.blood` files, **288,232 lines** (**219,060** source + **69,172** tests), **3,264**
+Repo totals at snapshot: **1,102** source files + **740** test files = **1,842**
+`.blood` files, **323,217 lines** (**248,350** source + **74,867** tests), **3,536**
 test blocks. Reference: three.js `src` = 766 `.js` files / 191,157 lines;
-`examples/jsm` = 489 `.js` files / 234,868 lines.
+`examples/jsm` = 489 `.js` files / 234,868 lines. (The `src/renderers/gl/Gl.blood`,
+`src/examples/demo/SceneDemo.blood` and `src/web/WebDemo.blood` files have no
+three.js counterpart; coverage counts **1,099** Blood files in mirrored dirs.)
 
-`src/renderers` recursive total: 170 source files, 100 test files, 562 blocks, 48,847
+`src/renderers` recursive total: 170 source files, 100 test files, 585 blocks, 50,580
 lines (vs 293 `.js` / 72,808 lines in three.js `src/renderers`).
+
+Coverage (`THREE_DIR=…/three sh tools/coverage.sh`, 2026-12-25 07:47):
+`TOTAL 1255 three / 1099 blood / 1075 matched / 180 missing` — see
+[COVERAGE.md](COVERAGE.md). Missing: `src/` 151 (109 `ShaderChunk`, 18 `ShaderLib`,
+5 `math/interpolants`, 2 `lights/webgpu`, 3 `loaders/nodes`, 3 `materials`, 10
+`nodes`, 1 `extras/lib/earcut`); `examples/jsm/` 29 (20 `libs`, 3 loaders:
+`collada/ColladaComposer`, `lwo/IFFParser`, `lwo/LWO2Parser`; 6 tsl:
+`WebGLNodesHandler`, `display/{StereoPassNode,TAAUNode,TransitionNode}`,
+`shadows/{TileShadowNode,TileShadowNodeHelper}`).
 
 ## Audit summary (session `AUDIT*.md` ledger)
 
@@ -78,17 +90,31 @@ honest status of "ported but not yet working":
   readback/copy don't bind target/texture; `Gl` covers 173 ops vs 11 missing three.js
   `gl.*` names. `webgpu` shell ~26%, `webgl-fallback` ~65% (draw path landed later
   per audit-7 C).
-- **AUDIT-8 / 11** (nodes): 223/225 three.js node files covered (226 Blood files);
-  TSL expressions DO generate GLSL end-to-end (`TSLGenerate_tests` 8/8), but
-  programs do not: `build_node` never calls `setup()`, `TextureNode` has no
-  `generate`, no shader assembly / `NodeMaterial.build`, `LightsNode`/lighting
-  models emit no graph, `ShadowNode`/`ShadowFilterNode` placeholders, MaterialX
-  CPU-only, `TSLCore` ~15%; 388/393 node tests pass (5 failing listed in AUDIT-8).
-- **AUDIT-5 / 6 / 10 / 13** (examples/jsm): families grew from 187 to 410 files;
-  see the table below and AUDIT-13 for per-family gaps. Repeated pattern: geometry/
-  CPU math and seeded-RNG parity are high fidelity; anything needing the TSL
-  node-graph builder, DOM, WebXR session, WebGPU compute or third-party physics
-  engines is a documented stub or delegated to host hooks.
+- **AUDIT-8 / 11** (nodes, historical): 223/225 three.js node files covered (226
+  Blood files); TSL expressions DO generate GLSL end-to-end (`TSLGenerate_tests`
+  8/8); at audit time programs did not (`build_node` never called `setup()`, no
+  `TextureNode.generate`, no `NodeMaterial.build`, no light graph, `TSLCore` ~15%,
+  388/393 node tests passing). **Since fixed:** `build_node` runs per-node `setup`
+  (`NodeBuilder.blood:11-14, 477-493`), `TextureNode.generate` exists
+  (`TextureNode.blood:216`), `NodeMaterial.build` exists (`NodeMaterial.blood:410`),
+  `LightsNode.setup`/`setup_light_node` exist (`LightsNode.blood:366,542`). Still
+  open: `build_node` does not invoke `LightsNode`'s `setup` override
+  (`LightsNode.blood:535`), `ShadowNode`/`ShadowFilterNode` placeholders, MaterialX
+  CPU-only, `TSLCore` ~15%, no `Matrix2` `NodeValue` variant.
+- **AUDIT-5 / 6 / 10 / 13** (examples/jsm): families grew from 187 to 410 files
+  at those audits and to 469 source files at this snapshot; see the table below.
+  Repeated pattern: geometry/CPU math and seeded-RNG parity are high fidelity;
+  anything needing the TSL node-graph builder, DOM, WebXR session, WebGPU compute
+  or third-party physics engines is a documented stub or delegated to host hooks.
+- **AUDIT-15 … AUDIT-20** (follow-ups): WebGPU backend lifecycle and utils
+  device-facing methods landed; `tsl/lighting` + `lighting/data`, MaterialX*,
+  SVGLoader/TTFLoader, CityGenerator, Simplify/EdgeSplit/Tessellate, Sculptor
+  family and MD2CharacterComplex landed; `src/web/WebDemo.blood` wasm entry added;
+  `WebGPURenderer` parameters/fallback landed.
+- **AUDIT-21** (docs vs code, 2026-12-25): corrected the counts and stale claims
+  in this file, README, CONVENTIONS, renderer-webgpu/webgl/glue-notes,
+  NODES_CORE and bench/RESULTS (wasm entry exists, WebGPU lifecycle implemented,
+  node gaps fixed, coverage regenerated).
 
 ## Per-module notes
 
@@ -289,7 +315,7 @@ Pure subsystems ported and tested: `Info`, `Lighting`, `CanvasTarget`, `ChainMap
 `ClippingContext`, `Color4`, `ComputePipeline`, `GPUTimer`,
 `IndirectStorageBufferAttribute`, `ProgrammableStage`, `ReadbackBuffer`,
 `RendererUtils`, `RenderObjects`, and the `nodes/*` wrappers (incl. `NodeManager`).
-47 test files, 144 blocks.
+47 test files, 147 blocks (12,173 source lines).
 
 Stubbed/partial: `Renderer.blood` ports the full state/configuration surface but
 `render()`, `compileAsync()`, `compute()`, `_renderScene()`, `renderObject()`,
@@ -315,18 +341,33 @@ templates; `utils/*` (9 files) port capabilities/extensions/state/attribute/text
 utils, several as stub/recorded GL state (`WebGLAttributeUtils`, `WebGLUtils`,
 `WebGLTimestampQueryPool`, `WebGLState` parts). 6 test files, 45 blocks.
 
-### `src/renderers/webgpu` — 39/39 files (8 test files, 66 blocks)
+### `src/renderers/webgpu` — 39/39 files (8 test files, 86 blocks, 5,281 lines)
 
 Fully ported: all 23 descriptor files, `WebGPUConstants`, `WebGPUCapabilities`, and
 the pure tables/decision helpers in `WebGPUUtils`, `WebGPUTextureUtils`,
 `WebGPUAttributeUtils`, `WebGPUBindingUtils`, `WebGPUPipelineUtils`,
 `WebGPUTexturePassUtils` (`MIPMAP_SHADER_SOURCE`, `FACE_MAT`),
 `WebGPUTimestampQueryPool`, `nodes/WGSLNodeFunction` (hand-written parser, no regexps),
-`WGSLNodeParser`, `BasicNodeLibrary`, `StandardNodeLibrary`, `WebGPURenderer` (thin
-struct). `WGSLNodeBuilder` ports all tables and template helpers; the stateful builder
-is stubbed. `WebGPUBackend.blood` is the backend surface + `WebGPUDeviceOps`
-function-pointer hook table; render/compute/copy/managers are stubbed and specified in
-[renderer-webgpu.md](renderer-webgpu.md) (shell ~26% per audit-7).
+`WGSLNodeParser`, `BasicNodeLibrary`, `StandardNodeLibrary`, `WebGPURenderer`
+(parameters surface, `selectBackend`, webgl-fallback switch on init failure,
+`StandardNodeLibrary`, `init`). `WGSLNodeBuilder` ports all tables and template
+helpers; the stateful codegen builder is stubbed.
+
+`WebGPUBackend.blood` (1,476 lines) implements the hook-driven lifecycle over the
+`WebGPUDeviceOps` function-pointer table: `beginRender` (:909), `finishRender` (:950),
+`draw` (:1105), `clear` (:1126), `beginCompute`/`compute`/`finishCompute`
+(:1178-1235), `copyFramebufferToTexture` (:1270), `copyTextureToTextureRegion`,
+`copyTextureToBuffer`, `initTexture` (:631), `initRenderTarget` (:663),
+`updateTexture`/`destroyTextureById`/`updateSize`/`destroyCanvasTarget`. The
+device-facing `webgpu/utils/*` methods are real too (attribute create/update,
+bind-group layout/bind-group caches with refcounts, render/compute pipeline creation,
+texture/sampler creation + mipmap pass utils, timestamp query pool, `submitCommand`).
+`WebGPUBackend_tests.blood` has 28 test blocks, including a recording mock-device
+encoder → pass → pipeline/bind groups → buffers → draw → end → finish trace. Details:
+[renderer-webgpu.md](renderer-webgpu.md). Remaining gaps: real JS `wgpu_*` glue,
+`WebGPURenderer` → `common.Renderer.render()` wiring (`common.Renderer.render()` is
+still a stub), async pipeline creation, render bundles/occlusion resolve/timestamp
+resolve inside `finishRender`, and `WGSLNodeBuilder` codegen.
 
 ### `src/renderers/webxr` — 3/3 files
 
@@ -337,21 +378,28 @@ objects are opaque `u64` handles; `setSession` records the handle; renderer call
 and frame pose reads are the host's job. `update` takes plain `InputFrame` /
 `InputSourceState` data.
 
-### `src/nodes` — 226 files vs 225 (134 test files, 417 blocks)
+### `src/nodes` — 226 files vs 225 (134 test files, 417 blocks, 23,033 lines)
 
 Design and per-file list: [../src/nodes/NODES_CORE.md](../src/nodes/NODES_CORE.md).
-One `Node` struct + `NodeKind` enum replaces the class hierarchy; `NodeBuilder` is a
-single-pass GLSL-flavoured builder; `NodeValue` models raw JS values (no Matrix2);
-`id` defaults to 0 and the builder assigns ids on entry (`Node.with_id` for stable
-identity). Extra Blood files vs three.js: `CheckerNode`, `FogNode`, `ShapesNode`,
-`NodeTSL`, `TSLCompat`, `TSLFunctions` (renamed/split helpers); missing vs
-three.js: `Nodes.js`, `TSL.js` (barrels), `fog/Fog.js`, `procedural/Checker.js`,
-`shapes/Shapes.js`. TSL expressions generate GLSL, but `build_node` never calls
-`setup()`, `TextureNode` has no `generate`, there is no shader assembly /
-`NodeMaterial.build`, `LightsNode` and lighting models emit no graph,
-`ShadowNode`/`ShadowFilterNode` are placeholders, `MaterialX` is CPU-only,
-`TSLCore` is ~15%; 388/393 node tests pass at audit-8 time. Omitted: closures
-(`onUpdate`/`onReference`), `StackNode` callback builders, `nodeProxy`/`Fn` chaining.
+One `Node` struct + `NodeKind` enum (48 variants) replaces the class hierarchy;
+`NodeBuilder` is a single-pass GLSL-flavoured builder that now runs per-node `setup`
+(`NodeBuilder.blood:11-14, 477-493`); `NodeValue` models raw JS values (no `Matrix2`
+variant — `src/math/Matrix2.blood` exists); `id` defaults to 0 and the builder
+assigns ids on entry (`Node.with_id` for stable identity). Extra Blood files vs
+three.js: `CheckerNode`, `FogNode`, `ShapesNode`, `NodeTSL`, `TSLCompat`,
+`TSLFunctions` (renamed/split helpers); missing vs three.js by basename (10):
+`Nodes.js`, `TSL.js` (barrels), `functions/material/*` 6, `procedural/Checker.js`,
+`shapes/Shapes.js` (`fog/Fog.js` is matched).
+
+Node graph status: TSL expressions generate GLSL; `NodeBuilder.build_node` runs
+per-node `setup`; `TextureNode.generate` exists (`TextureNode.blood:216`);
+`NodeMaterial.build` exists (`NodeMaterial.blood:410`, vertex/fragment graph + GLSL
+result); `LightsNode.setup`/`setup_light_node` exist (`LightsNode.blood:366,542`).
+Still open: `build_node` does not invoke `LightsNode`'s `setup` override
+(`LightsNode.blood:535`) — light graphs are not wired in; `ShadowNode`/
+`ShadowFilterNode` placeholders; `MaterialX` CPU-only; `TSLCore` ~15%; closures
+(`onUpdate`/`onReference`), `StackNode` callback builders, `nodeProxy`/`Fn` chaining
+omitted. (The 388/393 pass figure is from audit-8 time, not re-run.)
 
 ### `src/examples/demo` — `SceneDemo.blood` (Blood-only)
 
@@ -362,17 +410,20 @@ orthographic cameras, lights, matrix updates, camera projection of a `Vector3`,
 `AnimationMixer` — and returns a `DemoSummary`; `main` prints it via
 `std.sys.Stdio`. `SceneDemo_tests.blood`: 8 blocks.
 
-### `src/examples/jsm` — 410 files vs 489 across 37 subdirs (+ `Addons.js`)
+### `src/examples/jsm` — 469 source files vs 489 across 36 subdirs + `Addons.js`
 
-85 three.js paths are not present: 20 `libs/` (vendored JS), 35 `tsl/`
-(24 display, 8 lighting, 2 shadows, `WebGLNodesHandler`), 24 `loaders/` paths
-(DRACO, KTX2, SVG, TTF, TIFF, UltraHDR, VOX, VRML, 3DM, MaterialX, collada/*,
-lwo/IFFParser+LWO2Parser, usd/USDLoader+USDComposer, GLTFGaussianSplatLoaderExtension
-— a few helpers exist under other paths), 4 `misc/` (Sculptor family,
-MD2CharacterComplex), 1 `modifiers/SimplifyModifier`, and `Addons.js`. Blood has 10
-helper files with no three.js counterpart (`exporters/ExportCommon`, `loaders/FBXTree`,
-`LoaderUtil`, `XmlValue`, `XmlUse`, `Zip`, `Inflate`, `ColladaParser`,
-`postprocessing/PostShaders`, `shaders/ShaderEntry`).
+29 three.js paths are not present by basename: 20 `libs/` (vendored JS),
+3 `loaders/` (`collada/ColladaComposer`, `lwo/IFFParser`, `lwo/LWO2Parser`), and
+6 `tsl/` (`WebGLNodesHandler`, `display/{StereoPassNode,TAAUNode,TransitionNode}`,
+`shadows/{TileShadowNode,TileShadowNodeHelper}`). `Addons.js` is matched by
+`Addons.blood`; `misc`, `modifiers` and `generators` are complete by filename;
+`MaterialX*` (8 files), `SVGLoader`, `TTFLoader`, `tsl/lighting` + `lighting/data`
+and `usd/*` are matched. Blood has many helper files with no three.js counterpart at
+that path (e.g. `exporters/ExportCommon`, `loaders/FBXTree`, `LoaderUtil`,
+`XmlValue`, `XmlUse`, `Zip`, `Inflate`, `ColladaParser`, `lwo/LWO3Parser`,
+`postprocessing/PostShaders`, `shaders/ShaderEntry`, `CheckerNode`, `FogNode`,
+`ShapesNode`, `NodeTSL`, `TSLCompat`, `TSLFunctions`, `WebGLTypes`, `JsonValue`,
+`WebDemo`).
 
 | Subdir | three.js | Blood (source) | Test files | Blocks | Notes |
 |---|---:|---:|---:|---:|---|
@@ -384,7 +435,7 @@ helper files with no three.js counterpart (`exporters/ExportCommon`, `loaders/FB
 | `effects` | 5 | 5 | 4 | 14 | full (needs host renderer for `render()`); Anaglyph/Stereo/ParallaxBarrier/Ascii/Outline |
 | `environments` | 3 | 3 | 3 | 8 | Room/Debug/Color environments as data |
 | `exporters` | 8 | 9 | 5 | 43 | GLTF (skins/morphs/instancing/groups/KHR+EXT), OBJ, PLY, STL, USDZ (animations/blendShapes/map connections) ported; `KTX2Exporter`, `DRACOExporter`, `EXRExporter` are gap stubs (external WASM/fflate/renderer readback unavailable); `ExportCommon.blood` helper |
-| `generators` | 16 | 15 | 6 | 30 | partial: `CityGenerator` missing; all `create*Material` TSL node materials dropped (plain materials); geometry + seeded RNG match |
+| `generators` | 16 | 16 | 7 | 36 | partial: all files present (incl. `CityGenerator`); all `create*Material` TSL node materials dropped (plain materials); geometry + seeded RNG match |
 | `geometries` | 9 | 9 | 8 | 27 | BoxLine, Convex, Decal, Loft, Parametric, RoundedBox, Teapot, Text (+`ParametricFunctions`) |
 | `gpgpu` | 3 | 3 | 3 | 12 | partial CPU-only: BitonicSort/PrefixSum/CountingSort are CPU reference + step metadata; `compute()` no-op; TSL compute kernels absent |
 | `helpers` | 14 | 14 | 11 | 58 | all ported; GL draw helpers are value builders |
@@ -392,13 +443,13 @@ helper files with no three.js counterpart (`exporters/ExportCommon`, `loaders/FB
 | `interaction` | 1 | 1 | 1 | 3 | full (host ids): renderer/camera opaque u64 ids; matrix/transform math |
 | `interactive` | 4 | 4 | 2 | 8 | partial: `HTMLMesh` surface only (no html2canvas/DOM/events); InteractiveGroup/SelectionBox/SelectionHelper logic ported |
 | `lighting` | 12 | 12 | 2 | 15 | partial (GPU parts stub): VXGI, RayTracedRadiosity, LightProbeGrid*, LightMapper, Clustered/DynamicLighting are config/state + pure math (SH basis, charts, jitter, emitters); TSL node classes not ported |
-| `lights` | 7 | 7 | 1 | 7 | partial: `SunShadowNode`/`SunLightNode` documented stubs; `SunLight`/`SunLightShadow` (CPU matrices), LightProbeGenerator, RectAreaLight*Lib ported |
+| `lights` | 7 | 7 | 2 | 9 | partial: `SunShadowNode`/`SunLightNode` documented stubs; `SunLight`/`SunLightShadow` (CPU matrices), LightProbeGenerator, RectAreaLight*Lib ported |
 | `lines` | 10 | 10 | 7 | 36 | Line2, LineSegments2, LineGeometry, LineSegmentsGeometry, LineMaterial, Wireframe, WireframeGeometry2 + `webgpu/*` (3); value builders |
-| `loaders` | 73 | 56 | 39 | 153 | partial — see list above: GLTF, FBX, Collada, OBJ, MTL, STL, PLY, DDS, KTX, EXR, HDR, RGBE, LDraw, LWO, 3MF/3MF, AMF, TDS, VRML, MD2, BVH, NRRD, PCD, PDB, TGA, VTK, XYZ, PVR, KSPLAT/SPLAT/SPZ, JXL, LUT3dl/Cube/Image, GCode, MDD, IES, KMZ, USDZ, Font, GaussianSplatPLY, HDRCube + helpers (`FBXTree`, `LoaderUtil`, `XmlValue`, `XmlUse`, `Zip`, `Inflate`, `ColladaParser`, `lwo/LWO3Parser`, `materialx/*` 5, `usd/*` 2). IO via host callbacks; GLTF has no skinning-apply/morph/Draco; FBX binary-only, no skinning; EXR no PIZ/B44/DWA. Missing: DRACO, KTX2, SVG, TTF, TIFF, UltraHDR, VOX, VRML, 3DM, MaterialXLoader, collada/*, lwo/IFFParser+LWO2Parser, usd/USDLoader+USDComposer, GLTFGaussianSplatLoaderExtension |
+| `loaders` | 73 | 76 | 52 | 220 | partial — GLTF, FBX, Collada, OBJ, MTL, STL, PLY, DDS, KTX, EXR, HDR, RGBE, LDraw, LWO, 3MF, AMF, TDS, VRML, MD2, BVH, NRRD, PCD, PDB, TGA, VTK, XYZ, PVR, KSPLAT/SPLAT/SPZ, JXL, LUT3dl/Cube/Image, GCode, MDD, IES, KMZ, USDZ, Font, GaussianSplatPLY, HDRCube, SVG, TTF, DRACO, KTX2, TIFF, UltraHDR, VOX, 3DM, MaterialX* (8 files), USD* + helpers (`FBXTree`, `LoaderUtil`, `XmlValue`, `XmlUse`, `Zip`, `Inflate`, `ColladaParser`, `lwo/LWO3Parser`, `usd/*`, `materialx/*`). IO via host callbacks; GLTF has no skinning-apply/morph/Draco; FBX binary-only, no skinning; EXR no PIZ/B44/DWA. Missing (3): `collada/ColladaComposer`, `lwo/IFFParser`, `lwo/LWO2Parser` |
 | `materials` | 3 | 3 | 2 | 9 | full CPU side (WoodNodeMaterial TSL graph not built; MaterialX noise approximated) |
 | `math` | 11 | 11 | 11 | 39 | ConvexHull, MeshSurfaceSampler, Octree, Lut, … |
-| `misc` | 18 | 14 | 13 | 36 | partial: `MD2CharacterComplex`, `Sculptor`, `SculptorMesh`, `SculptorTools` missing; `MD2Character.loadParts` not ported; GPUComputationRenderer/ProgressiveLightMapGPU surface-only; LoadingScreen state-only |
-| `modifiers` | 5 | 2 | 1 | 8 | partial: CurveModifier + CurveModifierGPU (spline texture + shader chunk); SimplifyModifier (and EdgeSplit/Tessellate) missing |
+| `misc` | 18 | 18 | 17 | 63 | partial: all files present (incl. `MD2CharacterComplex`, `Sculptor`, `SculptorMesh`, `SculptorTools`); `MD2Character.loadParts` not ported; GPUComputationRenderer/ProgressiveLightMapGPU surface-only; LoadingScreen state-only |
+| `modifiers` | 5 | 5 | 4 | 22 | CurveModifier + CurveModifierGPU (spline texture + shader chunk), SimplifyModifier, EdgeSplitModifier, TessellateModifier |
 | `objects` | 13 | 13 | 13 | 59 | Sky, SkyMesh, Water, Water2Mesh, WaterMesh, Reflector, ShadowMesh, GroundedSkybox, GaussianSplat, Impostor, Lensflare, LensflareMesh, MarchingCubes — value builders/placeholders where GL-dependent |
 | `offscreen` | 3 | 3 | 1 | 3 | partial: worker/DOM/loader host hooks; scene layout + rotation math |
 | `physics` | 3 | 3 | 3 | 10 | partial: engine-agnostic `AmmoHooks`/`RapierHooks`/`JoltHooks` supplied by host; shapes/transforms/mesh add-remove logic ported; `addScene` not ported in Ammo/Jolt |
@@ -407,8 +458,8 @@ helper files with no three.js counterpart (`exporters/ExportCommon`, `loaders/FB
 | `renderers` | 4 | 4 | 2 | 9 | partial: SVGRenderer/CSS3DRenderer/CSS2DRenderer (no DOM), Projector; pure math |
 | `shaders` | 35 | 36 | 35 | 41 | all shader definitions as `str`/uniform tables; `ShaderEntry.blood` helper |
 | `textures` | 1 | 1 | 1 | 2 | full: `FlakesTexture` returns RGBA bytes + alias |
-| `transpiler` | 8 | 8 | 1 | 9 | partial: AST, Linker, ShaderToyDecoder ported; `WGSLEncoder`/`TSLEncoder` surface only; `GLSLDecoder` tokenizer only (no preprocessor/parser/polyfills) |
-| `tsl` | 73 | 38 | 38 | 198 | partial: `math` 3/3, `utils` 10/10 complete; `display` 25/49 (present ones are partial — tunables + RT setup + CPU helpers, missing TSL Loop/If graphs); `lighting` 0/8; `shadows` 0/2; `WebGLNodesHandler` missing. Missing display: SSAO/SSGI/SSR/SSS/TAAU/TRAANode/SMAA/SSAAPass/Stereo*/Outline/Pixelation/RGBShift/RecurrentDenoise/ReprojectedBeauty/Retro/Sepia/Shape/Sharpen/Sobel/TemporalReproject/Transition/radialBlur/ParallaxBarrier |
+| `transpiler` | 8 | 8 | 2 | 24 | partial: AST, Linker, ShaderToyDecoder ported; `WGSLEncoder`/`TSLEncoder` surface only; `GLSLDecoder` tokenizer only (no preprocessor/parser/polyfills) |
+| `tsl` | 73 | 67 | 67 | 309 | partial: `math` 3/3, `utils` 10/10, `lighting` 3/3 + `lighting/data` 5/5 complete; `display` 46/49 (present ones are mostly partial — tunables + RT setup + CPU/scalar helpers, missing TSL Loop/If pass graphs); `shadows` 0/2; `WebGLNodesHandler` missing. Missing display: StereoPassNode, TAAUNode, TransitionNode; missing shadows: TileShadowNode, TileShadowNodeHelper |
 | `utils` | 23 | 23 | 11 | 66 | partial: BufferGeometryUtils, CameraUtils, ColorUtils, GeometryUtils, SkeletonUtils (retargetClip), SceneUtils, SortUtils, LDrawUtils, GaussianSplatUtils, GeometryCompressionUtils, UVsDebug layout ported; `WorkerPool` (state), `ShadowMapViewer*`, `unwrapUVs`, `SceneOptimizer`, `GutterFillGenerator`, `ImpostorAtlas`, `SeamStitchGenerator`, `MeshletGeometryUtils`, `Reprojection`, `WebGL/WebGPUTextureUtils.decompress` are stubs/placeholders (no workers/GL) |
 | `webxr` | 13 | 13 | 1 | 4 | partial/surface: constants, labels, state machines, vertex/index generation, raycast math, OculusHandPointerModel geometry+pinch; DOM buttons, `navigator.xr`, session/controller events, GLTF loading, mesh creation are host hooks |
 | `libs` | 20 | 0 | 0 | 0 | not started (vendored third-party JS: basis, chevrotain, draco, fflate, ktx-parse, lil-gui, meshopt, mikktspace, motion-controllers, potpack, stats, tween, utif, zstddec, …) |
@@ -434,9 +485,13 @@ Files that expose the three.js names but do not perform the real work:
   - `src/renderers/WebGLRendererPipeline.blood` — real draw loop but
     registry-based (registered objects only), partial render-target binding, shadow
     count only, double-draw bug in `renderBufferDirectFull`.
-  - `src/renderers/webgpu/WebGPUBackend.blood` — surface + `WebGPUDeviceOps` hooks;
-    render/compute/copy/managers stubbed. `webgpu/utils/*` — device-facing methods
-    documented, not implemented; `nodes/WGSLNodeBuilder.blood` stateful builder stubbed.
+  - `src/renderers/webgpu/WebGPUBackend.blood` — backend surface + `WebGPUDeviceOps`
+    hooks **with the render/compute/copy/texture/render-target lifecycle
+    implemented** (hook-driven, mock-device tested). Remaining stubs:
+    `nodes/WGSLNodeBuilder.blood` stateful codegen builder; no real JS `wgpu_*`
+    glue; `common.Renderer.render()` still a stub so no frame runs end to end.
+    `webgpu/utils/*` device-facing methods are implemented (see
+    [renderer-webgpu.md](renderer-webgpu.md)).
   - `src/renderers/webgl-fallback/WebGLBackend.blood` — surface + hooks over `Gl`
     (draw/framebuffer/copies landed; lifecycle/manager hooks still stub);
     `utils/WebGLAttributeUtils`, `WebGLUtils`, `WebGLTimestampQueryPool`,
@@ -447,9 +502,11 @@ Files that expose the three.js names but do not perform the real work:
     documented stubs where three.js reaches into the full renderer/DOM.
   - `src/renderers/gl/gl_stub.c` — zeros; the real implementation is `web/gl_glue.js`
     (JS) or a native glue.
-  - `src/nodes/*` — TSL expressions generate GLSL, but node graph/program assembly
-    is not wired (`build_node` no `setup()`, no `NodeMaterial.build`, no light graph,
-    `ShadowNode`/`ShadowFilterNode` placeholders, `TSLCore` ~15%).
+  - `src/nodes/*` — TSL expressions generate GLSL; `build_node` runs per-node `setup`,
+    `TextureNode.generate` and `NodeMaterial.build` exist. Still stubbed/partial:
+    light-graph wiring (`build_node` does not call `LightsNode`'s `setup`),
+    `ShadowNode`/`ShadowFilterNode` placeholders, `TSLCore` ~15%, no `Matrix2`
+    `NodeValue` variant, `WGSLNodeBuilder` codegen.
 - **No device / host API**
   - `src/audio/*` — Web Audio host model (value descriptors; playback is the host's).
   - `src/renderers/webxr/*` — state only; XR objects are opaque handles.
@@ -473,8 +530,11 @@ Files that expose the three.js names but do not perform the real work:
     LightProbeGrid*, LightMapper) and `lights/SunLightNode.blood`/`SunShadowNode.blood`
     — config/state + pure math, GPU work documented stubs.
   - `src/examples/jsm/gpgpu/*` — CPU reference implementations, no TSL compute.
-  - `src/examples/jsm/tsl/display/*` — 25 present nodes are partial (no TSL
-    Loop/If pass graphs); 24 display, 8 lighting, 2 shadows files absent.
+  - `src/examples/jsm/tsl/display/*` — 46 of 49 present nodes are partial (mostly
+    CPU/scalar helpers; no TSL Loop/If pass graphs); 3 display
+    (`StereoPassNode`, `TAAUNode`, `TransitionNode`), 2 shadows (`TileShadowNode`,
+    `TileShadowNodeHelper`) and `WebGLNodesHandler` are absent; `lighting` (3) and
+    `lighting/data` (5) are present.
   - `src/examples/jsm/loaders/KTXLoader.blood`, `DDSLoader.blood`, `HDRLoader.blood`,
     `IESLoader.blood` are **not** stubs: their container parsers are ported and tested;
     only the GPU upload/transcode step is outside Blood (the parse result is data).
@@ -482,8 +542,11 @@ Files that expose the three.js names but do not perform the real work:
   - `src/examples/jsm/exporters/ExportCommon.blood`, `loaders/FBXTree.blood`,
     `LoaderUtil.blood`, `XmlValue.blood`, `XmlUse.blood`, `Zip.blood`, `Inflate.blood`,
     `ColladaParser.blood` (moved from `collada/`), `postprocessing/PostShaders.blood`,
-    `shaders/ShaderEntry.blood`, `src/loaders/JsonValue.blood` — internal support
-    files with no three.js counterpart at that path.
+    `shaders/ShaderEntry.blood`, `src/loaders/JsonValue.blood`, `src/nodes/CheckerNode.blood`,
+    `FogNode.blood`, `ShapesNode.blood`, `NodeTSL.blood`, `TSLCompat.blood`,
+    `TSLFunctions.blood`, `webgl-fallback/WebGLTypes.blood`, `src/web/WebDemo.blood` —
+    internal support / renamed / Blood-only files with no three.js counterpart at
+    that path.
 
 ## How to add a new ported file
 
@@ -539,20 +602,23 @@ Files that expose the three.js names but do not perform the real work:
 ## Verification commands
 
 ```sh
-# counts used in this document
-find src -type f -name '*.blood' | wc -l
-find src -type f -name '*.blood' ! -name '*_tests.blood' | wc -l
-find src -type f -name '*_tests.blood' | wc -l
-find src -type f -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 cat | wc -l
-find src -type f -name '*_tests.blood' -print0 | xargs -0 cat | wc -l
-grep -rhE '^\s*test "' src --include='*_tests.blood' | wc -l
+# counts used in this document (prune the compiler's hidden .blood/ store dirs)
+find src -path '*/.blood' -prune -o -type f -name '*.blood' -print | wc -l
+find src -path '*/.blood' -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -print | wc -l
+find src -path '*/.blood' -prune -o -type f -name '*_tests.blood' -print | wc -l
+find src -path '*/.blood' -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 cat | wc -l
+find src -path '*/.blood' -prune -o -type f -name '*_tests.blood' -print0 | xargs -0 cat | wc -l
+grep -rhE '^\s*test "' src --include='*_tests.blood' --exclude-dir=.blood | wc -l
+
+# coverage report (regenerates docs/COVERAGE.md table + MISSING list)
+THREE_DIR=/path/to/three sh tools/coverage.sh
 
 # per directory (recursive)
 for d in src/math src/core ... src/renderers/webgl src/renderers/common src/nodes src/examples/jsm; do
-  echo "$d src=$(find "$d" -type f -name '*.blood' ! -name '*_tests.blood' | wc -l)"
-  echo "   tests=$(find "$d" -type f -name '*_tests.blood' | wc -l)"
-  echo "   blocks=$(grep -rhE '^\s*test "' "$d" --include='*_tests.blood' 2>/dev/null | wc -l)"
-  echo "   lines=$(find "$d" -type f -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 cat 2>/dev/null | wc -l)"
+  echo "$d src=$(find "$d" -path '*/.blood' -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -print | wc -l)"
+  echo "   tests=$(find "$d" -path '*/.blood' -prune -o -type f -name '*_tests.blood' -print | wc -l)"
+  echo "   blocks=$(grep -rhE '^\s*test "' "$d" --include='*_tests.blood' --exclude-dir=.blood 2>/dev/null | wc -l)"
+  echo "   lines=$(find "$d" -path '*/.blood' -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 cat 2>/dev/null | wc -l)"
 done
 
 # three.js comparison (sparse clone with src + examples/jsm)
@@ -562,7 +628,7 @@ find "$T/examples/jsm" -name '*.js' | wc -l; find "$T/examples/jsm" -name '*.js'
 for d in $T/examples/jsm/*/; do echo "$(basename "$d") $(find "$d" -name '*.js' | wc -l)"; done
 
 # file-set diff for examples/jsm
-comm -13 <(find src/examples/jsm -name '*.blood' ! -name '*_tests.blood' | sed 's|src/examples/jsm/||; s|\.blood$||' | sort) \
+comm -13 <(find src/examples/jsm -path '*/.blood' -prune -o -name '*.blood' ! -name '*_tests.blood' -print | sed 's|src/examples/jsm/||; s|\.blood$||' | sort) \
          <(find "$T/examples/jsm" -name '*.js' | sed "s|$T/examples/jsm/||; s|\.js$||" | sort)
 
 # checks
@@ -571,13 +637,16 @@ blood check
 blood test
 blood lint
 bench/run.sh
-web/build.sh            # needs wasm-ld and an @export entry in src/
+web/build.sh            # needs wasm-ld + wasm32 clang; @export entry exists (src/web/WebDemo.blood)
 ```
 
-At the snapshot time the shared tree had in-flight edits (`src/loaders/MaterialLoader`,
-`ObjectLoader`, `BufferGeometryLoader`, `src/materials/nodes/NodeMaterial`,
-`materialx/MaterialXNodeDefs_tests`) and a whole-package `blood check` was last
-recorded as not clean while agents were landing files (AUDIT-11 lists the open
-verification findings: node graph assembly, light uniforms in `setProgram`, and the
-`renderBufferDirectFull` double-draw). Verify your own files in a scratch copy and
+At the snapshot time the repo was still being modified (HEAD moved several times
+during the docs refresh). The old "in-flight edits / whole-package `blood check`
+not clean (AUDIT-11)" note is historical and has **not** been re-verified in the
+AUDIT-21 docs refresh: re-run `blood check`, `blood test`, `blood lint` and
+`web/build.sh` to confirm the current state. `blood-lint.json` still allows five
+rules. The open renderer verification findings from AUDIT-9/18 (light uniforms in
+`setProgram`, `renderBufferDirectFull` double-draw, registry-only pipeline, unbound
+render targets, empty `compile`) and the node-graph wiring gaps are listed in
+README "Known deviations" and above. Verify your own files in a scratch copy and
 re-run the whole-package checks once the tree settles.
