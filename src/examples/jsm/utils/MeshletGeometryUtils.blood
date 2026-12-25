@@ -1,10 +1,21 @@
 /// Port of three/examples/jsm/utils/MeshletGeometryUtils.js (three.js r189dev).
 ///
-/// WebGPU/WASM-dependent: the module builds meshlet clusters and LOD bands with the
-/// `MeshoptClusterizer` / `MeshoptSimplifier` WASM modules, packs per-cluster data into
-/// `StorageBufferAttribute`s and returns TSL `storage` / `uniformArray` nodes for the
-/// meshlet shader. Blood has no WASM module loading and no TSL nodes, so the clusterizer
-/// pipeline is not portable. The exported constants and LOD target table are kept.
+/// Port notes:
+/// - The three.js module builds meshlet clusters and LOD bands with the
+///   `MeshoptClusterizer` / `MeshoptSimplifier` WASM modules (`ready` is a Promise of both),
+///   packs per-cluster data into `StorageBufferAttribute`s and returns TSL `storage` /
+///   `uniformArray` nodes for the meshlet shader. Blood has no WASM loading, Promises or TSL
+///   nodes, so `createMeshlets`, `buildLevels`, `groupClusters` and `buildHierarchy` are not
+///   ported; the exported constants and the `LOD_TARGETS` table are kept.
+/// - A pure-CPU fallback clusterizer is provided so the meshlet layout can be produced
+///   without WASM: `buildMeshletsCpu` runs the meshopt-style greedy clustering (seed with an
+///   unassigned triangle, grow by the candidate triangle sharing the most vertices with the
+///   cluster, bounded by `maxVertices` / `maxTriangles`), `computeMeshletBoundsCpu` computes
+///   the bounding sphere + normal cone, `extractMeshletCpu` returns one cluster, and
+///   `createMeshletsCpu` reads a geometry's position/index like `createMeshlets`. The
+///   clustering and bounds are a faithful re-implementation of the algorithm, not
+///   bit-identical to the WASM module; LOD simplification (`simplifyWithAttributes` /
+///   `simplifySloppy`) is not reproduced.
 namespace three.examples.utils
 
 pub const MESHLET_SIZE: u64 = 64u64
@@ -39,8 +50,382 @@ pub fn lodTargets() -> Vec<MeshletLodTarget> {
     return t
 }
 
-/// `ready` (Promise of the WASM clusterizer/simplifier modules) and the build functions are
-/// not available in Blood.
+/// `ready` (Promise of the WASM clusterizer/simplifier modules) and the WASM-backed build
+/// functions are not available in Blood (see the file header; use `createMeshletsCpu`).
 pub fn meshletSupported() -> bool {
     return false
+}
+
+// ---------------------------------------------------------------------------
+// Pure-CPU meshlet builder (fallback for MeshoptClusterizer)
+// ---------------------------------------------------------------------------
+
+/// Bounding sphere + normal cone of one meshlet (the fields of
+/// `MeshoptClusterizer.computeMeshletBounds`'s per-meshlet result).
+@derive(Copy)
+pub struct MeshletBounds {
+    pub centerX: f64 = 0.0
+    pub centerY: f64 = 0.0
+    pub centerZ: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub coneApexX: f64 = 0.0
+    pub coneApexY: f64 = 0.0
+    pub coneApexZ: f64 = 0.0
+    pub coneAxisX: f64 = 0.0
+    pub coneAxisY: f64 = 0.0
+    pub coneAxisZ: f64 = 0.0
+    pub coneCutoff: f64 = 0.0
+}
+
+/// One extracted meshlet: `vertices` are global vertex indices (meshopt
+/// `meshlet.vertices`), `triangles` are 3 local indices per triangle into `vertices`
+/// (meshopt `meshlet.triangles`).
+pub struct Meshlet {
+    pub vertices: Vec<u64> = Vec.new()
+    pub triangles: Vec<u8> = Vec.new()
+}
+
+/// The whole clusterized mesh (meshopt `buildMeshlets` output shape):
+/// `meshletVertices` / `meshletTriangles` hold per-meshlet offsets into the flat
+/// `vertices` / `triangles` arrays; `bounds[m]` is the bounds of meshlet `m`.
+pub struct MeshletSet {
+    pub meshletCount: u64 = 0
+    pub vertices: Vec<u64> = Vec.new()
+    pub triangles: Vec<u8> = Vec.new()
+    pub meshletVertices: Vec<u64> = Vec.new()
+    pub meshletTriangles: Vec<u64> = Vec.new()
+    pub bounds: Vec<MeshletBounds> = Vec.new()
+}
+
+fn mgl_local_index(verts: [u64], v: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < verts.len() {
+        if verts[i] == v {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    return -1i64
+}
+
+/// meshopt-style greedy meshlet clustering over `indices` (3 per triangle) and
+/// `positions` (3 per vertex, flat). `maxVertices` is `MAX_MESHLET_VERTICES` (192),
+/// `maxTriangles` is `MESHLET_SIZE` (64). `coneWeight` is accepted for parity with
+/// `buildMeshlets` (0.25) and does not change the greedy vertex-sharing score.
+pub fn buildMeshletsCpu(
+    indices: [u64],
+    positions: [f64],
+    maxVertices: u64,
+    maxTriangles: u64,
+    coneWeight: f64,
+) -> MeshletSet {
+    let set = MeshletSet {}
+    let triCount = indices.len() / 3u64
+    if triCount == 0u64 || positions.len() < 3u64 {
+        return set
+    }
+    let vertexCount = positions.len() / 3u64
+    // vertex -> triangle adjacency (CSR)
+    let counts = Vec.filled<u64>(vertexCount, 0u64)
+    let t: u64 = 0u64
+    while t < triCount {
+        let j: u64 = 0u64
+        while j < 3u64 {
+            counts.items[indices[t * 3u64 + j]] += 1u64
+            j += 1u64
+        }
+        t += 1u64
+    }
+    let offsets = Vec.filled<u64>(vertexCount + 1u64, 0u64)
+    let v: u64 = 0u64
+    while v < vertexCount {
+        offsets.items[v + 1u64] = offsets.items[v] + counts.items[v]
+        v += 1u64
+    }
+    let adjacency = Vec.filled<u64>(offsets.items[vertexCount], 0u64)
+    let cursor = offsets.clone()
+    t = 0u64
+    while t < triCount {
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let vi = indices[t * 3u64 + j]
+            adjacency.items[cursor.items[vi]] = t
+            cursor.items[vi] += 1u64
+            j += 1u64
+        }
+        t += 1u64
+    }
+
+    let used = Vec.filled<bool>(triCount, false)
+    let assigned = Vec.filled<bool>(vertexCount, false)
+    let emitted = 0u64
+    let seed = 0u64
+    while seed < triCount {
+        if used[seed] {
+            seed += 1u64
+            continue
+        }
+        let verts = Vec.new<u64>()
+        let tris = Vec.new<u64>()
+        // seed triangle
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let vi = indices[seed * 3u64 + j]
+            if !assigned[vi] {
+                assigned.items[vi] = true
+                verts.push(vi)
+            }
+            j += 1u64
+        }
+        used.items[seed] = true
+        tris.push(seed)
+        // grow greedily: best candidate triangle adjacent to the cluster's vertices
+        let live = true
+        while live && tris.len() < maxTriangles && verts.len() < maxVertices {
+            let bestTri: i64 = -1i64
+            let bestScore: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < verts.len() {
+                let vi = verts[ci]
+                let mut k = offsets.items[vi]
+                while k < offsets.items[vi + 1u64] {
+                    let cand = adjacency[k]
+                    k += 1u64
+                    if used[cand] {
+                        continue
+                    }
+                    // score = number of the candidate's vertices already in the cluster
+                    let mut shared: u64 = 0u64
+                    let mut fresh: u64 = 0u64
+                    let mut cj: u64 = 0u64
+                    while cj < 3u64 {
+                        let cv = indices[cand * 3u64 + cj]
+                        if mgl_local_index(verts, cv) >= 0i64 { shared += 1u64 } else { fresh += 1u64 }
+                        cj += 1u64
+                    }
+                    if verts.len() + fresh > maxVertices {
+                        continue
+                    }
+                    // prefer the most shared vertices; ties resolve to the lowest triangle index
+                    if shared > bestScore || (shared == bestScore && bestTri >= 0i64 && cand < bestTri.to_u64()) {
+                        bestScore = shared
+                        bestTri = cand.to_i64()
+                    }
+                }
+                ci += 1u64
+            }
+            if bestTri < 0i64 {
+                live = false
+            } else {
+                let bt = bestTri.to_u64()
+                used.items[bt] = true
+                tris.push(bt)
+                let mut cj: u64 = 0u64
+                while cj < 3u64 {
+                    let cv = indices[bt * 3u64 + cj]
+                    if mgl_local_index(verts, cv) < 0i64 {
+                        verts.push(cv)
+                    }
+                    cj += 1u64
+                }
+            }
+        }
+        // emit meshlet
+        set.meshletVertices.push(set.vertices.len())
+        set.meshletTriangles.push(set.triangles.len())
+        let vi: u64 = 0u64
+        while vi < verts.len() {
+            set.vertices.push(verts[vi])
+            vi += 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < tris.len() {
+            let tri = tris[ti]
+            let mut cj: u64 = 0u64
+            while cj < 3u64 {
+                let local = mgl_local_index(verts, indices[tri * 3u64 + cj])
+                set.triangles.push(local.to_u8())
+                cj += 1u64
+            }
+            ti += 1u64
+        }
+        emitted += 1u64
+        seed += 1u64
+    }
+    set.meshletCount = emitted
+    // release per-cluster vertex marks (assigned[] is only a fast path for dedup)
+    let bounds = computeMeshletBoundsCpu(set, positions, coneWeight)
+    set.bounds = bounds
+    return set
+}
+
+/// meshopt-style bounds: sphere center at the average of the axis-aligned extremes,
+/// radius = farthest vertex distance; cone axis = normalized sum of area-weighted face
+/// normals, cone apex = sphere center, cone cutoff = min dot(normalize(v - apex), axis).
+pub fn computeMeshletBoundsCpu(set: MeshletSet, positions: [f64], coneWeight: f64) -> Vec<MeshletBounds> {
+    let out = Vec.new<MeshletBounds>()
+    let m: u64 = 0u64
+    while m < set.meshletCount {
+        let b = MeshletBounds {}
+        let vStart = set.meshletVertices[m]
+        let vEnd: u64 = if m + 1u64 < set.meshletCount { set.meshletVertices[m + 1u64] } else { set.vertices.len() }
+        let tStart = set.meshletTriangles[m]
+        let tEnd: u64 = if m + 1u64 < set.meshletCount { set.meshletTriangles[m + 1u64] } else { set.triangles.len() }
+        // sphere
+        let mut minX: f64 = std.f64.INFINITY
+        let mut minY: f64 = std.f64.INFINITY
+        let mut minZ: f64 = std.f64.INFINITY
+        let mut maxX: f64 = -std.f64.INFINITY
+        let mut maxY: f64 = -std.f64.INFINITY
+        let mut maxZ: f64 = -std.f64.INFINITY
+        let mut i = vStart
+        while i < vEnd {
+            let p = set.vertices[i] * 3u64
+            let x = positions[p]
+            let y = positions[p + 1u64]
+            let z = positions[p + 2u64]
+            minX = std.f64.min(minX, x)
+            minY = std.f64.min(minY, y)
+            minZ = std.f64.min(minZ, z)
+            maxX = std.f64.max(maxX, x)
+            maxY = std.f64.max(maxY, y)
+            maxZ = std.f64.max(maxZ, z)
+            i += 1u64
+        }
+        let cx = (minX + maxX) * 0.5
+        let cy = (minY + maxY) * 0.5
+        let cz = (minZ + maxZ) * 0.5
+        let mut radiusSq: f64 = 0.0
+        i = vStart
+        while i < vEnd {
+            let p = set.vertices[i] * 3u64
+            let dx = positions[p] - cx
+            let dy = positions[p + 1u64] - cy
+            let dz = positions[p + 2u64] - cz
+            radiusSq = std.f64.max(radiusSq, dx * dx + dy * dy + dz * dz)
+            i += 1u64
+        }
+        b.centerX = cx
+        b.centerY = cy
+        b.centerZ = cz
+        b.radius = std.f64.sqrt(radiusSq)
+        // cone: area-weighted normal sum
+        let mut ax: f64 = 0.0
+        let mut ay: f64 = 0.0
+        let mut az: f64 = 0.0
+        let mut k = tStart
+        while k + 2u64 < tEnd + 1u64 && k < tEnd {
+            let p0 = set.vertices[vStart + set.triangles[k].to_u64()] * 3u64
+            let p1 = set.vertices[vStart + set.triangles[k + 1u64].to_u64()] * 3u64
+            let p2 = set.vertices[vStart + set.triangles[k + 2u64].to_u64()] * 3u64
+            let e1x = positions[p1] - positions[p0]
+            let e1y = positions[p1 + 1u64] - positions[p0 + 1u64]
+            let e1z = positions[p1 + 2u64] - positions[p0 + 2u64]
+            let e2x = positions[p2] - positions[p0]
+            let e2y = positions[p2 + 1u64] - positions[p0 + 1u64]
+            let e2z = positions[p2 + 2u64] - positions[p0 + 2u64]
+            ax += e1y * e2z - e1z * e2y
+            ay += e1z * e2x - e1x * e2z
+            az += e1x * e2y - e1y * e2x
+            k += 3u64
+        }
+        let len = std.f64.sqrt(ax * ax + ay * ay + az * az)
+        if len > 0.0 {
+            ax /= len
+            ay /= len
+            az /= len
+        } else {
+            ax = 0.0
+            ay = 1.0
+            az = 0.0
+        }
+        b.coneApexX = cx
+        b.coneApexY = cy
+        b.coneApexZ = cz
+        b.coneAxisX = ax
+        b.coneAxisY = ay
+        b.coneAxisZ = az
+        // cutoff = min dot(normalize(v - apex), axis); weights < 0 widen the cone
+        let mut cutoff: f64 = 1.0
+        i = vStart
+        while i < vEnd {
+            let p = set.vertices[i] * 3u64
+            let dx = positions[p] - cx
+            let dy = positions[p + 1u64] - cy
+            let dz = positions[p + 2u64] - cz
+            let dl = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if dl > 0.0 {
+                cutoff = std.f64.min(cutoff, (dx * ax + dy * ay + dz * az) / dl)
+            }
+            i += 1u64
+        }
+        if coneWeight < 0.0 {
+            cutoff = -1.0
+        }
+        b.coneCutoff = cutoff
+        out.push(b)
+        m += 1u64
+    }
+    return out
+}
+
+/// `MeshoptClusterizer.extractMeshlet(meshlets, m)`.
+pub fn extractMeshletCpu(set: MeshletSet, m: u64) -> Meshlet {
+    let out = Meshlet {}
+    if m >= set.meshletCount {
+        return out
+    }
+    let vStart = set.meshletVertices[m]
+    let vEnd: u64 = if m + 1u64 < set.meshletCount { set.meshletVertices[m + 1u64] } else { set.vertices.len() }
+    let tStart = set.meshletTriangles[m]
+    let tEnd: u64 = if m + 1u64 < set.meshletCount { set.meshletTriangles[m + 1u64] } else { set.triangles.len() }
+    let i = vStart
+    while i < vEnd {
+        out.vertices.push(set.vertices[i])
+        i += 1u64
+    }
+    let k = tStart
+    while k < tEnd {
+        out.triangles.push(set.triangles[k])
+        k += 1u64
+    }
+    return out
+}
+
+/// CPU fallback for `createMeshlets(geometry, group, options)`: reads `position` (and the
+/// index if present), runs `buildMeshletsCpu` with `MAX_MESHLET_VERTICES` / `MESHLET_SIZE`
+/// / cone weight 0.25 (the constants `buildClusters` passes). LOD hierarchy and TSL
+/// storage packing are not reproduced.
+pub fn createMeshletsCpu(geometry: three.core.BufferGeometry) -> MeshletSet {
+    let positions = Vec.new<f64>()
+    match geometry.attributes.lookup("position") {
+        .Some(p) => {
+            let i: u64 = 0u64
+            while i < p.count {
+                positions.push(p.getX(i))
+                positions.push(p.getY(i))
+                positions.push(p.getZ(i))
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    let indices = Vec.new<u64>()
+    match geometry.index {
+        .Some(idx) => {
+            let i: u64 = 0u64
+            while i < idx.count {
+                indices.push(idx.getX(i).to_u64())
+                i += 1u64
+            }
+        }
+        .None => {
+            let i: u64 = 0u64
+            while i < positions.len() / 3u64 {
+                indices.push(i)
+                i += 1u64
+            }
+        }
+    }
+    return buildMeshletsCpu(indices, positions, MAX_MESHLET_VERTICES, MESHLET_SIZE, 0.25)
 }

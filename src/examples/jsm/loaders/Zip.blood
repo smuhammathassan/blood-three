@@ -1,6 +1,22 @@
-/// Minimal ZIP reader for the AMF and 3MF loaders (replaces fflate's `unzipSync`).
-/// Reads the central directory and extracts entries stored with method 0 (no compression).
-/// Deflate-compressed entries (method 8) are skipped — document as a port gap.
+/// ZIP archive reader shared by the AMF, 3MF, KMZ, USDZ and MaterialX `.mtlx.zip`
+/// loaders (replaces fflate's `unzipSync`).
+/// Reads the central directory and extracts:
+/// - method 0 (stored) entries, and
+/// - method 8 (deflate) entries via `inflate_raw` (`Inflate.blood`, raw RFC 1951).
+///
+/// Port notes:
+/// - Entry sizes and the local-header offset always come from the central directory, so
+///   entries written with a data descriptor (general purpose flag bit 3, zeroed local
+///   header sizes) are handled without scanning for the descriptor; the compressed data
+///   is read using the central-directory compressed size and the descriptor that
+///   follows it is ignored. (For non-seekable streaming the caller must buffer the whole
+///   archive first, as all loaders here do.)
+/// - ZIP64: EOCD64 locator/record (0x07064b50 / 0x06064b50) and the per-entry ZIP64
+///   extra field (header id 0x0001) are read for 64-bit entry counts, central-directory
+///   offset and 0xFFFFFFFF sizes/local-header offsets.
+/// - Other compression methods (e.g. bzip2, LZMA, deflate64) and encrypted entries are
+///   skipped. Entries whose deflate stream fails to inflate are skipped as well.
+/// - No CRC32 verification, no ZIP64 extensible data sector, no multi-disk archives.
 namespace three.examples.loaders
 
 pub struct ZipEntry {
@@ -8,56 +24,153 @@ pub struct ZipEntry {
     pub data: Vec<u8> = Vec.new()
 }
 
-/// Extracts all stored (uncompressed) entries from a ZIP archive.
-pub fn unzip_stored(data: [u8]) -> Vec<ZipEntry> {
-    let out = Vec.new<ZipEntry>()
+struct ZipDirInfo {
+    pub total: u64 = 0u64
+    pub cdOffset: u64 = 0u64
+}
+
+fn zip_u64_le(b: [u8], at: u64) -> u64 {
+    return read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4u64).to_u64() << 32u64)
+}
+
+/// Locates the End Of Central Directory record (scan backwards, max 65557 bytes).
+/// Returns its offset or -1 when not found.
+fn zip_find_eocd(data: [u8]) -> i64 {
     let n = data.len()
-    if n < 22u64 { return out }
-    // Find End Of Central Directory (scan backwards, max 65557 bytes).
-    let mut_eocd: i64 = -1i64
+    if n < 22u64 { return -1i64 }
     let minPos = if n > 65557u64 { n - 65557u64 } else { 0u64 }
     let mut_p = n - 22u64
     while mut_p + 4u64 <= n {
-        if read_u32_le(data, mut_p) == 0x06054b50u32 {
-            mut_eocd = mut_p.to_i64()
-            break
-        }
+        if read_u32_le(data, mut_p) == 0x06054b50u32 { return mut_p.to_i64() }
         if mut_p == minPos { break }
         mut_p -= 1u64
     }
-    if mut_eocd < 0i64 { return out }
-    let eocd = mut_eocd.to_u64()
-    let total = read_u16_le(data, eocd + 10u64).to_u64()
-    let cdOffset = read_u32_le(data, eocd + 16u64).to_u64()
-    let mut_pos = cdOffset
+    return -1i64
+}
+
+/// Reads the EOCD (and the ZIP64 EOCD64 record when the 32-bit fields are saturated).
+fn zip_parse_dir(data: [u8], eocd: u64) -> ZipDirInfo {
+    let n = data.len()
+    let mut_total = read_u16_le(data, eocd + 10u64).to_u64()
+    let mut_cdOffset = read_u32_le(data, eocd + 16u64).to_u64()
+    let cdSize32 = read_u32_le(data, eocd + 12u64).to_u64()
+    if (mut_total == 0xffffu64 || mut_cdOffset == 0xffffffffu64 || cdSize32 == 0xffffffffu64) && eocd >= 20u64 {
+        if read_u32_le(data, eocd - 20u64) == 0x07064b50u32 {
+            let eocd64Off = zip_u64_le(data, eocd - 20u64 + 8u64)
+            if eocd64Off + 56u64 <= n && read_u32_le(data, eocd64Off) == 0x06064b50u32 {
+                mut_total = zip_u64_le(data, eocd64Off + 32u64)
+                mut_cdOffset = zip_u64_le(data, eocd64Off + 48u64)
+            }
+        }
+    }
+    return ZipDirInfo { total: mut_total, cdOffset: mut_cdOffset }
+}
+
+/// Parses the ZIP64 extended information extra field (id 0x0001) of a central-directory
+/// entry. Only fields whose 32-bit slot is saturated (0xFFFFFFFF) are present, in the
+/// order uncompressed size, compressed size, local-header offset.
+fn zip_apply_extra64(
+    data: [u8],
+    extraStart: u64,
+    extraLen: u64,
+    mut_uncompSize: u64,
+    mut_compSize: u64,
+    mut_localOffset: u64
+) {
+    let n = data.len()
+    let extraEnd = if extraStart + extraLen < n { extraStart + extraLen } else { n }
+    let mut_pos = extraStart
+    while mut_pos + 4u64 <= extraEnd {
+        let id = read_u16_le(data, mut_pos)
+        let sz = read_u16_le(data, mut_pos + 2u64).to_u64()
+        let bodyStart = mut_pos + 4u64
+        let bodyEnd = if bodyStart + sz < extraEnd { bodyStart + sz } else { extraEnd }
+        if id == 0x0001u16 {
+            let mut_cur = bodyStart
+            if mut_uncompSize == 0xffffffffu64 && mut_cur + 8u64 <= bodyEnd {
+                mut_uncompSize = zip_u64_le(data, mut_cur)
+                mut_cur += 8u64
+            }
+            if mut_compSize == 0xffffffffu64 && mut_cur + 8u64 <= bodyEnd {
+                mut_compSize = zip_u64_le(data, mut_cur)
+                mut_cur += 8u64
+            }
+            if mut_localOffset == 0xffffffffu64 && mut_cur + 8u64 <= bodyEnd {
+                mut_localOffset = zip_u64_le(data, mut_cur)
+                mut_cur += 8u64
+            }
+            return
+        }
+        mut_pos = bodyStart + sz
+    }
+}
+
+fn zip_read(data: [u8], allowDeflate: bool) -> Vec<ZipEntry> {
+    let out = Vec.new<ZipEntry>()
+    let n = data.len()
+    let eocdI = zip_find_eocd(data)
+    if eocdI < 0i64 { return out }
+    let info = zip_parse_dir(data, eocdI.to_u64())
+    let mut_pos = info.cdOffset
     let mut_i: u64 = 0u64
-    while mut_i < total && mut_pos + 46u64 <= n {
+    while mut_i < info.total && mut_pos + 46u64 <= n {
         if read_u32_le(data, mut_pos) != 0x02014b50u32 { break }
+        let flags = read_u16_le(data, mut_pos + 8u64)
         let method = read_u16_le(data, mut_pos + 10u64)
-        let compSize = read_u32_le(data, mut_pos + 20u64).to_u64()
+        let mut_compSize = read_u32_le(data, mut_pos + 20u64).to_u64()
+        let mut_uncompSize = read_u32_le(data, mut_pos + 24u64).to_u64()
         let nameLen = read_u16_le(data, mut_pos + 28u64).to_u64()
         let extraLen = read_u16_le(data, mut_pos + 30u64).to_u64()
         let commentLen = read_u16_le(data, mut_pos + 32u64).to_u64()
-        let localOffset = read_u32_le(data, mut_pos + 42u64).to_u64()
+        let mut_localOffset = read_u32_le(data, mut_pos + 42u64).to_u64()
+        let nameStart = mut_pos + 46u64
+        if mut_compSize == 0xffffffffu64 || mut_uncompSize == 0xffffffffu64 || mut_localOffset == 0xffffffffu64 {
+            zip_apply_extra64(data, nameStart + nameLen, extraLen, mut_uncompSize, mut_compSize, mut_localOffset)
+        }
         let nameBytes = Vec.new<u8>()
         for k in 0..nameLen {
-            if mut_pos + 46u64 + k < n { nameBytes.push(data[mut_pos + 46u64 + k]) }
+            if nameStart + k < n { nameBytes.push(data[nameStart + k]) }
         }
         let name = std.text.from_utf8(nameBytes) ?? ""
-        if method == 0u16 && localOffset + 30u64 <= n && read_u32_le(data, localOffset) == 0x04034b50u32 {
-            let lNameLen = read_u16_le(data, localOffset + 26u64).to_u64()
-            let lExtraLen = read_u16_le(data, localOffset + 28u64).to_u64()
-            let dataStart = localOffset + 30u64 + lNameLen + lExtraLen
-            let content = Vec.with_capacity<u8>(compSize)
-            for k in 0..compSize {
-                if dataStart + k < n { content.push(data[dataStart + k]) }
+        let encrypted = (flags & 0x0001u16) != 0u16
+        if !encrypted && mut_localOffset + 30u64 <= n && read_u32_le(data, mut_localOffset) == 0x04034b50u32 {
+            let lNameLen = read_u16_le(data, mut_localOffset + 26u64).to_u64()
+            let lExtraLen = read_u16_le(data, mut_localOffset + 28u64).to_u64()
+            let dataStart = mut_localOffset + 30u64 + lNameLen + lExtraLen
+            if method == 0u16 {
+                let content = Vec.with_capacity<u8>(mut_compSize)
+                for k in 0..mut_compSize {
+                    if dataStart + k < n { content.push(data[dataStart + k]) }
+                }
+                out.push(ZipEntry { name, data: content })
+            } else if method == 8u16 && allowDeflate {
+                let end = if dataStart + mut_compSize < n { dataStart + mut_compSize } else { n }
+                let comp = Vec.with_capacity<u8>(if end > dataStart { end - dataStart } else { 0u64 })
+                if end > dataStart {
+                    for k in dataStart..end { comp.push(data[k]) }
+                }
+                let r = inflate_raw(comp, 0u64)
+                if r is .Ok {
+                    let inflated = match r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+                    out.push(ZipEntry { name, data: inflated })
+                }
             }
-            out.push(ZipEntry { name, data: content })
         }
         mut_pos += 46u64 + nameLen + extraLen + commentLen
         mut_i += 1u64
     }
     return out
+}
+
+/// Extracts all stored (method 0, uncompressed) entries from a ZIP archive.
+pub fn unzip_stored(data: [u8]) -> Vec<ZipEntry> {
+    return zip_read(data, false)
+}
+
+/// Extracts all stored (method 0) and deflate-compressed (method 8) entries from a ZIP
+/// archive (fflate's `unzipSync` equivalent).
+pub fn unzip_all(data: [u8]) -> Vec<ZipEntry> {
+    return zip_read(data, true)
 }
 
 /// Finds an entry by exact name.
