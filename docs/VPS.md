@@ -95,9 +95,48 @@ syntax, detects macOS vs Linux, sets the env below, builds the binary if
 needed, runs it, checks that every expected PPM exists and non-empty, and
 optionally encodes with ffmpeg.
 
+Behaviour notes:
+
+- **Relative paths resolve against the caller's cwd**, not the repo root: a
+  relative `--out DIR`, `--bin PATH` (or relative `OUT_DIR` / `BENCH_ORBIT_DIR` /
+  `RENDER_ORBIT_BIN` values) are resolved against the directory you run the
+  script from, so `cd /data && ~/blood-three/tools/render_vps.sh --out frames`
+  writes `/data/frames`. The printed ffmpeg command shows the absolute path.
+- **`--bin PATH` never builds.** If the file is missing or not executable the
+  script fails immediately (`rc=2`, `--bin binary not found or not executable`)
+  without invoking `blood`, even if `--rebuild` is also given or the bench
+  source is newer. Without `--bin`, the default `build/render_orbit` is built
+  when missing, stale vs `bench/render_orbit_bench.blood`, or `--rebuild`.
+- **`--ffmpeg` validates and prints first.** After argument/shard/numeric
+  validation it prints the ffmpeg command and exits 0 — nothing is built,
+  rendered, or written (no output directory is created).
+- **Stub mode** is `--stub` *or* `THREE_GL_BACKEND=stub` in the environment
+  (the script then skips the Mesa warning, output verification and PPM
+  creation, and exits 0 once the binary exits 0). If EGL is simply missing
+  and you did not ask for the stub, the binary falls back to the stub, exits 0
+  and writes no frames; the script then reports missing frame files (`rc=2`)
+  — check the `backend:` line / install Mesa.
+- **Stale frames are cleaned before rendering.** Just before the run the
+  script deletes `<out>/three_orbit_<iiii>.ppm` for exactly the frames this run
+  will write (`[start, end)` stride `step`); other frames already in `<out>`
+  (e.g. other shards gathered into one directory) are left alone. A failed
+  write can therefore never be masked by an old file.
+- **`--encode` encodes only this run's frames.** The expected frames are
+  staged as symlinks in a temp directory and passed to ffmpeg, so leftover
+  `three_orbit_*.ppm` files in `<out>` (older runs, other shards, 4-digit
+  gaps) are never included in the video. The printed `--ffmpeg` command is the
+  plain glob form for manual use (clean the directory first if it has
+  leftovers).
+- **Exit codes.** The script exits 0 on success/stub, 2 on its own errors
+  (bad arguments, missing binary, binary non-zero, missing frames) and passes
+  the binary's failure through as `rc=2` with `render binary exited with
+  status N`. The bench binaries themselves return 1 on fatal render errors
+  (readback failure, empty frame range, PPM write failure) and 0 on success
+  including stub mode.
+
 | flag | env equivalent | default | meaning |
 |---|---|---|---|
-| `--out DIR` | `OUT_DIR` / `BENCH_ORBIT_DIR` | `frames` | PPM output directory (`three_orbit_<iiii>.ppm`) |
+| `--out DIR` | `OUT_DIR` / `BENCH_ORBIT_DIR` | `frames` (relative to cwd) | PPM output directory (`three_orbit_<iiii>.ppm`) |
 | `--frames N` | `FRAME_END` (or `BENCH_ORBIT_FRAMES`) | `120` | exclusive end frame (= total frames when `--start` is 0) |
 | `--start S` | `FRAME_START` | `0` | first absolute frame index |
 | `--end E` | `FRAME_END` | — | exclusive end frame index |
@@ -107,17 +146,17 @@ optionally encodes with ffmpeg.
 | `--width W` / `--height H` | `BENCH_ORBIT_W` / `BENCH_ORBIT_H` | `640` / `360` | render size |
 | `--shadows 0\|1` | `BENCH_ORBIT_SHADOWS` | `1` | 512x512 PCF key-light shadow pass |
 | `--threads N` | `LP_NUM_THREADS` | `$(nproc)` | llvmpipe worker threads (cap at 8; 2–4 capture most of it) |
-| `--bin PATH` | `RENDER_ORBIT_BIN` | `build/render_orbit` | use this prebuilt binary, never build |
-| `--rebuild` | `REBUILD=1` | off | force `blood build` even if the binary is current |
-| `--stub` | `THREE_GL_STUB=1` | off | front-end only smoke test (no rasterization, no PPMs, exit 0) |
-| `--encode` | `FPS` (24) | off | run ffmpeg after rendering → `<out>.mp4` |
-| `--ffmpeg` | — | — | print the ffmpeg command and exit |
+| `--bin PATH` | `RENDER_ORBIT_BIN` | `build/render_orbit` | use this prebuilt binary as-is, never build; error (`rc=2`) if missing/not executable |
+| `--rebuild` | `REBUILD=1` | off | force `blood build` even if the binary is current (ignored with `--bin`) |
+| `--stub` | `THREE_GL_STUB=1` | off | front-end only smoke test (no rasterization, no PPMs, exit 0); `THREE_GL_BACKEND=stub` in the env has the same effect |
+| `--encode` | `FPS` (24) | off | run ffmpeg after rendering → `<out>.mp4`; encodes only `[start, end)` stride `step` (stale PPMs in `<out>` excluded) |
+| `--ffmpeg` | — | — | validate args, print the ffmpeg command and exit 0 — before any build/render/write |
 
 ### 1.4 Environment table
 
 | env | value set by the script | notes |
 |---|---|---|
-| `THREE_GL_BACKEND` | `egl` | `egl` = try EGL, fall back to stub if it fails (reason in the `backend`/`stub backend unavailable` lines); `stub` = force stub; unset/`auto` = EGL when `libEGL` loads |
+| `THREE_GL_BACKEND` | `egl` | `egl` = try EGL, fall back to stub if it fails (reason in the `backend`/`stub backend unavailable` lines); `stub` = force stub — `render_vps.sh` treats env `THREE_GL_BACKEND=stub` exactly like `--stub` (no PPM check, exit 0); unset/`auto` = EGL when `libEGL` loads |
 | `GALLIUM_DRIVER` | `llvmpipe` | the only software driver on a GPU-less VPS; `THREE_GL_DRIVER=llvmpipe` makes the backend export it itself |
 | `LP_NUM_THREADS` | `$(nproc)` | llvmpipe raster worker threads. Round 23/24: 1→8 gives ~1.5–2.3x frame_total on the 300-mesh scene; 2–4 already capture most of it. **Cap at 8**; don't run more render processes than vCPUs |
 | `MESA_SHADER_CACHE_DIR` | `$HOME/.cache/mesa_shader_cache` | keep Mesa's disk shader cache **ON**. Warm cache: first frame 10–15x faster (Round 23: 588/951 ms cold → 40/88 ms warm; Round 24 orbit: 786 ms cold → 53–72 ms warm). Cache for this scene is 0.4–2.3 MB. Put it on a persistent path if `$HOME` is ephemeral between deploys |
@@ -134,10 +173,18 @@ tools/render_vps.sh --out frames --frames 120 --encode
 tools/render_vps.sh --out frames --frames 24 --encode
 
 # by hand with the bench entry (uses bench/package.blood)
-bench/run.sh renderorbit                       # 24 frames, 640x360, shadows on, PPMs in cwd
+bench/run.sh renderorbit                       # 24 frames, 640x360, shadows on, PPMs -> ${TMPDIR:-/tmp}/blood_bench_render_orbit
 BENCH_ORBIT_DIR=frames BENCH_ORBIT_FRAMES=48 BENCH_ORBIT_SHADOWS=0 \
   blood run --release bench_render_orbit.main
 ```
+
+`bench/run.sh renderorbit` never writes into the repo checkout: unless you set
+`BENCH_ORBIT_DIR`, it removes old `three_orbit_*.ppm` files and renders into
+`${TMPDIR:-/tmp}/blood_bench_render_orbit` (it prints the directory it used).
+The orbit bench binary itself still defaults to `.` when run directly without
+`BENCH_ORBIT_DIR`. (`bench/run.sh cpuframe` / `bench_render_cpu_frame.main`
+still write their four `three_cpuframe_<w>x<h>_sh<0|1>.ppm` files into the
+current directory.)
 
 The binary prints per frame `frame=<iiii> angle_rad=… ms=… render_ms=… readback_ms=… pixels_lit=… checksum=… ppm_written=1`,
 then a `summary:` line (first/median/best/mean/total ms, pixels_lit min/max,
@@ -158,6 +205,14 @@ lexicographically = frame order; verified locally: 24 frames 640x360 → 140 KB
 h264 yuv420p 24 fps mp4.) PPM is RGB24; `-pix_fmt yuv420p` makes it play
 everywhere. Add `-vf "pad=ceil(iw/2)*2:ceil(ih/2)*2"` only if you render an odd
 size. Delete the PPM directory after encoding if disk is tight.
+
+`--encode` does not actually glob `<out>`: it symlinks only the frames of the
+run (`[start, end)` stride `step`) into a temp directory and encodes that, so
+stale or foreign `three_orbit_*.ppm` files in `<out>` are never included
+(verified: garbage `three_orbit_0009.ppm` / `0010.ppm` left in `<out>` while
+`--frames 2 --encode` produced a 2-frame mp4). `--ffmpeg` prints the plain
+glob command above (for manual use on a directory that holds exactly the
+frames you want) and exits before building, rendering, or creating `<out>`.
 
 ## 3. Frame sharding across K VPS instances
 
@@ -195,6 +250,10 @@ Notes:
 - `--encode` on a shard warns: it would encode only that shard's PPMs. For
   contiguous ranges you can encode per instance and `ffmpeg -f concat` the
   parts, or just gather PPMs first as above.
+- Re-running a shard into the same `<out>` is safe: the script deletes only
+  the frames it is about to write, so other shards' PPMs already in that
+  directory are kept and a stale copy of a frame this run writes is removed
+  before the render.
 - The `combined_checksum` in each process's summary is a fold over the frames
   **that process emitted**, so it differs between shards by design; compare
   per-frame `checksum=` values or PPM MD5s instead.
@@ -248,8 +307,9 @@ rasterization to the first readback). Front-end = same binary with
   5–17 ms per 640x360 frame.
 - 320x180 is only ~20–25 % faster than 640x360 with shadows on → at this size
   the frame is **per-draw bound**, not fill bound (300 draw calls, 371 with the
-  shadow pass, 16 488 triangles). Adding pixels is nearly free until fill
-  starts to dominate (see §6 for 1080p).
+  shadow pass, 16 488 triangles — `info.render` counters as reported at the
+  last frame; shadows off: 295 / 13 196). Adding pixels is nearly free until
+  fill starts to dominate (see §6 for 1080p).
 - Memory: one render process peaks at **~145 MB RSS** shadows on (~104 MB
   shadows off, ~16 MB stub) including Mesa/LLVM/llvmpipe workers. llvmpipe JIT
   is per process.
@@ -263,12 +323,18 @@ rasterization to the first readback). Front-end = same binary with
 | stub front-end process | ~16 MB |
 | binary `build/render_orbit` | ~2.4 MB |
 | Mesa shader cache (this scene) | 0.4–2.3 MB |
-| PPM frame 640x360 | 691 215 B (15 B header + 640·360·3) |
-| PPM frame 1280x720 | 2 764 815 B (2.76 MB) |
-| PPM frame 1920x1080 | 6 220 815 B (6.22 MB) |
+| PPM frame 640x360 | 691 215 B (15 B header + 691 200) |
+| PPM frame 1280x720 | 2 764 816 B (16 B header + 2 764 800; 2.76 MB) |
+| PPM frame 1920x1080 | 6 220 817 B (17 B header + 6 220 800; 6.22 MB) |
 | 120 frames 640x360 / 720p / 1080p | 83 MB / 332 MB / 746 MB |
 | h264 mp4, 24 frames 640x360 crf 18 | ~140 KB |
 
+- PPM header is `P6\n<W> <H>\n255\n` = `9 + digits(W) + digits(H)` bytes, so the
+  size is `header + W·H·3`: 320x180 = 172 815 B (15 B header), 640x360 =
+  691 215 B (15), 1280x720 = 2 764 816 B (16), 1920x1080 = 6 220 817 B (17).
+  All four verified by writing a frame and `stat`-ing the file; `render_vps.sh`
+  computes the header length from the digits of W/H when it reports
+  `frames ok: … each N bytes expected`.
 - **1 GB VPS**: one render instance at 640x360–720p is comfortable; nothing
   else heavy on the box.
 - **2 GB VPS**: one instance at 1080p, or two 640x360 instances with
@@ -335,6 +401,9 @@ only)`, writes no PPMs and exits 0 by design.
 | `error: N PPM frame(s) could not be written to dir '...'` | Output directory missing/unwritable (the bench creates it via `make_dir_all`, but a path under `/dev/null` or a read-only mount fails). Use `--out` under your home/data disk. |
 | Every process takes ~0.8–1 s extra on frame 1 | Shader cache cold or disabled: check `MESA_SHADER_CACHE_DIR` is writable and persistent, `MESA_SHADER_CACHE_DISABLE` is unset. First process after deploy always pays it. To measure a cold cache on purpose: `MESA_SHADER_CACHE_DIR=$(mktemp -d)`. |
 | `render_vps: error: no prebuilt binary ... and the Blood compiler ('blood') is not on PATH` | Either install Blood (`~/.blood/bin/blood`) or copy a prebuilt `build/render_orbit` from a Linux build machine and pass `--bin`. |
+| `render_vps: error: --bin binary not found or not executable: ...` | `--bin` never builds; the path is resolved against your current directory. Check the path/`chmod +x`, or drop `--bin` to let the script build `build/render_orbit`. |
+| `render_vps: error: render binary exited with status 1` | The bench reported a fatal error in its output above (`readRenderTargetPixels failed`, `empty frame range`, or `N PPM frame(s) could not be written`). Fix the cause (e.g. writable `--out`) and re-run. |
+| `render_vps: error: N frame file(s) missing in ...` | The binary exited 0 but wrote no frames for the expected range — usually the backend fell back to the stub (see the `backend: stub` + reason lines) because Mesa is missing. Install Mesa or pass `--stub` to accept a stub-only run. |
 | Script warns `libEGL.so.1 not found in the dynamic linker cache` | Same as the first row: install the apt packages before rendering. |
 | Render is slower than expected | Check `LP_NUM_THREADS` (default `$(nproc)`; 2–4 threads capture most of the 1→8 gain on this scene), machine load (`uptime`), and whether another render process is competing for the same vCPUs. Use `--shadows 0` (~2x faster) or a smaller size for drafts; keep shadows for the final pass. |
 | `blood build` is slow | It is a release build (~60 s on a shared box); build once and reuse `build/render_orbit` (the script does this automatically when the binary is newer than the bench source; `--bin` skips the check). |

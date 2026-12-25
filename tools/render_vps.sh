@@ -16,6 +16,11 @@
 #   tools/render_vps.sh --bin ./build/render_orbit --out frames   # prebuilt binary, no build
 #   tools/render_vps.sh --stub --frames 2                         # front-end smoke test, exit 0
 #
+# Paths: a relative --out / --bin (and relative OUT_DIR / BENCH_ORBIT_DIR /
+# RENDER_ORBIT_BIN values) are resolved against the directory you run the script
+# from, NOT the repo root; the printed ffmpeg command then shows the absolute
+# output path.
+#
 # Environment equivalents (flags win):
 #   FRAME_START (0) FRAME_END (120) FRAME_STEP (1)  absolute frame range [START, END) stride STEP
 #   OUT_DIR / BENCH_ORBIT_DIR (./frames)            output directory for the PPM frames
@@ -24,7 +29,8 @@
 #   BENCH_ORBIT_PERIOD (120)                        frames per full camera orbit
 #   LP_NUM_THREADS ($(nproc))                       llvmpipe worker threads (cap 8: 2-4 capture most of it)
 #   MESA_SHADER_CACHE_DIR ($HOME/.cache/mesa_shader_cache)  keep ON: warm cache cuts frame1 10-15x
-#   THREE_GL_BACKEND (egl)                          egl | stub | auto
+#   THREE_GL_BACKEND (egl)                          egl | stub | auto; `stub` (or auto/egl when
+#                                                   libEGL is missing) runs the stub: no PPMs, exit 0
 #   RENDER_ORBIT_BIN (build/render_orbit)           prebuilt binary path (used when present / --bin)
 #   FPS (24)                                        frame rate for --encode
 #   BLOOD_BIN / BLOOD (blood)                       Blood compiler used for the build
@@ -33,8 +39,8 @@
 # instances, ffmpeg encode, memory sizing, troubleshooting).
 set -euo pipefail
 
+CALLER_PWD=$PWD
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-cd "$ROOT"
 
 die() { echo "render_vps: error: $*" >&2; exit 2; }
 note() { echo "render_vps: $*"; }
@@ -63,11 +69,11 @@ CACHE_DIR=${MESA_SHADER_CACHE_DIR:-$HOME/.cache/mesa_shader_cache}
 BACKEND=${THREE_GL_BACKEND:-egl}
 
 usage() {
-  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Flags:
-  --out DIR            output directory for three_orbit_<iiii>.ppm (default: frames)
+  --out DIR            output directory for three_orbit_<iiii>.ppm (default: frames, relative to cwd)
   --frames N           total frames of the animation (= END when --end is not given; default 120)
   --start N            first absolute frame index (FRAME_START, default 0)
   --end N              exclusive end frame index (FRAME_END)
@@ -78,11 +84,14 @@ Flags:
   --height H           render height (default 360)
   --shadows 0|1        shadow pass on/off (default 1)
   --threads N          LP_NUM_THREADS (default nproc; cap at 8)
-  --bin PATH           use this prebuilt binary instead of building
-  --rebuild            force a rebuild of the bench binary
+  --bin PATH           use this prebuilt binary as-is: never builds; error if missing/not executable
+  --rebuild            force a rebuild of the bench binary (ignored with --bin)
   --stub               force the recording stub (front-end only, no PPMs, exit 0)
-  --encode             after rendering, encode <out>/three_orbit_*.ppm to <out>.mp4 via ffmpeg
-  --ffmpeg             print the ffmpeg command that would be used and exit
+                       (THREE_GL_BACKEND=stub in the environment does the same)
+  --encode             after rendering, encode the expected frames [start,end) to <out>.mp4 via ffmpeg
+                       (staged from the expected frame list, so stale PPMs in <out> are never encoded)
+  --ffmpeg             validate arguments, print the ffmpeg command that would be used and exit
+                       (nothing is built, rendered or written)
   -h, --help           this help
 EOF
 }
@@ -122,23 +131,37 @@ if [ -n "$SHARD" ]; then
   START=$I
   STEP=$K
 fi
-case "$START$STEP$WIDTH$HEIGHT$PERIOD$SHADOWS" in *[!0-9]*) die "numeric option expected a non-negative integer" ;; esac
+case "$START$STEP$WIDTH$HEIGHT$PERIOD$SHADOWS$FPS" in *[!0-9]*) die "numeric option expected a non-negative integer (check --start/--step/--width/--height/--period/--shadows/FPS)" ;; esac
 [ -n "$END" ] || END=120
 case "$END" in *[!0-9]*) die "--frames/--end must be a non-negative integer" ;; esac
 [ "$STEP" -ge 1 ] || STEP=1
+[ "$FPS" -ge 1 ] || die "FPS must be >= 1"
 [ "$WIDTH" -ge 16 ] && [ "$HEIGHT" -ge 16 ] || die "render size must be at least 16x16"
+
+# ---- resolve relative paths against the caller's cwd (not the repo root) ----
+case "$OUT" in /*) ;; *) OUT="$CALLER_PWD/$OUT" ;; esac
+if [ -n "$BIN_ARG" ]; then BIN=$BIN_ARG; fi
+case "$BIN" in /*) ;; *) BIN="$CALLER_PWD/$BIN" ;; esac
+
+FFMPEG_CMD="ffmpeg -y -framerate $FPS -pattern_type glob -i '$OUT/three_orbit_*.ppm' -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart '$OUT.mp4'"
+
+# --ffmpeg: print the command and exit BEFORE any mkdir/build/render.
+if [ "$ENCODE" = "print" ]; then
+  echo "$FFMPEG_CMD"
+  exit 0
+fi
+
 if [ "$START" -ge "$END" ]; then
   note "empty frame range [$START, $END): nothing to render (shard past the end?)"
   exit 0
 fi
 
+# THREE_GL_BACKEND=stub|stub in the environment means stub mode (same as --stub).
+if [ "$BACKEND" = "stub" ]; then STUB=1; fi
+
 # ---- platform + environment ----
+cd "$ROOT"
 OS=$(uname -s 2>/dev/null || echo unknown)
-if [ -z "$BIN_ARG" ] && [ -f "$ROOT/build/render_orbit" ]; then
-  BIN="$ROOT/build/render_orbit"
-fi
-if [ -n "$BIN_ARG" ]; then BIN=$BIN_ARG; fi
-case "$BIN" in /*) ;; *) BIN="$ROOT/$BIN" ;; esac
 
 export THREE_GL_BACKEND="$BACKEND"
 export GALLIUM_DRIVER=${GALLIUM_DRIVER:-llvmpipe}
@@ -155,37 +178,42 @@ export BENCH_ORBIT_SHADOWS="$SHADOWS"
 export BENCH_ORBIT_PERIOD="$PERIOD"
 export BENCH_ORBIT_DIR="$OUT"
 
-mkdir -p "$OUT"
 CACHE_PARENT=$(dirname "$CACHE_DIR")
 mkdir -p "$CACHE_PARENT" 2>/dev/null || true
 
-# ---- binary: build with blood if needed, else use the prebuilt one ----
+# ---- binary: --bin uses the prebuilt binary as-is (never builds); otherwise build with blood if needed ----
 SRC="$ROOT/bench/render_orbit_bench.blood"
-need_build=0
-if [ ! -x "$BIN" ]; then
-  need_build=1
-elif [ "$REBUILD" = 1 ]; then
-  need_build=1
-elif [ -f "$SRC" ] && [ "$SRC" -nt "$BIN" ]; then
-  need_build=1
-fi
-BLOOD=${BLOOD:-blood}
-if [ "$need_build" = 1 ]; then
-  if ! command -v "$BLOOD" >/dev/null 2>&1; then
-    export PATH="$HOME/.blood/bin:$PATH"
+if [ -n "$BIN_ARG" ]; then
+  [ -x "$BIN" ] || die "--bin binary not found or not executable: $BIN (--bin never builds; drop --bin to let the script build it)"
+else
+  need_build=0
+  if [ ! -x "$BIN" ]; then
+    need_build=1
+  elif [ "$REBUILD" = 1 ]; then
+    need_build=1
+  elif [ -f "$SRC" ] && [ "$SRC" -nt "$BIN" ]; then
+    need_build=1
   fi
-  if ! command -v "$BLOOD" >/dev/null 2>&1; then
-    die "no prebuilt binary at $BIN and the Blood compiler ('blood') is not on PATH. Either install Blood (see docs/VPS.md) or copy a prebuilt release binary to build/render_orbit and pass --bin."
+  BLOOD=${BLOOD:-blood}
+  if [ "$need_build" = 1 ]; then
+    if ! command -v "$BLOOD" >/dev/null 2>&1; then
+      export PATH="$HOME/.blood/bin:$PATH"
+    fi
+    if ! command -v "$BLOOD" >/dev/null 2>&1; then
+      die "no prebuilt binary at $BIN and the Blood compiler ('blood') is not on PATH. Either install Blood (see docs/VPS.md) or copy a prebuilt release binary to build/render_orbit and pass --bin."
+    fi
+    [ -f "$SRC" ] || die "bench source not found: $SRC (run this script from a checkout of the repo)"
+    mkdir -p "$(dirname "$BIN")"
+    note "building $BIN (blood build --release bench_render_orbit.main) ..."
+    t_build0=$(date +%s 2>/dev/null || echo 0)
+    "$BLOOD" build --release bench_render_orbit.main -o "$BIN"
+    t_build1=$(date +%s 2>/dev/null || echo 0)
+    note "build done in $((t_build1 - t_build0)) s"
   fi
-  [ -f "$SRC" ] || die "bench source not found: $SRC (run this script from a checkout of the repo)"
-  mkdir -p "$(dirname "$BIN")"
-  note "building $BIN (blood build --release bench_render_orbit.main) ..."
-  t_build0=$(date +%s 2>/dev/null || echo 0)
-  "$BLOOD" build --release bench_render_orbit.main -o "$BIN"
-  t_build1=$(date +%s 2>/dev/null || echo 0)
-  note "build done in $((t_build1 - t_build0)) s"
 fi
 [ -x "$BIN" ] || die "binary not executable: $BIN"
+# stub mode writes no frames, so don't create the output directory for it
+if [ "$STUB" != 1 ]; then mkdir -p "$OUT" || die "cannot create output directory: $OUT"; fi
 
 # ---- Mesa notes (platform detection; the backend dlopens libEGL itself) ----
 if [ "$STUB" != 1 ]; then
@@ -199,6 +227,14 @@ if [ "$STUB" != 1 ]; then
     fi
   fi
 fi
+
+# ---- stale-frame cleanup: drop only the frames this run is about to write ----
+# (other frames already in OUT - e.g. other shards gathered on one machine - are kept)
+i=$START
+while [ "$i" -lt "$END" ]; do
+  rm -f "$(printf "%s/three_orbit_%04d.ppm" "$OUT" "$i")"
+  i=$((i + STEP))
+done
 
 # ---- run ----
 NFRAMES=$(( (END - START + STEP - 1) / STEP ))
@@ -240,15 +276,16 @@ while [ "$i" -lt "$END" ]; do
   i=$((i + STEP))
 done
 [ "$MISSING" -eq 0 ] || die "$MISSING frame file(s) missing in $OUT"
+# PPM header is "P6\n<W> <H>\n255\n" = 9 + digits(W) + digits(H) bytes
+ppm_digits() { local n=$1 d=1; while [ "$n" -ge 10 ]; do n=$((n / 10)); d=$((d + 1)); done; echo "$d"; }
 BYTES=$((WIDTH * HEIGHT * 3))
-note "frames ok: $COUNT PPM files in $OUT (each $((BYTES + 15)) bytes expected for ${WIDTH}x${HEIGHT})"
+HDR=$((9 + $(ppm_digits "$WIDTH") + $(ppm_digits "$HEIGHT")))
+note "frames ok: $COUNT PPM files in $OUT (each $((BYTES + HDR)) bytes expected for ${WIDTH}x${HEIGHT}: ${HDR}-byte P6 header + $BYTES pixel bytes)"
 
 # ---- optional ffmpeg encode ----
-FFMPEG_CMD="ffmpeg -y -framerate $FPS -pattern_type glob -i '$OUT/three_orbit_*.ppm' -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart '$OUT.mp4'"
-if [ "$ENCODE" = "print" ]; then
-  echo "$FFMPEG_CMD"
-  exit 0
-fi
+# Only the frames of this run ([START, END) stride STEP) are encoded: they are
+# staged as symlinks into a temp dir so leftover three_orbit_*.ppm files in
+# OUT can never leak into the video.
 if [ "$ENCODE" = 1 ]; then
   if [ "$START" != 0 ] || [ "$STEP" != 1 ]; then
     note "warning: encoding a shard/partial range ($START..$END step $STEP); copy all shard PPMs into one directory first for a complete video"
@@ -258,9 +295,18 @@ if [ "$ENCODE" = 1 ]; then
     echo "  $FFMPEG_CMD"
     exit 0
   fi
-  note "encoding: $FFMPEG_CMD"
-  # shellcheck disable=SC2086
-  ffmpeg -y -hide_banner -loglevel error -framerate "$FPS" -pattern_type glob -i "$OUT/three_orbit_*.ppm" \
+  STAGE=$(mktemp -d "${TMPDIR:-/tmp}/render_vps_encode.XXXXXX")
+  trap 'rm -rf "$STAGE"' EXIT
+  i=$START
+  while [ "$i" -lt "$END" ]; do
+    name=$(printf "three_orbit_%04d.ppm" "$i")
+    ln -s "$OUT/$name" "$STAGE/$name" 2>/dev/null || cp "$OUT/$name" "$STAGE/$name"
+    i=$((i + STEP))
+  done
+  note "encoding $COUNT frame(s) from $OUT: $FFMPEG_CMD"
+  ffmpeg -y -hide_banner -loglevel error -framerate "$FPS" -pattern_type glob -i "$STAGE/three_orbit_*.ppm" \
     -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart "$OUT.mp4"
+  rm -rf "$STAGE"
+  trap - EXIT
   note "encoded: $OUT.mp4"
 fi
