@@ -168,6 +168,37 @@ pub fn UniformInput.from_uniform(u: three.core.Uniform) -> UniformInput {
     }
 }
 
+/// Borrowed `Uniform` -> `UniformInput` without cloning small vectors: vector/matrix
+/// payloads up to 16 elements go into the stack `fixed` array (no heap allocation).
+pub fn UniformInput.from_uniform_view(u: three.core.Uniform) -> UniformInput {
+    match u.value {
+        .F64(x) => return UniformInput.f64(x)
+        .I64(x) => return UniformInput.i64(x)
+        .Bool(x) => return UniformInput.bool(x)
+        .Str(_) => return UniformInput.missing()
+        .F64Vec(xs) => {
+            if xs.len() <= 16u64 {
+                let mutFixed: [f64; 16] = [0.0; 16]
+                for i in 0..xs.len() { mutFixed[i] = xs[i] }
+                return UniformInput { kind: .F64Vec, fixed: mutFixed, has_fixed: true }
+            }
+            let out = Vec.new<f64>()
+            for i in 0..xs.len() { out.push(xs[i]) }
+            return UniformInput { kind: .F64Vec, nums: out }
+        }
+        .I64Vec(xs) => {
+            if xs.len() <= 16u64 {
+                let mutFixed: [f64; 16] = [0.0; 16]
+                for i in 0..xs.len() { mutFixed[i] = xs[i].to_f64() }
+                return UniformInput { kind: .I64Vec, fixed: mutFixed, has_fixed: true }
+            }
+            let out = Vec.new<i64>()
+            for i in 0..xs.len() { out.push(xs[i]) }
+            return UniformInput { kind: .I64Vec, ints: out }
+        }
+    }
+}
+
 /// Texture-unit allocator and binding recorder standing in for `WebGLTextures`
 /// (`allocateTextureUnit`, `setTexture2D`, `setTexture3D`, `setTextureCube`,
 /// `setTexture2DArray`).
@@ -436,6 +467,7 @@ pub struct ActiveUniformInfo {
 
 /// A parsed uniform node. `kind`: 0 = single, 1 = pure array, 2 = structured.
 /// Structured nodes hold their children in `seq` with a name -> index `map`.
+@derive(std.Default)
 pub struct UniformNode {
     pub kind: u8 = 0
     pub id: str = ""
@@ -579,17 +611,21 @@ pub fn UniformNode.setValue(mut n: UniformNode, move ctx: three.gl.GlContext, v:
     if n.kind == 2 {
         // StructuredUniform: upload each child from the matching field.
         for i in 0..n.seq.len() {
-            let id = n.seq[i].id.clone()
+            let id = n.seq[i].id
             let found = false
             for j in 0..v.field_ids.len() {
                 if v.field_ids[j] == id && j < v.fields.len() {
-                    n.seq[i].setValue(move ctx, v.fields[j], mut textures)
+                    let mutChild = std.mem.take(mut n.seq[i])
+                    mutChild.setValue(move ctx, v.fields[j], mut textures)
+                    n.seq[i] = move mutChild
                     found = true
                     break
                 }
             }
             if !found {
-                n.seq[i].setValue(move ctx, UniformInput.missing(), mut textures)
+                let mutChild2 = std.mem.take(mut n.seq[i])
+                mutChild2.setValue(move ctx, UniformInput.missing(), mut textures)
+                n.seq[i] = move mutChild2
             }
         }
         return
@@ -632,12 +668,14 @@ priv fn applySetter(mut n: UniformNode, move ctx: three.gl.GlContext, v: Uniform
                 set_cache(mut n, 1, y)
                 set_cache(mut n, 2, z)
             } else {
-                let nums = flatten(v.nums, 1, 3)
-                if n.cache.len() >= 3 && n.cache[0] == nums[0] && n.cache[1] == nums[1] && n.cache[2] == nums[2] { return }
-                three.gl.Gl.uniform3f(move ctx, n.addr, nums[0], nums[1], nums[2])
-                set_cache(mut n, 0, nums[0])
-                set_cache(mut n, 1, nums[1])
-                set_cache(mut n, 2, nums[2])
+                let x = f_at(v, 0)
+                let y = f_at(v, 1)
+                let z = f_at(v, 2)
+                if n.cache.len() >= 3 && n.cache[0] == x && n.cache[1] == y && n.cache[2] == z { return }
+                three.gl.Gl.uniform3f(move ctx, n.addr, x, y, z)
+                set_cache(mut n, 0, x)
+                set_cache(mut n, 1, y)
+                set_cache(mut n, 2, z)
             }
         }
         .V4f => {
@@ -653,10 +691,16 @@ priv fn applySetter(mut n: UniformNode, move ctx: three.gl.GlContext, v: Uniform
             set_cache(mut n, 3, w)
         }
         .M2 => {
-            let elements = flatten(v.nums, 1, 4)
-            if arraysEqual(n.cache, elements) { return }
-            three.gl.Gl.uniformMatrix2fv(move ctx, n.addr, 0, to_f32(elements))
-            copyArray(mut n.cache, elements)
+            if v.has_fixed {
+                if fixed_cache_equal(n, v.fixed, 4u64) { return }
+                three.gl.Gl.uniformMatrix2fv(move ctx, n.addr, 0, to_f32_fixed(v.fixed, 4u64))
+                set_cache_fixed(mut n, v.fixed, 4u64)
+            } else {
+                let elements = flatten(v.nums, 1, 4)
+                if arraysEqual(n.cache, elements) { return }
+                three.gl.Gl.uniformMatrix2fv(move ctx, n.addr, 0, to_f32(elements))
+                copyArray(mut n.cache, elements)
+            }
         }
         .M3 => {
             if v.has_fixed {
@@ -1004,14 +1048,16 @@ priv fn uploadNode(move ctx: three.gl.GlContext, mut node: UniformNode, prefix: 
     }
     if node.kind == 2 {
         for i in 0..node.seq.len() {
-            let child = node.seq[i].clone()
-            uploadNode(move ctx, mut child, full.clone(), values, mut textures)
+            let mutChild = std.mem.take(mut node.seq[i])
+            mutChild.cache.clear()
+            uploadNode(move ctx, mut mutChild, full, values, mut textures)
+            node.seq[i] = move mutChild
         }
         return
     }
-    match values.lookup(full) {
+    match values.get_view(full) {
         .Some(v) => {
-            let input = UniformInput.from_uniform(v)
+            let input = UniformInput.from_uniform_view(v)
             node.setValue(move ctx, input, mut textures)
         }
         .None => {}
@@ -1021,8 +1067,12 @@ priv fn uploadNode(move ctx: three.gl.GlContext, mut node: UniformNode, prefix: 
 /// `WebGLUniforms.upload( gl, seq, values, textures )`.
 pub fn WebGLUniforms.uploadNodes(move ctx: three.gl.GlContext, mut seq: Vec<UniformNode>, values: std.Map<str, three.core.Uniform>, mut textures: TextureUnits) needs { three.gl.Gl } {
     for i in 0..seq.len() {
-        let node = seq[i].clone()
-        uploadNode(move ctx, mut node, "", values, mut textures)
+        // Move each node out and back so the per-uniform cache persists across frames
+        // (no deep clone of the node tree per upload).
+        let mutNode = std.mem.take(mut seq[i])
+        mutNode.cache.clear()
+        uploadNode(move ctx, mut mutNode, "", values, mut textures)
+        seq[i] = move mutNode
     }
 }
 

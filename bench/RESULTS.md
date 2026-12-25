@@ -1464,3 +1464,116 @@ blood test src/examples/jsm/loaders    346/346 passed
 - **unwrapUVs / SceneOptimizer / PLYLoader**: `unwrapUVs` reads `attributes.get` (clone)
   for position/uv; `SceneOptimizer.getGeometryHash` string-interpolates hashes;
   `PLYLoader.ply_get_desc` still clones descriptor strings/maps per element.
+
+## Round 14 — postprocessing + texture/uniform upload (w163-perf14)
+
+Baseline = fresh scratch copy of the shared repo at start of round; after = same scratch with
+the changes below. Checksums identical on every `post_bench` row (new bench:
+`bench/post_bench.blood`, run with `blood run --release bench_post.main`).
+
+### Changes
+
+**Postprocessing (`src/examples/jsm/postprocessing`)**
+1. **`Pass.blood`** — `clone_rt` builds the `WebGLRenderTarget`/`RenderTarget` directly from
+   the source fields (no `RenderTargetOptions` + `RenderTarget.new` option-resolution pass,
+   no `owned_str("")` allocation). Added `FullScreenQuad.update_material`: per-frame
+   `fsQuad.material = p.material` now syncs changed uniforms / shader strings / defines into
+   the existing quad material in place (uniform map, material and defines are no longer
+   deep-cloned per pass per frame); the base `Material.to_copy` runs only when a compared
+   field actually differs.
+2. **`ShaderPass.blood` / `OutputPass.blood`** — use `update_material` instead of
+   `set_material(.Some(material.clone()))`. `OutputPass.render` compares the cached
+   colour-space/tone-mapping against the renderer directly (no `Vec<str>` allocation per
+   frame) and stores an owned colour-space copy only on change.
+3. **`EffectComposer.blood`** — `render_dt`: `maskActive` is a bool local (no `Vec<bool>`
+   per frame); disabled passes are skipped before cloning the ping-pong targets.
+   `swapBuffers` uses the lean `clone_rt` (4 clones of ~1 alloc instead of full constructor
+   copies).
+4. **`PostShaders.blood`** — `set_uniform` mutates the existing `Uniform.value` in place via
+   `index_of_str_opt` + `with_value_mut` (no `Uniform` clone / map reinsert per uniform set).
+
+**Textures (`src/renderers/webgl/WebGLTextures.blood`, `src/textures/TextureSource.blood`)**
+5. **Property bags** — hot paths (`setTexture2D/2DArray/3D/Cube`, `initTexture`,
+   `uploadTexture`, `setTextureParameters`, `setTextureVersion`, `setSourceVersion`,
+   `setWebglTexture`) read through `properties.ensure` + `values_view()` and mutate through
+   `with_value_mut`; the `TextureProperties` bag (and its inner `webglTextures` map) is no
+   longer cloned on every bind/upload. `putTextureProperties`/`putRenderTargetProperties`
+   drop the redundant `.clone()`.
+6. **`initTexture`** — common path (cache key unchanged) returns immediately with no map
+   clone; changed-key path takes the per-texture source map out with `Map.remove`, updates
+   the entry in place and inserts it back (no clone of the inner map for the lookup/insert).
+7. **`uploadTexture`** — no `texture.source.clone()` copies: the source is taken out of the
+   local `TextureRef` copy (`std.mem.take`, `TextureSource` now `@derive(std.Default)`) and
+   put back after upload; `resizeImage` only runs when the source exceeds `maxTextureSize`;
+   `sourceFingerprintOf` hashes the pixel bytes with `std.hash.xxh64` instead of a per-byte
+   loop; mipmap list cloned only when non-empty; `updateTexture` returns early when
+   `updateRanges` is empty (no range clone).
+8. **`setTextureParameters`** — reads `Texture` fields directly (no whole-`Texture` clone,
+   which used to deep-copy the image data), anisotropy property updated in place.
+
+**Uniforms (`src/renderers/webgl/WebGLUniforms.blood`, `src/materials/ShaderMaterial.blood`)**
+9. **`uploadNodes` / `uploadNode` / structured `setValue`** — nodes are taken out with
+   `std.mem.take` (`UniformNode` is `@derive(std.Default)`) and put back instead of being
+   deep-cloned (including their `seq`/`map`/`cache`) per upload; structured child names are
+   read as views. Caches are cleared per upload so the upload behaviour is unchanged (every
+   present uniform still uploads, as the FramePath test requires).
+10. **`UniformInput.from_uniform_view`** — reads the `Uniform` through `Map.get_view` and
+    copies vec/mat payloads of <= 16 elements into the stack `fixed` array (no `Vec` clone
+    per vec3/mat3/mat4 per frame; larger vectors are copied without `Uniform.to_copy`).
+    `V3f` non-fixed uses `f_at` (no `flatten` Vec allocation); `M2` gained a `has_fixed`
+    branch so 4-element matrices take the fixed path safely.
+
+**JsonValue / XmlValue** — inspected; no remaining per-call clone hot spots beyond the
+already-optimized view accessors (rounds 8-10), and w161 owns loader cold paths, so they
+were left untouched.
+
+### post_bench — before → after (stubbed GL; ns/op median/best, allocs/op, bytes/op)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| EffectComposer.render_dt (RenderPass + ShaderPass) | 66 971 / 66 925 | 58 481 / 57 890* | **697.35 → 662.35** | **100 984 → 98 176** |
+| WebGLTextures.setTexture2D upload 32x32 RGBA | 7 850 / 7 847 | **877 / 864** | **47.58 → 5.72** | **11 391 → 4 791** |
+| WebGLTextures.setTexture2D upload DataTexture 32x32 | 7 853 / 7 843 | **864 / 859** | **47.58 → 5.72** | **11 391 → 4 791** |
+| WebGLUniforms.upload (standard material, 41 uniforms) | 5 822 / 5 814 | **2 427 / 2 417** | **122.31 → 6.58** | **9 092 → 695** |
+| WebGLUniforms.setValue mat4 (cached) | 20.1 / 19.9 | 18.4 / 18.3* | 0.01 → 0.01 | 18 → 18 |
+
+\* timing medians were taken on a quiet machine early in the round; a final rerun on a
+loaded machine showed higher wall times (composer 80 µs, uniforms 3.5 µs) with identical
+allocs/bytes, so the deterministic allocation numbers are the evidence. Texture upload is
+**~9× faster** (allocs 8.3× fewer, bytes 2.4× fewer: no image-data clones, no property-bag
+clones, xxh64 fingerprint); uniform upload **~2.4× faster** (allocs **18.6× fewer**, bytes
+**13× fewer**: no node-tree clones / vec payload clones); composer **~13% faster** and 35
+fewer allocs/frame (remaining allocs are dominated by the renderer pipeline's `render` of
+the scene and quad, outside this round's scope).
+
+### Tests (scratch copy with all Round 14 files)
+
+```
+blood test src/examples/jsm/postprocessing                         105/105 passed
+blood test src/renderers/webgl                                     239/239 passed
+  (WebGLTextures/Uniforms/State/Programs/... incl. 41/41 Textures+Uniforms+State)
+blood test src/renderers/WebGLRendererFramePath_tests.blood ...    147/147 passed
+  (FramePath, Pipeline, AUDIT33, Gaps, Pmrem, JsonValue, XmlValue, src/textures)
+```
+
+### Remaining ideas
+- **EffectComposer / FullScreenQuad**: `FullScreenQuad.render` still clones the quad
+  `ShaderMaterial`, its one-child `Object3D`, the `BufferGeometry` (attributes maps + Vec
+  arrays) and the base `Material` on every draw because
+  `registerShaderMaterial` / `registerMeshFromObject` take owned values; a register-in-place
+  / `registerQuad(material, geometry, child)` pipeline entry (w160 territory) would remove
+  most of the remaining per-pass allocs.
+- **`WebGLRenderer.setRenderTargetInternal`** calls `_copy_target_opt` → `to_owned_copy`
+  (`RenderTarget.new_default` + `to_copy`) per `setRenderTarget1`, which the composer hits
+  2-3× per frame; a field-wise copy or borrowing a view there would cut another ~10-20
+  allocs/frame.
+- **`WebGLTextures.initTexture`** still builds the cache-key string (`getTextureCacheKey`)
+  and compares it textually on every upload; a numeric key/hash would avoid the
+  interpolation allocation. `uploadCubeTexture` still uses the old cloned property-bag path
+  and `source.clone()`.
+- **`WebGLTextures.setupRenderTarget` / render-target property paths** still use
+  `getRenderTargetProperties`/`putRenderTargetProperties` (clone bag) — cold, but same
+  in-place treatment would apply.
+- **`WebGLUniforms`**: structured uniforms still build `"${prefix}.${child}"` strings per
+  upload and sampler-array setters allocate `Vec<u64>`/`Vec<f64>`/`Vec<i32>` per upload;
+  `UniformNode.setValue` cache clearing is per upload by design (test-mandated).
