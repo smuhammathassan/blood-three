@@ -92,16 +92,22 @@ pub struct WGSLNodeGraph {
     pub cache_pending: std.Map<str, bool> = std.Map.new<str, bool>()
     /// Current graphBuildNode recursion depth (diagnostic guard).
     pub rec_depth: u64 = 0u64
+    /// Hoisted assignment statements: node id -> target snippet. WGSL has no
+    /// assignment-as-expression, so an `AssignNode` built in expression context emits
+    /// `<target> = <source>;` as a flow line and evaluates to the target; memoized so a
+    /// chained target (`addAssign` on a previous assignment) emits its statement once.
+    pub assign_cache: std.Map<u64, str> = std.Map.new<u64, str>()
     /// Per-node inferred TSL type cache (avoids exponential DAG re-inference).
     pub type_cache: std.Map<u64, str> = std.Map.new<u64, str>()
-    /// Structural node-key cache by node id (top-level keys).
+    /// Structural node-key cache by node id (top-level keys). `node.id` is not guaranteed
+    /// unique — Blood's value `clone()` copies `id` and `NodeBuilder.assign_ids` preserves
+    /// non-zero ids — so a cached key is only trusted while the node's full structural key
+    /// text equals the cached text. On a mismatch the id is poisoned (`key_cache[id] = ""`),
+    /// so every node sharing it recomputes its key.
     pub key_cache: std.Map<u64, str> = std.Map.new<u64, str>()
-    /// Fingerprint recorded with each `key_cache` entry (hash of the node's shallow
-    /// structural key). `node.id` is not guaranteed unique — Blood's value `clone()`
-    /// copies `id` and `NodeBuilder.assign_ids` preserves non-zero ids — so a cached
-    /// key is only trusted while the fingerprint matches. On a mismatch the id is
-    /// poisoned (`key_cache[id] = ""`), so every node sharing it recomputes its key.
-    pub key_cache_fp: std.Map<u64, f64> = std.Map.new<u64, f64>()
+    /// Structural key recorded with each `type_cache` entry (same duplicate-id guard as
+    /// `key_cache`: a cached type is only trusted while the node's key matches).
+    pub type_cache_key: std.Map<u64, str> = std.Map.new<u64, str>()
     /// Structural node-key occurrence counts (folded analyze pass), per shader stage.
     pub key_counts_vertex: std.Map<str, u64> = std.Map.new<str, u64>()
     pub key_counts_fragment: std.Map<str, u64> = std.Map.new<str, u64>()
@@ -160,6 +166,7 @@ fn graphBeginStage(mut g: WGSLNodeGraph, stage: str) {
     g.stage_attributes = Vec.new()
     g.stage_codes = Vec.new()
     g.declared = std.Map.new<str, bool>()
+    g.assign_cache = std.Map.new<u64, str>()
     g.nodeBuilder.shader_stage = stage.clone()
 }
 
@@ -723,30 +730,26 @@ fn graphOptKeyDepthCached(mut g: WGSLNodeGraph, n: Option<three.nodes.Node>, dep
     return out
 }
 
-/// Cheap node fingerprint for `key_cache`: hash of the shallow structural key
-/// (own kind/value fields, direct children's kind/value fields, grandchild ids).
-/// O(1) in subtree size and distinguishes two different nodes that share an id.
-fn graphNodeKeyFingerprint(n: three.nodes.Node) -> f64 {
-    let out = std.text.with_capacity(64)
-    graphKeyAppend(mut out, n, 1u64)
-    return three.nodes.hash_string(out)
-}
-
-/// Cached top-level structural key for a node (keyed by assigned node id, guarded by
-/// `graphNodeKeyFingerprint` so duplicate-id nodes never collide).
+/// Cached top-level structural key for a node (keyed by assigned node id). The cached
+/// key is only reused when the node's full structural key text (`depth = 0`, the same key
+/// `key_cache` stores) is identical, so two different nodes sharing an id can never
+/// collide — a shallow fingerprint (own fields + children + grandchild ids) is not
+/// enough: a duplicate-id node whose distinguishing constants sit one level deeper
+/// (e.g. `a = (z*z)+(z*z)`, `b = (w*w)+(w*w)` with `z`/`w` sharing an id) produced the
+/// same shallow fingerprint and the second branch was dropped. On a mismatch the id is
+/// poisoned so both nodes recompute instead of reading the other node's key.
 fn graphNodeKeyCached(mut g: WGSLNodeGraph, n: three.nodes.Node) -> str {
     let id = n.id
     if id != 0u64 {
         match g.key_cache.lookup(id) {
             .Some(k) => {
                 if k != "" {
-                    let fp = g.key_cache_fp.lookup(id) ?? -1.0
-                    if fp == graphNodeKeyFingerprint(n) { return k }
+                    let fk = graphNodeKeyDepthCached(mut g, n, 0u64)
+                    if fk == k { return k }
                     // Same id, different node: poison the id so both nodes always
                     // recompute instead of reading the other node's key.
                     g.key_cache.insert(id, "")
-                    g.key_cache_fp.insert(id, -1.0)
-                    return graphNodeKeyDepthCached(mut g, n, 0u64)
+                    return fk
                 }
             },
             .None => {}
@@ -755,10 +758,7 @@ fn graphNodeKeyCached(mut g: WGSLNodeGraph, n: three.nodes.Node) -> str {
     let k = graphNodeKeyDepthCached(mut g, n, 0u64)
     if id != 0u64 {
         match g.key_cache.lookup(id) {
-            .None => {
-                g.key_cache.insert(id, k.clone())
-                g.key_cache_fp.insert(id, graphNodeKeyFingerprint(n))
-            },
+            .None => { g.key_cache.insert(id, k.clone()) },
             .Some(_) => {}
         }
     }
@@ -1105,14 +1105,27 @@ fn graphTextureInfo(info: three.nodes.TextureInfo, value: Option<three.textures.
 /// Cached `graphNodeType(mut g, node)` (keyed by assigned node id).
 fn graphNodeType(mut g: WGSLNodeGraph, n: three.nodes.Node) -> str {
     if n.id != 0u64 {
+        // Guarded by the node's structural key (same duplicate-id hazard as key_cache:
+        // a value clone keeps `id`, so a vec3 node and a float node can share an id and
+        // must not read each other's cached type).
+        let k = graphNodeKeyCached(mut g, n)
         match g.type_cache.lookup(n.id) {
-            .Some(t) => return t,
+            .Some(t) => {
+                let ck = g.type_cache_key.lookup(n.id) ?? ""
+                if ck != "" && ck == k { return t }
+                let nt = n.get_node_type(g.nodeBuilder)
+                g.type_cache.insert(n.id, nt.clone())
+                g.type_cache_key.insert(n.id, k)
+                return nt
+            },
             .None => {}
         }
+        let t = n.get_node_type(g.nodeBuilder)
+        g.type_cache.insert(n.id, t.clone())
+        g.type_cache_key.insert(n.id, k)
+        return t
     }
-    let t = n.get_node_type(g.nodeBuilder)
-    if n.id != 0u64 { g.type_cache.insert(n.id, t.clone()) }
-    return t
+    return n.get_node_type(g.nodeBuilder)
 }
 
 /// Builds one node in WGSL for the current stage and returns its snippet formatted
@@ -1303,7 +1316,7 @@ fn graphBuildNodeInner(mut g: WGSLNodeGraph, n: three.nodes.Node, type_name: str
             return graphBuildVar(mut g, n, child, read_only, address_space, type_name, output)
         },
         .Assign { target, source } => {
-            return graphBuildAssign(mut g, target, source, output)
+            return graphBuildAssign(mut g, n, target, source, output)
         },
         .Texture { .. } => {
             return graphBuildTextureKind(mut g, n, output)
@@ -1771,15 +1784,35 @@ fn graphBuildVar(mut g: WGSLNodeGraph, n: three.nodes.Node, child: three.nodes.N
     return g.builder.format(property, type_name, output)
 }
 
-/// `AssignNode` -> `<target> = <source>` (flow line for void / `output == "void"`).
+/// `AssignNode` -> `<target> = <source>` as a flow statement.
+///
+/// WGSL has no assignment-as-expression: even when the assignment is built in expression
+/// context (`output != "void"`), the assignment is emitted as its own flow line and the
+/// expression evaluates to the target (`target = source; ... target ...`). This mirrors
+/// three.js's `.assign()` (StackNode statement + reference to the target variable) and
+/// keeps the nested accumulator chains (`x.assign(a).addAssign(b).mulAssign(c)`) linear:
+/// each `AssignNode` emits one statement, memoized by node id, and later references
+/// (including a later `AssignNode` whose target is the earlier one) reuse the target.
 /// When swizzle assignment is unavailable (WGSL backend) and the target is a reordered
 /// multi-component split (`v.zy = rhs`), the source is stored in a temporary and each
 /// target component is assigned separately (AssignNode.blood split-assign rule).
-fn graphBuildAssign(mut g: WGSLNodeGraph, target: three.nodes.Node, source: three.nodes.Node, output: str) -> str {
+fn graphBuildAssign(mut g: WGSLNodeGraph, n: three.nodes.Node, target: three.nodes.Node, source: three.nodes.Node, output: str) -> str {
     let target_type = graphNodeType(mut g, target)
+    let id = n.id
+    if id != 0u64 {
+        match g.assign_cache.lookup(id) {
+            .Some(cached) => {
+                if cached != "" { return g.builder.format(cached, target_type, output) }
+            },
+            .None => {}
+        }
+    }
     let needs_split = three.nodes.assign_target_needs_split_assign(target, g.nodeBuilder)
     if needs_split == true {
+        // Assignment targets must be built as references, never bound to a cached `let`.
+        g.no_cache_depth += 1u64
         let target_snippet = graphBuildNode(mut g, target, "")
+        g.no_cache_depth -= 1u64
         let source_snippet = graphBuildNode(mut g, source, target_type.clone())
         let nb = move g.nodeBuilder
         let source_var = nb.get_var_from_node(target, .None, target_type.clone(), false, false, .None)
@@ -1806,17 +1839,18 @@ fn graphBuildAssign(mut g: WGSLNodeGraph, target: three.nodes.Node, source: thre
             },
             _ => {}
         }
+        if id != 0u64 { g.assign_cache.insert(id, target_snippet.clone()) }
         return g.builder.format(target_snippet, target_type, output)
     }
+    // Assignment targets must be built as references, never bound to a cached `let`
+    // (`let` is immutable in WGSL; the target has to be a var/swizzle lvalue).
+    g.no_cache_depth += 1u64
     let target_snippet = graphBuildNode(mut g, target, "")
+    g.no_cache_depth -= 1u64
     let source_snippet = graphBuildNode(mut g, source, target_type.clone())
-    let source_type = graphNodeType(mut g, source)
-    let mut_snippet = "${target_snippet} = ${source_snippet}"
-    if output == "void" || source_type == "void" {
-        graphLine(mut g, mut_snippet)
-        if output != "void" { mut_snippet = target_snippet.clone() }
-    }
-    return g.builder.format(mut_snippet, target_type, output)
+    graphLine(mut g, "${target_snippet} = ${source_snippet}")
+    if id != 0u64 { g.assign_cache.insert(id, target_snippet.clone()) }
+    return g.builder.format(target_snippet, target_type, output)
 }
 
 /// `TextureNode` -> sampler + texture bindings and `textureSample*`.
