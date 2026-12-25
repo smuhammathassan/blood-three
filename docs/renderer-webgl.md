@@ -219,7 +219,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `70c5de0`)
+## Renderer status and remaining gaps (HEAD `420464a`)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is:
@@ -248,8 +248,8 @@ WebGL renderer layer is:
   `WebGLRendererPipeline_tests.blood` 27/27; audit-35 measured the renderer area at
   703 picked / 702 passed / 1 failed (only the `WGSLNodeBuilder` test).
 
-**Landed in w110 / renderer-gaps pass (`WebGLRendererPipeline.blood`,
-`WebGLRenderer.blood`, `webgl/WebGLMorphtargets.blood`, `gl/gl_stub.c`):**
+**Landed in w110 / renderer-gaps pass + w113 audit-36 fixes (`WebGLRendererPipeline.blood`,
+`WebGLRenderer.blood`, `webgl/WebGLMorphtargets.blood`, `webgl/WebGLUniforms.blood`, `gl/gl_stub.c`):**
 
 - **Unlit uniform colour space (A33-8)** — `unlitUniformColorSpace(renderer)` mirrors
   `getUnlitUniformColorSpace` (UniformsUtils.js): no render target →
@@ -342,10 +342,10 @@ WebGL renderer layer is:
   registered cube alias is flat). `registerMaterialSlot` also flattens material maps
   to a base `Texture`.
 - **`scene.environment` PMREM** — implemented for equirectangular, cube and scene
-  (`fromScene` CubeCamera capture) environments, plus `material.envMap` and
-  `backgroundBlurriness > 0` (`BackgroundBlurGenerator`) (see the dedicated section
-  below). Remaining background limit: non-blurred equirectangular `scene.background`
-  cube conversion (`CreateCube`).
+  (`fromSceneGpu` 6-face CubeCamera capture, w115) environments, plus
+  `material.envMap` and `backgroundBlurriness > 0` (`BackgroundBlurGenerator` GPU
+  path, w115), and non-blurred equirectangular `scene.background` → cube render
+  target (`CreateCube`, w117) — see the dedicated sections below.
 - **BatchedMesh** — `registerBatchedMesh` stores the batch ranges and textures, but
   batching matrix / indirect / color `DataArrayTexture` uploads are caller-supplied
   handles (`setBatchingTextures`); the port's `BatchedMesh` does not fill
@@ -479,3 +479,11 @@ Remaining gaps:
 - Only the recording GL stub (no real GL driver) has been exercised; `DataTexture` /
   `VideoTexture` upload/update paths themselves are not exercised by the background
   conversion (only their texture descriptors).
+- `BackgroundBlur` edge cases: blurred backgrounds built from DataTexture /
+  VideoTexture sources and from PMREM textures (three.js `getBlurred` skips
+  `isPMREMTexture`) keep the documented limits; background blur cache interplay with
+  `backgroundRotation` and `backgroundIntensity` changes is covered only through the
+  cache key (id / `pmremVersion` / blurriness).
+- `gl_stub.c` records uniform values and draws but returns zeros for queries (no
+  driver state); `gl_glue.js` is the real WebGL2 implementation and is not exercised
+  natively.

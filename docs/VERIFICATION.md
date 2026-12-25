@@ -2,6 +2,14 @@
 
 ## Verified sweep v2 (w114, HEAD `3610f98`)
 
+> **Read this first:** the 9 failed / 8 refused rows at `3610f98` below were transient
+> w112-webgpunodes WIP regressions (all in `WGSLNodeGraph_tests` / the
+> `WebGPUFrame` view-escape refusal). The WGSLNodeGraph follow-ups landed and the
+> renderers subtree was re-checked at `cf82aa2`: renderers **772/772**, webgpu
+> **201/201**, webgpu/nodes **55/55**, common **161/161**, webgl **232/232** — **0
+> failed / 0 refused**. The tables below are kept as recorded for `3610f98`; see
+> "Post-sweep re-check at `cf82aa2`" at the end of this section.
+
 Fresh full sweep taken 2026-12-25 in a new scratch copy of shared HEAD `3610f98` (clean
 tree), one `blood test <area>` at a time, each wrapped in `perl -e 'alarm 240; exec @ARGV'`,
 `--format=compact`. Every area ran whole-directory (including `src/nodes`, `jsm/loaders`,

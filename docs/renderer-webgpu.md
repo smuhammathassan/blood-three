@@ -305,13 +305,18 @@ recording mock device, the material graph → `buildCode` bridge, the
 setup, descriptor-builder hooks and the `writes` / `submits` recording logs.
 Verified in scratch after w109: **src/renderers/webgpu 184/184**, **common 159/159**
 (plus `WebGLRendererFramePath_tests` 4/4 and `WebGLRendererPipeline_tests` 27/27).
+Verified sweep v2 re-check at `cf82aa2`: **webgpu 201/201**, **webgpu/nodes 55/55**,
+**common 161/161**, **renderers 772/772** — 0 failed / 0 refused. The live traversal
+landed in w112/w116 (`nodes/WGSLNodeGraph.blood`); the former
+`WebGPUFrame.blood:547` `view_escapes` refusal is fixed.
 
 What actually remains:
 
-- **Real JS `wgpu_*` glue (host-side)** — the browser-side implementation of the
-  `WebGPUDeviceOps` hook table (the skeleton above is illustrative only; no `wgpu_*`
-  import layer or wasm build exists yet). Default hooks are `.None`. The mock device
-  defines the exact descriptor facts each hook must encode.
+- **Real JS `wgpu_*` glue (host-side) / real GPU driver validation** — the
+  browser-side implementation of the `WebGPUDeviceOps` hook table (the skeleton above
+  is illustrative only; no `wgpu_*` import layer or wasm build exists yet). Default
+  hooks are `.None`. The mock device defines the exact descriptor facts each hook must
+  encode; nothing has been validated against a real GPU driver yet.
 - **Live TSL node-graph traversal — implemented for the core + extended node sets; what remains**:
   `nodes/WGSLNodeGraph.blood` walks real `three.nodes.Node` graphs: assigns ids,
   counts structural usages (folded analyze pass), runs `three.nodes.node_setup`,
@@ -393,9 +398,17 @@ What actually remains:
   fields are built only where the hook table accepts them. `Renderer.setWebGPUBackend`
   takes the pipeline explicitly because Blood cannot `std.mem.replace` a struct
   containing function-pointer fields out of `Renderer`.
-- **Known failing test** — the previously failing `WGSLNodeBuilder_tests.blood`
-  texture-dimension/gather record test passes in the w109 scratch run (webgpu
-  184/184); re-check on the merged HEAD.
+- **Known failing test** — none: the previously failing `WGSLNodeBuilder_tests.blood`
+  texture-dimension/gather record test passes (w109 scratch 184/184; sweep v2
+  re-check at `cf82aa2`: webgpu 201/201, webgpu/nodes 55/55).
+- **PMREM / equirect background / background blur** — landed on the WebGL renderer
+  pipeline (`src/extras/PMREMGenerator.blood`, `BackgroundBlurGenerator.blood`,
+  `WebGLRendererPipeline.backgroundBlurEntries` / `backgroundCubeEntries`, w111/w115/
+  w117). The WebGPU/common side keeps descriptors (`common/extras/*`,
+  `CubeMaterial`) — TSL fragment graphs for the node-based generators are not
+  reconstructed; BackgroundBlur edge cases (DataTexture/VideoTexture sources, PMREM
+  backgrounds, rotation/blurriness cache interplay) are documented in
+  [renderer-webgl.md](renderer-webgl.md).
 
 ## Renderer wiring (`WebGPURenderer`)
 
