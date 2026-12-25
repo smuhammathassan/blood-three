@@ -764,3 +764,514 @@ test "WGSLNodeBuilder buildCode material and compute shaders" {
     assert b4.buildCode(false, "sig", "diag", WGSLStageInput {}, WGSLStageInput {}, v4, 1u64, 1u64, 1u64) == true
     assert b4.computeShader.contains("\n\tvar tmp : f32;\n")
 }
+
+// ---------------------------------------------------------------------------
+// Stateful node-graph walk: property names, uniform allocation, node data,
+// function codegen, format, output type and texture expression records
+// ---------------------------------------------------------------------------
+
+test "WGSLNodeBuilder getPropertyName and getDeclarationName" {
+    let b = WGSLNodeBuilder.default()
+    let varying = WGSLNodeInfo {}
+    varying.name = "vUv"
+    varying.isNodeVarying = true
+    varying.needsInterpolation = true
+    assert b.getPropertyName(varying, "vertex") == "varyings.vUv"
+    // non-vertex stages fall through to the node name
+    assert b.getPropertyName(varying, "fragment") == "vUv"
+    varying.needsInterpolation = false
+    assert b.getPropertyName(varying, "vertex") == "vUv"
+
+    let tex = WGSLNodeInfo {}
+    tex.name = "map"
+    tex.type_name = "texture"
+    tex.isNodeUniform = true
+    tex.groupName = "render"
+    assert b.getPropertyName(tex, "fragment") == "map"
+    assert b.getDeclarationName(tex) == "map"
+
+    let buf = WGSLNodeInfo {}
+    buf.name = "matrices"
+    buf.type_name = "storageBuffer"
+    buf.isNodeUniform = true
+    buf.groupName = "render"
+    assert b.getPropertyName(buf, "compute") == "matrices.value"
+    assert b.getDeclarationName(buf) == "matrices"
+
+    let structBuf = WGSLNodeInfo {}
+    structBuf.name = "data"
+    structBuf.type_name = "storageBuffer"
+    structBuf.isNodeUniform = true
+    structBuf.isStorageStructNode = true
+    assert b.getPropertyName(structBuf, "compute") == "data"
+
+    let scalar = WGSLNodeInfo {}
+    scalar.name = "cameraPosition"
+    scalar.type_name = "vec3"
+    scalar.isNodeUniform = true
+    scalar.groupName = "frame"
+    assert b.getPropertyName(scalar, "vertex") == "frame.cameraPosition"
+    // declaration name for non-buffer uniforms falls back to getPropertyName at the current stage
+    b.shaderStage = "vertex"
+    assert b.getDeclarationName(scalar) == "frame.cameraPosition"
+
+    let plain = WGSLNodeInfo {}
+    plain.name = "myNode"
+    assert b.getPropertyName(plain, "fragment") == "myNode"
+    assert b.getDeclarationName(plain) == "myNode"
+}
+
+test "WGSLNodeBuilder getUniformFromNode allocates texture sampler and buffer bindings" {
+    let b = WGSLNodeBuilder.default()
+    let t = linearTexture()
+    let node = WGSLNodeInfo {}
+    node.id = 7u64
+    node.name = "map"
+    node.type_name = "texture"
+    node.isNodeUniform = true
+    node.groupName = "render"
+    node.texture = .Some(t.clone())
+
+    let u = b.getUniformFromNode(node, "texture", "fragment", .None)
+    assert u.name == "nodeUniform0"
+    assert u.group_name == "render"
+    assert u.nodeId == 7u64
+    // binding group array: sampler then texture, visibility = GPUShaderStage.FRAGMENT (2)
+    let arr = b.getBindGroupArray("render", "fragment")
+    assert arr.len() == 2u64
+    assert arr[0].kind == "sampler"
+    assert arr[0].class_name == "NodeSampler"
+    assert arr[0].name == "nodeUniform0_sampler"
+    assert arr[0].visibility == 2u32
+    assert arr[1].kind == "texture"
+    assert arr[1].class_name == "NodeSampledTexture"
+    assert arr[1].name == "nodeUniform0"
+    assert arr[1].visibility == 2u32
+    // binding index assigned on first sight of the group
+    let idx = b.bindingsIndexes.lookup("render") ?? WGSLBindingsIndex {}
+    assert idx.binding == 0u64
+    assert idx.group == 0u64
+    // node data cache holds the NodeUniform + GPU refs
+    let data = b.getDataFromNode(7u64, "fragment")
+    assert data.hasUniformGPU == true
+    assert data.uniformGPU.len() == 2u64
+    assert data.uniformGPU[0].kind == "sampler"
+    assert data.uniformGPU[1].kind == "texture"
+    assert data.uniformGPU[1].nodeId == 7u64
+    // second call for the same node/stage returns the cached record and allocates nothing
+    let again = b.getUniformFromNode(node, "texture", "fragment", .None)
+    assert again.name == "nodeUniform0"
+    assert b.getBindGroupArray("render", "fragment").len() == 2u64
+    assert b.nextNodeUniform == 1u64
+
+    // nearest-filter texture needs no sampler: only the texture binding is pushed
+    let n = nearestTexture()
+    let lutNode = WGSLNodeInfo {}
+    lutNode.id = 8u64
+    lutNode.name = "lut"
+    lutNode.type_name = "texture"
+    lutNode.isNodeUniform = true
+    lutNode.groupName = "render"
+    lutNode.texture = .Some(n.clone())
+    let u2 = b.getUniformFromNode(lutNode, "texture", "fragment", .Some("lut"))
+    assert u2.name == "lut"
+    let arr2 = b.getBindGroupArray("render", "fragment")
+    assert arr2.len() == 3u64
+    assert arr2[2].kind == "texture"
+    assert arr2[2].name == "lut"
+    assert b.getDataFromNode(8u64, "fragment").uniformGPU.len() == 1u64
+
+    // cube texture -> NodeSampledCubeTexture, compute visibility (4)
+    let cube = linearTexture()
+    cube.isCubeTexture = true
+    let cubeNode = WGSLNodeInfo {}
+    cubeNode.id = 9u64
+    cubeNode.name = "env"
+    cubeNode.type_name = "cubeTexture"
+    cubeNode.isNodeUniform = true
+    cubeNode.groupName = "render"
+    cubeNode.texture = .Some(cube.clone())
+    let u3 = b.getUniformFromNode(cubeNode, "cubeTexture", "compute", .None)
+    assert u3.name == "nodeUniform1"
+    let carr = b.getBindGroupArray("render", "compute")
+    assert carr.len() == 2u64
+    assert carr[1].class_name == "NodeSampledCubeTexture"
+    assert carr[1].visibility == 4u32
+    // same group, another stage: separate binding array, same group index
+    assert (b.bindingsIndexes.lookup("render") ?? WGSLBindingsIndex {}).group == 0u64
+    assert b.bindingsIndexes.len() == 1u64
+
+    // 3D + storage texture (store/mipLevel/access)
+    let vol = linearTexture()
+    vol.is3DTexture = true
+    let volNode = WGSLNodeInfo {}
+    volNode.id = 10u64
+    volNode.name = "volume"
+    volNode.type_name = "texture"
+    volNode.isNodeUniform = true
+    volNode.groupName = "render"
+    volNode.texture = .Some(vol.clone())
+    let u4 = b.getUniformFromNode(volNode, "texture", "fragment", .None)
+    assert u4.name == "nodeUniform2"
+    let arr3 = b.getBindGroupArray("render", "fragment")
+    assert arr3[4].class_name == "NodeSampledTexture3D"
+
+    let st = linearTexture()
+    st.isStorageTextureNode = true
+    st.storageFormat = "rgba8unorm"
+    st.access = three.nodes.NodeAccess.READ_WRITE
+    let stNode = WGSLNodeInfo {}
+    stNode.id = 11u64
+    stNode.name = "outTex"
+    stNode.type_name = "storageTexture"
+    stNode.isNodeUniform = true
+    stNode.groupName = "compute"
+    stNode.isStorageTextureNode = true
+    stNode.mipLevel = 2u64
+    stNode.texture = .Some(st.clone())
+    let _ = b.getUniformFromNode(stNode, "storageTexture", "compute", .None)
+    let stData = b.getDataFromNode(11u64, "compute")
+    assert stData.uniformGPU.len() == 1u64
+    assert stData.uniformGPU[0].store == true
+    assert stData.uniformGPU[0].mipLevel == 2u64
+    // compute stage access is the node access itself
+    assert stData.uniformGPU[0].access == three.nodes.NodeAccess.READ_WRITE
+    // compute group got a new group index (1)
+    let cidx = b.bindingsIndexes.lookup("compute") ?? WGSLBindingsIndex {}
+    assert cidx.group == 1u64
+    assert cidx.binding == 0u64
+
+    // uniform buffer / storage buffer
+    let ubuf = WGSLBufferBindingInfo { buffer_type: "mat4", bufferCount: 0, isStorageBufferNode: false, isStorageStructNode: false, isAtomic: false, access: "readOnly" }
+    let bufNode = WGSLNodeInfo {}
+    bufNode.id = 12u64
+    bufNode.name = "matrices"
+    bufNode.type_name = "buffer"
+    bufNode.isNodeUniform = true
+    bufNode.groupName = "object"
+    bufNode.buffer = .Some(ubuf.clone())
+    let u5 = b.getUniformFromNode(bufNode, "buffer", "vertex", .None)
+    assert u5.name == "nodeUniform4"
+    let oarr = b.getBindGroupArray("object", "vertex")
+    assert oarr.len() == 1u64
+    assert oarr[0].kind == "uniformBuffer"
+    assert oarr[0].class_name == "NodeUniformBuffer"
+    assert oarr[0].visibility == 1u32
+    let sdata = b.getDataFromNode(12u64, "vertex")
+    assert sdata.uniformGPU[0].kind == "uniformBuffer"
+
+    let sbuf = WGSLBufferBindingInfo { buffer_type: "float", bufferCount: 0, isStorageBufferNode: true, isStorageStructNode: false, isAtomic: false, access: three.nodes.NodeAccess.READ_WRITE }
+    let sbNode = WGSLNodeInfo {}
+    sbNode.id = 13u64
+    sbNode.name = "data"
+    sbNode.type_name = "storageBuffer"
+    sbNode.isNodeUniform = true
+    sbNode.groupName = "object"
+    sbNode.buffer = .Some(sbuf.clone())
+    let _ = b.getUniformFromNode(sbNode, "storageBuffer", "compute", .None)
+    let sbArr = b.getBindGroupArray("object", "compute")
+    assert sbArr[0].kind == "storageBuffer"
+    assert sbArr[0].class_name == "NodeStorageBuffer"
+    assert sbArr[0].visibility == 4u32
+    // same group index across stages ('object' was assigned 2)
+    assert (b.bindingsIndexes.lookup("object") ?? WGSLBindingsIndex {}).group == 2u64
+
+    // parameter nodes short-circuit without allocating
+    let param = WGSLNodeInfo {}
+    param.id = 14u64
+    param.name = "p"
+    param.type_name = "float"
+    param.isNodeUniform = true
+    param.isParameterNode = true
+    let p = b.getUniformFromNode(param, "float", "fragment", .None)
+    assert p.name == "p"
+    assert b.getDataFromNode(14u64, "fragment").hasUniformGPU == false
+}
+
+test "WGSLNodeBuilder getUniformFromNode uniform groups" {
+    let b = WGSLNodeBuilder.default()
+    let cam = WGSLNodeInfo {}
+    cam.id = 20u64
+    cam.name = "cameraPosition"
+    cam.type_name = "vec3"
+    cam.isNodeUniform = true
+    cam.groupName = "frame"
+    let u = b.getUniformFromNode(cam, "vec3", "fragment", .None)
+    assert u.name == "nodeUniform0"
+    assert b.uniformGroups.contains("frame")
+    let group = b.uniformGroups.lookup("frame") ?? WGSLUniformGroup {}
+    assert group.members.len() == 1u64
+    assert group.members[0].name == "nodeUniform0"
+    assert group.members[0].type_name == "vec3"
+    // one uniformsGroup binding entry per stage with visibility VERTEX|FRAGMENT|COMPUTE (7)
+    let arr = b.getBindGroupArray("frame", "fragment")
+    assert arr.len() == 1u64
+    assert arr[0].kind == "uniformsGroup"
+    assert arr[0].class_name == "NodeUniformsGroup"
+    assert arr[0].visibility == 7u32
+    let data = b.getDataFromNode(20u64, "fragment")
+    assert data.uniformGPU.len() == 1u64
+    assert data.uniformGPU[0].kind == "uniformsGroup"
+    assert data.uniformGPU[0].class_name == "Vector3NodeUniform"
+
+    // another uniform in the same group joins the UBO without a second binding
+    let ortho = WGSLNodeInfo {}
+    ortho.id = 21u64
+    ortho.name = "isOrthographic"
+    ortho.type_name = "bool"
+    ortho.isNodeUniform = true
+    ortho.groupName = "frame"
+    let u2 = b.getUniformFromNode(ortho, "bool", "fragment", .None)
+    assert u2.name == "nodeUniform1"
+    let group2 = b.uniformGroups.lookup("frame") ?? WGSLUniformGroup {}
+    assert group2.members.len() == 2u64
+    assert group2.members[1].name == "nodeUniform1"
+    assert b.getBindGroupArray("frame", "fragment").len() == 1u64
+    assert b.getDataFromNode(21u64, "fragment").uniformGPU[0].class_name == "NumberNodeUniform"
+    // another stage gets its own uniformsGroup binding entry
+    let _ = b.getUniformFromNode(cam, "vec3", "vertex", .None)
+    let varr = b.getBindGroupArray("frame", "vertex")
+    assert varr.len() == 1u64
+    assert varr[0].kind == "uniformsGroup"
+    // another stage allocates its own NodeUniform name (nodeUniform2) which joins the
+    // group once; the stage-local cache does not re-add it on a repeat call
+    let vgroup = b.uniformGroups.lookup("frame") ?? WGSLUniformGroup {}
+    assert vgroup.members.len() == 3u64
+    assert vgroup.members[2].name == "nodeUniform2"
+    let _ = b.getUniformFromNode(cam, "vec3", "vertex", .None)
+    assert (b.uniformGroups.lookup("frame") ?? WGSLUniformGroup {}).members.len() == 3u64
+
+    // the emitted UBO struct binding matches the group members
+    let uniforms: Vec<WGSLUniform> = Vec.new()
+    uniforms.push(WGSLUniform { name: "nodeUniform0", type_name: "vec3", group_name: "frame" })
+    uniforms.push(WGSLUniform { name: "nodeUniform1", type_name: "bool", group_name: "frame" })
+    let out = b.getUniforms("fragment", uniforms)
+    assert out.contains("struct frameStruct {\n\tnodeUniform0 : vec3<f32>,\n\tnodeUniform1 : bool,\n\tnodeUniform2 : vec3<f32>\n};")
+    assert out.contains("@binding( 0 ) @group( 0 )\nvar<uniform> frame : frameStruct;")
+    // material / uniform type class mapping
+    assert b.getNodeUniform("float") == .Some("NumberNodeUniform")
+    assert b.getNodeUniform("uvec4") == .Some("Vector4NodeUniform")
+    assert b.getNodeUniform("color") == .Some("ColorNodeUniform")
+    assert b.getNodeUniform("mat3") == .Some("Matrix3NodeUniform")
+    assert b.getNodeUniform("sampler").is_none()
+}
+
+test "WGSLNodeBuilder flowShaderNode and buildFunctionCode with cache" {
+    let b = WGSLNodeBuilder.default()
+    let layout = WGSLFunctionLayout {}
+    layout.name = "blendColor"
+    layout.type_name = "vec4"
+    layout.inputs.push(WGSLFunctionInput { name: "map", type_name: "texture", isTexture: true, nodeId: 31u64 })
+    layout.inputs.push(WGSLFunctionInput { name: "scale", type_name: "float" })
+    let flow = WGSLFunctionFlow {}
+    flow.vars = "\tvar tmp : f32;"
+    flow.code = "\tlet c = textureSample( map, map_sampler, vec2<f32>( 0.0 ) );"
+    flow.result = "vec4<f32>( c.rgb * scale, 1.0 )"
+    flow.pure = true
+    let shaderNode = WGSLFunctionNode { id: 99u64, layout: layout.clone(), flow: flow.clone() }
+    let fd = b.flowShaderNode(shaderNode)
+    assert fd.parameters.len() == 3u64
+    assert fd.parameters[0].name == "map"
+    assert fd.parameters[0].type_name == "texture"
+    assert fd.parameters[1].name == "map_sampler"
+    assert fd.parameters[1].type_name == "sampler"
+    assert fd.parameters[2].name == "scale"
+    assert fd.parameters[2].type_name == "float"
+    assert fd.result == "vec4<f32>( c.rgb * scale, 1.0 )"
+    assert fd.pure == true
+    // texture inputs register their sampler node
+    assert b.samplerNodes.contains(31u64)
+    assert b.errors.len() == 0u64
+
+    let code = b.buildFunctionCode(shaderNode)
+    assert code.starts_with("fn blendColor( map : texture_2d<f32>, map_sampler : sampler, scale : f32 ) -> vec4<f32> {\n")
+    assert code.contains("\tvar tmp : f32;")
+    assert code.contains("\tlet c = textureSample( map, map_sampler, vec2<f32>( 0.0 ) );")
+    assert code.contains("\treturn vec4<f32>( c.rgb * scale, 1.0 );\n")
+    assert code.ends_with("\n}\n")
+    // cached by shader node id
+    let code2 = b.buildFunctionCode(shaderNode)
+    assert code2 == code
+    assert b.wgslCodeCache.len() == 1u64
+    assert (b.wgslCodeCache.lookup(99u64) ?? "") == code
+
+    // a void function has no return statement
+    let voidLayout = WGSLFunctionLayout {}
+    voidLayout.name = "doThing"
+    voidLayout.type_name = "void"
+    let voidFlow = WGSLFunctionFlow {}
+    voidFlow.code = "\tlet x = 1;"
+    let voidNode = WGSLFunctionNode { id: 100u64, layout: voidLayout.clone(), flow: voidFlow.clone() }
+    let voidCode = b.buildFunctionCode(voidNode)
+    assert voidCode.starts_with("fn doThing(  ) -> void {\n")
+    assert voidCode.contains("return") == false
+    assert b.wgslCodeCache.len() == 2u64
+
+    // unfilterable texture input logs an error and still registers a sampler
+    let badLayout = WGSLFunctionLayout {}
+    badLayout.name = "sampleBad"
+    badLayout.type_name = "vec4"
+    badLayout.inputs.push(WGSLFunctionInput { name: "intTex", type_name: "texture", isTexture: true, nodeId: 32u64, unfilterable: true })
+    let badNode = WGSLFunctionNode { id: 101u64, layout: badLayout.clone(), flow: WGSLFunctionFlow {} }
+    let badCode = b.buildFunctionCode(badNode)
+    assert badCode.contains("fn sampleBad( intTex : texture_2d<f32>, intTex_sampler : sampler ) -> vec4<f32>")
+    assert b.errors.len() == 1u64
+    assert b.errors[0].contains("The texture passed to 'intTex' must have a filterable format")
+    assert b.samplerNodes.contains(32u64)
+}
+
+test "WGSLNodeBuilder format, signature and output type" {
+    let b = WGSLNodeBuilder.default()
+    assert b.format("x", "float", "vec3") == "vec3<f32>( x )"
+    assert b.format("uv", "vec2", "vec4") == "vec4<f32>( vec3<f32>( uv, 0.0 ), 1.0 )"
+    assert b.format("c", "vec3", "vec4") == "vec4<f32>( c, 1.0 )"
+    assert b.format("v", "vec2", "vec3") == "vec3<f32>( v, 0.0 )"
+    assert b.format("c", "vec4", "vec3") == "c.xyz"
+    assert b.format("v", "vec4", "vec2") == "v.xy"
+    assert b.format("v", "vec4", "float") == "v.x"
+    assert b.format("c", "vec4", "bool") == "bool( all( c ) )"
+    assert b.format("i", "int", "float") == "f32( i )"
+    assert b.format("i", "int", "vec2") == "vec2<f32>( f32( i ) )"
+    assert b.format("m", "mat4", "mat3") == "mat3x3<f32>( m[ 0 ].xyz, m[ 1 ].xyz, m[ 2 ].xyz )"
+    assert b.format("m", "mat3", "mat2") == "mat2x2<f32>( m[ 0 ].xy, m[ 1 ].xy )"
+    // identity / references / matrices are returned unchanged
+    assert b.format("x", "float", "float") == "x"
+    assert b.format("map", "texture", "vec4") == "map"
+    assert b.format("m", "mat4", "mat4") == "m"
+    assert b.format("s", "sampler", "sampler") == "s"
+
+    assert b.getVectorType("color") == "vec3"
+    assert b.getVectorType("texture") == "vec4"
+    assert b.getTypeLength("vec3") == 3u64
+    assert b.getTypeLength("mat4") == 16u64
+    assert b.getComponentType("ivec2") == "int"
+    assert b.getComponentType("bvec4") == "bool"
+    assert b.getTypeFromLength(3u64, "float") == "vec3"
+    assert b.getTypeFromLength(2u64, "int") == "ivec2"
+    assert b.isReference("texture") == true
+    assert b.isReference("vec4") == false
+
+    assert getSignature() == "// Three.js r189dev - Node System\n"
+    assert b.getOutputType(0u64, false, Vec.new()) == "vec4"
+    let targets: Vec<WGSLOutputTargetInfo> = Vec.new()
+    targets.push(WGSLOutputTargetInfo { format: three.constants.RGBAFormat, type_: three.constants.UnsignedByteType, isDepthTexture: false })
+    targets.push(WGSLOutputTargetInfo { format: three.constants.RGFormat, type_: three.constants.HalfFloatType, isDepthTexture: false })
+    targets.push(WGSLOutputTargetInfo { format: three.constants.RedFormat, type_: three.constants.UnsignedIntType, isDepthTexture: false })
+    targets.push(WGSLOutputTargetInfo { format: three.constants.RGBAFormat, type_: three.constants.FloatType, isDepthTexture: true })
+    assert b.getOutputType(0u64, true, targets.clone()) == "vec4"
+    assert b.getOutputType(1u64, true, targets.clone()) == "vec2"
+    assert b.getOutputType(2u64, true, targets.clone()) == "uint"
+    assert b.getOutputType(3u64, true, targets.clone()) == "float"
+    // out-of-range index falls back to vec4
+    assert b.getOutputType(9u64, true, targets.clone()) == "vec4"
+    assert textureType(three.constants.RGBFormat, three.constants.IntType, false) == "ivec3"
+    assert b.getTextureType(WGSLOutputTargetInfo { format: three.constants.AlphaFormat, type_: three.constants.FloatType, isDepthTexture: false }) == "float"
+}
+
+test "WGSLNodeBuilder texture dimension and gather VarNode/ExpressionNode records" {
+    let b = WGSLNodeBuilder.default()
+    let t = linearTexture()
+    let expr = b.generateTextureDimensionNode(5u64, "fragment", t, "tex", "0u")
+    assert expr.isVar == true
+    assert expr.varName == "nodeVar0"
+    assert expr.snippet == "textureDimensions( tex, u32( 0u ) )"
+    assert expr.type_name == "vec2<u32>"
+    assert expr.declaration == "var nodeVar0 : vec2<u32>;"
+    assert expr.assignment == "nodeVar0 = textureDimensions( tex, u32( 0u ) );"
+    assert b.nodeVars.len() == 1u64
+    assert b.nodeVars[0].name == "nodeVar0"
+    assert b.textureFlow.len() == 1u64
+    assert b.textureFlow[0] == "nodeVar0 = textureDimensions( tex, u32( 0u ) );"
+    // built value is the variable name; cached per node/stage/property/level
+    assert b.buildTextureExpr(expr) == "nodeVar0"
+    assert b.generateTextureDimensionBuilt(5u64, "fragment", t, "tex", "0u") == "nodeVar0"
+    assert b.nodeVars.len() == 1u64
+    // different level allocates a second var
+    assert b.generateTextureDimensionBuilt(5u64, "fragment", t, "tex", "1u") == "nodeVar1"
+    assert b.nodeVars.len() == 2u64
+    // node data records the dimension snippet and the cube face count (unbuilt VarNode)
+    let data = b.getDataFromNode(5u64, "fragment")
+    assert data.dimensionsSnippet.contains("tex:0u")
+    assert data.cubeFaceCount.is_some() == false
+    // 3D + cube textures record arrayLayerCount / cubeFaceCount VarNode records
+    let t3 = linearTexture()
+    t3.is3DTexture = true
+    let e3 = b.generateTextureDimensionNode(6u64, "compute", t3, "vol", "")
+    assert e3.snippet == "textureDimensions( vol )"
+    assert e3.type_name == "vec3<u32>"
+    let d3 = b.getDataFromNode(6u64, "compute")
+    assert d3.arrayLayerCount.is_some()
+    let layerExpr = d3.arrayLayerCount ?? WGSLTextureExpr {}
+    assert layerExpr.isVar == true
+    assert layerExpr.snippet == "textureNumLayers(vol)"
+    assert layerExpr.type_name == "u32"
+    // unbuilt VarNode allocates its var on first build
+    assert layerExpr.varName == ""
+    assert b.buildTextureExpr(layerExpr) == "nodeVar3"
+    assert b.nodeVars.len() == 4u64
+    assert b.textureFlow[3] == "nodeVar3 = textureNumLayers(vol);"
+    let cube = linearTexture()
+    cube.isCubeTexture = true
+    let _ = b.generateTextureDimensionNode(7u64, "fragment", cube, "env", "0u")
+    let cface = b.getDataFromNode(7u64, "fragment").cubeFaceCount ?? WGSLTextureExpr {}
+    assert cface.snippet == "6u"
+    assert cface.type_name == "u32"
+    assert b.buildTextureExpr(cface) == "nodeVar5"
+
+    // non-MSAA gather is a plain ExpressionNode (no new vars)
+    let before = b.nodeVars.len()
+    let gatherExpr = b.generateTextureGatherExpr(5u64, "fragment", t, "tex", "uv", "2", .None, .None)
+    assert gatherExpr.isVar == false
+    assert gatherExpr.snippet == "textureGather( 2, tex, tex_sampler, uv )"
+    assert b.nodeVars.len() == before
+    // MSAA gather: dimension VarNode + coord VarNode (ivec2) referenced by the four loads
+    let b2 = WGSLNodeBuilder.default()
+    let ms = linearTexture()
+    ms.primarySamples = 4.0
+    let msExpr = b2.generateTextureGatherExpr(8u64, "fragment", ms, "ms", "uv", "1", .Some("layer"), .Some("off"))
+    assert msExpr.isVar == false
+    assert msExpr.snippet.contains("vec4<f32>( textureLoad( ms,")
+    assert msExpr.snippet.contains("nodeVar1 + vec2<i32>( 0, 1 )")
+    assert msExpr.snippet.contains("nodeVar1 + vec2<i32>( 1, 1 )")
+    assert msExpr.snippet.contains("nodeVar1 + vec2<i32>( 1, 0 )")
+    assert msExpr.snippet.contains("nodeVar1 + vec2<i32>( 0, 0 )")
+    assert msExpr.snippet.contains("off") == false
+    assert msExpr.snippet.contains("[ 1 ]")
+    assert b2.nodeVars.len() == 2u64
+    assert b2.nodeVars[0].type_name == "vec2<u32>"
+    assert b2.nodeVars[1].type_name == "ivec2"
+    assert b2.textureFlow.len() == 2u64
+    assert b2.textureFlow[0].contains("nodeVar0 = textureDimensions( ms, u32( 0u ) );")
+    assert b2.textureFlow[1].contains("nodeVar1 = vec2<i32>( floor( uv * vec2<f32>( nodeVar0 ) - 0.5 ) ) + off;")
+    // built form on a fresh builder equals the expression snippet
+    let b3 = WGSLNodeBuilder.default()
+    assert b3.generateTextureGatherBuilt(8u64, "fragment", ms, "ms", "uv", "1", .Some("layer"), .Some("off")) == msExpr.snippet
+    assert b3.nodeVars.len() == 2u64
+}
+
+test "WGSLNodeBuilder buildCode formats fragment output and injects generated vars/flow" {
+    let b = WGSLNodeBuilder.default()
+    // simulate codegen that allocated a texture-dimension VarNode before buildCode
+    let t = linearTexture()
+    let _ = b.generateTextureDimensionBuilt(1u64, "fragment", t, "tex", "0u")
+    let fs = WGSLStageInput {}
+    fs.flow = "let c = tex;"
+    fs.result = "c"
+    fs.resultType = "vec3"
+    fs.outputType = "vec4"
+    fs.codes = "// extra codes"
+    assert b.buildCode(true, "// sig", "// diag", WGSLStageInput {}, fs, WGSLStageInput {}, 1u64, 1u64, 1u64) == true
+    // vec3 -> vec4 conversion on the fragment output
+    assert b.fragmentShader.contains("output.color = vec4<f32>( c, 1.0 );")
+    // generated node var declaration + flow assignment are present
+    assert b.fragmentShader.contains("var<private> nodeVar0 : vec2<u32>;")
+    assert b.fragmentShader.contains("// extra codes\nnodeVar0 = textureDimensions( tex, u32( 0u ) );")
+    // without resultType the result is assigned as-is
+    let b2 = WGSLNodeBuilder.default()
+    let fs2 = WGSLStageInput {}
+    fs2.result = "c"
+    fs2.outputType = "vec4"
+    assert b2.buildCode(true, "sig", "diag", WGSLStageInput {}, fs2, WGSLStageInput {}, 1u64, 1u64, 1u64) == true
+    assert b2.fragmentShader.contains("output.color = c;")
+    assert b2.fragmentShader.contains("nodeVar0") == false
+}
