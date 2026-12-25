@@ -802,3 +802,102 @@ total: 85 executed, 85 passed, 0 failed
   pass would avoid the second keyword search per facet.
 - **TIFF**: only uncompressed RGB was benchmarked; LZW/PackBits/CCITT/YCbCr paths were
   not profiled this round.
+
+## Round 8 — loader/XML/JSON hot paths (w125-perf8)
+
+Baseline = shared repo at start of round (first `blood run --release bench_loaders.main`);
+after = scratch copy with the changes below (final run; machine load varied, so allocs/bytes
+are the deterministic numbers and checksums matched on every row).
+
+### Changes
+1. **`OBJLoader.blood`** — removed whole-`ObjObject` clones from `obj_finalize`,
+   `obj_start_object`, `obj_start_material`, `obj_current_material` and the `s` line
+   (mutates `state.objects[idx]` in place); `l`/`p` lines use the token scanner
+   (`obj_add_line_scan`, `obj_add_point_scan`) instead of `split_ws`/`split_char`;
+   no text copy when the input has no CRLF or line continuation; final geometry
+   buffers move their arrays into `BufferAttribute` instead of cloning them.
+2. **`XmlValue.blood`** — added borrowed/index helpers `attr_view`, `has_attr`
+   (view-based), `first_named_index`, `named_count`, `named_child_index`;
+   `text_content` fast-path for a single text child.
+3. **`ColladaParser.blood`** — hot-path parsers (asset, source, vertices, primitive,
+   geometry, effect_param, effect, material, node, visual_scene, `parse_collada_root`)
+   iterate child indices and pattern-match `xml.children[i] is .Element(child)` instead
+   of cloning subtrees via `child_elements`/`children_named`/`first_named`;
+   `collada_attr` uses `attr_view`.
+4. **`ColladaLoader.blood`** — removed redundant `.clone()` arguments (`doc`, `prim`,
+   `g.sources`, `g.vertices`, `prim.inputs`, `ig.materials`, …); `collada_find_*` use
+   `get_view` + `to_owned` instead of contains + `get_cloned`; scene build no longer
+   clones the `ColladaDocument` into `ColladaScene` or the scene tree for
+   `collect_bones`/`assign_skeletons`/`collect_registry` (recurses in place/borrowed).
+5. **`GLTFLoader.blood`** — JSON moved into `GLTFParser.json` (no parser-state clone);
+   `GLTFResult.json` moves out of the parser at the end (no second JSON clone).
+6. **`PLYLoader.blood`** — `ply_get_desc` uses `ply_find_prop3/4` (no `ply_names3/4`
+   `Vec<str>` allocations); `parse_text` passes the body view without copying;
+   `parse` decodes ASCII with `std.text.from_utf8_slice`.
+7. **`VTKLoader.blood`** — XML `parse_xml_vtk` uses child-index loops + `attr_view`
+   (no `children_named`/`first_named` subtree clones, no `appended_offsets.clone()`);
+   `vtk_xml_values` truncates and moves the parsed `Vec<f64>` instead of copying it
+   (float arrays), final geometry buffers moved.
+8. **`LDrawLoader.blood`** — `parse_ldraw_text` only builds a CRLF-normalized copy when
+   `\r\n` is present (no whole-text copy otherwise; `ldraw_parse_lines` takes a view);
+   subobject filename built in one pass with the `s/`→`parts/`, `48/`→`p/` prefix.
+
+### loaders_bench — before → after (paired runs, ns/op)
+
+| benchmark | before median / best | after median / best | allocs/op before → after | bytes/op before → after |
+|---|---:|---:|---:|---:|
+| OBJLoader.parse (400v/900f ascii) | 630 126 / 609 916 | 420 907 / 396 948 | 996 → 983 | **1 243 630 → 659 302** |
+| PLYLoader.parse (ascii 400v/380f) | 188 240 / 185 327 | 155 634 / 139 932 | **502 → 477** | **180 932 → 162 044** |
+| PLYLoader.parse (binary 400v/380f) | 94 994 / 94 206 | 105 587 / 86 332* | **517 → 493** | **166 098 → 163 602** |
+| STLLoader.parse (ascii 300 facets) | 244 501 / 241 821 | 216 961 / 207 822 | 32 → 32 | 222 059 → 222 059 |
+| STLLoader.parse (binary 300 facets) | 10 094 / 9 360 | 7 537 / 7 371 | 8 → 8 | 67 465 → 67 465 |
+| VTKLoader.parse (legacy ascii 400v/380p) | 107 500 / 94 171 | 69 751 / 69 425 | 171 → 171 | 168 195 → 168 195 |
+| VTKLoader.parse (XML ascii 400v/380p) | 168 124 / 148 586 | 77 378 / 76 444 | **645 → 517** | **525 805 → 266 284** |
+| TIFFLoader.parse (64x64 RGB uncompressed) | 27 846 / 24 356 | 15 732 / 15 561 | 4 → 4 | 28 818 → 28 818 |
+| GLTFLoader.parse_text (inline triangle) | 71 813 / 64 725 | 36 080 / 35 792 | **536 → 370** | **327 304 → 296 568** |
+| ColladaLoader.parse (sample scene) | 144 517 / 130 758 | 32 362 / 32 146 | **1 779 → 385** | **472 219 → 132 235** |
+| LDraw parse_ldraw_text (400 faces) | 287 299 / 247 583 | 221 086 / 214 544 | **1 824 → 1 621** | **438 360 → 333 466** |
+
+\* noisy row. STL (both), TIFF and VTK legacy were not changed this round; their timings
+moved with machine load (measured on a quieter machine than the round-8 baseline).
+
+Speed-ups (deterministic/alloc evidence where timing was noisy): Collada **4.1×** time,
+**4.6× fewer allocs**, **3.6× fewer bytes**; VTK XML **2.0×** time, bytes **2.0× fewer**;
+GLTF **1.8×** time, allocs 1.45× fewer, bytes 1.10× fewer; OBJ **1.5×** time and bytes
+**1.9× fewer** (whole-object clones and final buffer copies gone); PLY allocs 5% fewer;
+LDraw bytes 1.3× fewer, allocs 11% fewer.
+
+### Tests (scratch copy of current shared repo + optimized files)
+
+```
+blood test src/examples/jsm/loaders/Parsers_tests.blood      9/9 passed
+blood test src/examples/jsm/loaders/TIFFLoader_tests.blood   13/13 passed
+blood test src/examples/jsm/loaders/VTKLoader_tests.blood    7/7 passed
+blood test src/examples/jsm/loaders/GLTFLoader_tests.blood   18/18 passed
+blood test src/examples/jsm/loaders/ColladaLoader_tests.blood 8/8 passed
+blood test src/examples/jsm/loaders/LDrawLoader_tests.blood  9/9 passed
+blood test src/examples/jsm/loaders/BasicLoaders_tests.blood 7/7 passed
+blood test src/examples/jsm/loaders/SmallLoaders_tests.blood 5/5 passed
+blood test src/examples/jsm/loaders/LoaderUtil_tests.blood   1/1 passed
+blood test src/examples/jsm/loaders/XmlValue_tests.blood     4/4 passed
+blood test src/loaders/JsonValue_tests.blood                 4/4 passed
+total: 85 executed, 85 passed, 0 failed
+```
+
+### Remaining ideas
+- **Collada**: cold parsers (`camera`, `light`, `skin`, `morph`, `controller`, `animation`,
+  `clip`) still use `child_elements`/`children_named`; `collada_parse_animation_channel`
+  and `collada_build_animation` clone maps/arrays (`doc` is now borrowed); `XmlElement`
+  itself still allocates a `Vec` per element/attr and clones text/attr strings.
+- **GLTF**: `gl_arr_at` still clones whole arrays before `gl_at` clones elements; `gl_at`
+  callers in `gl_load_mesh`/`gl_load_nodes` re-query the same arrays; `p.bin` is cloned
+  into parser state and result.
+- **PLY**: attribute output still goes through an `f64` intermediate before conversion to
+  the typed `BufferAttribute` array; binary/ascii element parse keeps `PlyValues` maps.
+- **LDraw**: `LineParser.new` still clones the line (public API); ~1.6k allocs/op are the
+  per-face `vertices`/`normals` `Vec`s and per-line color/filename strings.
+- **STL ascii**: facets still scanned twice (normal then vertices); a single token pass
+  could fuse them. `parse_float` (`std.num.parse_f64`) is the shared hot spot for
+  STL/OBJ/PLY/VTK/LDraw.
+- **VTK XML**: DOM construction (`parse_xml` with text nodes for every DataArray) is the
+  remaining cost; streaming DataArray text directly from the XML bytes would skip it.
