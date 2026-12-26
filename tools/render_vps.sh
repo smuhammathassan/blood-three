@@ -58,6 +58,7 @@ STUB=0
 ENCODE=0
 FPS=${FPS:-24}
 REBUILD=0
+LTO=${RENDER_ORBIT_LTO:-off}
 SHARD=""
 BIN_ARG=""
 BIN=${RENDER_ORBIT_BIN:-$ROOT/build/render_orbit}
@@ -86,6 +87,7 @@ Flags:
   --threads N          LP_NUM_THREADS (default nproc; cap at 8)
   --bin PATH           use this prebuilt binary as-is: never builds; error if missing/not executable
   --rebuild            force a rebuild of the bench binary (ignored with --bin)
+  --lto off|thin|full  LTO mode for blood build (RENDER_ORBIT_LTO, default: off)
   --stub               force the recording stub (front-end only, no PPMs, exit 0)
                        (THREE_GL_BACKEND=stub in the environment does the same)
   --encode             after rendering, encode the expected frames [start,end) to <out>.mp4 via ffmpeg
@@ -111,6 +113,7 @@ while [ $# -gt 0 ]; do
     --threads) THREADS=${2:?--threads needs a number}; shift 2 ;;
     --bin) BIN_ARG=${2:?--bin needs a path}; shift 2 ;;
     --rebuild) REBUILD=1; shift ;;
+    --lto) LTO=${2:?--lto needs off|thin|full}; shift 2 ;;
     --stub) STUB=1; shift ;;
     --encode) ENCODE=1; shift ;;
     --ffmpeg) ENCODE=print; shift ;;
@@ -204,9 +207,19 @@ else
     fi
     [ -f "$SRC" ] || die "bench source not found: $SRC (run this script from a checkout of the repo)"
     mkdir -p "$(dirname "$BIN")"
-    note "building $BIN (blood build --release bench_render_orbit.main) ..."
-    t_build0=$(date +%s 2>/dev/null || echo 0)
-    "$BLOOD" build --release bench_render_orbit.main -o "$BIN"
+    case "$LTO" in
+      off|thin|full) ;;
+      *) die "--lto must be off, thin, or full (got '$LTO')" ;;
+    esac
+    if [ "$LTO" = "off" ]; then
+      note "building $BIN (blood build --release bench_render_orbit.main) ..."
+      t_build0=$(date +%s 2>/dev/null || echo 0)
+      "$BLOOD" build --release bench_render_orbit.main -o "$BIN"
+    else
+      note "building $BIN (blood build --release --lto=$LTO bench_render_orbit.main) ..."
+      t_build0=$(date +%s 2>/dev/null || echo 0)
+      "$BLOOD" build --release --lto="$LTO" bench_render_orbit.main -o "$BIN"
+    fi
     t_build1=$(date +%s 2>/dev/null || echo 0)
     note "build done in $((t_build1 - t_build0)) s"
   fi

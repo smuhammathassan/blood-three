@@ -752,6 +752,13 @@ pub struct RendererPipeline {
     // Backend-resource references per render object registered with `registerWebGPUDrawable`
     // (`WebGPUBackend.resolveRenderObject` turns them into the GPU-side draw record).
     pub webgpuDrawables: std.Map<u64, three.renderers.webgpu.WebGPUDrawable> = std.Map.new()
+    // Optional pre-populated BundleRefs keyed by bundleGroup_id (used by `_renderScene`
+    // when `renderList.bundles` references a bundle group).
+    pub bundleRefs: std.Map<u64, BundleRef> = std.Map.new()
+    // Optional bundle group ids pushed by `projectDefault` into `renderList.bundles`.
+    pub projectBundles: Vec<u64> = Vec.new()
+    // Fast lookup `(object_id << 24) ^ material_id -> render_object_id` for `defaultGetRenderObject`.
+    pub drawableByObjMat: std.Map<u64, u64> = std.Map.new()
     // Default drawing pipeline / project sources (used when `hooks.drawingPipelineProject` is None).
     pub drawingPipeline: StandardDrawingPipeline = StandardDrawingPipeline.new()
     pub sceneRoots: std.Map<u64, ProjectObject> = std.Map.new()
@@ -858,10 +865,19 @@ pub fn RendererPipeline.attachWebGPUBackend(mut p: RendererPipeline, move b: thr
 }
 
 /// Registers the GPU-resource references of a render object for the WebGPU draw path.
-/// `backend_draw` resolves them through `WebGPUBackend.resolveRenderObject` and calls
-/// `WebGPUBackend.draw(ro, info)`; `drawCount` / `lastDrawQuery.drew` follow the draw token.
+/// `backend_draw` resolves them through `WebGPUBackend.drawDrawable` / `draw`;
+/// `drawCount` / `lastDrawQuery.drew` follow the draw token.
 pub fn RendererPipeline.registerWebGPUDrawable(mut p: RendererPipeline, render_object_id: u64, move d: three.renderers.webgpu.WebGPUDrawable) {
     p.webgpuDrawables.insert(render_object_id, move d)
+}
+
+/// Registers a `BundleRef` (its `bundleGroup_id`, version, camera id, and pre-built
+/// `RenderList`) so `_renderScene` can record/replay it through `_renderBundle` and
+/// `WebGPUBackend.{beginBundle,finishBundle,addBundle}` when `renderList.bundles`
+/// includes `b.bundleGroup_id`.
+pub fn RendererPipeline.registerBundleRef(mut p: RendererPipeline, move b: BundleRef) {
+    let key = b.bundleGroup_id
+    p.bundleRefs.insert(key, move b)
 }
 
 /// Registers a `ProjectObject` tree as the scene root walked by the default project path for
@@ -929,6 +945,10 @@ pub fn RendererPipeline.projectDefault(mut p: RendererPipeline, q: ProjectQuery,
         if it.active == false { continue }
         l.push(it.object_id, it.renderOrder, it.geometry_id, it.material_id, it.groupOrder, it.z, it.group_id, it.clippingContext_id, MaterialSortInfo {}, false, false)
     }
+    let n_bundles = p.projectBundles.len()
+    for i in 0..n_bundles {
+        l.pushBundle(p.projectBundles[i])
+    }
     return l
 }
 
@@ -955,6 +975,7 @@ pub fn RendererPipeline.registerDrawable(mut p: RendererPipeline, render_object_
     }
     p.objects.objects.insert(render_object_id, ro)
     p.objects.renderObjects.insert(render_object_id, true)
+    p.drawableByObjMat.insert(((object_id & 0xFFFFFFFFFFu64) << 24u64) ^ (material_id & 0xFFFFFFu64), render_object_id)
     p.drawInputs.insert(render_object_id, move input)
     p.pipelines.objectData.insert(render_object_id, PipelineObjectData { hasPipeline: true, pipeline_id: pid, version: 1u64 })
 }
@@ -963,18 +984,34 @@ pub fn RendererPipeline.registerDrawable(mut p: RendererPipeline, render_object_
 /// with the same `object_id` + `material_id` and refreshes its per-call facts (scene, camera,
 /// lights node, group, clipping context, context index). Returns `0` when none is registered.
 pub fn RendererPipeline.defaultGetRenderObject(mut p: RendererPipeline, q: RenderObjectQuery) -> u64 {
-    let keys = p.objects.objects.keys_view()
     let found: u64 = 0u64
-    for i in 0..keys.len() {
-        let id = keys[i]
-        match p.objects.objects.get_view(id) {
-            .Some(ro) => {
-                if ro.object_id == q.object_id && ro.material_id == q.material_id {
-                    found = id
-                    break
-                }
-            },
-            .None => {}
+    let omKey = ((q.object_id & 0xFFFFFFFFFFu64) << 24u64) ^ (q.material_id & 0xFFFFFFu64)
+    match p.drawableByObjMat.lookup(omKey) {
+        .Some(cand) => {
+            match p.objects.objects.get_view(cand) {
+                .Some(ro) => {
+                    if ro.object_id == q.object_id && ro.material_id == q.material_id {
+                        found = cand
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if found == 0u64 {
+        let keys = p.objects.objects.keys_view()
+        for i in 0..keys.len() {
+            let id = keys[i]
+            match p.objects.objects.get_view(id) {
+                .Some(ro) => {
+                    if ro.object_id == q.object_id && ro.material_id == q.material_id {
+                        found = id
+                        break
+                    }
+                },
+                .None => {}
+            }
         }
     }
     if found != 0u64 {
@@ -1171,12 +1208,12 @@ fn hook_u64_u64_u64(h: Option<fn(u64, u64) -> u64>, a: u64, b: u64, default_valu
 
 // --- absent-hook fallbacks: dispatch to the pipeline's owned landed subsystems ---
 
-fn backend_begin_render(mut p: RendererPipeline, render_context_id: u64, rc: three.renderers.common.RenderContext) {
+fn backend_begin_render(mut p: RendererPipeline, render_context_id: u64, rc: view three.renderers.common.RenderContext) {
     match p.hooks.backendBeginRender {
         .Some(h) => h(render_context_id),
         .None => {
             if p.hasWebGPU == true {
-                let _ = p.webgpuBackend.beginRender(rc)
+                let _ = p.webgpuBackend.beginRenderView(rc)
             } else {
                 p.backend.beginRender(render_context_id)
             }
@@ -1184,14 +1221,47 @@ fn backend_begin_render(mut p: RendererPipeline, render_context_id: u64, rc: thr
     }
 }
 
-fn backend_finish_render(mut p: RendererPipeline, render_context_id: u64, rc: three.renderers.common.RenderContext) {
+fn backend_finish_render(mut p: RendererPipeline, render_context_id: u64, rc: view three.renderers.common.RenderContext) {
     match p.hooks.backendFinishRender {
         .Some(h) => h(render_context_id),
         .None => {
             if p.hasWebGPU == true {
-                let _ = p.webgpuBackend.finishRender(rc)
+                let _ = p.webgpuBackend.finishRenderView(rc)
             } else {
                 p.backend.finishRender(render_context_id)
+            }
+        }
+    }
+}
+
+fn backend_begin_bundle(mut p: RendererPipeline, render_context_index: u64, rc: view three.renderers.common.RenderContext, bundle_group_id: u64) {
+    match p.hooks.backendBeginBundle {
+        .Some(h) => h(render_context_index),
+        .None => {
+            if p.hasWebGPU == true {
+                let _ = p.webgpuBackend.beginBundle(rc.clone(), "bundle_${bundle_group_id}")
+            }
+        }
+    }
+}
+
+fn backend_finish_bundle(mut p: RendererPipeline, render_context_index: u64, rc: view three.renderers.common.RenderContext, bundle_group_id: u64) {
+    match p.hooks.backendFinishBundle {
+        .Some(h) => h(render_context_index, bundle_group_id),
+        .None => {
+            if p.hasWebGPU == true {
+                let _ = p.webgpuBackend.finishBundle(rc.clone(), bundle_group_id)
+            }
+        }
+    }
+}
+
+fn backend_add_bundle(mut p: RendererPipeline, render_context_index: u64, rc_id: u64, bundle_group_id: u64) {
+    match p.hooks.backendAddBundle {
+        .Some(h) => h(render_context_index, bundle_group_id),
+        .None => {
+            if p.hasWebGPU == true {
+                let _ = p.webgpuBackend.addBundleByContextId(rc_id, bundle_group_id)
             }
         }
     }
@@ -1234,6 +1304,75 @@ fn backend_draw(mut p: RendererPipeline, render_object_id: u64, mut info: Info, 
     match p.hooks.backendDraw {
         .Some(h) => h(render_object_id),
         .None => {
+            if p.hasWebGLBackend == false && p.hasWebGPU == true && p.webgpuDrawables.contains(render_object_id) == true {
+                let hasRo = false
+                let record = DrawQueryRecord {}
+                match p.objects.objects.get_view(render_object_id) {
+                    .Some(ro) => {
+                        hasRo = true
+                        let dp: Option<DrawParams> = match ro.drawParams {
+                            .Some(d) => .Some(d)
+                            .None => ro.drawRange
+                        }
+                        let pipelineId: u64 = ro.pipeline_id ?? 0u64
+                        let programGPU: u64 = 0u64
+                        let indexed = false
+                        let indexCount: i32 = 0i32
+                        match p.drawInputs.get_view(render_object_id) {
+                            .Some(inp) => {
+                                if inp.pipelineId != 0u64 { pipelineId = inp.pipelineId }
+                                programGPU = inp.programGPU
+                                indexed = inp.indexed
+                                indexCount = inp.indexCount
+                            },
+                            .None => {}
+                        }
+                        if programGPU == 0u64 && pipelineId != 0u64 {
+                            match p.pipelines.pipelineRecords.get_view(pipelineId) {
+                                .Some(rec) => { programGPU = if rec.fragmentProgram_id != 0u64 { rec.fragmentProgram_id } else { rec.vertexProgram_id } },
+                                .None => {}
+                            }
+                        }
+                        record = DrawQueryRecord {
+                            valid: true,
+                            render_object_id: render_object_id,
+                            object_id: ro.object_id,
+                            geometry_id: ro.geometry_id,
+                            material_id: ro.material_id,
+                            camera_id: ro.camera_id,
+                            pipeline_id: pipelineId,
+                            programGPU: programGPU,
+                            attribute_count: ro.attributesId.len(),
+                            indexed: indexed,
+                            indexCount: indexCount,
+                            hasDrawParams: dp is .Some(_),
+                            drawParams: dp ?? DrawParams {},
+                            webgl: false,
+                            drew: false
+                        }
+                    },
+                    .None => {}
+                }
+                if hasRo == false {
+                    p.backend.draw(render_object_id, info)
+                    return
+                }
+                let token: u64 = match p.webgpuDrawables.index_of_opt(render_object_id) {
+                    .Some(di) => {
+                        let d = three.renderers.webgpu.WebGPUDrawable {}
+                        p.webgpuDrawables.with_value_mut(di) { mut slot => std.mem.swap(mut slot, mut d) }
+                        let tok = p.webgpuBackend.drawDrawable(context_id, d, mut info)
+                        p.webgpuDrawables.with_value_mut(di) { mut slot => std.mem.swap(mut slot, mut d) }
+                        tok
+                    },
+                    .None => 0u64
+                }
+                let drew = token != 0u64
+                record.drew = drew
+                p.lastDrawQuery = record
+                if drew == true { p.drawCount += 1u64 }
+                return
+            }
             let built = p.buildDrawRequest(render_object_id)
             if built.valid == false {
                 p.backend.draw(render_object_id, info)
@@ -1242,20 +1381,6 @@ fn backend_draw(mut p: RendererPipeline, render_object_id: u64, mut info: Info, 
             let record = built.record.clone()
             if p.hasWebGLBackend == true {
                 let drew = p.webglBackend.draw(mut info, built.request)
-                record.drew = drew
-                p.lastDrawQuery = record
-                if drew == true { p.drawCount += 1u64 }
-            } else if p.hasWebGPU == true && p.webgpuDrawables.contains(render_object_id) == true {
-                // WebGPU frame path: resolve the registered pipeline / bind groups /
-                // vertex + index buffers into a WebGPURenderObject and issue the draw
-                // through WebGPUBackend.draw (setPipeline / setBindGroup / setVertexBuffer /
-                // setIndexBuffer / drawIndexed on the active pass encoder).
-                let ro = match p.webgpuDrawables.get_view(render_object_id) {
-                    .Some(d) => three.renderers.webgpu.WebGPUBackend.resolveRenderObject(p.webgpuBackend, context_id, d),
-                    .None => three.renderers.webgpu.WebGPUBackend.resolveRenderObject(p.webgpuBackend, context_id, three.renderers.webgpu.WebGPUDrawable {})
-                }
-                let token = p.webgpuBackend.draw(ro, mut info)
-                let drew = token != 0u64
                 record.drew = drew
                 p.lastDrawQuery = record
                 if drew == true { p.drawCount += 1u64 }
@@ -1275,11 +1400,12 @@ fn backend_init_render_target(mut p: RendererPipeline, render_context_id: u64) {
 }
 
 fn backend_update_timestamp_uid(mut p: RendererPipeline, render_context_id: u64, compute_frame_calls: u64, render_frame_calls: u64, frame: u64) {
+    let _ = compute_frame_calls
+    let _ = render_frame_calls
+    let _ = frame
     match p.hooks.backendUpdateTimeStampUID {
         .Some(h) => h(render_context_id),
-        .None => {
-            let _uid = p.backend.updateTimeStampUID(render_context_id, false, compute_frame_calls, render_frame_calls, frame)
-        }
+        .None => {}
     }
 }
 
@@ -1784,8 +1910,7 @@ pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: Rend
 
     p.renderLists.update(r.info.frame.to_i64())
     let lightsNodeId = r.lighting.getNode(sceneRef, req.isSceneOrGroup)
-    let mut_renderList = p.renderLists.get(sceneRef, cameraId, LIGHTING_KEY, lightsNodeId)
-    let renderList = mut_renderList
+    let renderList = p.renderLists.take(sceneRef, cameraId, LIGHTING_KEY, lightsNodeId)
     renderList.begin()
     let projectQuery = ProjectQuery { scene_id: req.scene_id, camera_id: cameraId, pass: 0u64, clippingContext_id: ccId }
     match p.hooks.drawingPipelineProject {
@@ -1798,7 +1923,7 @@ pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: Rend
         }
     }
     renderList.finish()
-    let lightsToSet = if r.lighting.enabled == true { renderList.lightsArray.clone() } else { Vec.new() }
+    let lightsToSet = if r.lighting.enabled == true && renderList.lightsArray.len() > 0u64 { renderList.lightsArray.clone() } else { Vec.new() }
     r.lighting.setLights(renderList.lightsNode_id, move lightsToSet)
 
     if r.sortObjects == true {
@@ -1865,16 +1990,20 @@ pub fn Renderer._renderScene(mut r: Renderer, mut p: RendererPipeline, req: Rend
     let listLightsNodeId = renderList.lightsNode_id
 
     if renderList.bundles.len() > 0u64 {
-        // port note: RenderList.bundles only stores bundle-group ids; hand each bundle an empty
-        // list carrying the current scene/camera/lights ids (see header).
         let bundleRefs: Vec<BundleRef> = Vec.new()
         for i in 0..renderList.bundles.len() {
-            bundleRefs.push(BundleRef {
-                bundleGroup_id: renderList.bundles[i],
-                bundleGroupVersion: 0u64,
-                camera_id: cameraId,
-                renderList: RenderList.new(LIGHTING_KEY, sceneRef, cameraId, listLightsNodeId)
-            })
+            let bid = renderList.bundles[i]
+            match p.bundleRefs.lookup(bid) {
+                .Some(bref) => { bundleRefs.push(bref) }
+                .None => {
+                    bundleRefs.push(BundleRef {
+                        bundleGroup_id: bid,
+                        bundleGroupVersion: 0u64,
+                        camera_id: cameraId,
+                        renderList: RenderList.new(LIGHTING_KEY, sceneRef, cameraId, listLightsNodeId)
+                    })
+                }
+            }
         }
         let _ = r._renderBundles(mut p, bundleRefs, sceneRef, listLightsNodeId)
     }
@@ -2151,11 +2280,16 @@ pub fn Renderer._renderBundles(mut r: Renderer, mut p: RendererPipeline, bundles
 /// render objects; then `backend.addBundle`. Returns true when the bundle was rebuilt.
 pub fn Renderer._renderBundle(mut r: Renderer, mut p: RendererPipeline, bundle: BundleRef, scene_id: u64, lights_node_id: u64) -> bool needs { three.gl.Gl } {
     let renderContextIndex = r._currentRenderContext_id ?? 0u64
+    let rcId = if renderContextIndex < r._renderContexts.contexts.len() { r._renderContexts.contexts[renderContextIndex].id } else { renderContextIndex }
     let renderBundle = p.bundles.get(bundle.bundleGroup_id, bundle.camera_id, renderContextIndex)
     let key = bundle.bundleGroup_id
     let needsUpdate = r._bundleNeedsUpdate(mut p, bundle.bundleGroup_id, bundle.bundleGroupVersion)
     if needsUpdate == true {
-        hook_u64(p.hooks.backendBeginBundle, renderContextIndex)
+        if renderContextIndex < r._renderContexts.contexts.len() {
+            backend_begin_bundle(mut p, renderContextIndex, r._renderContexts.contexts[renderContextIndex], renderBundle.bundleGroup_id)
+        } else {
+            hook_u64(p.hooks.backendBeginBundle, renderContextIndex)
+        }
         let previousRenderBundle = r._currentRenderBundle_id
         r._currentRenderBundle_id = .Some(renderBundle.bundleGroup_id)
         let data = p.bundleData.get(key) ?? BundleData {}
@@ -2171,7 +2305,11 @@ pub fn Renderer._renderBundle(mut r: Renderer, mut p: RendererPipeline, bundle: 
             let _ = r._renderTransparents(mut p, bundle.renderList.transparent, bundle.renderList.transparentDoublePass, bundle.camera_id, scene_id, lights_node_id)
         }
         r._currentRenderBundle_id = previousRenderBundle
-        hook_u64_u64(p.hooks.backendFinishBundle, renderContextIndex, renderBundle.bundleGroup_id)
+        if renderContextIndex < r._renderContexts.contexts.len() {
+            backend_finish_bundle(mut p, renderContextIndex, r._renderContexts.contexts[renderContextIndex], renderBundle.bundleGroup_id)
+        } else {
+            hook_u64_u64(p.hooks.backendFinishBundle, renderContextIndex, renderBundle.bundleGroup_id)
+        }
         let done = p.bundleData.get(key) ?? BundleData {}
         done.bundleGPU = true
         p.bundleData.insert(key, done)
@@ -2194,7 +2332,7 @@ pub fn Renderer._renderBundle(mut r: Renderer, mut p: RendererPipeline, bundle: 
             }
         }
     }
-    hook_u64_u64(p.hooks.backendAddBundle, renderContextIndex, renderBundle.bundleGroup_id)
+    backend_add_bundle(mut p, renderContextIndex, rcId, renderBundle.bundleGroup_id)
     return needsUpdate
 }
 

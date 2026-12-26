@@ -16,10 +16,26 @@
 # and are run by entry symbol: `blood run --release <namespace>.main`.
 # (`blood run FILE.blood` compiles a single-file script and cannot see the `three`
 # package, so the entry-symbol form is the one that works.)
+# Set BENCH_LTO=thin (or full) to build via `blood build --release --lto=...` into a
+# temp binary before executing (useful for WGSL/WebGPU benches; `blood run` does not
+# accept `--lto`).
 set -eu
 export PATH="$HOME/.blood/bin:$PATH"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+run_entry() {
+  _entry=$1
+  if [ -n "${BENCH_LTO:-}" ] && [ "${BENCH_LTO}" != "off" ]; then
+    _tmpbin=$(mktemp "${TMPDIR:-/tmp}/blood_bench_lto.XXXXXX")
+    blood build --release --lto="$BENCH_LTO" "$_entry" -o "$_tmpbin"
+    _rc=0
+    "$_tmpbin" || _rc=$?
+    rm -f "$_tmpbin"
+    return "$_rc"
+  else
+    blood run --release "$_entry"
+  fi
+}
 targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe cpuframe renderorbit raster}
 for t in $targets; do
   case "$t" in
@@ -50,7 +66,7 @@ for t in $targets; do
       echo "    (PPM frames -> $BENCH_ORBIT_DIR; override with BENCH_ORBIT_DIR=DIR)"
     fi
     mkdir -p "$BENCH_ORBIT_DIR"
-    BENCH_ORBIT_DIR="$BENCH_ORBIT_DIR" blood run --release "$entry"
+    BENCH_ORBIT_DIR="$BENCH_ORBIT_DIR" run_entry "$entry"
   elif [ "$t" = cpuframe ]; then
     if [ -z "${BENCH_CPUFRAME_DIR:-}" ]; then
       BENCH_CPUFRAME_DIR=${TMPDIR:-/tmp}/blood_bench_render_cpu_frame
@@ -58,8 +74,8 @@ for t in $targets; do
       echo "    (PPM frames -> $BENCH_CPUFRAME_DIR; override with BENCH_CPUFRAME_DIR=DIR)"
     fi
     mkdir -p "$BENCH_CPUFRAME_DIR"
-    BENCH_CPUFRAME_DIR="$BENCH_CPUFRAME_DIR" blood run --release "$entry"
+    BENCH_CPUFRAME_DIR="$BENCH_CPUFRAME_DIR" run_entry "$entry"
   else
-    blood run --release "$entry"
+    run_entry "$entry"
   fi
 done

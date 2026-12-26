@@ -343,6 +343,7 @@ pub fn WebGLAttributes.fingerprintFor(
 /// re-registered/replaced so a same-version attribute replacement is re-hashed).
 pub fn WebGLAttributes.invalidateGeometryMemo(mut a: WebGLAttributes, geometryId: u64) {
     let _ = a.geoFpMemo.remove(geometryId)
+    let _ = a.geoIndexCache.remove(geometryId)
 }
 
 /// `geometryAttributeKey` using the per-geometry fingerprint memo.
@@ -513,6 +514,21 @@ pub fn mergeUpdateRanges(ranges: Vec<three.core.UpdateRange>) -> Vec<three.core.
     merged
 }
 
+/// Numeric fast-path cache entry for an explicit-id geometry's uploaded index
+/// buffer (avoids formatting `"<id>/#index#<fp>"` and probing the string map on
+/// every indexed draw when the index attribute is unchanged).
+@derive(Copy)
+pub struct IndexBufCache {
+    pub version: u64 = 0
+    pub itemSize: u64 = 0
+    pub count: u64 = 0
+    pub normalized: bool = false
+    pub gpuType: i64 = 0
+    pub arrayKind: u64 = 0
+    pub arrayLen: u64 = 0
+    pub data: BufferData = BufferData {}
+}
+
 /// The `WebGLAttributes` cache returned by `WebGLAttributes(gl)`.
 pub struct WebGLAttributes {
     pub buffers: std.Map<str, BufferData> = std.Map.new()
@@ -522,6 +538,10 @@ pub struct WebGLAttributes {
     pub geoFpMemo: std.Map<u64, Vec<AttrFpMemo>> = std.Map.new()
     /// object id -> memo for object-owned attributes (instanceMatrix/instanceColor).
     pub objFpMemo: std.Map<u64, Vec<AttrFpMemo>> = std.Map.new()
+    /// explicit geometry id -> uploaded index buffer record (numeric hot path).
+    pub geoIndexCache: std.Map<u64, IndexBufCache> = std.Map.new()
+    /// Monotonic structural mutation counter for dirty-checked facade mirror sync.
+    pub syncVersion: u64 = 1u64
 }
 
 pub fn WebGLAttributes.new() -> WebGLAttributes {
@@ -546,6 +566,7 @@ pub fn WebGLAttributes.createBuffer(mut a: WebGLAttributes, move ctx: three.gl.G
         size
     }
     a.buffers.insert(key.clone(), data)
+    a.syncVersion += 1u64
     data
 }
 
@@ -574,9 +595,83 @@ pub fn WebGLAttributes.updateBuffer(mut a: WebGLAttributes, move ctx: three.gl.G
         attribute.clearUpdateRanges()
     }
     // attribute.onUploadCallback() — skipped
+    a.syncVersion += 1u64
     let out = data
     out.version = attribute.version
     out
+}
+
+/// Numeric-keyed lookup of an already-uploaded index buffer for an explicit-id
+/// geometry (returns `.None` on miss or layout/version change).
+pub fn WebGLAttributes.getIndexFast(a: WebGLAttributes, geometry: view three.core.BufferGeometry) -> Option<BufferData> {
+    if geometry.id == 0u64 { return .None }
+    match geometry.index {
+        .Some(idx) => {
+            match a.geoIndexCache.lookup(geometry.id) {
+                .Some(c) => {
+                    let kind = attributeArrayKind(idx.array)
+                    let len = three.core.AttributeArray.len(idx.array)
+                    if c.version == idx.version && c.itemSize == idx.itemSize && c.count == idx.count &&
+                        c.normalized == idx.normalized && c.gpuType == idx.gpuType &&
+                        c.arrayKind == kind && c.arrayLen == len && c.data.version >= idx.version {
+                        return .Some(c.data)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Numeric-keyed index-buffer update + lookup for the hot draw path: on a steady
+/// explicit-id geometry this skips `geometryIndexKeyCached` string construction,
+/// `push_u64_large`, and both `std.Map<str, BufferData>` probes.
+pub fn WebGLAttributes.updateAndGetIndexFast(mut a: WebGLAttributes, move ctx: three.gl.GlContext, geometry: view three.core.BufferGeometry) -> Option<BufferData> needs { three.gl.Gl } {
+    if geometry.id != 0u64 {
+        match geometry.index {
+            .Some(idx) => {
+                let kind = attributeArrayKind(idx.array)
+                let len = three.core.AttributeArray.len(idx.array)
+                match a.geoIndexCache.lookup(geometry.id) {
+                    .Some(c) => {
+                        if c.version == idx.version && c.itemSize == idx.itemSize && c.count == idx.count &&
+                            c.normalized == idx.normalized && c.gpuType == idx.gpuType &&
+                            c.arrayKind == kind && c.arrayLen == len && c.data.version >= idx.version {
+                            return .Some(c.data)
+                        }
+                    }
+                    .None => {}
+                }
+                let indexKey = geometryIndexKeyCached(mut a, geometry)
+                a.updateBorrowed(move ctx, indexKey, idx, AttrGL.ELEMENT_ARRAY_BUFFER)
+                match a.buffers.lookup(indexKey) {
+                    .Some(data) => {
+                        a.geoIndexCache.insert(geometry.id, IndexBufCache {
+                            version: idx.version,
+                            itemSize: idx.itemSize,
+                            count: idx.count,
+                            normalized: idx.normalized,
+                            gpuType: idx.gpuType,
+                            arrayKind: kind,
+                            arrayLen: len,
+                            data,
+                        })
+                        return .Some(data)
+                    }
+                    .None => return .None
+                }
+            }
+            .None => return .None
+        }
+    }
+    let indexKey = geometryIndexKeyCached(mut a, geometry)
+    match geometry.index {
+        .Some(idx) => { a.updateBorrowed(move ctx, indexKey, idx, AttrGL.ELEMENT_ARRAY_BUFFER) }
+        .None => return .None
+    }
+    a.buffers.lookup(indexKey)
 }
 
 /// JS `get(attribute)`.
@@ -590,6 +685,8 @@ pub fn WebGLAttributes.remove(mut a: WebGLAttributes, move ctx: three.gl.GlConte
         .Some(data) => {
             three.gl.Gl.deleteBuffer(move ctx, data.buffer)
             let _ = a.buffers.remove(key)
+            a.geoIndexCache.clear()
+            a.syncVersion += 1u64
         }
         .None => {}
     }
@@ -600,6 +697,7 @@ pub fn WebGLAttributes.remove(mut a: WebGLAttributes, move ctx: three.gl.GlConte
 /// (`"<id>/<name>#<fp>"`, `"<id>/#index#<fp>"`) as well as stale fingerprints.
 pub fn WebGLAttributes.removeByPrefix(mut a: WebGLAttributes, move ctx: three.gl.GlContext, prefix: str) needs { three.gl.Gl } {
     let keys = a.buffers.keys()
+    let mutRemoved = false
     for i in 0..keys.len() {
         let key = keys[i]
         if std.text.starts_with(key, prefix) {
@@ -607,10 +705,15 @@ pub fn WebGLAttributes.removeByPrefix(mut a: WebGLAttributes, move ctx: three.gl
                 .Some(data) => {
                     three.gl.Gl.deleteBuffer(move ctx, data.buffer)
                     let _ = a.buffers.remove(key)
+                    mutRemoved = true
                 }
                 .None => {}
             }
         }
+    }
+    if mutRemoved {
+        a.geoIndexCache.clear()
+        a.syncVersion += 1u64
     }
 }
 
@@ -668,6 +771,7 @@ pub fn WebGLAttributes.updateInterleaved(mut a: WebGLAttributes, move ctx: three
             three.gl.Gl.bufferData(move ctx, bufferType, bytes, buffer.usage.to_i32())
             let data = BufferData { buffer: handle, type_: AttrGL.FLOAT, bytesPerElement: 4u64, version: buffer.version, size }
             a.buffers.insert(key.clone(), data)
+            a.syncVersion += 1u64
         }
         .Some(data) => {
             if data.version < buffer.version {
@@ -698,6 +802,7 @@ pub fn WebGLAttributes.updateInterleaved(mut a: WebGLAttributes, move ctx: three
                 let updated = data
                 updated.version = buffer.version
                 a.buffers.insert(key.clone(), updated)
+                a.syncVersion += 1u64
             }
         }
     }
@@ -716,6 +821,7 @@ pub fn WebGLAttributes.updateGLBuffer(mut a: WebGLAttributes, key: str, attribut
                     version: attribute.version
                     size: 0u64
                 })
+                a.syncVersion += 1u64
             }
         }
         .None => {
@@ -726,6 +832,7 @@ pub fn WebGLAttributes.updateGLBuffer(mut a: WebGLAttributes, key: str, attribut
                 version: attribute.version
                 size: 0u64
             })
+            a.syncVersion += 1u64
         }
     }
 }
