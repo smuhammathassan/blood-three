@@ -8,6 +8,11 @@
 ///   (`std.Map<u64, NodeData>`). Nodes created with `id == 0` get fresh ids from
 ///   `assign_ids` when they enter `build_node` / `build`. A node whose id is 0 is
 ///   treated as a fresh value, not as a shared identity.
+/// - `VarNode` identity: every `var_node` construction allocates a unique identity
+///   token (`NodeKind.Var.token`, from `std.sync.next_unique_id()`); `assign_ids` maps
+///   token -> node id via `var_ids`, so all value copies of one `toVar()` share one
+///   id/variable/initializer while distinct `toVar()` calls never merge, regardless of
+///   initializer equality, subtree depth, f64 precision or payload arm.
 /// - three.js runs three build stages (`setup` -> `analyze` -> `generate`) through a
 ///   `build()` trampoline. `build_node` here runs `setup` once per node id
 ///   (`NodeData.initialized`, dispatched by `node_setup` -> MathNode/ConditionalNode/
@@ -79,10 +84,11 @@ pub struct NodeBuilder {
     pub struct_types: std.Map<str, StructType> = std.Map.new<str, StructType>()
     pub geometry_attributes: std.Map<str, str> = std.Map.new<str, str>()
     pub hash_nodes: std.Map<u64, u64> = std.Map.new<u64, u64>()
-    /// Structural key -> assigned id for unnamed `VarNode`s. Copies of the same
-    /// `toVar()` value share one id so `get_var_from_node` reuses one variable and one
-    /// initializer (three.js keeps one VarNode object per `toVar()`).
-    pub var_ids: std.Map<str, u64> = std.Map.new<str, u64>()
+    /// Per-`VarNode` identity token -> assigned node id. Every `VarNode` carries a unique
+    /// `token` allocated once in `var_node` (copied with value copies, so all occurrences
+    /// of one `toVar()` share it, while distinct `toVar()` calls never do — same identity
+    /// semantics as three.js's one-VarNode-object-per-`toVar()`).
+    pub var_ids: std.Map<u64, u64> = std.Map.new<u64, u64>()
     pub declarations: std.Map<str, bool> = std.Map.new<str, bool>()
     pub output_type: str = "vec4"
     pub codes: Vec<NodeCode> = Vec.new()
@@ -117,226 +123,29 @@ pub fn NodeBuilder.new() -> NodeBuilder {
 // ---------------------------------------------------------------------------
 
 
-// ---------------------------------------------------------------------------
-// Unnamed VarNode identity (allocation-free structural hash)
-// ---------------------------------------------------------------------------
-
-fn assign_ids_mix(h: u64, v: u64) -> u64 {
-    return (h ^ v).wrapping_mul(1099511628211u64)
-}
-
-fn assign_ids_hash_str(h: u64, s: str) -> u64 {
-    let out = h
-    let bytes = std.bytes.of_str(s)
-    for i in 0..bytes.len() {
-        out = assign_ids_mix(out, bytes[i].to_u64())
-    }
-    return out
-}
-
-fn assign_ids_hash_f64(h: u64, v: f64) -> u64 {
-    return assign_ids_mix(h, std.f32.to_bits(std.f64.to_f32(v)).to_u64())
-}
-
-fn assign_ids_hash_opt(h: u64, n: Option<Node>, depth: u64) -> u64 {
-    match n {
-        .Some(x) => return assign_ids_mix(h, assign_ids_node_hash(x, depth)),
-        .None => return assign_ids_mix(h, 0u64)
-    }
-}
-
-fn assign_ids_hash_value(h: u64, v: NodeValue) -> u64 {
-    let out = h
-    match v {
-        .Null => out = assign_ids_mix(out, 1u64),
-        .Bool(b) => out = assign_ids_mix(out, if b { 2u64 } else { 3u64 }),
-        .F64(f) => out = assign_ids_hash_f64(assign_ids_mix(out, 4u64), f),
-        .Str(s) => out = assign_ids_hash_str(assign_ids_mix(out, 5u64), s),
-        .Vec2(a) => { out = assign_ids_mix(out, 6u64); out = assign_ids_hash_f64(out, a.x); out = assign_ids_hash_f64(out, a.y) },
-        .Vec3(a) => { out = assign_ids_mix(out, 7u64); out = assign_ids_hash_f64(out, a.x); out = assign_ids_hash_f64(out, a.y); out = assign_ids_hash_f64(out, a.z) },
-        .Vec4(a) => { out = assign_ids_mix(out, 8u64); out = assign_ids_hash_f64(out, a.x); out = assign_ids_hash_f64(out, a.y); out = assign_ids_hash_f64(out, a.z); out = assign_ids_hash_f64(out, a.w) },
-        .Color(c) => { out = assign_ids_mix(out, 9u64); out = assign_ids_hash_f64(out, c.r); out = assign_ids_hash_f64(out, c.g); out = assign_ids_hash_f64(out, c.b) },
-        .Mat3(m) => { out = assign_ids_mix(out, 10u64); for e in m.elements { out = assign_ids_hash_f64(out, e) } },
-        .Mat4(m) => { out = assign_ids_mix(out, 11u64); for e in m.elements { out = assign_ids_hash_f64(out, e) } }
-    }
-    return out
-}
-
-fn assign_ids_var_hash(n: Node, child: Node, read_only: bool, address_space: Option<str>, depth: u64) -> u64 {
-    let h: u64 = 1469598103934665603u64
-    h = assign_ids_hash_str(h, "var")
-    h = assign_ids_hash_str(h, n.name)
-    match n.node_type { .Some(t) => { h = assign_ids_hash_str(h, t) }, .None => {} }
-    match address_space { .Some(a) => { h = assign_ids_hash_str(h, a) }, .None => {} }
-    h = assign_ids_mix(h, if read_only { 1u64 } else { 0u64 })
-    h = assign_ids_mix(h, assign_ids_node_hash(child, depth + 1u64))
-    return h
-}
-
-/// Allocation-free structural hash of a node (ids only as a fallback past depth 4 and
-/// for arms whose payload is an opaque resource). Used to give copies of one unnamed
-/// `toVar()` value a shared id without cloning the subtree.
-fn assign_ids_node_hash(n: Node, depth: u64) -> u64 {
-    let h: u64 = 1469598103934665603u64
-    h = assign_ids_hash_str(h, n.type_name())
-    h = assign_ids_hash_str(h, n.name)
-    match n.node_type { .Some(t) => { h = assign_ids_hash_str(h, t) }, .None => {} }
-    if depth >= 4u64 {
-        return assign_ids_mix(h, n.id)
-    }
-    match n.kind {
-        .Var { node: child, read_only, address_space } => {
-            h = assign_ids_mix(h, if read_only { 1u64 } else { 0u64 })
-            match address_space { .Some(a) => { h = assign_ids_hash_str(h, a) }, .None => {} }
-            h = assign_ids_mix(h, assign_ids_node_hash(child, depth + 1u64))
-        },
-        .Assign { target, source } => {
-            h = assign_ids_mix(h, assign_ids_node_hash(target, depth + 1u64))
-            h = assign_ids_mix(h, assign_ids_node_hash(source, depth + 1u64))
-        },
-        .Const { is_weak } => {
-            h = assign_ids_mix(h, if is_weak { 1u64 } else { 0u64 })
-            h = assign_ids_hash_value(h, n.value.clone())
-        },
-        .Uniform { group } => {
-            h = assign_ids_hash_str(h, group.name)
-            h = assign_ids_hash_value(h, n.value.clone())
-        },
-        .Operator { op, aNode, bNode, rest } => {
-            h = assign_ids_hash_str(h, op)
-            h = assign_ids_mix(h, assign_ids_node_hash(aNode, depth + 1u64))
-            h = assign_ids_mix(h, assign_ids_node_hash(bNode, depth + 1u64))
-            for r in rest { h = assign_ids_mix(h, assign_ids_node_hash(r, depth + 1u64)) }
-        },
-        .Math { method, aNode, bNode, cNode, rest } => {
-            h = assign_ids_hash_str(h, method)
-            h = assign_ids_mix(h, assign_ids_node_hash(aNode, depth + 1u64))
-            h = assign_ids_hash_opt(h, bNode, depth + 1u64)
-            h = assign_ids_hash_opt(h, cNode, depth + 1u64)
-            for r in rest { h = assign_ids_mix(h, assign_ids_node_hash(r, depth + 1u64)) }
-        },
-        .Convert { source, convertTo } => {
-            h = assign_ids_hash_str(h, convertTo)
-            h = assign_ids_mix(h, assign_ids_node_hash(source, depth + 1u64))
-        },
-        .Join { nodes, nodeType } => {
-            match nodeType { .Some(t) => { h = assign_ids_hash_str(h, t) }, .None => {} }
-            for v in nodes { h = assign_ids_mix(h, assign_ids_node_hash(v, depth + 1u64)) }
-        },
-        .Split { source, components } => {
-            h = assign_ids_hash_str(h, components)
-            h = assign_ids_mix(h, assign_ids_node_hash(source, depth + 1u64))
-        },
-        .Member { structNode, property } => {
-            h = assign_ids_hash_str(h, property)
-            h = assign_ids_mix(h, assign_ids_node_hash(structNode, depth + 1u64))
-        },
-        .ArrayElement { arrayNode, indexNode, redirectedNode } => {
-            h = assign_ids_mix(h, assign_ids_node_hash(arrayNode, depth + 1u64))
-            h = assign_ids_mix(h, assign_ids_node_hash(indexNode, depth + 1u64))
-            h = assign_ids_hash_opt(h, redirectedNode, depth + 1u64)
-        },
-        .Conditional { condNode, ifNode, elseNode } => {
-            h = assign_ids_mix(h, assign_ids_node_hash(condNode, depth + 1u64))
-            h = assign_ids_mix(h, assign_ids_node_hash(ifNode, depth + 1u64))
-            h = assign_ids_hash_opt(h, elseNode, depth + 1u64)
-        },
-        .Bitcast { valueNode, conversionType, inputType } => {
-            h = assign_ids_hash_str(h, conversionType)
-            h = assign_ids_hash_str(h, inputType)
-            h = assign_ids_mix(h, assign_ids_node_hash(valueNode, depth + 1u64))
-        },
-        .PackFloat { vectorNode, encoding, layout } => {
-            h = assign_ids_hash_str(h, encoding)
-            h = assign_ids_hash_str(h, layout)
-            h = assign_ids_mix(h, assign_ids_node_hash(vectorNode, depth + 1u64))
-        },
-        .UnpackFloat { uintNode, encoding, layout } => {
-            h = assign_ids_hash_str(h, encoding)
-            h = assign_ids_hash_str(h, layout)
-            h = assign_ids_mix(h, assign_ids_node_hash(uintNode, depth + 1u64))
-        },
-        .Bitcount { method, aNode } => {
-            h = assign_ids_hash_str(h, method)
-            h = assign_ids_mix(h, assign_ids_node_hash(aNode, depth + 1u64))
-        },
-        .Packed4x8Integer { method, aNode, bNode } => {
-            h = assign_ids_hash_str(h, method)
-            h = assign_ids_mix(h, assign_ids_node_hash(aNode, depth + 1u64))
-            h = assign_ids_hash_opt(h, bNode, depth + 1u64)
-        },
-        .Range { min_node, max_node, salt } => {
-            h = assign_ids_mix(h, salt.to_u64())
-            h = assign_ids_mix(h, assign_ids_node_hash(min_node, depth + 1u64))
-            h = assign_ids_mix(h, assign_ids_node_hash(max_node, depth + 1u64))
-        },
-        .Array { count, values } => {
-            h = assign_ids_mix(h, count)
-            for v in values { h = assign_ids_mix(h, assign_ids_node_hash(v, depth + 1u64)) }
-        },
-        .Stack { nodes, output_node } => {
-            for v in nodes { h = assign_ids_mix(h, assign_ids_node_hash(v, depth + 1u64)) }
-            h = assign_ids_hash_opt(h, output_node, depth + 1u64)
-        },
-        .Expression { snippet } => { h = assign_ids_hash_str(h, snippet) },
-        .Index { scope } => { h = assign_ids_hash_str(h, scope) },
-        .Attribute { attribute_name } => { h = assign_ids_hash_str(h, attribute_name) },
-        .Material { scope } => { h = assign_ids_hash_str(h, scope) },
-        .Object3D { scope } => { h = assign_ids_hash_str(h, scope) },
-        .Property { varying, placeholder } => {
-            h = assign_ids_mix(h, if varying { 1u64 } else { 0u64 })
-            h = assign_ids_hash_opt(h, placeholder, depth + 1u64)
-        },
-        .TextureSize { textureNode, levelNode } => {
-            h = assign_ids_mix(h, assign_ids_node_hash(textureNode, depth + 1u64))
-            h = assign_ids_hash_opt(h, levelNode, depth + 1u64)
-        },
-        .Bypass { output, call } => {
-            h = assign_ids_mix(h, assign_ids_node_hash(output, depth + 1u64))
-            h = assign_ids_mix(h, assign_ids_node_hash(call, depth + 1u64))
-        },
-        .Struct { struct_type, values } => {
-            h = assign_ids_mix(h, assign_ids_node_hash(struct_type, depth + 1u64))
-            for v in values { h = assign_ids_mix(h, assign_ids_node_hash(v, depth + 1u64)) }
-        },
-        .FunctionCall { data } => {
-            let d = data.view()
-            h = assign_ids_hash_str(h, d.code)
-            h = assign_ids_hash_str(h, d.language)
-            h = assign_ids_hash_str(h, d.ret_type)
-            for v in d.parameters { h = assign_ids_mix(h, assign_ids_node_hash(v, depth + 1u64)) }
-            for v in d.named_values { h = assign_ids_mix(h, assign_ids_node_hash(v, depth + 1u64)) }
-        },
-        .Code { code, language, .. } => {
-            h = assign_ids_hash_str(h, code)
-            h = assign_ids_hash_str(h, language)
-        },
-        _ => { h = assign_ids_mix(h, n.id) }
-    }
-    return h
-}
-
 /// Returns a clone of `node` whose subtree has fresh unique ids wherever `id == 0`.
 /// Rebuilds only the fields that need new ids; the original kind is never deep-cloned.
 pub fn NodeBuilder.assign_ids(mut b: NodeBuilder, node: Node) -> Node {
     let new_id = if node.id == 0u64 {
-        let mut_key: u64 = 0u64
+        let mut_var_token: u64 = 0u64
         let mut_has_var = false
         match node.kind {
-            .Var { node: child, read_only, address_space } => {
+            .Var { token, .. } => {
                 mut_has_var = true
-                mut_key = assign_ids_var_hash(node, child, read_only, address_space, 0u64)
+                mut_var_token = token
             },
             _ => {}
         }
         if mut_has_var == true {
-            let key_s = "${mut_key}"
-            match b.var_ids.lookup(key_s.clone()) {
+            // Identity is the per-`VarNode` token, never the initializer's structure:
+            // distinct `toVar()` calls (even with identical initializers/subtrees) get
+            // distinct tokens, copies of one `toVar()` share the token.
+            match b.var_ids.lookup(mut_var_token) {
                 .Some(existing) => existing,
                 .None => {
                     let v = b.next_id
                     b.next_id += 1u64
-                    b.var_ids.insert(key_s, v)
+                    b.var_ids.insert(mut_var_token, v)
                     v
                 }
             }
@@ -358,9 +167,9 @@ pub fn NodeBuilder.assign_ids(mut b: NodeBuilder, node: Node) -> Node {
                 .None => {}
             }
         },
-        .Var { node: child, read_only, address_space } => {
+        .Var { node: child, read_only, address_space, token } => {
             let nc = b.assign_ids(child)
-            return Node.with_kind_id(node, new_id, .Var { node: nc, read_only, address_space: address_space.clone() })
+            return Node.with_kind_id(node, new_id, .Var { node: nc, read_only, address_space: address_space.clone(), token })
         },
         .Assign { target, source } => {
             let nt = b.assign_ids(target)
