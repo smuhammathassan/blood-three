@@ -1540,9 +1540,9 @@ Status by area, with the remaining partial ports called out:
   only; sweep v5 pending); sweep-v4 block counts in older tables are historical;
   some independent tests are type/string-level (TSL display pass checks were
   upgraded in w154, quad shaders by `ShaderValidity_tests` in w150/w156); audit
-  reports AUDIT-32..45 exist only as summaries; `src/nodes/NODES_CORE.md` predates
-  w159–w169 and the w194/w209/w227 changes; `README.md`'s "renderers (recursive)
-  873" is a stale block count (recomputed 976 at `545372a`); `bench/RESULTS.md`
+  reports AUDIT-32..45 exist only as summaries; `src/nodes/NODES_CORE.md` is refreshed
+  for w159–w169 and w194/w209/w227 (NodeKind boxing, VarNode token, WGSL statement
+  emission); `bench/RESULTS.md`
   Round 26 tables were measured with the black-map bug and are superseded by Round 27
   (except w222's corrected material-sweep numbers, which Round 27 reproduces).
 

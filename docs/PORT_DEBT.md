@@ -280,7 +280,9 @@ original baseline at the start of the effort.)*
   (was 450–588), stub 1.17 ms/frame (was 5.18), PPM MD5s identical to Round 24
   (combined checksums changed only by Phase A F32 accumulation). WGSL checksums
   re-recorded: basic 2302142040, standard 2193663210, physical 1462359560,
-  physical-all 730786740 (w194; w209 sheen/var fixes may change them again).
+  physical-all 730786740 (w194; superseded after w209/w227 by the final values in
+  Phase C below: basic 2302142040, standard 2190910860, physical 1461277740,
+  physical-all 730560930).
   GlEgl_tests + GlEglBackend_tests 23/23 real EGL; bench_render_cpu checksum
   55224318 / 8464 lit. Still open: Linux VPS run, desktop GL 3.3 fallback.
 

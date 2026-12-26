@@ -208,9 +208,11 @@ All areas exited with `refused=0` and no refusal entries in the JSON output.
 > `ShaderValidity` 9/9, QuadPass 24/24, glslc 0 errors; w168 exporters 55/55, utils
 > 93/93, loaders 346/346; w169 70/70; w163 postprocessing 105/105, webgl 239/239,
 > 147 more pass; w156 QuadPass + ShaderValidity 32/32, 222 more pass; w155 79/79 +
-> 41/41; w158 478/478; w166 webgpu 239/239 (perf round 16, identical WGSL checksums). Recomputed block counts at HEAD: nodes 539, tsl 466,
-> postprocessing 105, webgpu 239, common 169, extras 122, utils 93, renderers
-> (recursive) 873, jsm total 1,992.
+> 41/41; w158 478/478; w166 webgpu 239/239 (perf round 16, identical WGSL checksums).
+> Recomputed block counts at `545372a`: nodes 552, tsl 480, postprocessing 105,
+> webgpu 259, webgl 279, common 183, extras 132, utils 107, renderers (recursive)
+> 976, jsm total 2,038 (the earlier w173-era recomputation said nodes 539, tsl 466,
+> webgpu 239, common 169, extras 122, utils 93, renderers 873, jsm 1,992).
 >
 > **Weak spots**: no sweep v4 yet (the "all green" claim rests on sweep v3 + per-area
 > runs in commit messages); the machine is a shared 8 GB Mac, so areas are tested in

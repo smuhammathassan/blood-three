@@ -1108,8 +1108,10 @@ shader cache. Full tables in `bench/RESULTS.md` Round 25.
 - Static bench RSS 238 MB max real EGL (was 197 MB), stub 23.5 MB.
 - Deterministic checksums/PPMs unchanged: `21762754 / 21612629 / 68563815 /
   68266204`; PPM MD5s `5dd91209… / ce72b212… / fbba8993… / 487f7507…`.
-- WGSL checksums re-recorded (w194, may move again with w209): basic 2302142040,
-  standard 2193663210, physical 1462359560, physical-all 730786740.
+- WGSL checksums re-recorded (w194): basic 2302142040, standard 2193663210,
+  physical 1462359560, physical-all 730786740 (superseded after w209/w227 by
+  basic 2302142040, standard 2190910860, physical 1461277740, physical-all
+  730560930, cached frame 1020 — see Round 27 addendum in `bench/RESULTS.md`).
 - Verified: `GlEgl_tests` + `GlEglBackend_tests` 23/23 real EGL; `bench_render_cpu`
   real checksum 55224318 / 8464 lit; `bench_render_orbit` real + stub; `bash -n
   tools/render_vps.sh`, `sh -n bench/run.sh` clean. Still open: Linux VPS run,
