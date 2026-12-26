@@ -960,11 +960,17 @@ test "WGSLNodeGraph MeshMatcapNodeMaterial samples matcap with context matcapUV,
     ctx.material_props = .Some(wgsluvMatcapProps(t))
     let g = buildWGSLNodeGraphWithContext(graphTestClip(), matcapColor, 210u64, ctx)
     assert g.unsupported.len() == 0u64
+    let vs = g.builder.vertexShader
     let fs = g.builder.fragmentShader
 
-    // binding declarations for the matcap texture reference
-    assert fs.contains("@binding( 1 ) @group( 0 ) var matcap_sampler : sampler;")
-    assert fs.contains("@binding( 2 ) @group( 0 ) var matcap : texture_2d<f32>;")
+    // w246 auto-flow: the plain clip vertex root now also flows the fragment's
+    // positionViewDirection / normalViewGeometry varyings (pulling in the render group),
+    // so render is group 0 and the matcap texture reference is in group 1.
+    assert vs.contains("varyings.v_clipSpace =")
+    assert vs.contains("varyings.v_positionViewDirection = ( - positionView );")
+    assert vs.contains("varyings.v_normalViewGeometry = normalize( ( render.cameraViewMatrix * vec4<f32>( ( object.modelNormalMatrix * normalLocal ), 0.0 ) ).xyz );")
+    assert fs.contains("@binding( 1 ) @group( 1 ) var matcap_sampler : sampler;")
+    assert fs.contains("@binding( 2 ) @group( 1 ) var matcap : texture_2d<f32>;")
 
     // matcapUV structure: vec2( dot( x, normalView ), dot( cross( positionViewDirection, x ), normalView ) ) * 0.495 + 0.5
     // where x = normalize( vec3( positionViewDirection.z, 0.0, - positionViewDirection.x ) )
@@ -1030,7 +1036,8 @@ test "WGSLNodeGraph materialReference matcap wrapped in context get_uv_node samp
     assert fs.contains("vec2<f32>( 0.5 )")
     assert fs.contains("textureSample( matcap, matcap_sampler, v_uv )") == false
     assert fs.contains("v_uv") == false
-    assert g.builder.bindingAllocations.len() == 3u64
+    // w246 auto-flow: 2 vertex uniform groups (render, object) + sampler + texture
+    assert g.builder.bindingAllocations.len() == 4u64
 
     // control: without the get_uv_node context override the same reference samples the default v_uv
     let ctx2 = three.nodes.NodeContext {}
@@ -1059,10 +1066,13 @@ test "WGSLNodeGraph context get_uv_node subgraph is counted for usage / let-bind
     let gA = buildWGSLNodeGraph(graphTestClip(), rootA, 214u64)
     assert gA.unsupported.len() == 0u64
     let fsA = gA.builder.fragmentShader
+    // w246: inside a scope whose get_uv_node differs no node is let-cached, so the UV
+    // expands inline; the outer use of `sharedA` is still bound to a `let node<id>`.
     assert fsA.contains("let node")
     assert fsA.contains("= ( 2.0 + 1.0 );")
-    assert fsA.contains("textureSample( matcap, matcap_sampler, vec2<f32>( node")
-    assert wgsluvCountOccurrences(fsA, "( 2.0 + 1.0 )") == 1u64
+    assert fsA.contains("textureSample( matcap, matcap_sampler, vec2<f32>( ( 2.0 + 1.0 ), ( 2.0 + 1.0 ) ) )")
+    assert fsA.contains("* vec4<f32>( node")
+    assert wgsluvCountOccurrences(fsA, "( 2.0 + 1.0 )") == 3u64
 
     // (b) top-level context.get_uv_node (material.contextNode getUV path)
     let sharedB = three.nodes.float(2.0).add(three.nodes.float(1.0))
@@ -1084,10 +1094,11 @@ test "WGSLNodeGraph context get_uv_node subgraph is counted for usage / let-bind
     let gC = buildWGSLNodeGraph(graphTestClip(), ctxC, 216u64)
     assert gC.unsupported.len() == 0u64
     let fsC = gC.builder.fragmentShader
-    assert fsC.contains("let node")
-    assert fsC.contains("= ( 3.0 + 4.0 );")
-    assert fsC.contains("textureSample( matcap, matcap_sampler, vec2<f32>( node")
-    assert wgsluvCountOccurrences(fsC, "( 3.0 + 4.0 )") == 1u64
+    // w246: no let-cache inside the get_uv scope -> the node is emitted inline twice
+    // (both UV components present; nothing dropped, no stale let binding).
+    assert fsC.contains("let node") == false
+    assert fsC.contains("textureSample( matcap, matcap_sampler, vec2<f32>( ( 3.0 + 4.0 ), ( 3.0 + 4.0 ) ) )")
+    assert wgsluvCountOccurrences(fsC, "( 3.0 + 4.0 )") == 2u64
 }
 
 test "WGSLNodeGraph context get_uv_node changes the graph key and avoids texture cache collisions (w237-wgsluv)" {
@@ -1182,4 +1193,414 @@ test "WGSLNodeGraph context get_uv_node does not leak to explicit uvNode, outsid
     // only the plain texture uses v_uv; no scope leaked the uvB expression
     assert wgsluvCountOccurrences(fs, "v_uv )") == 1u64
     assert fs.contains("0.125, 0.875") == false
+}
+
+// ---------------------------------------------------------------------------
+// w246-a60fix: audit-60 P1 regressions.
+//   (1) PROBE K: shared texture ancestor under two context get_uv_node scopes must
+//       emit both UVs (no let-cached ancestor collapsing the second scope).
+//   (2) VaryingNode auto-flow to the vertex stage for plain-clip roots (full matcap
+//       graph), while hand-pinned custom-vertex graphs keep byte-identical output.
+//   (3) NodeBuilder.assign_ids assigns ids to Context get_uv_node nodes (separate
+//       NodeData per node).
+// ---------------------------------------------------------------------------
+
+fn w246WgslSum(vs: str, fs: str) -> f64 {
+    let hv = three.renderers.common.hashString64(vs) % 100003u64
+    let hf = three.renderers.common.hashString64(fs) % 100003u64
+    return (vs.len() + fs.len()).to_f64() + hv.to_f64() * 1000.0 + hf.to_f64()
+}
+
+test "WGSLNodeGraph PROBE K shared texture ancestor under two context get_uv_node scopes emits both UVs (w246)" {
+    // two = texture(matcap).mul(2) is built ONCE and shared by c1 = context(two, uvA)
+    // and c2 = context(two, uvB). Before w246 the shared ancestor `two` was let-bound
+    // inside the first scope and the second scope reused that binding, collapsing uvB.
+    let t = three.textures.Texture.default()
+    t.name = "matcap"
+    let tex = three.nodes.texture(.Some(t), .None, .None, .None).node
+    let uvA = three.nodes.vec2_c(0.125, 0.25)
+    let uvB = three.nodes.vec2_c(0.375, 0.5)
+    let two = tex.mul(three.nodes.float(2.0))
+    let c1 = three.nodes.context(two.clone(), three.nodes.NodeContext.new().with_get_uv(uvA))
+    let c2 = three.nodes.context(two, three.nodes.NodeContext.new().with_get_uv(uvB))
+    let g = buildWGSLNodeGraph(graphTestClip(), c1.add(c2), 219u64)
+    assert g.unsupported.len() == 0u64
+    let fs = g.builder.fragmentShader
+
+    // both scopes sample the same Texture node with their own UV expression
+    assert fs.contains("textureSample( matcap, matcap_sampler, vec2<f32>( 0.125, 0.25 ) )")
+    assert fs.contains("textureSample( matcap_1, matcap_1_sampler, vec2<f32>( 0.375, 0.5 ) )")
+    assert wgsluvCountOccurrences(fs, "textureSample(") == 2u64
+    assert wgsluvCountOccurrences(fs, "vec2<f32>( 0.125, 0.25 )") == 1u64
+    assert wgsluvCountOccurrences(fs, "vec2<f32>( 0.375, 0.5 )") == 1u64
+    // no let-cached ancestor collapses either scope, and the shared `.mul(2)` is emitted twice
+    assert fs.contains("let node") == false
+    assert wgsluvCountOccurrences(fs, "* vec4<f32>( 2.0 ) )") == 2u64
+    assert fs.contains("v_uv") == false
+    // both samples feed the output expression
+    assert fs.contains("output.color = ( ( textureSample( matcap, matcap_sampler, vec2<f32>( 0.125, 0.25 ) ) * vec4<f32>( 2.0 ) ) + ( textureSample( matcap_1, matcap_1_sampler, vec2<f32>( 0.375, 0.5 ) ) * vec4<f32>( 2.0 ) ) );")
+    // two distinct texture/sampler pairs are bound (one per context scope)
+    assert fs.contains("var matcap_sampler : sampler;")
+    assert fs.contains("var matcap_1_sampler : sampler;")
+    assert fs.contains("var matcap : texture_2d<f32>;")
+    assert fs.contains("var matcap_1 : texture_2d<f32>;")
+    // WGSL validity: declarations before the entry point, single plain assignment
+    let entry = fs.find("@fragment") ?? 0u64
+    assert entry > 0u64
+    assert fs[0..entry].contains("var matcap_1 : texture_2d<f32>;")
+    let outAt = fs.find("output.color =") ?? 0u64
+    let semi = fs[outAt..fs.len()].find(";") ?? 0u64
+    let outStmt = fs[outAt..outAt + semi].clone()
+    assert outStmt.contains(" = ") == true
+    assert wgsluvCountOccurrences(outStmt, " = ") == 1u64
+}
+
+test "WGSLNodeGraph nested context get_uv_node scopes override outer and emit both UVs (w246)" {
+    // outer = context( context(tex, uvB) + tex, uvA ): the inner scope overrides the
+    // outer (uvB), while the outer sibling texture samples uvA. Both UVs are emitted.
+    let t = three.textures.Texture.default()
+    t.name = "matcap"
+    let tex = three.nodes.texture(.Some(t.clone()), .None, .None, .None).node
+    let uvA = three.nodes.vec2_c(0.125, 0.25)
+    let uvB = three.nodes.vec2_c(0.375, 0.5)
+    let inner = three.nodes.context(tex.clone(), three.nodes.NodeContext.new().with_get_uv(uvB))
+    let outer = three.nodes.context(inner.clone().add(tex), three.nodes.NodeContext.new().with_get_uv(uvA))
+    let g = buildWGSLNodeGraph(graphTestClip(), outer, 220u64)
+    assert g.unsupported.len() == 0u64
+    let fs = g.builder.fragmentShader
+    // inner scope (left operand) uses uvB; outer sibling (right operand) uses uvA
+    assert fs.contains("output.color = ( textureSample( matcap, matcap_sampler, vec2<f32>( 0.375, 0.5 ) ) + textureSample( matcap_1, matcap_1_sampler, vec2<f32>( 0.125, 0.25 ) ) );")
+    assert wgsluvCountOccurrences(fs, "textureSample(") == 2u64
+    assert wgsluvCountOccurrences(fs, "vec2<f32>( 0.375, 0.5 )") == 1u64
+    assert wgsluvCountOccurrences(fs, "vec2<f32>( 0.125, 0.25 )") == 1u64
+    assert fs.contains("let node") == false
+    assert fs.contains("v_uv") == false
+
+    // nested scopes where the inner UV equals the outer UV: both samples use it
+    let tex2 = three.nodes.texture(.Some(t.clone()), .None, .None, .None).node
+    let sameUV = three.nodes.vec2_c(0.25, 0.75)
+    let innerSame = three.nodes.context(tex2.clone(), three.nodes.NodeContext.new().with_get_uv(sameUV))
+    let outerSame = three.nodes.context(innerSame.add(tex2), three.nodes.NodeContext.new().with_get_uv(sameUV))
+    let g2 = buildWGSLNodeGraph(graphTestClip(), outerSame, 221u64)
+    assert g2.unsupported.len() == 0u64
+    let fs2 = g2.builder.fragmentShader
+    assert wgsluvCountOccurrences(fs2, "textureSample(") == 2u64
+    assert wgsluvCountOccurrences(fs2, "vec2<f32>( 0.25, 0.75 )") == 2u64
+    assert fs2.contains("v_uv") == false
+}
+
+test "WGSLNodeGraph matcap full graph auto-flows vertex varyings for a plain clip root (w246)" {
+    // MeshMatcapNodeMaterial.setup_variants + MaterialProps.matcap through
+    // buildWGSLNodeGraphWithContext with a plain clip vertex root (projection * position):
+    // the fragment's VaryingNodes (v_clipSpace, v_positionViewDirection,
+    // v_normalViewGeometry) must be assigned in the vertex stage (three.js
+    // VaryingNode.setup -> flowNodeFromShaderStage semantics).
+    let t = three.textures.Texture.default()
+    t.name = "matcap"
+    let m = three.materials.nodes.MeshMatcapNodeMaterial.new()
+    m.matcap = .Some(t.clone())
+    let nb = wgsluvNodeBuilder()
+    let matcapColor = three.materials.nodes.MeshMatcapNodeMaterial.setup_variants(m, nb)
+    let ctx = three.nodes.NodeContext {}
+    ctx.material_props = .Some(wgsluvMatcapProps(t))
+    let g = buildWGSLNodeGraphWithContext(graphTestClip(), matcapColor, 222u64, ctx)
+    assert g.unsupported.len() == 0u64
+    let vs = g.builder.vertexShader
+    let fs = g.builder.fragmentShader
+
+    // exact auto-flow assignments in the vertex stage
+    assert vs.contains("varyings.v_clipSpace = ( render.cameraProjectionMatrix * vec4<f32>( varyings.positionLocal, 1.0 ) );")
+    assert vs.contains("positionView = ( ( render.cameraProjectionMatrixInverse * varyings.v_clipSpace ).xyz / vec3<f32>( ( render.cameraProjectionMatrixInverse * varyings.v_clipSpace ).w ) );")
+    assert vs.contains("varyings.v_positionViewDirection = ( - positionView );")
+    assert vs.contains("normalLocal = normal;")
+    assert vs.contains("varyings.v_normalViewGeometry = normalize( ( render.cameraViewMatrix * vec4<f32>( ( object.modelNormalMatrix * normalLocal ), 0.0 ) ).xyz );")
+    // VaryingsStruct declares both auto-flowed locations, before the entry point
+    let vEntry = vs.find("@vertex") ?? 0u64
+    assert vEntry > 0u64
+    assert vs[0..vEntry].contains("@location( 1 ) v_positionViewDirection : vec3<f32>,")
+    assert vs[0..vEntry].contains("@location( 3 ) v_normalViewGeometry : vec3<f32>,")
+    assert vs.contains("var<private> positionView : vec3<f32>;")
+    assert vs.contains("var<private> normalLocal : vec3<f32>;")
+    assert vs[0..vEntry].contains("var<private> positionView : vec3<f32>;")
+    assert vs[0..vEntry].contains("var<private> normalLocal : vec3<f32>;")
+    // each auto-flowed varying assigned once; all assignments precede the result block
+    assert wgsluvCountOccurrences(vs, "varyings.v_positionViewDirection = ") == 1u64
+    assert wgsluvCountOccurrences(vs, "varyings.v_normalViewGeometry = ") == 1u64
+    let resultAt = vs.find("// result") ?? 0u64
+    assert resultAt > vEntry
+    let pvdAt = vs.find("varyings.v_positionViewDirection = ") ?? 0u64
+    let nvgAt = vs.find("varyings.v_normalViewGeometry = ") ?? 0u64
+    let pvAt = vs.find("positionView = ") ?? 0u64
+    let nlAt = vs.find("normalLocal = normal;") ?? 0u64
+    assert pvAt > vEntry && pvAt < pvdAt
+    assert nlAt > vEntry && nlAt < nvgAt
+    assert pvdAt < resultAt && nvgAt < resultAt
+
+    // fragment: no `varyings.` references, reads the vertex outputs, samples matcap
+    assert fs.contains("varyings.") == false
+    assert fs.contains("@location( 1 ) v_positionViewDirection : vec3<f32>,")
+    assert fs.contains("@location( 3 ) v_normalViewGeometry : vec3<f32> )")
+    assert fs.contains("positionViewDirection = normalize( v_positionViewDirection );")
+    assert fs.contains("normalViewGeometry = normalize( v_normalViewGeometry );")
+    assert fs.contains("normalView = normalViewGeometry;")
+    assert fs.contains("textureSample( matcap, matcap_sampler,")
+    assert fs.contains("v_uv") == false
+    assert wgsluvCountOccurrences(fs, "textureSample(") == 1u64
+    // no assignment inside the sample expression
+    let sampleAt = fs.find("textureSample( matcap, matcap_sampler,") ?? 0u64
+    let semi = fs[sampleAt..fs.len()].find(";") ?? 0u64
+    let sampleExpr = fs[sampleAt..sampleAt + semi].clone()
+    assert sampleExpr.contains(" = ") == false
+    // declarations precede the @fragment entry
+    let fEntry = fs.find("@fragment") ?? 0u64
+    assert fEntry > 0u64
+    assert fs[0..fEntry].contains("var<private> positionViewDirection : vec3<f32>;")
+    assert fs[0..fEntry].contains("var<private> normalView : vec3<f32>;")
+}
+
+test "WGSLNodeGraph matcap default no-matcap branch auto-flows both view varyings (w246)" {
+    let m = three.materials.nodes.MeshMatcapNodeMaterial.new()
+    let nb = wgsluvNodeBuilder()
+    let matcapColor = three.materials.nodes.MeshMatcapNodeMaterial.setup_variants(m, nb)
+    let g = buildWGSLNodeGraphWithContext(graphTestClip(), matcapColor, 223u64, three.nodes.NodeContext.new())
+    assert g.unsupported.len() == 0u64
+    let vs = g.builder.vertexShader
+    let fs = g.builder.fragmentShader
+    assert vs.contains("varyings.v_clipSpace =")
+    assert vs.contains("varyings.v_positionViewDirection = ( - positionView );")
+    assert vs.contains("varyings.v_normalViewGeometry = normalize( ( render.cameraViewMatrix * vec4<f32>( ( object.modelNormalMatrix * normalLocal ), 0.0 ) ).xyz );")
+    assert vs[0..(vs.find("@vertex") ?? 0u64)].contains("@location( 1 ) v_positionViewDirection : vec3<f32>,")
+    assert vs[0..(vs.find("@vertex") ?? 0u64)].contains("@location( 3 ) v_normalViewGeometry : vec3<f32>,")
+    assert wgsluvCountOccurrences(vs, "varyings.v_positionViewDirection = ") == 1u64
+    assert wgsluvCountOccurrences(vs, "varyings.v_normalViewGeometry = ") == 1u64
+    // fragment: gradient branch with no texture sample, no varyings.
+    assert fs.contains("varyings.") == false
+    assert fs.contains("mix( 0.2, 0.8,")
+    assert fs.contains("textureSample") == false
+    assert fs.contains("@location( 1 ) v_positionViewDirection : vec3<f32>,")
+    assert fs.contains("@location( 3 ) v_normalViewGeometry : vec3<f32> )")
+    assert fs.contains("positionViewDirection = normalize( v_positionViewDirection );")
+    assert fs.contains("normalViewGeometry = normalize( v_normalViewGeometry );")
+    // no assignments inside the gradient expression
+    let outAt = fs.find("output.color =") ?? 0u64
+    let semi = fs[outAt..fs.len()].find(";") ?? 0u64
+    assert wgsluvCountOccurrences(fs[outAt..outAt + semi].clone(), " = ") == 1u64
+}
+
+fn w246BasicGraphInner(id: u64) -> WGSLNodeGraph {
+    let nb = three.nodes.NodeBuilder.new()
+    nb.geometry_attributes.insert("position", "vec3")
+    nb.geometry_attributes.insert("normal", "vec3")
+    let obj = three.nodes.object_group()
+    let mv = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("modelViewMatrix").setGroup(obj)
+    let proj = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("projectionMatrix").setGroup(obj)
+    let pos = three.nodes.positionLocal()
+    let clip = proj.mul(mv).mul(three.nodes.vec4_w(pos, three.nodes.float(1.0))).toVarName("mvPosition")
+    let vNormal = three.nodes.normalLocal(nb).toVaryingName("vNormal")
+    let vertex_root = clip.add(three.nodes.vec4_w(vNormal.mul(three.nodes.float(0.0)), three.nodes.float(0.0)))
+    let t = three.textures.Texture.default()
+    t.name = "map"
+    t.type = three.constants.UnsignedByteType
+    let tex = three.nodes.texture(.Some(t), .None, .None, .None)
+    let mapColor = tex.sample(three.nodes.uv(0)).node.rgb()
+    let tint = three.nodes.vec3_c(1.0, 0.5, 0.25)
+    let frag_root = mapColor.mul(three.nodes.materialColor().node).mul(tint).add(vNormal)
+    return buildWGSLNodeGraph(vertex_root, frag_root, id)
+}
+
+fn w246NodeMaterialClip(nb: three.nodes.NodeBuilder) -> three.nodes.Node {
+    let obj = three.nodes.object_group()
+    let mv = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("modelViewMatrix").setGroup(obj)
+    let proj = three.nodes.uniform(.Mat4(three.math.Matrix4.IDENTITY), "mat4").setName("projectionMatrix").setGroup(obj)
+    let normalMatrix = three.nodes.uniform(.Mat3(three.math.Matrix3.IDENTITY), "mat3").setName("normalMatrix").setGroup(obj)
+    let pos = three.nodes.positionLocal()
+    let clip = proj.mul(mv).mul(three.nodes.vec4_w(pos, three.nodes.float(1.0))).toVarName("mvPosition")
+    let vNormal = normalMatrix.mul(three.nodes.normalLocal(nb)).toVaryingName("vNormal")
+    return clip.add(three.nodes.vec4_w(vNormal.mul(three.nodes.float(0.0)), three.nodes.float(0.0)))
+}
+
+fn w246LightEntries() -> Vec<three.nodes.LightsGraphEntry> {
+    let entries: Vec<three.nodes.LightsGraphEntry> = Vec.new()
+    entries.push(three.nodes.LightsGraphEntry { kind: "directional", x: 0.0, y: -1.0, z: 0.0, r: 1.0, g: 0.5, b: 0.25, intensity: 2.0, cast_shadow: false })
+    entries.push(three.nodes.LightsGraphEntry { kind: "directional", x: 0.5, y: -0.5, z: 0.5, r: 0.25, g: 0.5, b: 1.0, intensity: 1.0, cast_shadow: false })
+    entries.push(three.nodes.LightsGraphEntry { kind: "ambient", r: 0.02, g: 0.02, b: 0.02, intensity: 1.0 })
+    return entries
+}
+
+fn w246PhysicalGraph(id: u64, clearcoat: bool, sheen: bool, iridescence: bool, anisotropy: bool, with_dfg: bool) -> WGSLNodeGraph {
+    let props = three.nodes.MaterialProps {}
+    props.color = three.math.Color.new(0.8, 0.2, 0.1)
+    let ctx = three.nodes.NodeContext {}
+    ctx.material_props = .Some(props)
+    let nb = three.nodes.NodeBuilder.new()
+    nb.geometry_attributes.insert("position", "vec3")
+    nb.geometry_attributes.insert("normal", "vec3")
+    nb.geometry_attributes.insert("uv", "vec2")
+    let vertex_root = w246NodeMaterialClip(nb)
+    let model = three.nodes.PhysicalLightingModel.new(clearcoat, sheen, iridescence, anisotropy, false, false, false, false)
+    let outgoing = three.nodes.lights_graph_from_entries_with_model(w246LightEntries(), .Physical(model), nb)
+    let diffuse = three.nodes.materialColor().node
+    let dfg = three.nodes.DFGLUT(three.nodes.float(0.5), three.nodes.float(0.5))
+    let normal_dummy = three.nodes.vec3_c(0.0, 0.0, 0.0)
+    let second = if with_dfg == true { diffuse.x().mul(three.nodes.float(0.0)).add(dfg.x()).add(three.nodes.float(1.0)) } else { diffuse.x().mul(three.nodes.float(0.0)).add(three.nodes.float(1.0)) }
+    let frag_root = three.nodes.vec4_w(outgoing.add(normal_dummy), second)
+    return buildWGSLNodeGraphWithContext(vertex_root, frag_root, id, ctx)
+}
+
+test "WGSLNodeGraph hand-pinned custom-vertex graphs keep byte-identical output and checksums (w246)" {
+    // w246 auto-flow must NOT touch vertex roots that already assign their own varying
+    // (vNormal). The emitted WGSL and the webgpu_bench checksums stay pinned.
+    // Checksum = wgsl_sum(vs, fs) * (iters/10 + 5*iters) as printed by bench/webgpu_bench.blood.
+    let gb = w246BasicGraphInner(7u64)
+    assert gb.unsupported.len() == 0u64
+    let sumBasic = w246WgslSum(gb.builder.vertexShader, gb.builder.fragmentShader)
+    assert sumBasic == 2257002.0
+    assert sumBasic * 1020.0 == 2302142040.0
+    // no auto-flowed view varyings / render group in the pinned basic graph
+    assert gb.builder.vertexShader.contains("v_positionViewDirection") == false
+    assert gb.builder.vertexShader.contains("v_normalViewGeometry") == false
+    assert gb.builder.vertexShader.contains("render.") == false
+    assert gb.builder.vertexShader.contains("varyings.vNormal = normalLocal;")
+    assert gb.builder.fragmentShader.contains("vNormal")
+    // the frame TSL graph (same hand-pinned vertex root) is byte-identical to basic
+    let ft = buildTSLMaterialGraph(23u64, .Some(tslDemoTexture()), [0.8, 0.2, 0.1], [1.0, 0.5, 0.25])
+    assert ft.builder.vertexShader == gb.builder.vertexShader
+    assert ft.builder.fragmentShader == gb.builder.fragmentShader
+    assert w246WgslSum(ft.builder.vertexShader, ft.builder.fragmentShader) == 2257002.0
+
+    let gs = w246PhysicalGraph(8u64, false, false, false, false, true)
+    assert gs.unsupported.len() == 0u64
+    assert gs.builder.vertexShader.contains("varyings.vNormal = ( object.normalMatrix * normalLocal );")
+    assert gs.builder.vertexShader.contains("varyings.v_positionViewDirection = ") == false
+    assert gs.builder.vertexShader.contains("varyings.v_normalViewGeometry = ") == false
+    assert gs.builder.vertexShader.contains("varyings.v_clipSpace = ") == false
+    let sumStandard = w246WgslSum(gs.builder.vertexShader, gs.builder.fragmentShader)
+    assert sumStandard == 73030362.0
+    assert sumStandard * 30.0 == 2190910860.0
+
+    let gp = w246PhysicalGraph(9u64, false, false, false, true, false)
+    assert gp.unsupported.len() == 0u64
+    assert gp.builder.vertexShader.contains("varyings.v_positionViewDirection = ") == false
+    assert gp.builder.vertexShader.contains("varyings.v_normalViewGeometry = ") == false
+    let sumPhysical = w246WgslSum(gp.builder.vertexShader, gp.builder.fragmentShader)
+    assert sumPhysical == 73063887.0
+    assert sumPhysical * 20.0 == 1461277740.0
+
+    let ga = w246PhysicalGraph(10u64, true, true, true, true, true)
+    assert ga.unsupported.len() == 0u64
+    assert ga.builder.vertexShader.contains("varyings.v_positionViewDirection = ") == false
+    assert ga.builder.vertexShader.contains("varyings.v_normalViewGeometry = ") == false
+    let sumAll = w246WgslSum(ga.builder.vertexShader, ga.builder.fragmentShader)
+    assert sumAll == 73056093.0
+    assert sumAll * 10.0 == 730560930.0
+}
+
+test "WGSLNodeGraph plain clip root auto-flows a custom named fragment varying (w246)" {
+    let nb = three.nodes.NodeBuilder.new()
+    nb.geometry_attributes.insert("position", "vec3")
+    nb.geometry_attributes.insert("normal", "vec3")
+    let vFoo = three.nodes.normalLocal(nb).toVaryingName("vFoo")
+    let frag = three.nodes.vec3_c(1.0, 0.5, 0.25).add(vFoo)
+    let g = buildWGSLNodeGraph(graphTestClip(), frag, 230u64)
+    assert g.unsupported.len() == 0u64
+    let vs = g.builder.vertexShader
+    let fs = g.builder.fragmentShader
+    assert vs.contains("varyings.vFoo = normalLocal;")
+    assert wgsluvCountOccurrences(vs, "varyings.vFoo = ") == 1u64
+    assert vs[0..(vs.find("@vertex") ?? 0u64)].contains("@location( 1 ) vFoo : vec3<f32>,")
+    assert fs.contains("@location( 1 ) vFoo : vec3<f32>")
+    assert fs.contains("+ vFoo )")
+    assert fs.contains("varyings.") == false
+    // only the referenced varying is flowed (no matcap view varyings pulled in)
+    assert vs.contains("v_positionViewDirection") == false
+    assert vs.contains("v_normalViewGeometry") == false
+}
+
+fn w246UvOfContext(n: three.nodes.Node) -> three.nodes.Node {
+    let uv: Option<three.nodes.Node> = .None
+    match n.kind {
+        .Context { value, .. } => { uv = value.get_uv_node.clone() },
+        _ => {}
+    }
+    return uv ?? three.nodes.Node.new("")
+}
+
+test "WGSLNodeGraph assign_ids assigns distinct ids to Context get_uv_node nodes (w246)" {
+    // Before w246, NodeBuilder.assign_ids skipped value.get_uv_node, so every node in
+    // the UV override kept id 0 and shared one NodeData record (varying/uniform/type
+    // caches collided). Nodes inside get_uv_node now get distinct non-zero ids.
+    let nb = three.nodes.NodeBuilder.new()
+    let shared = three.nodes.float(2.0).add(three.nodes.float(1.0))
+    let uvA = three.nodes.vec2(shared, shared)
+    let uvB = three.nodes.vec2(shared, shared)
+    let tex = three.nodes.texture(.Some(graphTestTexture()), .None, .None, .None).node
+    let cA = three.nodes.context(tex.clone(), three.nodes.NodeContext.new().with_get_uv(uvA))
+    let cB = three.nodes.context(tex.clone(), three.nodes.NodeContext.new().with_get_uv(uvB))
+    // context_node(.None, ...) must also assign ids to its get_uv_node (old code returned early)
+    let cNone = three.nodes.context_node(.None, three.nodes.NodeContext.new().with_get_uv(three.nodes.vec2(shared, shared)))
+    let a = nb.assign_ids(cA)
+    let b = nb.assign_ids(cB)
+    let n = nb.assign_ids(cNone)
+
+    let ua = w246UvOfContext(a)
+    let ub = w246UvOfContext(b)
+    let un = w246UvOfContext(n)
+    assert ua.id != 0u64
+    assert ub.id != 0u64
+    assert un.id != 0u64
+    assert ua.id != ub.id
+    assert ua.id != un.id
+    assert ub.id != un.id
+
+    // every descendant inside each get_uv_node also has a non-zero, distinct id
+    let seen = std.Map.new<u64, bool>()
+    let uvNodes: [three.nodes.Node; 3] = [ua.clone(), ub.clone(), un.clone()]
+    for i in 0..3u64 {
+        let root = uvNodes[i].clone()
+        assert root.id != 0u64
+        assert seen.contains(root.id) == false
+        seen.insert(root.id, true)
+        let ch = root.children()
+        assert ch.len() == 2u64
+        for k in 0..ch.len() {
+            assert ch[k].id != 0u64
+            assert seen.contains(ch[k].id) == false
+            seen.insert(ch[k].id, true)
+            let gch = ch[k].children()
+            assert gch.len() == 2u64
+            for j in 0..gch.len() {
+                assert gch[j].id != 0u64
+                assert seen.contains(gch[j].id) == false
+                seen.insert(gch[j].id, true)
+            }
+        }
+    }
+    assert seen.len() == 21u64
+    // id 0 is never used as a node_data key
+    assert nb.node_data.contains(0u64) == false
+
+    // separate NodeData: writing data for ua's nodes does not leak into ub / un
+    let d = three.nodes.NodeData {}
+    d.usage_count = 7u64
+    d.type_name = .Some("vec2<f32>")
+    d.stage = "fragment"
+    nb.set_data_from_node(ua, d)
+    let dA = nb.get_data_from_node(ua)
+    assert dA.usage_count == 7u64
+    assert (dA.type_name ?? "") == "vec2<f32>"
+    let dB = nb.get_data_from_node(ub)
+    assert dB.usage_count == 0u64
+    assert dB.type_name.is_none()
+    assert dB.stage == ""
+    let dN = nb.get_data_from_node(un)
+    assert dN.usage_count == 0u64
+    assert dN.type_name.is_none()
+    // child nodes of ua vs ub also hold separate data
+    let uaKids = ua.children()
+    let ubKids = ub.children()
+    let dc = three.nodes.NodeData {}
+    dc.usage_count = 5u64
+    nb.set_data_from_node(uaKids[0], dc)
+    assert nb.get_data_from_node(uaKids[0]).usage_count == 5u64
+    assert nb.get_data_from_node(ubKids[0]).usage_count == 0u64
 }
