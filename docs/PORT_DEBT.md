@@ -368,6 +368,27 @@ measurable yet (GL is a recording stub).
   and gives only ~0.89x on projectObject 100, neutral elsewhere. Recommendation:
   enable `--lto=thin` for release benches; revisit PGO with a whole-workspace profile.
 
+## Known language-level gaps (clone fidelity)
+
+- **`Texture.clone()` cannot match three.js.** three.js `clone()` is
+  `new this.constructor().copy(this)` and `Texture.copy()` ends with
+  `this.version ++` (0 → 1), so a cloned texture uploads on first use. Blood's
+  compiler reserves the `clone` method name (`[load] rejected reserved_copy`) and
+  `.clone()` is the structural field copy, which keeps `version == 0`; a cloned
+  fresh texture is then never uploaded by `WebGLTextures.setTexture2D` (same
+  `version > 0` gate as three.js) and samples black. Mitigation landed (w226):
+  `Texture.duplicate(t)` (+ `duplicate()` on all 15 texture subtypes) =
+  `Type.default()` + `to_copy`, i.e. three.js `new + copy` (deep-copies
+  properties/source, bumps `version`; Canvas/HTML/Framebuffer give version 2 like
+  three.js). Use `duplicate()` (or `needsUpdate()` after `.clone()`) wherever a
+  cloned texture must be sampled; the four real-EGL benches now do. Proper fix
+  would be a compiler hook for a custom clone body (not available in v0.0.22/23).
+- Same structural-clone caveat (not fixed, no observed failure): `Material.clone()`
+  and `BufferGeometry.clone()` copy `id`/`version` where three.js `new + copy`
+  gives a fresh `id` and Material `version == 0`; `Object3D.clone()` copies
+  `id`/`uuid`. `RenderTarget.clone()` is structural but its textures are
+  render-target textures uploaded via `setupRenderTarget`, not the version gate.
+
 ## Rules
 - Public API and observable behaviour stay 1:1; internal representation may
   change.

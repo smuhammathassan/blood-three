@@ -344,9 +344,17 @@ changed (Blood reserves the `clone` method name); use `Texture.duplicate()` (or
 - First frame is the only one paying llvmpipe GLSL→LLVM JIT (~0.5–0.9 s cold;
   50–110 ms warm, dominated by link/upload/FBO setup). Everything after is
   ~10–17 ms per 640x360 frame with shadows, ~7–9 ms without.
-- PPM output is byte-identical to Round 24 (frame 0000 MD5 `487f7507…` shadows on,
-  `fbba8993…` off). Combined checksums moved only by Phase A F32 accumulation
-  (shadows on `8064790270792416`, off `2193485462182548`).
+- **Round 27 real-map correction:** the Round 24/25 PPM MD5s (`487f7507…` on,
+  `fbba8993…` off) and combined checksums (`8064790270792416` / `2193485462182548`)
+  were rendered with black maps (texture clone never uploaded). With
+  `Texture.duplicate()` frame 0000 is now MD5 `8a4648f4ff34a57a9bfcd9323db39227`
+  (checksum `70669021`) shadows on and `4b1c0cd3f524bee58fbc86bd6d55cf5c`
+  (`71072807`) off, identical to the static `render_cpu_frame` 640x360 frames;
+  frames 0001/0002 MD5s `2df88ae9…` / `5ed90c55…`, checksums `70772881` /
+  `70838591`; 3-frame run `combined_checksum=1222108892020` (re-run the 24-frame
+  orbit for a full new set). Per-frame timing is unchanged within load noise
+  (steady 6.4–6.8 ms for frames 1–2 in the 3-frame run; cold first frame 250 ms).
+  See `bench/RESULTS.md` Round 27.
 - 320x180 is only ~20–25 % faster than 640x360 with shadows on → at this size
   the frame is **per-draw bound**, not fill bound (300 draw calls, 371 with the
   shadow pass, 16 488 triangles — `info.render` counters as reported at the
@@ -385,8 +393,17 @@ material row and baseline above are the corrected 7-process measurements. The
 material lever is now **larger** (Physical 1.9x off / 2.5x on vs Basic; Standard
 2.7x on) and the shadow lever on the baseline is smaller (1.6x vs 2.0x); ranking
 (shadows off / simpler materials first, then resolution, InstancedMesh) is
-unchanged. The instanced/merged/resolution/shadow rows are still the
-pre-correction numbers (same black map) and only indicative until re-run.
+unchanged. **Round 27 (w226) re-ran all 20 raster configs with real maps**
+(`Texture.duplicate()`, see `bench/RESULTS.md` Round 27 §3): baseline 640x360
+off/on checksums `71072807` / `70669021`, material sweep `66441159` (Basic),
+`54513426`/`54262855` (Lambert), `55199559`/`55007056` (Standard),
+`54844135`/`54664068` (Physical); instanced/merged/resolution/shadow checksums
+also updated (`55615197`/`54915696` instanced, `55615055`/`54915589` merged,
+`22809252` 256x256, `284376423` 1280x720, `70663671`/`70666048` shadow maps
+256/1024, `71072807` cast=0, `70943661` cast=34). Single-run times confirm the
+ranking and the shadow/material levers (baseline 3.94 / 6.58 ms off/on; Basic
+3.06 / 3.58 ms; shadows on adds ~2.6 ms on the baseline, Basic receivers remove
+most of it); real map sampling adds no measurable llvmpipe cost at this scene.
 
 Env knobs checked on Mesa 26.3.3 Homebrew (`strings libgallium-26.3.3.dylib`):
 `LP_TILE_SIZE` **does not exist**; `GALLIUM_DRIVER=llvmpipe` (or
