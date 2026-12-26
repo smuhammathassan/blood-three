@@ -14,8 +14,19 @@ does and exactly what was (and was not) verified.
 
 At glue-landing time no `src/` file and no `package.blood` was edited. Since then
 `src/web/WebDemo.blood` (wasm entry, `@export("three_webgl_demo")`) and the
-`package.blood` `ffi` block (`caps: [.Stdio]`, `gl_*` symbols, `gl_stub.c` link)
-have landed; see "Current status" below.
+`package.blood` `ffi` block (`caps: [.Stdio]`, `gl_*` symbols, native C link) have
+landed; see "Current status" below.
+
+> **Native builds no longer use this JS glue (Phase B, `gl_backend.c`).** The
+> `gl_*` symbols are now served natively by `src/renderers/gl/gl_backend.c` — a
+> dlopen EGL-surfaceless + GLES3/GL3.3 (Mesa llvmpipe) backend that falls back to
+> the recording stub `gl_stub.c` when EGL is absent (see
+> [renderer-webgl.md](renderer-webgl.md) "Phase B — native headless GL backend" and
+> [PORT_DEBT.md](PORT_DEBT.md) Phase B). `web/gl_glue.js` remains the browser/wasm
+> implementation of the same 173-op contract; it is **not** used by the native
+> benches or tests (real frames come from `gl_backend.c`, tests force the recording
+> stub). The wasm path is still blocked on `wasm-ld` / wasm32 clang, so the JS glue
+> is still unexercised against a linked wasm module.
 
 ## `createGlue()` surface
 
@@ -119,9 +130,10 @@ Runs, from a temp copy of `package.blood` + `src/`:
 blood build <tmp> --target wasm32-unknown-unknown --emit cdylib --release -o out.wasm
 ```
 
-The temp copy exists because the repo's `package.blood` links the native C stub
-(`common: Link { c_sources: ["src/renderers/gl/gl_stub.c"] }`), which cannot be
-linked for wasm and is owned by the integrator. The script rewrites that `Link`
+The temp copy exists because the repo's `package.blood` links the native C backend
+(`common: Link { c_sources: ["src/renderers/gl/gl_backend.c"] }`; it was
+`gl_stub.c` before Phase B), which cannot be linked for wasm and is owned by the
+integrator. The script rewrites that `Link`
 to `ld_flags: ["--allow-undefined", "--export-memory"]` and widens `symbols` to
 `["gl_*", "three_*", "blood_*"]` so `@export("three_…")` entry functions are
 admitted (the compiler rejects an `@export` whose symbol is not listed).
@@ -208,15 +220,25 @@ Requirements / known blockers, all reported by the script with a message:
   (`web/build.sh` rewrites the `ffi` block to `ld_flags` in a temp copy for the
   wasm build).
 
-## Current status (docs refresh, 2026-12-25)
+## Current status (docs refresh round 5, HEAD `545372a`, 2026-12-26)
 
 - Done: the wasm entry exists (`src/web/WebDemo.blood`, `@export("three_webgl_demo")`),
   `package.blood` carries the `ffi` block + `caps: [.Stdio]`, and the 173/173
   glue coverage still holds (`web/gl_glue.js` is 730 lines).
+- **Native backend is real now:** `package.blood` links `src/renderers/gl/gl_backend.c`
+  (generated `gl_egl_*.c/.inc/.h`, `tools/gen_gl_egl_backend.py`) instead of
+  `gl_stub.c`; EGL surfaceless + GLES3/GL3.3 on Mesa llvmpipe renders real frames,
+  with the recording stub as the fallback when EGL is absent (`THREE_GL_STUB=1` /
+  `THREE_GL_BACKEND=stub` force it; `gl_rec_reset` always forces it for tests).
+  `GlEgl.blood` exposes the native helpers; `GlEgl_tests` 6/6 + `GlEglBackend_tests`
+  17/17 run on real EGL; real CPU frames measured in Rounds 23–27; VPS runner
+  `tools/render_vps.sh` + [VPS.md](VPS.md). So the JS glue path is superseded for
+  native builds — it is only the browser/wasm implementation.
 - Still open: `wasm-ld` / wasm32 clang not installed; no real `.wasm` built or
-  browser-tested; `web/build.sh` now prints LLVM hints (`BLOOD_CC`,
-  `BLOOD_WASM_LD`) and its old "other agents' in-flux files" build failure has
-  not been re-verified.
+  browser-tested; `web/build.sh` prints LLVM hints (`BLOOD_CC`, `BLOOD_WASM_LD`) and
+  its old "other agents' in-flux files" build failure has not been re-verified;
+  desktop GL 3.3 fallback path and an actual Linux VPS run are untested (macOS +
+  Homebrew Mesa 26.3.3 verified only).
 
 ## Next steps for the integrator
 

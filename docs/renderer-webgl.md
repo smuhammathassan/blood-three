@@ -31,7 +31,8 @@ extern service Gl {
 - The service is declared in the shared package, so the package manifest must
   enable FFI for the symbols. This is **already wired** in `package.blood`:
   `caps: [.Stdio]` plus the `ffi` block below (the `common: Link` names
-  `src/renderers/gl/gl_stub.c`, the native link stub that returns zeros so
+  `src/renderers/gl/gl_backend.c`, the Phase B native backend that includes the
+  recording stub `gl_stub.c` and falls back to it when EGL is absent, so
   `blood check` / `blood test` need no driver):
 
   ```blood
@@ -42,7 +43,7 @@ extern service Gl {
       caps: [.Stdio]
       ffi: .Some { value: Ffi {
           symbols: ["gl_*", "three_*", "blood_*"]
-          common: Link { c_sources: ["src/renderers/gl/gl_stub.c"] }
+          common: Link { c_sources: ["src/renderers/gl/gl_backend.c"] }
       } }
   }
   ```
@@ -219,10 +220,11 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `1d84531`, docs refresh round 4)
+## Renderer status and remaining gaps (HEAD `545372a`, docs refresh round 5)
 
 This file documents the FFI contract; the Blood-side implementation status of the
-WebGL renderer layer is:
+WebGL renderer layer is (Phase A/B/C/D/E status summary is at the end of this
+section and in the "Phase B" / "Round 25/26/27" sections below):
 
 **Landed in w92 / audit-33 fixes (`57aa3cc`, `src/renderers/WebGLRendererPipeline.blood`,
 `webgl/*`):**
@@ -379,9 +381,94 @@ WebGL renderer layer is:
   `WebGLUniforms.upload` 2.4× faster (allocs 18.6× fewer, bytes 13× fewer),
   `EffectComposer.render_dt` ~13% faster; `WebGLRendererFramePath_tests` and related
   suites 147/147.
-- **Audit-46** — **in flight** at this snapshot.
+- **Audits 46–57** — landed (reports in [audits/](audits/); AUDIT-58 in flight):
+  - AUDIT-46 (perf 17-era) → fixes in w176/w182/w184/w188 (perf round 20/21,
+    `setProgram` write-back, BindingStates duplicate-id first-wins, RenderList rank,
+    `key_cache` fingerprint poison).
+  - AUDIT-47 (Round 20, w182-a47render) → `indexObjectPaths` duplicate-id first-wins
+    (P2, fixed in w182).
+  - AUDIT-51 (w182–w188) → P1 assignment-in-expression in physical-all WGSL fixed by
+    w194 (statement emission); smoothstep/TAAU/history/iridescence statements
+    verified.
+  - AUDIT-52/53/54 (Phase A f32, VPS runner) → PASS; P2s folded into w199–w211.
+  - AUDIT-55/56 (w209-nodebox) → boxing PASS; P1 unnamed `VarNode` identity fixed by
+    w227-varid.
+  - **AUDIT-57 (w213-perf23C, report at `b20afc8`) — two P1s OPEN at `545372a`**:
+    (1) light payload `valueVersion` fast path never fires with lights
+    (`WebGLLights.setup` appends) so light values can go stale; (2) **P1-NEW**
+    uniform upload view path corrupts array-of-scalar / vec2–4 / mat2 uniforms —
+    `applySetterView` `.V1fArray`…`.V4fArray` read `v.nums` only (fixed payloads
+    upload zeros) and `applySetter` `.M2`/`.M2Array` do the same. P2: scratch
+    material `version` drift on alphaTest. See [audits/AUDIT-57.md](audits/AUDIT-57.md).
 
-**Remaining gaps (after w110 + w111 + audit-36 fixes):**
+**Phase A/B/C/D/E + perf rounds 12/20/23B/23C/27 (pointers):**
+
+- **Phase A — f32 attribute storage (DONE)** — `AttributeArray.F32` is the default
+  for geometry generators, helpers, `InterleavedBuffer`, objects, loaders and
+  `GaussianSplatUtils`; `WebGLAttributes` / `WebGLAttributeUtils` upload/hash native
+  f32 bytes with no per-element conversion (`attributeFingerprint` hashes native f32
+  bits; F32 and f64-rounded F64 attributes fingerprint identically). Memory 8 → 4 B
+  per float element. Full notes: [PORT_DEBT.md](PORT_DEBT.md) Phase A.
+- **Phase B — native headless GL backend (DONE)** — see "Phase B — native headless
+  GL backend (`gl_backend.c`)" below: real EGL/llvmpipe rendering, GLES3 fixes,
+  `GlEgl.blood`, stub fallback, `GlEgl_tests` 6/6 + `GlEglBackend_tests` 17/17,
+  `tools/render_vps.sh` + [VPS.md](VPS.md). The recording stub remains the default
+  fallback when EGL is absent and the backend the renderer tests force
+  (`gl_rec_reset`).
+- **Phase C — NodeKind boxing (DONE-ish)** — `Node` 768 → 360 B, `NodeKind` 488 →
+  80 B (w209); w194 WGSL statement emission (assignment-as-expression eliminated);
+  w227 unnamed `VarNode` unique token. WGSL standard graph bytes 116.7 → 63.2 MB,
+  physical 147.8 → 69.1 MB, physical-all 302.3 → 154.5 MB; checksums basic
+  2302142040 / standard 2190910860 / physical 1461277740 / physical-all 730560930 /
+  cached frame 1020. Remaining ideas: `Mat3`/`Mat4` boxing, update-type strings.
+- **Phase D — numeric keys/enums on hot paths (DONE-ish)** — Round 12 (w160), Round
+  20 (w176: `setProgram` stack/cold-path split, allocation-free matrix uniforms,
+  `renderObjects` scratch reuse), Round 23B (w197: numeric `WebGLBindingStates`
+  store, `attributeFingerprint` memo, cached uniform node indices, `propsViewInto`,
+  light-payload cache + view setters, shadow-pass views/no clones, boundingSphere
+  memo, texture replay without copies, `findObjectByIdView`), Round 23C (w213:
+  renderPipeline/renderScene in-place lists, scratch material, views). Numbers:
+  `fullframe_bench` (stub, 1200 meshes) allocs/frame 42,029 → 1,196 (off) / 96,366 →
+  4,124 (on), bytes 30.3 → 1.25 MB / 107.9 → 2.06 MB; `render_bench` `renderObjects`
+  100 items 133 → 55 µs, `projectObject+sort` 1000 meshes 272 → 94 µs (faster than
+  three.js 157.6 µs), checksums unchanged (100 / 1000 / 600 / 100); real-frame
+  front-end 0.55–1.01 ms = **11 %** of the frame, raster 89 %. Remaining ideas (low
+  whole-frame payoff): draw descriptor cache, index key string, remaining
+  render-orchestration bytes.
+- **Phase E — threading + server rendering (DONE)** — process-level frame sharding
+  (`bench/render_orbit_bench.blood` + `tools/render_vps.sh` + [VPS.md](VPS.md));
+  Blood threads evaluated in Round 23 and not worth it for the front-end. Round 25:
+  300 meshes 256x256 4.97 / 7.21 ms (off/on), 640x360 6.27 / 9.37 ms, front-end
+  0.55/0.80/0.66/1.01 ms (11 %), threads 1→8 1.8–2.2x. Round 26 levers: shadows
+  ~2x, material 1.5–2.9x (Basic 1.0x / Lambert 1.3x / Standard 1.7x / Physical 2.0x
+  off; 1.0 / 2.1 / 2.9 / 2.7x on), resolution ~2x, instancing 1.17–1.19x, threads
+  2.35x, merged front-end 0.044 ms (was 2.0 ms; merge now competitive ~1.3x baseline
+  off). Round 27: `Texture.duplicate()` real-map re-measure, cpuframe checksums
+  22809252 / 22633316 / 71072807 / 70669021, raster ~85–90 %. Still untested: Linux
+  VPS run, desktop GL 3.3 fallback.
+- **Texture.duplicate() note for cloned maps** — Blood's built-in `.clone()` is a
+  structural copy that keeps `version == 0`, and `WebGLTextures.setTexture2D` only
+  uploads when `version > 0` (same gate as three.js), so a `.clone()` of a fresh
+  texture samples black. `Texture.duplicate(t)` (+ `duplicate()` on all 15 subtypes,
+  w226) = `Type.default()` + `to_copy`, bumping `version` like three.js `clone()`;
+  use it (or `needsUpdate()` after `.clone()`) for cloned maps. The four real-EGL
+  benches now use `duplicate()`. See [PORT_DEBT.md](PORT_DEBT.md) "Known
+  language-level gaps".
+- **Material sweep corrected values (Round 26 w222 + Round 27)** — the original
+  Round 26 material sweep had `mat_basic` and `mat_lambert` both reading `45444492`
+  because every bench `map` was a version-0 `Texture.clone()` (sampled black), not a
+  Lambert/program bug. Corrected (w222, 7-process mins, 640x360): Basic 2.24 ms off /
+  2.74 ms on, Lambert 2.92 / 5.46, Standard 3.73 / 7.32, Physical 4.19 / 6.87
+  (raster vs Basic 1.0 / 1.3 / 1.7 / 2.0x off; 1.0 / 2.1 / 2.9 / 2.7x on;
+  checksums 66441159 / 54513426 / 55199559 / 54844135 off; 66441159 / 54262855 /
+  55007056 / 54664068 on); corrected baseline 3.71 / 5.94 ms, checksums 71072807 /
+  70669021. Round 27's full 20-config raster run reproduces all those checksums
+  exactly (single-run timings under load: Basic 3.06 / 3.58 ms, Lambert 4.99 / 5.86,
+  Standard 3.96 / 8.72, Physical 4.78 / 8.00; instanced 3.49 / 12.69, merged 4.61 /
+  6.98; baseline 640x360 3.94 / 6.58, 256x256 3.22, 1280x720 7.14, checksums
+  71072807 / 70669021 / 22809252 / 284376423).
+
+**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `545372a`):**
 
 - **Plain `registerMesh` still drops material maps** — `WebGLRendererPipeline.registerMesh`
   only stores `materialParamsForBase(material)` (opacity / side / alphaTest) when the
@@ -520,8 +607,10 @@ WebGL renderer layer is:
   `ReprojectionCamera` defaults (the flattened `three.cameras.Camera` carries no
   near/far); the denoise second filter is triggered by an input-size change between
   frames (not by a pass-node resize during the same first frame); temporal reproject
-  uses the CPU `Reprojection` state (no TSL history node graph); only the recording
-  stub (no real GL driver) has been exercised. Generated quad shaders now declare
+  uses the CPU `Reprojection` state (no TSL history node graph); the recording stub
+  is the backend the quad-pass tests exercise (the native EGL backend exists since
+  Phase B and the real-EGL benches drive the normal `render()` path). Generated quad
+  shaders now declare
   every assigned temporary and emit Stack-wrapped `OutputStruct` graphs as MRT
   (AUDIT-43 P0-1/P0-2 fixed by w148); w153 closed the remaining follow-ups (Temporal
   resolve/seed 2-output MRT + full-size accumulate copies, Denoise per-attachment
@@ -540,9 +629,12 @@ WebGL renderer layer is:
   `samplerCube` at the box draw.
 - **Misc** — material arrays / groups, custom sort comparators,
   `Material.onBeforeRender` / `scene.onBeforeRender`, and program variants (full
-  re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; only
-  the recording stub (no real GL driver) has been exercised; AUDIT-43/44/45 are
-  fixed (w148/w153/w156/w167), AUDIT-46 in flight.
+  re-selection) stay simplified; rect-area LTC tables are not in `UniformsLib`; the
+  recording stub remains the default/fallback backend and what the tests force
+  (`gl_rec_reset`), while the native EGL/llvmpipe backend (`gl_backend.c`, Phase B)
+  is real and exercised by `GlEgl_tests`/`GlEglBackend_tests` and the four real-EGL
+  benches; AUDIT-43/44/45 are fixed (w148/w153/w156/w167), audits 46–57 landed
+  (audit-57's two P1s open, see above), AUDIT-58 in flight.
 
 ### `scene.environment` / PMREM — implemented (w111)
 
@@ -668,17 +760,18 @@ Remaining gaps:
   (`createEquirectCubeTargetGpu`), whereas three.js `WebGLCubeRenderTarget` uses the
   `RenderTarget` default (`depthBuffer: true`). No visual effect for the copy pass
   (identity depth test), but it is a port deviation.
-- Only the recording GL stub (no real GL driver) has been exercised; `DataTexture` /
-  `VideoTexture` upload/update paths themselves are not exercised by the background
-  conversion (only their texture descriptors).
+- `DataTexture` / `VideoTexture` upload/update paths themselves are not exercised by
+  the background conversion (only their texture descriptors); the recording stub
+  remains the default/fallback GL backend (tests force it), the native EGL backend
+  is real since Phase B.
 - `BackgroundBlur` edge cases: blurred backgrounds built from DataTexture /
   VideoTexture sources and from PMREM textures (three.js `getBlurred` skips
   `isPMREMTexture`) keep the documented limits; background blur cache interplay with
   `backgroundRotation` and `backgroundIntensity` changes is covered only through the
   cache key (id / `pmremVersion` / blurriness).
 - `gl_stub.c` records uniform values and draws but returns zeros for queries (no
-  driver state); `gl_glue.js` is the real WebGL2 implementation and is not exercised
-  natively.
+  driver state); `gl_glue.js` is the real browser WebGL2 implementation and is not
+  exercised natively; the native headless backend is `gl_backend.c` (Phase B).
 
 ## Phase B — native headless GL backend (`gl_backend.c`)
 
@@ -1053,17 +1146,22 @@ Full tables and the ranked lever list are in `bench/RESULTS.md` Round 26 and
   merged geometry cuts raster ~1.14x but is a net loss today; `LP_NUM_THREADS`
   1→8 = 2.35x (T2 1.6x, T4 2.0x); fewer casters 100→34→0 = 1.15x/1.23x; shadow
   map 1024→512 1.14x; warm shader cache ~10x on frame 1 (379–709 → 35–74 ms).
-- **Port gap found (needs w213 `src/renderers/WebGLRendererPipeline.blood`):**
-  `updateObjectGeometryById` hands an owned `BufferGeometry` copy to
-  `WebGLObjects.updateGeometry` once per unique geometry per frame. For 4 merged
-  geometries (12 816 vertices, F64 attributes) that copy costs ~1.7–2.0 ms/frame
-  (55 % of the merged frame_total, visible on the stub too); baseline/instanced
-  share 2 tiny geometry ids and pay nothing. Passing a borrowed view / skipping
-  the copy when the geometry was already uploaded this frame would make merged
-  static geometry ~2.5–2.7 ms off (1.3x baseline). No `src/` edits this round.
-- **Observation:** the sweep's `mat_lambert` checksum equals `mat_basic`
-  (45444492, off and on) — check whether Lambert shading is applied for mapped
-  Lambert materials (baseline mixed-scene checksums are unaffected).
+- **Port gap found (fixed afterwards):** `updateObjectGeometryById` handed an owned
+  `BufferGeometry` copy to `WebGLObjects.updateGeometry` once per unique geometry
+  per frame. For 4 merged geometries (12 816 vertices, F64 attributes) that copy
+  cost ~1.7–2.0 ms/frame (55 % of the merged frame_total, visible on the stub too);
+  baseline/instanced share 2 tiny geometry ids and pay nothing. Fixed in the
+  Round 23C wave (w213): merged front-end is now **0.044 ms** (was 2.0 ms), making
+  merged static geometry competitive (~1.3x baseline off).
+- **Observation (explained + corrected by w222/Round 27):** the sweep's `mat_lambert`
+  checksum equaled `mat_basic` (45444492, off and on) because every bench `map` was
+  a version-0 `Texture.clone()` that sampled black (Lambert program was correct);
+  corrected checksums and numbers are in Round 27 and in the "Material sweep
+  corrected values" pointer above. Round 26's baseline/instanced/merged/resolution/
+  shadow tables were also measured with the black map — Round 27 re-measured all 20
+  raster configs with real maps (baseline 640x360 off checksum 71072807, on
+  70669021; 1280x720 284376423; instanced 55615197 / 54915696; merged 55615055 /
+  54915589).
 - **Env:** `LP_TILE_SIZE` does not exist in Mesa 26.3.3; `GALLIUM_DRIVER=llvmpipe`
   (or `THREE_GL_DRIVER=llvmpipe`) is the only working driver here —
   `softpipe`/`swrast` fail EGL init (`0x3001`) and fall back to stub;
@@ -1076,6 +1174,44 @@ Full tables and the ranked lever list are in `bench/RESULTS.md` Round 26 and
   `GlEgl_tests` + `GlEglBackend_tests` 23/23 real EGL, `bench_render_cpu`
   checksum 55224318 / 8464 lit, `bench/run.sh raster` exit 0 (real + stub +
   `BENCH_RASTER_SET=base`), `sh -n bench/run.sh`, `bash -n tools/render_vps.sh`.
+
+### Round 27 — `Texture.duplicate()` (three.js `clone()` semantics) + real-map re-measure (w226-texclone)
+
+The Round 26 material sweep exposed that `dt.texture.clone()` in the benches kept
+`version == 0` (Blood's built-in `.clone()` is a structural copy; the compiler
+reserves the `clone` method name), so `WebGLTextures.setTexture2D`'s `version > 0`
+gate never uploaded any bench `map` and every map sampled black in Rounds 23–26.
+Fix: `Texture.duplicate(t)` + `duplicate()` on all 15 subtypes (`Type.default()` +
+`to_copy`, bumps `version` like three.js `new + copy`); the four real-EGL benches
+now use it. Full notes in [PORT_DEBT.md](PORT_DEBT.md) "Known language-level gaps".
+
+`render_cpu_frame_bench` (real EGL/llvmpipe, single warm-cache run, 8 threads):
+
+| config | frame1 | steady med (best) | **frame_total** | pixels_lit | checksum (old black-map) | PPM MD5 |
+|---|---:|---:|---:|---:|---|---|
+| 256x256 off | 45.7 ms | 2.319 (2.194) | **3.897 ms** | 21 205 | **22809252** (21762754) | `36f16980…` |
+| 256x256 on | 48.9 ms | 5.630 (3.183) | **6.013 ms** | 21 205 | **22633316** (21612629) | `537ed6ae…` |
+| 640x360 off | 2.6 ms | 2.275 (2.084) | **5.006 ms** | 47 892 | **71072807** (68563815) | `4b1c0cd3…` |
+| 640x360 on | 5.0 ms | 4.817 (3.700) | **7.226 ms** | 47 892 | **70669021** (68266204) | `8a4648f4…` |
+
+- Times are one process under load (compare with Round 25's 8-process mins
+  4.97 / 7.21 / 6.27 / 9.37 ms only loosely; same band). Real map sampling cost on
+  llvmpipe is small at this scene (only 8/24 Standard + all Physical pool materials
+  are mapped, 32x32 RGBA SRGB with mipmaps); raster remains ~85–90 % of frame_total.
+- `render_orbit_bench` (640x360, shadows on, 3 frames single run): frame 0000
+  `249.975 ms` (cold) checksum 70669021 / MD5 `8a4648f4…` (identical to cpuframe
+  640x360 on); frame 0001 6.821 ms / 70772881; frame 0002 6.442 ms / 70838591;
+  shadows off frame 0000 147.168 ms / 71072807. The old 24-frame
+  `combined_checksum`s are superseded.
+- `raster_bench` full 20-config run reproduces w222's corrected material-sweep
+  checksums exactly (Basic 66441159, Lambert 54513426 / 54262855, Standard 55199559 /
+  55007056, Physical 54844135 / 54664068) and the new baselines (71072807 / 70669021
+  / 22809252 / 284376423); ranking unchanged (Basic < Standard ≈ Lambert < Physical
+  off; with shadows Basic ≪ Lambert < Physical < Standard).
+- `fullframe_bench` (stub) checksums unchanged (`0.435 / -0.682 / 36.435 / 701.610 /
+  1671.870 / 1852.350`). `bench_render_cpu` real checksum 55224318 / 8464 lit.
+- Verified: `src/textures` 60/60, `WebGLTextures` 19/19, `src/renderers/webgl`
+  244/244, `GlEgl_tests` 6/6 real EGL; real-EGL benches exit 0 with the outputs above.
 
 ### Limitations / known gaps
 
@@ -1097,7 +1233,10 @@ Full tables and the ranked lever list are in `bench/RESULTS.md` Round 26 and
 - llvmpipe defers most rasterization to the first readback: `render()` alone
   measures 3–10 ms for the 300-mesh bench while the following `glReadPixels` waits
   2–4 ms; a second readback is 0.03 ms. Time frames as `render()` + readback.
-- No frame sharding / multi-context: one implicit context, serial GL submit.
+- No in-process multi-context / Blood threads: one implicit context, serial GL
+  submit. Frame sharding is done across processes (`bench/render_orbit_bench.blood`
+  `--shard I/K` + `tools/render_vps.sh`, Rounds 24–27; shards byte-identical to a
+  sequential run).
 - **Verification status (2026-12-26, macOS + Homebrew Mesa 26.3.3):**
   end-to-end EGL/llvmpipe render verified — see the measured table above.
   `GlEgl_tests.blood` 6/6 (FBO clear + readback really runs on EGL), full
@@ -1126,4 +1265,11 @@ Full tables and the ranked lever list are in `bench/RESULTS.md` Round 26 and
   `fullframe_bench` move-the-pipeline dance around `setRenderTarget` leaves the RT
   bound to a throwaway pipeline on the real backend and reads back zeros).
 - Not yet exercised: desktop GL 3.3 core fallback pass (GLES3 always succeeds
-  first on Mesa), and Linux VPS (same code path; runbook above unchanged).
+  first on Mesa), and Linux VPS (same code path; runbook `docs/VPS.md` above
+  unchanged). Real EGL is exercised on macOS + Homebrew Mesa 26.3.3 only.
+- **Audit-57 P1s open at `545372a`** (see [audits/AUDIT-57.md](audits/AUDIT-57.md)):
+  the uniform view upload path (`applySetterView` `.V1fArray`…`.V4fArray`/`.M2`/
+  `.M2Array`) reads `v.nums` only, so `v.fixed` array/mat2 payloads upload zeros;
+  and the light-payload `valueVersion` fast path never fires with lights
+  (`WebGLLights.setup` appends) so light values can go stale. Tests/benches in the
+  audit reproduced these on the stub GL record.

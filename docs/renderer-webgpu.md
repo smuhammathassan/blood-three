@@ -42,6 +42,10 @@ glue that talks to real WebGPU. Blood cannot call `navigator.gpu` /
    structs / arrays / index / member, accessors / camera / a traversed standard-material
    lighting graph, multi-use caching, deterministic `const`s and a compute entry point
    (see "Remaining gaps"). The remaining work is the host-side real JS `wgpu_*` glue.
+   Later waves: **w194** WGSL statement emission (assignment-as-expression
+   eliminated; physical-all WGSL 169 KB → ~51 KB class), **w209** Phase C boxing
+   (`Node` 768 → 360 B, `NodeKind` 488 → 80 B), **w227-varid** per-construction
+   unique token for unnamed `VarNode` identity (audit-56 P1).
 
 Unlike the WebGL2 contract in `docs/renderer-webgl.md` (an `extern service Gl`
 lowering to `gl_*` FFI imports), the WebGPU contract uses **function-pointer
@@ -292,7 +296,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated after w109; WGSL round 3 w120, w151, w147; docs refresh round 4 at HEAD `1d84531`)
+## Remaining gaps (updated at HEAD `545372a`; WGSL round 3 w120, w151, w147, w194, w209, w227; docs refresh round 5)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -318,17 +322,56 @@ WGSL texture identity dedupe (single binding) and suffixed colliding texture nam
 `webgpufix`** (landed: `setAnimationLoop` / `setAnimationLoopHost` / `dispose`
 delegate to the embedded common `Renderer`; the animation-loop test expectation was
 corrected to frame 3; `WGSLNodeGraph` O(n²) clone removal cut its test from 75 s to
-1.5 s). Current blocks at HEAD: webgpu 239, webgpu/nodes 76, common 169. No full
-sweep has been re-run since v3. **Perf round 16 (w166)** targeted this layer
-(`bench/webgpu_bench.blood`): `NodeBuilder` clone removal from the traversal hot
-path, `graphCountUsage` rewrite and a top-level structural key cache cut the
-`WGSLNodeGraph` standard graph 413 ms → 74.5 ms, physical 514 ms → 94 ms, bytes
-3.69 GB → 420 MB, basic 253 µs → 168 µs with identical WGSL checksums (only
-`WGSLNodeGraph.blood` changed). The post-v3 TSL fixes (w159 discarded assigns, w167
-`ConditionalNode` statement branches + real Denoise accumulations, w169 `curlNoise`/
-`Discard`/`TAAUtils`/POM/HHW/`VolumetricLightingModel`/`StackNode` statement
-`Operator`/`Math`) also affect the node graphs the traversal walks. **Audit-46 is in
+1.5 s). **Sweep v4 (w173, `3c106ec`)** was clean for the WebGPU area; current blocks
+at `545372a`: webgpu **259** (259/259 at w227), webgpu/nodes **76**, common **183**
+(183/183 at w223). No full sweep v5 has been run. **Perf rounds 16 / 19 / 21**
+(`bench/webgpu_bench.blood`, w166 / w180 / w180-perf21):
+- Round 16 (w166): `NodeBuilder` clone removal from the traversal hot path,
+  `graphCountUsage` rewrite and a top-level structural key cache cut the
+  `WGSLNodeGraph` standard graph 413 ms → 74.5 ms, physical 514 ms → 94 ms, bytes
+  3.69 GB → 420 MB, basic 253 µs → 168 µs (only `WGSLNodeGraph.blood` changed).
+- Round 19 (w180): `evalIridescenceNamed` named-variable preamble in
+  `PhysicalLightingModel`/`LightsNode` (the all-features graph previously OOM'd
+  >4 GB: iridescence 12 M allocs / 12 GB → ~64 k / ~70 MB), all 48
+  `g.builder.clone()` sites removed, `WebGPUBackend`/`Renderer._renderScene` take
+  render contexts in place; standard 74.5 → 44.5 ms / 202 MB, physical-all completes
+  in ~0.35 s (1.42 M allocs / 1.2 GB).
+- Round 21 (w180-perf21): `graphNodeKeyDepthSlow` appends into one pre-sized buffer
+  (`key_cache` used), remaining `graphBaseNode` wrappers removed, `RenderList`/
+  `RendererPipeline`/`WebGPUBackend` in-place lists and views; cached frame render
+  **54.9 → 27.66 allocs/frame**, 6 203 → 4 188 bytes/frame, 9.4 → ~2.5–2.8 µs.
+The post-v3 TSL fixes (w159 discarded assigns, w167 `ConditionalNode` statement
+branches + real Denoise accumulations, w169 `curlNoise`/`Discard`/`TAAUtils`/POM/HHW/
+`VolumetricLightingModel`/`StackNode` statement `Operator`/`Math`) also affect the
+node graphs the traversal walks. **w194** (audit-51) eliminated
+assignment-as-expression in WGSL (statement emission, lighting-model stack
+semantics; physical-all WGSL 169 KB → ~51 KB class); **w209** boxed `NodeKind`
+(Phase C); **w227-varid** fixed audit-56 P1 (unnamed `VarNode` identity via
+`std.sync.next_unique_id()` token, `var_ids` keyed by token, structural hash
+removed). Audits 46–57 landed (reports in [audits/](audits/)), **audit-58 in
 flight**.
+
+### Current WGSL checksums / allocs / bytes (`bench_webgpu`, measured at `545372a`)
+
+Full history table: `bench/RESULTS.md` Round 27 addendum. Basic has been
+`2302142040` and the cached frame `1020` at every step; standard / physical /
+physical-all moved through Round 19 → w181/w184 → w194 → w209 → w227
+(`2190910860 / 1461277740 / 730560930` current).
+
+| benchmark | checksum | allocs/op | bytes/op | median ns/op |
+|---|---:|---:|---:|---:|
+| WGSLNodeGraph+buildCode basic textured | **2302142040** | 784 | 313 272 | 200 523 |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | **2190910860** | 124 275 | 63 213 176 | 18 847 250 |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | **1461277740** | 139 661 | 69 136 376 | 21 595 375 |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | **730560930** | 284 530 | 154 527 248 | 44 607 500 |
+| WebGPUFrame render (draw token sequence, cached) | **1020** | 28.51 | 3 979 | 2 403 |
+
+Before Phase C boxing (Round 16) the same graphs were: standard 1.41 M allocs /
+3.69 GB, physical 1.67 M / 4.76 GB, physical-all OOM (>4 GB); Round 19 brought them
+to 218 k / 202 MB, 242 k / 221 MB, 1.42 M / 1.2 GB; Round 25 (w194) 134 k / 117 MB,
+150 k / 148 MB, 342 k / 302 MB; w209+w227 the values above. Descriptor assembly /
+program creation rows are in the Round 27 addendum (`assembleRenderPipelineDescriptor`
+2.00 allocs / 840 B / 105 ns; `createProgramFromBuildCode` 44.01 / 7 650 B / 10.2 µs).
 
 What actually remains:
 
@@ -405,12 +448,18 @@ What actually remains:
     emitted instead); `FunctionNode` / `CodeNode` includes resolve bare polyfill names
     through `WGSLNodeBuilder.include`, parse full `fn ...` includes with
     `WGSLNodeFunction`, and emit raw declarations once;
-  - **Performance**: very large shared lighting graphs (e.g. the full
-    `evalIridescence` loop with unnamed `toVar` accumulators, or the full
-    sheen + iridescence physical model in one graph) traverse correctly in isolation
-    but can be slow because unnamed `toVar` chains are re-expanded; the tests cover
-    the individual iridescence sensitivity / sheen BRDF kernels and
-    clearcoat/anisotropy physical options;
+  - **Performance**: the full sheen + iridescence physical model now builds in
+    ~0.35 s (Round 19 named preamble; was OOM >4 GB), and w194 removed
+    assignment-as-expression re-expansion; remaining structural ideas are
+    `Mat3`/`Mat4` boxing inside `NodeValue` (136 B) and update-type strings (120 B),
+    plus a draw descriptor cache (Phase D);
+  - **Correctness leftovers (audits 48/50/51)**: two iridescence models in one
+    shader collide on fixed preamble variable names (audit-48 P2-5; prefix is not
+    derived from model/node id); duplicate-id `Const` nodes emit zero
+    (`graphBuildNodeImpl` is keyed by node id, audit-51 P2); `key_cache`
+    fingerprint depth-1 can collide on duplicate ids (w188 poison mitigates);
+  - **Clones (audit-56 P2)**: `MaterialReferenceNode` / `graphBuildFunctionCall`
+    extra Material/`Node` clones after boxing (correctness unaffected);
   - **Material graph bridging**: `WebGPUFrame.buildMaterialGraph` (the descriptor
     path used when `use_tsl_graph == false` for `MeshBasicMaterial` /
     `MeshStandardMaterial`) is kept for the hand-built descriptor output asserted by
@@ -468,13 +517,17 @@ What actually remains:
   order, Denoise tap ids, `tr_uniform` 1,289→20 uniforms; glslc 0 errors), w167
   (audit-45: `ConditionalNode` statement branches emitted as real statements, real
   Denoise accumulations, resolve 434→297 KB); details in
-  [renderer-webgl.md](renderer-webgl.md). **Audit-46** in flight.
+  [renderer-webgl.md](renderer-webgl.md). Audits 46–57 landed (see
+  [audits/](audits/)); **AUDIT-58 in flight**.
 - **Known failing test** — none in the WebGPU area: the last sweep-v3 failure
   (`WebGPURenderer API surface`, `WebGPUBackend_tests.blood`, `3 != 1` frame counter
   after one tick) was fixed by **w147 `webgpufix`**; `WebGPURenderer.blood` has
   `setAnimationLoop`/`getAnimationLoop`/`setAnimationLoopHost`/`dispose` delegating
   to the embedded common renderer, and the animation-loop test now expects frame 3.
-  w151 re-applied the DFG_LUT / distinct-texture-name fixes. No full sweep since v3.
+  w151 re-applied the DFG_LUT / distinct-texture-name fixes. Sweep v4 (w173) was
+  clean for this area; no full sweep v5 has been run. w227-varid added 4 audit-56
+  regression tests (`WGSLAssignRegression_tests` 7 blocks); webgpu 259/259,
+  webgpu/nodes 76, common 183/183.
 - **PMREM / equirect background / background blur** — landed on the WebGL renderer
   pipeline (`src/extras/PMREMGenerator.blood`, `BackgroundBlurGenerator.blood`,
   `WebGLRendererPipeline.backgroundBlurEntries` / `backgroundCubeEntries`, w111/w115/
