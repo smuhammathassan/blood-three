@@ -307,6 +307,23 @@ pub struct WebGLPipeline {
     /// holds the light uniform names marked for upload (`lightsUniformNames()`).
     pub lightsUniformsNeedsUpdate: bool = false
     pub markedLightUniforms: Vec<str> = Vec.new()
+    /// Cached light-uniform payload (13 `UniformInput`s in `LIGHT_UNIFORM_NAMES`
+    /// order), rebuilt only when the light-state values change; uploaded per draw
+    /// from views (no per-draw `UniformInput` trees / array-name strings).
+    pub lightUniformPayload: Vec<three.webgl.UniformInput> = Vec.new()
+    pub lightUniformSnapCur: Vec<f64> = Vec.new()
+    pub lightUniformSnapPrev: Vec<f64> = Vec.new()
+    /// Memoized bounding sphere for registered geometries that carry no
+    /// `boundingSphere` (keyed by geometry id + position/morph version signature).
+    pub geoSphereSigById: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    pub geoSphereById: std.Map<u64, three.math.Sphere> = std.Map.new<u64, three.math.Sphere>()
+    /// Material-parameter texture fallback cache for `replayTextureUnits` (texture id
+    /// -> TextureRef slot); invalidated whenever material params change.
+    pub matTexRefValues: Vec<three.webgl.TextureRef> = Vec.new()
+    pub matTexRefIndex: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    pub matTexRefVersion: u64 = 0
+    pub matParamsVersion: u64 = 0
+
     pub renderTargetViews: Vec<three.webgl.TextureRenderTarget> = Vec.new()
     /// Externally-managed / default framebuffers per render-target key
     /// (`setRenderTargetFramebuffer(renderTarget, defaultFramebuffer)`).
@@ -927,6 +944,11 @@ pub fn WebGLPipeline.upsertGeometry(mut p: WebGLPipeline, move geometry: three.c
         geo.id = geometryUid(geo)
     }
     let gid = geo.id
+    // Cache the bounding sphere once at registration (three.js computes it lazily
+    // and keeps it on the geometry); the frustum cull reads it without recomputing.
+    if geo.boundingSphere is .None {
+        geo.computeBoundingSphere()
+    }
     // Re-registering a geometry can replace its attributes without a version bump:
     // drop its fingerprint memo so replacement is detected on the next draw.
     p.attributes.invalidateGeometryMemo(gid)
@@ -1954,7 +1976,7 @@ pub fn WebGLRenderer.objectIntersectsFrustum(object: three.core.Object3D, flags:
 }
 
 /// JS `projectObject( object, camera, groupOrder, sortObjects )`.
-pub fn WebGLRenderer.projectObject(mut r: WebGLRenderer, mut p: WebGLPipeline, object: three.core.Object3D, camera: three.cameras.Camera, groupOrder: u64, sortObjects: bool) needs { three.gl.Gl } {
+pub fn WebGLRenderer.projectObject(mut r: WebGLRenderer, mut p: WebGLPipeline, object: view three.core.Object3D, camera: view three.cameras.Camera, groupOrder: u64, sortObjects: bool) needs { three.gl.Gl } {
     let mutGroupOrder = groupOrder
     if object.visible == false { return }
     let visible = object.layers.test(camera.object.layers)
@@ -2039,7 +2061,7 @@ pub fn WebGLRenderer.projectObject(mut r: WebGLRenderer, mut p: WebGLPipeline, o
         } else if mutIsSprite || object.type == "Sprite" {
             let mutCullHit = !object.frustumCulled
             if !mutCullHit {
-                mutCullHit = WebGLRenderer.objectIntersectsFrustumRegistered(object, mutHasBS, mutBS, geoId, p, p._frustum)
+                mutCullHit = WebGLRenderer.objectIntersectsFrustumRegistered(object, mutHasBS, mutBS, geoId, mut p, p._frustum)
             }
             if mutCullHit {
                 if sortObjects {
@@ -2073,7 +2095,7 @@ pub fn WebGLRenderer.projectObject(mut r: WebGLRenderer, mut p: WebGLPipeline, o
         } else if mutIsMesh || mutIsLine || mutIsPoints || object.type == "Mesh" || object.type == "Line" || object.type == "LineSegments" || object.type == "LineLoop" || object.type == "Points" {
             let mutCullHit = !object.frustumCulled
             if !mutCullHit {
-                mutCullHit = WebGLRenderer.objectIntersectsFrustumRegistered(object, mutHasBS, mutBS, geoId, p, p._frustum)
+                mutCullHit = WebGLRenderer.objectIntersectsFrustumRegistered(object, mutHasBS, mutBS, geoId, mut p, p._frustum)
             }
             if mutCullHit {
                 if mutIsInstancedMesh || p.geometryUploadFrame.lookup(geoId) != .Some(p.info.render.frame) {
@@ -2136,7 +2158,7 @@ pub fn WebGLRenderer.projectObject(mut r: WebGLRenderer, mut p: WebGLPipeline, o
 }
 
 /// Frustum test using the geometry registered under `geoId` without copying it.
-pub fn WebGLRenderer.objectIntersectsFrustumRegistered(object: three.core.Object3D, hasBoundingSphere: bool, boundingSphere: three.math.Sphere, geoId: u64, p: WebGLPipeline, frustum: three.math.Frustum) -> bool {
+pub fn WebGLRenderer.objectIntersectsFrustumRegistered(object: view three.core.Object3D, hasBoundingSphere: bool, boundingSphere: three.math.Sphere, geoId: u64, mut p: WebGLPipeline, frustum: three.math.Frustum) -> bool {
     if hasBoundingSphere {
         let s = boundingSphere.clone()
         s.applyMatrix4(object.matrixWorld)
@@ -2154,10 +2176,31 @@ pub fn WebGLRenderer.objectIntersectsFrustumRegistered(object: three.core.Object
                         }
                         .None => {}
                     }
+                    // No bounding sphere on the registered geometry (e.g. cleared or
+                    // built outside upsertGeometry): memoize per geometry id, keyed by
+                    // the position attribute / morph versions, so it is computed once.
+                    let sig = geoBoundingSig(g)
+                    match p.geoSphereSigById.lookup(geoId) {
+                        .Some(prev) => {
+                            if prev == sig {
+                                match p.geoSphereById.lookup(geoId) {
+                                    .Some(sph) => {
+                                        let s2 = sph.clone()
+                                        s2.applyMatrix4(object.matrixWorld)
+                                        return frustum.intersectsSphere(s2)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
                     let geo = copyGeometry(g.to_owned())
                     geo.computeBoundingSphere()
                     match geo.boundingSphere {
                         .Some(s) => {
+                            p.geoSphereSigById.insert(geoId, sig)
+                            p.geoSphereById.insert(geoId, s.clone())
                             let s2 = s.clone()
                             s2.applyMatrix4(object.matrixWorld)
                             return frustum.intersectsSphere(s2)
@@ -2179,6 +2222,35 @@ pub fn WebGLRenderer.objectIntersectsFrustumRegistered(object: three.core.Object
             return frustum.intersectsSphere(e)
         }
     }
+}
+
+/// Version signature of the inputs to `computeBoundingSphere` (position attribute
+/// identity/version/count + morph position attributes). Any change invalidates the
+/// memoized bounding sphere.
+pub fn geoBoundingSig(g: view three.core.BufferGeometry) -> u64 {
+    let h = 2166136261u64
+    match g.attributes.get_view("position") {
+        .Some(a) => {
+            h = (h * 131u64 + a.version % 4294967291u64) % 4294967291u64
+            h = (h * 131u64 + a.count % 4294967291u64) % 4294967291u64
+            h = (h * 131u64 + a.itemSize % 4294967291u64) % 4294967291u64
+            h = (h * 131u64 + if a.normalized { 1u64 } else { 0u64 }) % 4294967291u64
+        }
+        .None => {}
+    }
+    h = (h * 131u64 + if g.morphTargetsRelative { 1u64 } else { 0u64 }) % 4294967291u64
+    match g.morphAttributes.get_view("position") {
+        .Some(list) => {
+            h = (h * 131u64 + list.len() % 4294967291u64) % 4294967291u64
+            for i in 0..list.len() {
+                let a = list[i]
+                h = (h * 131u64 + a.version % 4294967291u64) % 4294967291u64
+                h = (h * 131u64 + a.count % 4294967291u64) % 4294967291u64
+            }
+        }
+        .None => {}
+    }
+    return h
 }
 
 /// `objects.update( object )` for the geometry registered under `geoId`. The geometry
@@ -2252,27 +2324,29 @@ pub fn WebGLRenderer.sortRenderList(mut r: WebGLRenderer, mut p: WebGLPipeline) 
 // ---------------------------------------------------------------------------
 
 /// Find an object by id in the scene graph (owned copy).
-pub fn findObjectById(o: three.core.Object3D, id: u64) -> Option<three.core.Object3D> {
-    if o.id == id { return .Some(copyObject3D(o)) }
-    for i in 0..o.children.len() {
-        let c = o.children[i].clone()
-        match findObjectById(c, id) {
-            .Some(found) => return .Some(found)
-            .None => {}
-        }
+pub fn findObjectById(o: view three.core.Object3D, id: u64) -> Option<three.core.Object3D> {
+    // Borrowed pre-order search (Object3D.findObjectByIdView); copy only the match.
+    match three.core.Object3D.findObjectByIdView(o, id) {
+        .Some(found) => { return .Some(copyObject3D(found.to_owned())) }
+        .None => {}
     }
     return .None
 }
 
 /// Find the node with `id` and return a shallow copy (no children copied): the
 /// renderer only reads the node's own transform / flags / hooks.
-pub fn findObjectShallowById(o: three.core.Object3D, id: u64) -> Option<three.core.Object3D> {
+pub fn findObjectShallowById(o: view three.core.Object3D, id: u64) -> Option<three.core.Object3D> {
     if o.id == id { return .Some(shallowCopyObject3D(o)) }
     let n = o.children.len()
     let i: u64 = 0u64
     while i < n {
-        match findObjectShallowById(o.children[i], id) {
-            .Some(found) => { return .Some(found) }
+        match o.children.get_view(i) {
+            .Some(c) => {
+                match findObjectShallowById(c, id) {
+                    .Some(found) => { return .Some(found) }
+                    .None => {}
+                }
+            }
             .None => {}
         }
         i += 1u64
@@ -2282,7 +2356,7 @@ pub fn findObjectShallowById(o: three.core.Object3D, id: u64) -> Option<three.co
 
 /// Copy of an Object3D's own state (transform, matrices, flags, hooks); children and
 /// dispatcher are NOT copied.
-pub fn shallowCopyObject3D(o: three.core.Object3D) -> three.core.Object3D {
+pub fn shallowCopyObject3D(o: view three.core.Object3D) -> three.core.Object3D {
     let c = three.core.Object3D.new_default()
     c.id = o.id
     c.uuid = o.uuid.clone()
@@ -2317,7 +2391,7 @@ pub fn shallowCopyObject3D(o: three.core.Object3D) -> three.core.Object3D {
 
 /// Index every node in a scene graph: `map[id] = slot`, `lengths[slot]` = path
 /// depth and `paths[offsets[slot] ..]` = child indices from the root.
-priv fn indexObjectPaths(o: three.core.Object3D, mut path: Vec<u64>, depth: u64, mut map: std.Map<u64, u64>, mut paths: Vec<u64>, mut offsets: Vec<u64>, mut lengths: Vec<u64>) {
+priv fn indexObjectPaths(o: view three.core.Object3D, mut path: Vec<u64>, depth: u64, mut map: std.Map<u64, u64>, mut paths: Vec<u64>, mut offsets: Vec<u64>, mut lengths: Vec<u64>) {
     let slot = lengths.len()
     // duplicate ids resolve to the FIRST pre-order node (matches the old
     // findObjectShallowById / three.js render-list object lookup).
@@ -2377,7 +2451,7 @@ pub fn copyObjectForRender(mut c: three.core.Object3D, o: three.core.Object3D) {
 }
 
 /// JS `renderObjects( renderList, scene, camera )`.
-pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, items: Vec<three.webgl.RenderItem>, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, items: Vec<three.webgl.RenderItem>, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let hasOverride = scene.overrideMaterial is .Some(_)
     let n = items.len()
     // Resolve object ids to scene-graph paths in one O(nodes) walk (the old
@@ -2479,10 +2553,10 @@ pub fn WebGLRenderer.renderObjectsDraw(
     materialId: u64,
     useOverride: bool,
     hasOverride: bool,
-    scene: three.scenes.Scene,
-    camera: three.cameras.Camera,
+    scene: view three.scenes.Scene,
+    camera: view three.cameras.Camera,
     mut object: three.core.Object3D,
-    geometry: three.core.BufferGeometry
+    geometry: view three.core.BufferGeometry
 ) needs { three.gl.Gl, three.webgl.TexGl } {
     if useOverride {
         if hasOverride {
@@ -2513,7 +2587,7 @@ pub fn WebGLRenderer.renderObjectsDraw(
 }
 
 /// JS `renderObject( object, scene, camera, geometry, material, group )`.
-pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let found = findObjectShallowById(scene.object, item.object_id)
     let object = match found {
         .Some(o) => o
@@ -2537,7 +2611,7 @@ pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, it
 }
 
 /// Draw body of `renderObject` with the geometry passed as a borrowed view.
-pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, geometry: three.core.BufferGeometry, mut object: three.core.Object3D, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, geometry: view three.core.BufferGeometry, mut object: three.core.Object3D, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let material = materialIn
     // object.onBeforeRender( renderer, scene, camera, geometry, material, group )
     let hookArgs = three.core.RenderHookArgs {
@@ -2583,11 +2657,11 @@ pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline
 pub fn WebGLRenderer.renderBufferDirectFull(
     mut r: WebGLRenderer,
     mut p: WebGLPipeline,
-    camera: three.cameras.Camera,
-    scene: three.scenes.Scene,
-    geometry: three.core.BufferGeometry,
+    camera: view three.cameras.Camera,
+    scene: view three.scenes.Scene,
+    geometry: view three.core.BufferGeometry,
     material: three.materials.Material,
-    object: three.core.Object3D,
+    object: view three.core.Object3D,
     group: Option<three.core.GeometryGroup>
 ) needs { three.gl.Gl, three.webgl.TexGl } {
     let sc = scene
@@ -2839,7 +2913,7 @@ priv fn lightCountsOf(state: three.webgl.LightState) -> three.webgl.LightCounts 
 }
 
 /// JS `getProgram( material, scene, object )`.
-pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, material: three.materials.Material, scene: three.scenes.Scene, object: three.core.Object3D, geometry: three.core.BufferGeometry, flags: ObjectFlags) -> u64 needs { three.gl.Gl } {
+pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, material: three.materials.Material, scene: view three.scenes.Scene, object: view three.core.Object3D, geometry: view three.core.BufferGeometry, flags: ObjectFlags) -> u64 needs { three.gl.Gl } {
     let props = propsMeta(p, material.id)
     let view = three.webgl.MaterialView.from_material(material)
     // three.js Material.fog defaults to true; the port's base Material has no `fog`
@@ -3047,6 +3121,20 @@ pub fn WebGLRenderer.getProgram(mut r: WebGLRenderer, mut p: WebGLPipeline, mate
         mutProps.uniforms = uniforms
         mutProps.cacheKey = key
         mutProps.hasProgram = true
+    } else {
+        // `propsMeta` carries only the scalar meta fields; when the program is kept
+        // (e.g. the material version was bumped but the cache key is unchanged) the
+        // registered uniform map must survive the `upsertProps` write-back instead of
+        // being replaced with an empty map.
+        match p.materialPropsIndex(material.id) {
+            .Some(pi) => {
+                match p.materialProps.get_view(pi) {
+                    .Some(cur) => { mutProps.uniforms = cur.uniforms.clone() }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
     }
     if isCustomShaderMaterialType(material.type) {
         match p.shaderMaterialIndex(material.id) {
@@ -3142,7 +3230,9 @@ pub fn lightsUniformNames() -> Vec<str> {
 /// `markUniformsLightsNeedsUpdate(uniforms, value)`).
 pub fn markUniformsLightsNeedsUpdate(mut p: WebGLPipeline, value: bool) {
     p.lightsUniformsNeedsUpdate = value
-    p.markedLightUniforms = lightsUniformNames()
+    if p.markedLightUniforms.len() == 0u64 {
+        p.markedLightUniforms = lightsUniformNames()
+    }
 }
 
 priv fn colorVec3Input(c: three.math.Color) -> three.webgl.UniformInput {
@@ -3200,21 +3290,129 @@ priv fn mat4ArrayInput(mats: Vec<three.math.Matrix4>) -> three.webgl.UniformInpu
     return three.webgl.UniformInput.mat4(move xs)
 }
 
-/// Upload the `WebGLLights.state` values (three.js `getProgram` assigns them to the
-/// material's `uniforms` map; here they go straight to the parsed program uniforms).
-priv fn uploadLightUniforms(
-    mut u: three.webgl.WebGLUniforms,
-    move ctx: three.gl.GlContext,
-    ls: three.webgl.LightState,
-    mut textures: three.webgl.TextureUnits
-) needs { three.gl.Gl } {
-    // ambientLightColor
+priv fn snapShadow(mut out: Vec<f64>, s: three.webgl.ShadowUniforms, withCamera: bool) {
+    out.push(s.shadowIntensity)
+    out.push(s.shadowBias)
+    out.push(s.shadowNormalBias)
+    out.push(s.shadowRadius)
+    out.push(s.shadowMapSize.x)
+    out.push(s.shadowMapSize.y)
+    if withCamera {
+        out.push(s.shadowCameraNear)
+        out.push(s.shadowCameraFar)
+    }
+}
+
+/// Flatten the light-state values that feed the light uniforms into `out` (the
+/// change-detection snapshot for the cached payload). No allocation once warm.
+priv fn fillLightSnapshot(ls: view three.webgl.LightState, mut out: Vec<f64>) {
+    out.clear()
+    out.push(ls.version.to_f64())
+    out.push(ls.ambient[0])
+    out.push(ls.ambient[1])
+    out.push(ls.ambient[2])
+    out.push(ls.directional.len().to_f64())
+    for i in 0..ls.directional.len() {
+        let d = ls.directional[i]
+        out.push(d.direction.x); out.push(d.direction.y); out.push(d.direction.z)
+        out.push(d.color.r); out.push(d.color.g); out.push(d.color.b)
+    }
+    out.push(ls.point.len().to_f64())
+    for i in 0..ls.point.len() {
+        let pt = ls.point[i]
+        out.push(pt.position.x); out.push(pt.position.y); out.push(pt.position.z)
+        out.push(pt.color.r); out.push(pt.color.g); out.push(pt.color.b)
+        out.push(pt.distance); out.push(pt.decay)
+    }
+    out.push(ls.spot.len().to_f64())
+    for i in 0..ls.spot.len() {
+        let sp = ls.spot[i]
+        out.push(sp.position.x); out.push(sp.position.y); out.push(sp.position.z)
+        out.push(sp.color.r); out.push(sp.color.g); out.push(sp.color.b)
+        out.push(sp.distance); out.push(sp.coneCos); out.push(sp.penumbraCos); out.push(sp.decay)
+        out.push(sp.direction.x); out.push(sp.direction.y); out.push(sp.direction.z)
+    }
+    out.push(ls.rectArea.len().to_f64())
+    for i in 0..ls.rectArea.len() {
+        let ra = ls.rectArea[i]
+        out.push(ra.color.r); out.push(ra.color.g); out.push(ra.color.b)
+        out.push(ra.position.x); out.push(ra.position.y); out.push(ra.position.z)
+        out.push(ra.halfWidth.x); out.push(ra.halfWidth.y); out.push(ra.halfWidth.z)
+        out.push(ra.halfHeight.x); out.push(ra.halfHeight.y); out.push(ra.halfHeight.z)
+    }
+    out.push(ls.hemi.len().to_f64())
+    for i in 0..ls.hemi.len() {
+        let hm = ls.hemi[i]
+        out.push(hm.direction.x); out.push(hm.direction.y); out.push(hm.direction.z)
+        out.push(hm.skyColor.r); out.push(hm.skyColor.g); out.push(hm.skyColor.b)
+        out.push(hm.groundColor.r); out.push(hm.groundColor.g); out.push(hm.groundColor.b)
+    }
+    out.push(ls.directionalShadow.len().to_f64())
+    for i in 0..ls.directionalShadow.len() { snapShadow(mut out, ls.directionalShadow[i], false) }
+    out.push(ls.spotShadow.len().to_f64())
+    for i in 0..ls.spotShadow.len() { snapShadow(mut out, ls.spotShadow[i], false) }
+    out.push(ls.pointShadow.len().to_f64())
+    for i in 0..ls.pointShadow.len() { snapShadow(mut out, ls.pointShadow[i], true) }
+    out.push(ls.directionalShadowMatrix.len().to_f64())
+    for i in 0..ls.directionalShadowMatrix.len() {
+        let m = ls.directionalShadowMatrix[i]
+        for k in 0..16u64 { out.push(m.elements[k]) }
+    }
+    out.push(ls.spotLightMatrix.len().to_f64())
+    for i in 0..ls.spotLightMatrix.len() {
+        let m = ls.spotLightMatrix[i]
+        for k in 0..16u64 { out.push(m.elements[k]) }
+    }
+    out.push(ls.pointShadowMatrix.len().to_f64())
+    for i in 0..ls.pointShadowMatrix.len() {
+        let m = ls.pointShadowMatrix[i]
+        for k in 0..16u64 { out.push(m.elements[k]) }
+    }
+    out.push(ls.spotLightMap.len().to_f64())
+    for i in 0..ls.spotLightMap.len() { out.push(ls.spotLightMap[i].to_f64()) }
+    out.push(ls.directionalShadowMap.len().to_f64())
+    for i in 0..ls.directionalShadowMap.len() {
+        match ls.directionalShadowMap[i] {
+            .Some(id) => out.push(id.to_f64())
+            .None => out.push(-1.0)
+        }
+    }
+    out.push(ls.spotShadowMap.len().to_f64())
+    for i in 0..ls.spotShadowMap.len() {
+        match ls.spotShadowMap[i] {
+            .Some(id) => out.push(id.to_f64())
+            .None => out.push(-1.0)
+        }
+    }
+    out.push(ls.pointShadowMap.len().to_f64())
+    for i in 0..ls.pointShadowMap.len() {
+        match ls.pointShadowMap[i] {
+            .Some(id) => out.push(id.to_f64())
+            .None => out.push(-1.0)
+        }
+    }
+}
+
+priv fn mat4ArrayInputView(mats: view Vec<three.math.Matrix4>) -> three.webgl.UniformInput {
+    let xs = Vec.new<f64>()
+    for i in 0..mats.len() {
+        let m = mats[i]
+        for k in 0..16u64 { xs.push(m.elements[k]) }
+    }
+    return three.webgl.UniformInput.mat4(move xs)
+}
+
+/// Build the light-uniform payload (13 `UniformInput`s in `LIGHT_UNIFORM_NAMES`
+/// order) from the light state. Called only when the light values change.
+priv fn buildLightPayload(ls: view three.webgl.LightState, mut payload: Vec<three.webgl.UniformInput>) {
+    payload.clear()
+    // 0: ambientLightColor
     let amb = Vec.new<f64>()
     amb.push(ls.ambient[0])
     amb.push(ls.ambient[1])
     amb.push(ls.ambient[2])
-    u.setValue(move ctx, "ambientLightColor", three.webgl.UniformInput.vec(move amb), mut textures)
-    // directionalLights[]
+    payload.push(three.webgl.UniformInput.vec(move amb))
+    // 1: directionalLights[]
     let dfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.directional.len() {
         let d = ls.directional[i]
@@ -3226,8 +3424,8 @@ priv fn uploadLightUniforms(
         vals.push(colorVec3Input(d.color))
         dfields.push(three.webgl.UniformInput.strct(move ids, move vals))
     }
-    u.setValue(move ctx, "directionalLights", structArrayInput(move dfields), mut textures)
-    // pointLights[]
+    payload.push(structArrayInput(move dfields))
+    // 2: pointLights[]
     let pfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.point.len() {
         let pt = ls.point[i]
@@ -3243,8 +3441,8 @@ priv fn uploadLightUniforms(
         vals.push(three.webgl.UniformInput.f64(pt.decay))
         pfields.push(three.webgl.UniformInput.strct(move ids, move vals))
     }
-    u.setValue(move ctx, "pointLights", structArrayInput(move pfields), mut textures)
-    // spotLights[]
+    payload.push(structArrayInput(move pfields))
+    // 3: spotLights[]
     let sfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.spot.len() {
         let sp = ls.spot[i]
@@ -3266,8 +3464,8 @@ priv fn uploadLightUniforms(
         vals.push(vec3Input(sp.direction))
         sfields.push(three.webgl.UniformInput.strct(move ids, move vals))
     }
-    u.setValue(move ctx, "spotLights", structArrayInput(move sfields), mut textures)
-    // rectAreaLights[] (uniform fields are halfWidth/halfHeight vec3)
+    payload.push(structArrayInput(move sfields))
+    // 4: rectAreaLights[]
     let rfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.rectArea.len() {
         let ra = ls.rectArea[i]
@@ -3283,8 +3481,8 @@ priv fn uploadLightUniforms(
         vals.push(vec3Input(ra.halfHeight))
         rfields.push(three.webgl.UniformInput.strct(move ids, move vals))
     }
-    u.setValue(move ctx, "rectAreaLights", structArrayInput(move rfields), mut textures)
-    // hemisphereLights[]
+    payload.push(structArrayInput(move rfields))
+    // 5: hemisphereLights[]
     let hfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.hemi.len() {
         let hm = ls.hemi[i]
@@ -3298,30 +3496,115 @@ priv fn uploadLightUniforms(
         vals.push(colorVec3Input(hm.groundColor))
         hfields.push(three.webgl.UniformInput.strct(move ids, move vals))
     }
-    u.setValue(move ctx, "hemisphereLights", structArrayInput(move hfields), mut textures)
-    // shadow uniform structs
+    payload.push(structArrayInput(move hfields))
+    // 6..8: shadow uniform structs
     let dsfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.directionalShadow.len() {
         dsfields.push(shadowStructInput(ls.directionalShadow[i], false))
     }
-    u.setValue(move ctx, "directionalLightShadows", structArrayInput(move dsfields), mut textures)
+    payload.push(structArrayInput(move dsfields))
     let ssfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.spotShadow.len() {
         ssfields.push(shadowStructInput(ls.spotShadow[i], false))
     }
-    u.setValue(move ctx, "spotLightShadows", structArrayInput(move ssfields), mut textures)
+    payload.push(structArrayInput(move ssfields))
     let psfields = Vec.new<three.webgl.UniformInput>()
     for i in 0..ls.pointShadow.len() {
         psfields.push(shadowStructInput(ls.pointShadow[i], true))
     }
-    u.setValue(move ctx, "pointLightShadows", structArrayInput(move psfields), mut textures)
-    // shadow matrices
-    u.setValue(move ctx, "directionalShadowMatrix", mat4ArrayInput(ls.directionalShadowMatrix.clone()), mut textures)
-    u.setValue(move ctx, "spotLightMatrix", mat4ArrayInput(ls.spotLightMatrix.clone()), mut textures)
-    u.setValue(move ctx, "pointShadowMatrix", mat4ArrayInput(ls.pointShadowMatrix.clone()), mut textures)
-    // spot light projection maps
-    u.setValue(move ctx, "spotLightMap", three.webgl.UniformInput.texvec(ls.spotLightMap.clone()), mut textures)
+    payload.push(structArrayInput(move psfields))
+    // 9..11: shadow matrices
+    payload.push(mat4ArrayInputView(ls.directionalShadowMatrix))
+    payload.push(mat4ArrayInputView(ls.spotLightMatrix))
+    payload.push(mat4ArrayInputView(ls.pointShadowMatrix))
+    // 12: spot light projection maps
+    let smap = Vec.new<u64>()
+    for i in 0..ls.spotLightMap.len() { smap.push(ls.spotLightMap[i]) }
+    payload.push(three.webgl.UniformInput.texvec(move smap))
+    // 13..15: shadow map sampler arrays (0 = unbound, matching spUploadShadowMaps)
+    let dmap = Vec.new<u64>()
+    for i in 0..ls.directionalShadowMap.len() {
+        match ls.directionalShadowMap[i] {
+            .Some(id) => dmap.push(id)
+            .None => dmap.push(0u64)
+        }
+    }
+    payload.push(three.webgl.UniformInput.texvec(move dmap))
+    let ssmap = Vec.new<u64>()
+    for i in 0..ls.spotShadowMap.len() {
+        match ls.spotShadowMap[i] {
+            .Some(id) => ssmap.push(id)
+            .None => ssmap.push(0u64)
+        }
+    }
+    payload.push(three.webgl.UniformInput.texvec(move ssmap))
+    let pmap = Vec.new<u64>()
+    for i in 0..ls.pointShadowMap.len() {
+        match ls.pointShadowMap[i] {
+            .Some(id) => pmap.push(id)
+            .None => pmap.push(0u64)
+        }
+    }
+    payload.push(three.webgl.UniformInput.texvec(move pmap))
 }
+
+/// Refresh the cached light-uniform payload if the light state values changed.
+priv fn ensureLightPayload(mut p: WebGLPipeline) {
+    let mutCur = std.mem.take(mut p.lightUniformSnapCur)
+    fillLightSnapshot(p.lights.state, mut mutCur)
+    let prev = std.mem.take(mut p.lightUniformSnapPrev)
+    let mutChanged = prev.len() != mutCur.len()
+    if !mutChanged {
+        for i in 0..mutCur.len() {
+            if prev[i] != mutCur[i] { mutChanged = true; break }
+        }
+    }
+    if mutChanged || p.lightUniformPayload.len() != 16u64 {
+        let payload = std.mem.take(mut p.lightUniformPayload)
+        buildLightPayload(p.lights.state, mut payload)
+        p.lightUniformPayload = payload
+    }
+    // reuse the two snapshot buffers (prev := cur, cur := old prev)
+    p.lightUniformSnapPrev = mutCur
+    p.lightUniformSnapCur = prev
+}
+
+/// Upload the `WebGLLights.state` values (three.js `getProgram` assigns them to the
+/// material's `uniforms` map; here they go straight to the parsed program uniforms).
+/// The `UniformInput` payload is cached and rebuilt only when the light state values
+/// change; uploads read it through views (no per-draw arrays / strings).
+priv fn uploadLightUniforms(
+    mut p: WebGLPipeline,
+    mut u: three.webgl.WebGLUniforms,
+    move ctx: three.gl.GlContext,
+    mut textures: three.webgl.TextureUnits
+) needs { three.gl.Gl } {
+    ensureLightPayload(mut p)
+    let names = LIGHT_UNIFORM_NAMES
+    for k in 0..13u64 {
+        match p.lightUniformPayload.get_view(k) {
+            .Some(v) => { u.setValueView(move ctx, names[k], v, mut textures) }
+            .None => {}
+        }
+    }
+}
+
+/// Light uniform names in payload order.
+const LIGHT_UNIFORM_NAMES: [str; 13] = [
+    "ambientLightColor",
+    "directionalLights",
+    "pointLights",
+    "spotLights",
+    "rectAreaLights",
+    "hemisphereLights",
+    "directionalLightShadows",
+    "spotLightShadows",
+    "pointLightShadows",
+    "directionalShadowMatrix",
+    "spotLightMatrix",
+    "pointShadowMatrix",
+    "spotLightMap"
+]
 
 /// Synthetic texture id for the DFG LUT (high bit set so it cannot collide with
 /// explicit texture ids; `getDFGLUT()` leaves `Texture.id == 0`).
@@ -3373,6 +3656,7 @@ priv fn registerMaterialSlot(mut p: WebGLPipeline, slot: Option<three.textures.T
 
 /// Register every texture referenced by a material parameter record.
 pub fn WebGLPipeline.registerMaterialParamsTextures(mut p: WebGLPipeline, mp: three.webgl.MaterialParams) {
+    p.matParamsVersion += 1u64
     registerMaterialSlot(mut p, mp.map)
     registerMaterialSlot(mut p, mp.alphaMap)
     registerMaterialSlot(mut p, mp.bumpMap)
@@ -3510,37 +3794,90 @@ pub fn WebGLPipeline.resolveMaterialTextureRef(p: WebGLPipeline, id: u64) -> Opt
 /// (`props.webglTexture`), never as the raw Texture id. Unknown / empty sentinel ids
 /// bind 0. The recorder's `next_unit` becomes `WebGLTextures.textureUnits`.
 pub fn replayTextureUnits(mut p: WebGLPipeline, move ctx: three.gl.GlContext) needs { three.gl.Gl, three.webgl.TexGl } {
-    if p.textureUnits.bindings.len() == 0u64 {
+    let nb = p.textureUnits.bindings.len()
+    if nb == 0u64 {
         // No recorded bindings: only the unit counter needs to reach WebGLTextures.
         p.textures.textureUnits = p.textureUnits.next_unit
         return
     }
-    let bindings = p.textureUnits.bindings.clone()
     let nextUnit = p.textureUnits.next_unit
-    let resolved = Vec.new<Option<three.webgl.TextureRef>>()
-    for i in 0..bindings.len() {
-        match p.resolveTextureRef(bindings[i].texture) {
-            .Some(tr) => resolved.push(.Some(tr))
-            .None => resolved.push(.None)
+    // Resolve each binding to a registry index (0 = not registered, idx+1 = slot)
+    // without copying any TextureRef; material-parameter hits fall back to the
+    // cached resolved ref (invalidated on any material-params change).
+    let resolved: [u64; 8] = [0u64; 8]
+    let mutUseStack = nb <= 8u64
+    let resolvedVec = Vec.new<u64>()
+    if mutUseStack == false { resolvedVec.reserve(nb) }
+    for i in 0..nb {
+        let tid = p.textureUnits.bindings[i].texture
+        let mutSlot = 0u64
+        match p.textureRefIndex.lookup(tid) {
+            .Some(idx) => { mutSlot = idx + 1u64 }
+            .None => {}
         }
+        if mutUseStack { resolved[i] = mutSlot } else { resolvedVec.push(mutSlot) }
     }
-    let mutTextures = p.textures
-    for i in 0..bindings.len() {
-        let b = bindings[i]
-        match resolved[i] {
-            .Some(bound) => {
-                let tr = bound.clone()
-                if b.target == 0x8513 {
-                    mutTextures.setTextureCube(mut tr, b.unit)
-                } else if b.target == 0x806F {
-                    mutTextures.setTexture3D(mut tr, b.unit)
-                } else if b.target == 0x8C1A {
-                    mutTextures.setTexture2DArray(mut tr, b.unit)
-                } else {
-                    mutTextures.setTexture2D(mut tr, b.unit)
+    if p.matTexRefVersion != p.matParamsVersion {
+        p.matTexRefIndex.clear()
+        p.matTexRefValues.clear()
+        p.matTexRefVersion = p.matParamsVersion
+    }
+    let mutTextures = std.mem.take(mut p.textures)
+    for i in 0..nb {
+        let b = p.textureUnits.bindings[i]
+        let ri = if mutUseStack { resolved[i] } else { resolvedVec[i] }
+        if ri != 0u64 {
+            match p.textureRefValues.get_view(ri - 1u64) {
+                .Some(tr) => {
+                    if b.target == 0x8513 {
+                        mutTextures.setTextureCubeView(tr, b.unit)
+                    } else if b.target == 0x806F {
+                        mutTextures.setTexture3DView(tr, b.unit)
+                    } else if b.target == 0x8C1A {
+                        mutTextures.setTexture2DArrayView(tr, b.unit)
+                    } else {
+                        mutTextures.setTexture2DView(tr, b.unit)
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            // Material-parameter texture: cache the resolved TextureRef (keyed by
+            // texture id, invalidated on any material-params change) and bind it
+            // through a view (no per-draw deep copy).
+            let mutSlot = 0u64
+            let mutHas = false
+            match p.matTexRefIndex.lookup(b.texture) {
+                .Some(slot) => { mutSlot = slot; mutHas = true }
+                .None => {}
+            }
+            if !mutHas {
+                match p.resolveMaterialTextureRef(b.texture) {
+                    .Some(tr) => {
+                        mutSlot = p.matTexRefValues.len()
+                        p.matTexRefValues.push(move tr)
+                        p.matTexRefIndex.insert(b.texture, mutSlot)
+                        mutHas = true
+                    }
+                    .None => {}
                 }
             }
-            .None => {
+            if mutHas {
+                match p.matTexRefValues.get_view(mutSlot) {
+                    .Some(tr) => {
+                        if b.target == 0x8513 {
+                            mutTextures.setTextureCubeView(tr, b.unit)
+                        } else if b.target == 0x806F {
+                            mutTextures.setTexture3DView(tr, b.unit)
+                        } else if b.target == 0x8C1A {
+                            mutTextures.setTexture2DArrayView(tr, b.unit)
+                        } else {
+                            mutTextures.setTexture2DView(tr, b.unit)
+                        }
+                    }
+                    .None => {}
+                }
+            } else {
                 mutTextures.state.bindTexture(ctx, b.target, 0u64, 0x84C0i32 + b.unit.to_i32())
             }
         }
@@ -3590,11 +3927,11 @@ pub fn morphTextureRef(textureId: u64, width: u64, height: u64, count: u64, data
 pub fn WebGLRenderer.setProgram(
     mut r: WebGLRenderer,
     mut p: WebGLPipeline,
-    camera: three.cameras.Camera,
-    scene: three.scenes.Scene,
-    geometry: three.core.BufferGeometry,
+    camera: view three.cameras.Camera,
+    scene: view three.scenes.Scene,
+    geometry: view three.core.BufferGeometry,
     material: three.materials.Material,
-    object: three.core.Object3D,
+    object: view three.core.Object3D,
     flags: ObjectFlags
 ) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
     let ctx = r.gl
@@ -3816,7 +4153,7 @@ pub fn WebGLRenderer.setProgram(
 priv fn spCameraUniforms(
     r: WebGLRenderer,
     mut p: WebGLPipeline,
-    camera: three.cameras.Camera,
+    camera: view three.cameras.Camera,
     material: three.materials.Material,
     mut p_uniforms: three.webgl.WebGLUniforms,
     ctx: three.gl.GlContext
@@ -3827,9 +4164,7 @@ priv fn spCameraUniforms(
         if reversed && camera._reversedDepth != true {
             // three.js calls camera.updateProjectionMatrix() here; the Blood base
             // Camera has no projection-matrix update (that lives on the subtype), so
-            // only the flag is recorded on the local camera copy.
-            let cam = camera.clone()
-            cam._reversedDepth = true
+            // the caller's camera (view) is not mutated.
         }
         p_uniforms.setValue(ctx, "projectionMatrix", mat4Input(camera.projectionMatrix), mut p.textureUnits)
         p_uniforms.setValue(ctx, "viewMatrix", mat4Input(camera.matrixWorldInverse), mut p.textureUnits)
@@ -3856,56 +4191,52 @@ priv fn spUploadShadowMaps(
     mut p_uniforms: three.webgl.WebGLUniforms,
     ctx: three.gl.GlContext
 ) needs { three.gl.Gl, three.webgl.TexGl } {
-        let ds = p.lights.state.directionalShadowMap
-        if ds.len() > 0u64 {
-            let ids = Vec.new<u64>()
-            for i in 0..ds.len() {
-                match ds[i] {
-                    .Some(id) => ids.push(id)
-                    .None => ids.push(0u64)
-                }
-            }
-            for k in 0..ids.len() {
-                if ids[k] != 0u64 {
-                    p.shadowMapUniformIds.push(ids[k])
+        // Upload from the cached light payload (built once per light-state change;
+        // views only, no per-draw sampler-array Vecs).
+        ensureLightPayload(mut p)
+        // Copy the cached sampler-array ids into stack slices and upload without
+        // views or per-draw Vecs (fallback inside setTexVecIds for big/odd nodes).
+        if p.lights.state.directionalShadowMap.len() > 0u64 {
+            let ids: [u64; 16] = [0u64; 16]
+            let n = if p.lightUniformPayload.len() > 13u64 { p.lightUniformPayload[13u64].texes.len() } else { 0u64 }
+            let cnt = if n > 16u64 { 16u64 } else { n }
+            for k in 0..cnt {
+                let id = p.lightUniformPayload[13u64].texes[k]
+                ids[k] = id
+                if id != 0u64 {
+                    p.shadowMapUniformIds.push(id)
                     p.shadowMapUniformUploads += 1u64
                 }
             }
-            p_uniforms.setValue(ctx, "directionalShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
+            p_uniforms.setTexVecIds(ctx, "directionalShadowMap", ids[0..cnt], mut p.textureUnits)
         }
-        let ss = p.lights.state.spotShadowMap
-        if ss.len() > 0u64 {
-            let ids = Vec.new<u64>()
-            for i in 0..ss.len() {
-                match ss[i] {
-                    .Some(id) => ids.push(id)
-                    .None => ids.push(0u64)
-                }
-            }
-            for k in 0..ids.len() {
-                if ids[k] != 0u64 {
-                    p.shadowMapUniformIds.push(ids[k])
+        if p.lights.state.spotShadowMap.len() > 0u64 {
+            let ids: [u64; 16] = [0u64; 16]
+            let n = if p.lightUniformPayload.len() > 14u64 { p.lightUniformPayload[14u64].texes.len() } else { 0u64 }
+            let cnt = if n > 16u64 { 16u64 } else { n }
+            for k in 0..cnt {
+                let id = p.lightUniformPayload[14u64].texes[k]
+                ids[k] = id
+                if id != 0u64 {
+                    p.shadowMapUniformIds.push(id)
                     p.shadowMapUniformUploads += 1u64
                 }
             }
-            p_uniforms.setValue(ctx, "spotShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
+            p_uniforms.setTexVecIds(ctx, "spotShadowMap", ids[0..cnt], mut p.textureUnits)
         }
-        let ps = p.lights.state.pointShadowMap
-        if ps.len() > 0u64 {
-            let ids = Vec.new<u64>()
-            for i in 0..ps.len() {
-                match ps[i] {
-                    .Some(id) => ids.push(id)
-                    .None => ids.push(0u64)
-                }
-            }
-            for k in 0..ids.len() {
-                if ids[k] != 0u64 {
-                    p.shadowMapUniformIds.push(ids[k])
+        if p.lights.state.pointShadowMap.len() > 0u64 {
+            let ids: [u64; 16] = [0u64; 16]
+            let n = if p.lightUniformPayload.len() > 15u64 { p.lightUniformPayload[15u64].texes.len() } else { 0u64 }
+            let cnt = if n > 16u64 { 16u64 } else { n }
+            for k in 0..cnt {
+                let id = p.lightUniformPayload[15u64].texes[k]
+                ids[k] = id
+                if id != 0u64 {
+                    p.shadowMapUniformIds.push(id)
                     p.shadowMapUniformUploads += 1u64
                 }
             }
-            p_uniforms.setValue(ctx, "pointShadowMap", three.webgl.UniformInput.texvec(move ids), mut p.textureUnits)
+            p_uniforms.setTexVecIds(ctx, "pointShadowMap", ids[0..cnt], mut p.textureUnits)
         }
 }
 
@@ -3915,8 +4246,8 @@ priv fn spUploadObjectUniforms(
     mut p: WebGLPipeline,
     mut p_uniforms: three.webgl.WebGLUniforms,
     ctx: three.gl.GlContext,
-    geometry: three.core.BufferGeometry,
-    object: three.core.Object3D,
+    geometry: view three.core.BufferGeometry,
+    object: view three.core.Object3D,
     flags: ObjectFlags
 ) needs { three.gl.Gl, three.webgl.TexGl } {
     let poIndex = p.objectIndex(object.id)
@@ -4008,8 +4339,8 @@ priv fn spRefreshMaterial(
     r: WebGLRenderer,
     mut p: WebGLPipeline,
     material: three.materials.Material,
-    scene: three.scenes.Scene,
-    camera: three.cameras.Camera,
+    scene: view three.scenes.Scene,
+    camera: view three.cameras.Camera,
     mutMPi: Option<u64>,
     shaderIdx: Option<u64>,
     mut p_uniforms: three.webgl.WebGLUniforms,
@@ -4128,7 +4459,9 @@ priv fn spRefreshMaterial(
         }
         if mutProps.needsLights {
             markUniformsLightsNeedsUpdate(mut p, true)
-            uploadLightUniforms(mut p_uniforms, ctx, p.lights.state.clone(), mut p.textureUnits)
+            let mutTexUnits = std.mem.take(mut p.textureUnits)
+            uploadLightUniforms(mut p, mut p_uniforms, ctx, mut mutTexUnits)
+            p.textureUnits = mutTexUnits
         }
         mutProps.uniforms = move mutUniforms
 }
@@ -4178,7 +4511,7 @@ priv fn rbEnsureBindingProgram(mut p: WebGLPipeline, programIndex: u64) {
 /// Fills the reusable scratch `BindingObject` for this draw (instanced mesh
 /// attributes / geometry-declared instanced attributes).
 @inline(never)
-priv fn rbFillScratchBinding(mut p: WebGLPipeline, object: three.core.Object3D, flags: ObjectFlags, geometry: three.core.BufferGeometry) {
+priv fn rbFillScratchBinding(mut p: WebGLPipeline, object: view three.core.Object3D, flags: ObjectFlags, geometry: view three.core.BufferGeometry) {
     p.scratchBinding.id = object.id
     p.scratchBinding.isInstancedMesh = flags.isInstancedMesh
     p.scratchBinding.instanceMatrix = .None
@@ -4216,7 +4549,7 @@ priv fn rbFillScratchBinding(mut p: WebGLPipeline, object: three.core.Object3D, 
 priv fn rbBatchedMultiDraw(
     mut r: WebGLRenderer,
     mut p: WebGLPipeline,
-    object: three.core.Object3D,
+    object: view three.core.Object3D,
     flags: ObjectFlags,
     programIndex: u64,
     mutHasIndex: bool,
@@ -4282,7 +4615,7 @@ priv fn rbBatchedMultiDraw(
 // ---------------------------------------------------------------------------
 
 /// JS `renderScene( currentRenderList, scene, camera, viewport )`.
-pub fn WebGLRenderer.renderScene(mut r: WebGLRenderer, mut p: WebGLPipeline, listIndex: u64, scene: three.scenes.Scene, camera: three.cameras.Camera, viewport: Option<three.math.Vector4>) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderScene(mut r: WebGLRenderer, mut p: WebGLPipeline, listIndex: u64, scene: view three.scenes.Scene, camera: view three.cameras.Camera, viewport: Option<three.math.Vector4>) needs { three.gl.Gl, three.webgl.TexGl } {
     if listIndex >= p.renderLists.items.len() { return }
     let list = p.renderLists.items[listIndex].clone()
     // currentRenderState.setupLightsView( camera )
@@ -5785,21 +6118,53 @@ pub fn WebGLRenderer.shadowDepthMaterial(
     flags: ObjectFlags,
     mapType: i64
 ) -> ShadowDrawItem {
-    let material = match p.materialIndex(flags.material_id) {
-        .Some(i) => copyMaterial(p.materialsById[i])
-        .None => three.materials.Material.new()
+    // Read the material through a registry view (no material copy per caster).
+    let mutMatVisible = true
+    let mutSide = three.constants.FrontSide
+    let mutShadowSide: Option<i64> = .None
+    let mutAlphaTest = 0.0
+    let mutAlphaToCoverage = false
+    let mutClipShadows = false
+    let mutClipPlanes = 0u64
+    let mutClipIntersection = false
+    match p.materialIndex(flags.material_id) {
+        .Some(i) => {
+            match p.materialsById.get_view(i) {
+                .Some(m) => {
+                    mutMatVisible = m.visible
+                    mutSide = m.side
+                    mutShadowSide = m.shadowSide
+                    mutAlphaTest = m.alphaTest
+                    mutAlphaToCoverage = m.alphaToCoverage
+                    mutClipShadows = m.clipShadows
+                    mutClipPlanes = m.clippingPlanes.len()
+                    mutClipIntersection = m.clipIntersection
+                }
+                .None => {}
+            }
+        }
+        .None => {}
     }
-    let wireframe = propsOf(p, material.id).wireframe
+    let mutWireframe = false
+    match p.materialPropsIndex(flags.material_id) {
+        .Some(pi) => {
+            match p.materialProps.get_view(pi) {
+                .Some(pr) => { mutWireframe = pr.wireframe }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
     let source = three.webgl.ShadowMaterialSource {}
-    source.visible = material.visible
-    source.wireframe = wireframe
-    source.side = material.side
-    source.shadowSide = material.shadowSide
-    source.alphaTest = material.alphaTest
-    source.alphaToCoverage = material.alphaToCoverage
-    source.clipShadows = material.clipShadows
-    source.clippingPlanesCount = material.clippingPlanes.len()
-    source.clipIntersection = material.clipIntersection
+    source.visible = mutMatVisible
+    source.wireframe = mutWireframe
+    source.side = mutSide
+    source.shadowSide = mutShadowSide
+    source.alphaTest = mutAlphaTest
+    source.alphaToCoverage = mutAlphaToCoverage
+    source.clipShadows = mutClipShadows
+    source.clippingPlanesCount = mutClipPlanes
+    source.clipIntersection = mutClipIntersection
     source.wireframeLinewidth = if flags.hasWireframeLinewidth { flags.wireframeLinewidth } else { 1.0 }
     source.linewidth = if flags.hasLinewidth { flags.linewidth } else { 1.0 }
     // map / alphaMap / displacementMap are subtype fields that the flat Blood
@@ -5833,12 +6198,12 @@ pub fn WebGLRenderer.shadowDepthMaterial(
 pub fn WebGLRenderer.shadowRenderObject(
     mut r: WebGLRenderer,
     mut p: WebGLPipeline,
-    object: three.core.Object3D,
+    object: view three.core.Object3D,
     light_id: u64,
     kind: three.webgl.ShadowLightKind,
     face: three.webgl.ShadowFaceResult,
     mapType: i64,
-    geometryForCull: three.core.BufferGeometry
+    geometryForCull: view three.core.BufferGeometry
 ) {
     if object.visible {
         p.shadowObjectsVisited += 1u64
@@ -5847,11 +6212,8 @@ pub fn WebGLRenderer.shadowRenderObject(
         let isRenderable = flags.isMesh || flags.isLine || flags.isPoints || object.type == "Mesh" || object.type == "Line" || object.type == "LineSegments" || object.type == "LineLoop" || object.type == "Points"
         let mutIntersects = true
         if object.frustumCulled {
-            let geo = match p.geometryIndex(flags.geometry_id) {
-                .Some(i) => copyGeometry(p.geometriesById[i])
-                .None => copyGeometry(geometryForCull)
-            }
-            mutIntersects = WebGLRenderer.objectIntersectsFrustum(object, flags, geo, face.frustum)
+            // Cull against the registered geometry's cached bounding sphere (no copy).
+            mutIntersects = WebGLRenderer.objectIntersectsFrustumRegistered(object, flags.hasBoundingSphere, flags.boundingSphere, flags.geometry_id, mut p, face.frustum)
         }
         let visibleForShadow = three.webgl.shadowObjectVisible(
             object.visible,
@@ -5874,8 +6236,10 @@ pub fn WebGLRenderer.shadowRenderObject(
         }
     }
     for i in 0..object.children.len() {
-        let child = object.children[i].clone()
-        r.shadowRenderObject(mut p, child, light_id, kind, face, mapType, geometryForCull.clone())
+        match object.children.get_view(i) {
+            .Some(child) => { r.shadowRenderObject(mut p, child, light_id, kind, face, mapType, geometryForCull) }
+            .None => {}
+        }
     }
 }
 
@@ -6032,23 +6396,37 @@ pub fn WebGLRenderer.shadowDrawItemGpu(
     mut r: WebGLRenderer,
     mut p: WebGLPipeline,
     camera: three.cameras.Camera,
-    scene: three.scenes.Scene,
+    scene: view three.scenes.Scene,
     item: ShadowDrawItem,
     lightState: three.webgl.ShadowLightState
 ) -> bool needs { three.gl.Gl, three.webgl.TexGl } {
-    let object = match findObjectById(scene.object, item.object_id) {
-        .Some(o) => o
+    // Borrowed pre-order lookup (no recursive value copies); the draw object is a
+    // reusable scratch Object3D filled with the fields the draw path reads.
+    let mutObject = three.core.Object3D.new_default()
+    let mutFoundObject = false
+    match three.core.Object3D.findObjectByIdView(scene.object, item.object_id) {
+        .Some(o) => { copyObjectForRender(mut mutObject, o); mutFoundObject = true }
+        .None => {}
+    }
+    if mutFoundObject == false {
+        return false
+    }
+    let object = mutObject
+    let gi = match p.geometryIndex(item.geometry_id) {
+        .Some(i) => i
         .None => return false
     }
-    let geometry = match p.geometryIndex(item.geometry_id) {
-        .Some(i) => copyGeometry(p.geometriesById[i])
-        .None => return false
+    let mutMatVisible = true
+    match p.materialIndex(item.material_id) {
+        .Some(i) => {
+            match p.materialsById.get_view(i) {
+                .Some(m) => { mutMatVisible = m.visible }
+                .None => {}
+            }
+        }
+        .None => {}
     }
-    let source = match p.materialIndex(item.material_id) {
-        .Some(i) => copyMaterial(p.materialsById[i])
-        .None => three.materials.Material.new()
-    }
-    if source.visible == false {
+    if mutMatVisible == false {
         return false
     }
     let depthMat = shadowDepthMaterialFor(item)
@@ -6068,11 +6446,14 @@ pub fn WebGLRenderer.shadowDrawItemGpu(
         }
     }
     p.upsertMaterialParams(depthMat.id, mp)
-    let drawObj = object.clone()
-    drawObj.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, object.matrixWorld)
+    let drawObj = object
+    drawObj.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, drawObj.matrixWorld)
     drawObj.normalMatrix.getNormalMatrix(drawObj.modelViewMatrix)
     let callsBefore = p.info.render.calls
-    r.renderBufferDirectFull(mut p, camera, scene, geometry, depthMat, drawObj, .None)
+    match p.geometriesById.get_view(gi) {
+        .Some(geometry) => { r.renderBufferDirectFull(mut p, camera, scene, geometry, depthMat, drawObj, .None) }
+        .None => { return false }
+    }
     p.shadowGpuObjects += 1u64
     if p.info.render.calls > callsBefore {
         p.shadowGpuDraws += 1u64
@@ -6182,7 +6563,7 @@ pub fn copyShadowLightState(s: three.webgl.ShadowLightState) -> three.webgl.Shad
     return c
 }
 
-pub fn WebGLRenderer.renderShadowMap(mut r: WebGLRenderer, mut p: WebGLPipeline, scene: three.scenes.Scene, camera: three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderShadowMap(mut r: WebGLRenderer, mut p: WebGLPipeline, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     p.shadowPasses += 1u64
     if p.shadowMap.enabled == false { return }
     // collect light ids from the current render state's shadowsArray
@@ -6377,12 +6758,12 @@ pub fn WebGLRenderer.renderShadowMap(mut r: WebGLRenderer, mut p: WebGLPipeline,
                 p.state.buffers.depth.setClear(move r.gl, 1.0)
                 three.gl.Gl.clear(move r.gl, 0x4000i32 | 0x0100i32)
             }
-            r.shadowRenderObject(mut p, scene.object.clone(), lightId, kind, face, result.type, emptyGeo.clone())
+            r.shadowRenderObject(mut p, scene.object, lightId, kind, face, result.type, emptyGeo)
             if target.allocated {
                 let shadowCam = shadowFaceCamera(lightId, face)
                 for di in drawStartIdx..p.shadowDraws.len() {
                     let item = p.shadowDraws[di].clone()
-                    let _ = r.shadowDrawItemGpu(mut p, shadowCam.clone(), scene, item, st)
+                    let _ = r.shadowDrawItemGpu(mut p, shadowCam, scene, item, st)
                 }
             }
         }
@@ -6940,7 +7321,7 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
     p.currentRenderList = .Some(listIdx)
 
     p.info.render.frame += 1u64
-    r.projectObject(mut p, scene.object.clone(), copyCamera(camera), 0u64, r.sortObjects)
+    r.projectObject(mut p, scene.object, camera, 0u64, r.sortObjects)
     let finished = p.renderLists.items[listIdx].clone()
     finished.finish()
     p.renderLists.items[listIdx] = finished
