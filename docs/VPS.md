@@ -297,18 +297,33 @@ first, with Round 23/24 for history. Full data: `bench/RESULTS.md` Round 25.
 
 ### 4.1 Static frame (Round 25; `bench_render_cpu_frame_bench.blood`, 300 meshes, 5 lights)
 
-| config | calls / tris | frame1 warm | steady render() med | readback (raster flush) | **frame_total min (Round 23)** | stub front-end (R23) | raster + driver |
+| config | calls / tris | frame1 warm | steady render() med | readback (raster flush) | **frame_total (R27 single run; R25 min)** | stub front-end (R25) | raster + driver |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 256x256 shadows off | 284 / 12 656 | 35–39 ms | 2.77 ms | 2.07 ms | **4.97 ms** (5.17) | 0.55 ms (1.06) | 4.42 ms (89 %) |
-| 256x256 shadows on | 360 / 15 948 | 48–52 ms | 7.18 ms | 2.38 ms | **7.21 ms** (11.28) | 0.80 ms (4.35) | 6.41 ms (89 %) |
-| 640x360 shadows off | 300 / 13 392 | 2.6–3.0 ms | 3.10 ms | 3.06 ms | **6.27 ms** (6.27) | 0.66 ms (1.39) | 5.61 ms (89 %) |
-| 640x360 shadows on | 376 / 16 684 | 5.2–5.9 ms | 8.84 ms | 3.11 ms | **9.37 ms** (14.04) | 1.01 ms (4.76) | 8.36 ms (89 %) |
+| 256x256 shadows off | 284 / 12 656 | 35–46 ms | 2.32 ms | 1.65 ms | **3.90 ms** (4.97) | 0.55 ms | ~85–90 % |
+| 256x256 shadows on | 360 / 15 948 | 48–52 ms | 5.63 ms | 1.97 ms | **6.01 ms** (7.21) | 0.80 ms | ~85–90 % |
+| 640x360 shadows off | 300 / 13 392 | 2.6 ms | 2.28 ms | 2.70 ms | **5.01 ms** (6.27) | 0.66 ms | ~85–90 % |
+| 640x360 shadows on | 376 / 16 684 | 5.0 ms | 4.82 ms | 2.89 ms | **7.23 ms** (9.37) | 1.01 ms | ~85–90 % |
 
 `frame_total = render() + readRenderTargetPixels` (llvmpipe defers most
 rasterization to the first readback). Front-end = same binary with
 `THREE_GL_STUB=1`. RSS 238 MB max real EGL, 23.5 MB stub (Round 23: 197 MB).
 LP_NUM_THREADS 1→8: 1.8–2.2x frame_total (T1/T4/T8 mins, 640x360 on:
-17.56 / 10.18 / 8.39 ms). Deterministic checksums/PPMs unchanged from Round 23.
+17.56 / 10.18 / 8.39 ms).
+
+**Round 27 correction (real maps):** Rounds 23–26 benches cloned a fresh
+version-0 `DataTexture` with Blood's built-in `.clone()` (structural copy, keeps
+`version == 0`), so `WebGLTextures.setTexture2D` never uploaded it and every
+mapped pixel rendered black. The benches now use `Texture.duplicate()` (= three.js
+`clone()`: `default() + to_copy`, bumps `version` 0 → 1). Corrected deterministic
+outputs: checksums **`22809252` / `22633316` / `71072807` / `70669021`** (was
+`21762754` / `21612629` / `68563815` / `68266204`), PPM MD5s `36f16980…` /
+`537ed6ae…` / `4b1c0cd3…` / `8a4648f4…`; `pixels_lit`, calls/tris and PPM sizes
+unchanged. Real 32x32 map sampling on llvmpipe costs no measurable time at this
+scene (only 8/24 Standard + Physical pool materials mapped); the lower R27
+frame_total vs R25 is load variance (single process), not a speedup. Full data:
+`bench/RESULTS.md` Round 27. **Port note:** `Texture.clone()` itself cannot be
+changed (Blood reserves the `clone` method name); use `Texture.duplicate()` (or
+`needsUpdate()` after `.clone()`) whenever a cloned texture must be sampled.
 
 ### 4.2 Orbit batch (Round 25; `bench/render_orbit_bench.blood`, 24 frames)
 

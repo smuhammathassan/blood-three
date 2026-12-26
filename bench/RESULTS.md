@@ -3533,14 +3533,11 @@ Lambert/Basic unmapped).
   `71072807`**, **5.94 (10.98) ms on 512 / checksum `70669021`** (fe 0.46 / 0.73,
   raster 3.25 / 5.21 ms; was 3.36 / 6.71 ms with checksums `68563815` / `68266204`).
   The other Round 26 tables (instanced, merged, resolution, shadows, env tuning) were
-  measured with the same black map and are **not** re-measured here; treat them as
-  relative/indicative until re-run on the fixed bench. Note `bench/render_cpu_frame_bench.blood`,
-  `render_orbit_bench.blood` and `fullframe_bench.blood` share the same
-  `dt.texture.clone()` pattern and are expected to have the same black-map issue
-  (and `render_cpu_frame_bench` still prints the old `68563815`-family checksums).
-  Longer-term port fix (not done here, outside bench scope): give `Texture` a
-  three.js-faithful `clone()` (`new + to_copy`, which bumps `version` and deep-copies
-  the source) instead of the compiler-derived shallow copy.
+  measured with the same black map; **Round 27 (below) re-measured them with real
+  maps** (all 20 raster configs) — use Round 27's checksums there, and its
+  `render_cpu_frame` / `render_orbit` / `fullframe` tables. The port fix landed as
+  `Texture.duplicate()` (`new + to_copy`, bumping `version`; Blood's compiler reserves
+  the `clone` method name so `clone()` itself cannot be redefined — see Round 27).
 
 ### 3. Resolution scaling (baseline, shadows off) and 1080p extrapolation
 
@@ -3692,3 +3689,166 @@ shadow pass), so expect them to compound on fill-bound frames.
   (this section), `docs/VPS.md` (§4.3 making it faster on CPU + §6 1080p bullet),
   `docs/renderer-webgl.md` (Phase B Round 26 subsection). No `src/` edits; scratch dir
   deleted.
+
+## Round 27 — `Texture.duplicate()` (three.js `clone()` semantics) + real-map re-measure (w226-texclone)
+
+Root cause (found by w222, exposed by the Round 26 material sweep): three.js
+`Texture.clone()` is `new this.constructor().copy( this )`, and `Texture.copy()`
+ends with `this.version ++` (0 → 1), so a cloned texture is uploaded on first use.
+Blood's `.clone()` is the compiler's built-in structural copy: it copies `version`
+as-is, so `dt.texture.clone()` on a fresh (version 0) texture stays 0, and
+`WebGLTextures.setTexture2D(View)` — which has the same `version > 0` gate as
+three.js — never uploads it. Every `map` in the Round 23–26 benches was therefore
+sampled black.
+
+**Language constraint:** Blood reserves `copy`/`clone` as method names
+(`[load] rejected reserved_copy`), so `Texture.clone()` cannot be redefined on the
+type. The fix is a three.js-semantics helper:
+
+- `Texture.duplicate(t) -> Texture` = `Texture.default().to_copy(t)` (i.e. `new +
+  copy`): deep-copies name/source/mipmaps/mapping/wraps/filters/anisotropy/format/
+  type/normalized/offset/repeat/center/rotation/matrix/flipY/unpackAlignment/
+  colorSpace/compareFunction/renderTarget flags/subtype markers/cubeImages and bumps
+  `version` 0 → 1 (source is deep-copied with its version preserved, matching
+  three.js's shared-source version).
+- `duplicate()` added on all 15 subtypes (`DataTexture`, `CubeTexture`,
+  `CompressedTexture`, `CompressedArrayTexture`, `CompressedCubeTexture`,
+  `CubeDepthTexture`, `DataArrayTexture`, `Data3DTexture`, `DepthTexture`,
+  `ExternalTexture`, `FramebufferTexture`, `HTMLTexture`, `VideoTexture`,
+  `VideoFrameTexture`, `CanvasTexture`) as `Type.default()` + `to_copy` — same
+  result as three.js `new this.constructor().copy(this)` (e.g. Canvas/HTML/
+  Framebuffer constructors already bump version to 1, so their duplicate is
+  version 2, as in three.js).
+- Built-in `.clone()` is unchanged (structural, version-preserving). It is safe for
+  clones of an already-versioned texture (e.g. the material-pool `tex0.clone()`
+  after `make_texture` produced version 1), but a `.clone()` of a fresh version-0
+  texture still needs `needsUpdate()` or `duplicate()`.
+- `bench/render_cpu_frame_bench.blood`, `bench/render_orbit_bench.blood`,
+  `bench/fullframe_bench.blood`, `bench/raster_bench.blood`: `make_texture` now uses
+  `dt.texture.duplicate()` (raster's w222 `t.needsUpdate()` replaced by the same
+  helper; equivalent).
+- Not changed (reported): `Material.clone()`/`BufferGeometry.clone()`/`Object3D.clone()`
+  are structural too — they copy `id`/`version` where three.js's `new + copy` gives a
+  fresh `id` and (for Material) keeps `version` 0; `RenderTarget.clone()` is structural
+  (its textures are render-target textures, uploaded by `setupRenderTarget`, not by
+  the version gate). No failure observed from these in the benches.
+
+### 1. `render_cpu_frame_bench` (real EGL/llvmpipe, single warm-cache run, 8 threads default)
+
+| # | config | frame1 | steady med (best) | sync render | readback | **frame_total** | pixels_lit | checksum (old) | PPM MD5 (old) |
+|---|---|---:|---:|---:|---:|---:|---|---:|---|
+| 1 | 256x256 off | 45.7 ms | 2.319 (2.194) | 2.244 | 1.653 | **3.897 ms** | 21 205 / 65 536 | **22809252** (21762754) | `36f16980ac848d0d4ba6da43fc42ea87` (`5dd91209…`) |
+| 2 | 256x256 on | 48.9 ms | 5.630 (3.183) | 4.040 | 1.972 | **6.013 ms** | 21 205 / 65 536 | **22633316** (21612629) | `537ed6ae6235f6316646ada0de46e5e4` (`ce72b212…`) |
+| 3 | 640x360 off | 2.6 ms | 2.275 (2.084) | 2.309 | 2.697 | **5.006 ms** | 47 892 / 230 400 | **71072807** (68563815) | `4b1c0cd3f524bee58fbc86bd6d55cf5c` (`fbba8993…`) |
+| 4 | 640x360 on | 5.0 ms | 4.817 (3.700) | 4.336 | 2.891 | **7.226 ms** | 47 892 / 230 400 | **70669021** (68266204) | `8a4648f4ff34a57a9bfcd9323db39227` (`487f7507…`) |
+
+- `pixels_lit`, `calls`/`triangles` (284/12 656, 360/15 948, 300/13 392, 376/16 684)
+  and PPM sizes are unchanged; only the mapped pixels change colour (checksums and
+  PPM MD5s above are the new pixel-exact references). 256x256 checksum `22809252` /
+  `71072807` are reproduced by the raster bench baseline at the same sizes.
+- Times are one process under load, so compare with Round 25's 8-process mins
+  (4.97 / 7.21 / 6.27 / 9.37 ms) only loosely: they are in the same band (slightly
+  lower here, load-dependent). **Real map sampling cost on llvmpipe is small at
+  this scene** (only 8/24 Standard + all Physical pool materials are mapped, 32x32
+  RGBA SRGB with mipmaps, nearest in cache): no measurable regression vs the
+  black-map frames beyond noise; raster remains ~85–90 % of frame_total.
+
+### 2. `render_orbit_bench` (real EGL, 640x360)
+
+3 frames shadows on (frames 0–2), single run: frame 0000 `ms=249.975` (cold first
+frame, render 247.321 + readback 2.654) `pixels_lit=47892 checksum=70669021`
+`three_orbit_0000.ppm` MD5 `8a4648f4ff34a57a9bfcd9323db39227` (identical to
+cpuframe 640x360 on); frame 0001 `ms=6.821` `pixels_lit=47510 checksum=70772881`
+MD5 `2df88ae9a663f3776663565c9459d1f8`; frame 0002 `ms=6.442` `pixels_lit=47145
+checksum=70838591` MD5 `5ed90c55ec45e63f14ed3b643fd25a37`; `combined_checksum`
+(3 frames) `1222108892020`, `steady_median_ms=6.821 best=6.442 total=263.237`.
+Shadows off, frame 0000: `ms=147.168`, `pixels_lit=47892 checksum=71072807`,
+MD5 `4b1c0cd3f524bee58fbc86bd6d55cf5c` (identical to cpuframe 640x360 off).
+Old (black-map) reference frame 0000: `68266204` / `487f7507…` on, `68563815` /
+`fbba8993…` off. The old 24-frame `combined_checksum`s (`8064790270792416` on,
+`2193485462182548` off) are superseded; re-run the 24-frame orbit for a full new
+set if needed.
+
+### 3. `raster_bench` full 20-config run (real EGL, single run, warm cache)
+
+Checksums/pixels_lit are deterministic; timings are one run under load — use the
+checksums and the ranking, not exact multipliers (w222's 7-process material-sweep
+and baseline numbers in Round 26 §2 still stand; this run reproduces all their
+checksums exactly).
+
+| cfg | config | frame_total min (med) | render_med | readback_med | pixels_lit | checksum (old) |
+|---:|---|---:|---:|---:|---|---:|
+| 1 | baseline 640x360 off | 3.936 (4.313) | 2.023 | 2.311 | 47892 | **71072807** (68563815) |
+| 2 | baseline 256x256 off | 3.218 (3.510) | 1.976 | 1.633 | 21205 | **22809252** (21762754) |
+| 3 | baseline 1280x720 off | 7.140 (7.544) | 2.336 | 5.157 | 191530 | **284376423** (274294025) |
+| 4 | baseline 640x360 on 512 | 6.578 (9.415) | 4.437 | 5.144 | 47892 | **70669021** (68266204) |
+| 5 | baseline 640x360 on 256 | 7.690 (8.097) | 4.504 | 3.576 | 47892 | **70663671** (68261765) |
+| 6 | baseline 640x360 on 1024 | 7.692 (7.765) | 4.982 | 2.810 | 47892 | **70666048** (68263443) |
+| 7 | baseline on 512 cast=0 | 5.799 (6.107) | 3.337 | 2.640 | 47892 | **71072807** (68563815) |
+| 8 | baseline on 512 cast=34 | 5.731 (6.439) | 3.667 | 2.697 | 47892 | **70943661** (68503416) |
+| 9 | instanced 640x360 off | 3.488 (3.690) | 1.243 | 2.442 | 47892 | **55615197** (53283057) |
+| 10 | instanced 640x360 on | 12.690 (15.105) | 7.155 | 8.158 | 47892 | **54915696** (52898950) |
+| 11 | merged 640x360 off | 4.614 (6.034) | 1.310 | 3.969 | 47892 | **55615055** (53282950) |
+| 12 | merged 640x360 on | 6.978 (7.283) | 3.713 | 3.571 | 47892 | **54915589** (52898899) |
+| 13 | mat_basic off | 3.064 (3.224) | 1.658 | 1.558 | 47892 | **66441159** (45444492) |
+| 14 | mat_basic on | 3.583 (3.805) | 2.133 | 1.579 | 47892 | **66441159** (45444492) |
+| 15 | mat_lambert off | 4.989 (6.612) | 2.751 | 4.192 | 47892 | **54513426** (45444492) |
+| 16 | mat_lambert on | 5.859 (6.893) | 4.625 | 2.477 | 47892 | **54262855** (45444492) |
+| 17 | mat_standard off | 3.957 (4.515) | 1.928 | 2.591 | 47892 | **55199559** (45444492) |
+| 18 | mat_standard on | 8.720 (12.765) | 7.487 | 5.962 | 47892 | **55007056** (45444492) |
+| 19 | mat_physical off | 4.779 (9.034) | 3.645 | 5.908 | 47890 | **54844135** (45444492) |
+| 20 | mat_physical on | 8.000 (8.972) | 4.564 | 4.436 | 47890 | **54664068** (45444492) |
+
+- Baseline (1, 2, 3, 4) and 1280x720 now match `render_cpu_frame_bench` (and
+  `render_orbit` frame 0000) checksums exactly: `71072807` / `70669021` /
+  `22809252` / `284376423`; pixels_lit 47 892 / 21 205 / 191 530 (1280x720 was
+  191 533 — physical-pool lit pixels shift by 3 with real map alpha).
+- Instanced/merged checksums moved because their shared pool[0] Standard/Physical
+  materials are mapped and now sample the texture (they were `53283057`/`53282950`
+  off, `52898950`/`52898899` on). Material sweep checksums match w222's corrected
+  Round 26 table exactly (`66441159 / 54513426 / 55199559 / 54844135` off,
+  `66441159 / 54262855 / 55007056 / 54664068` on).
+- Ranking is unchanged: Basic < Standard ≈ Lambert < Physical off; with shadows
+  Basic (3.58) ≪ Lambert (5.86) < Physical (8.00) < Standard (8.72) in this run
+  (single-run noise; w222's 7-process mins: 2.74 / 5.46 / 6.87 / 7.32).
+
+### 4. `fullframe_bench` (stub GL, 1200 meshes, single run)
+
+Checksums identical to Round 22/25: `0.435 / -0.682 / 36.435 / 701.610 / 1671.870 /
+1852.350` (front-end state hash does not depend on texture upload; stub does not
+sample maps). Single-run times: phase 3 `237 250 ns`, phase 4 `1 488 417 ns`, phase
+5 (no shadow) `1 136 584 ns`, phase 6 (shadow) `1 458 792 ns`; calls/tris unchanged
+(1185 / 54 544, 1313 / 60 432). (The stub does not rasterize, so the black-map bug
+never affected its numbers; only the real-EGL benches did.)
+
+### 5. Tests (fresh scratch copy of shared HEAD, 2026-12-26)
+
+- `blood test src/textures`: **60/60 passed** (52 executed + 8 cached).
+- `blood test src/renderers/webgl/WebGLTextures_tests.blood`: **19/19 passed**.
+- `blood test src/renderers/webgl`: **244/244 passed** (232 executed + 12 cached;
+  includes WebGLMaterials/WebGLPrograms/WebGLRenderer suites).
+- `blood test src/materials`: **107/115 passed, 8 failed** — all 8 are the known
+  in-flight `MaterialReferenceNode` failures in `src/materials/nodes/*` (w225),
+  unrelated to textures.
+- `blood test src/renderers/gl/GlEgl_tests.blood` (real EGL): **6/6 passed**.
+- Benches: `bench_render_cpu_frame.main`, `bench_render_orbit.main`,
+  `bench_raster.main` (real EGL) and `THREE_GL_STUB=1 bench_fullframe.main` all
+  exit 0 with the outputs above.
+- Test-update suggestion (tests not edited here): add a texture test asserting
+  `dt.texture.duplicate().version == 1` and that `.clone()` keeps `version == 0`
+  (documents the language-level difference); no existing test asserts clone
+  version semantics.
+
+### 6. Files changed
+
+- `src/textures/Texture.blood` (+ `duplicate()`, header note), `src/textures/
+  {CanvasTexture,CompressedArrayTexture,CompressedCubeTexture,CompressedTexture,
+  CubeDepthTexture,CubeTexture,Data3DTexture,DataArrayTexture,DataTexture,
+  DepthTexture,ExternalTexture,FramebufferTexture,HTMLTexture,VideoFrameTexture,
+  VideoTexture}.blood` (+ `duplicate()`).
+- `bench/render_cpu_frame_bench.blood`, `bench/render_orbit_bench.blood`,
+  `bench/fullframe_bench.blood`, `bench/raster_bench.blood` (`make_texture` uses
+  `duplicate()`).
+- `bench/RESULTS.md` (this section + Round 26 correction note pointer),
+  `docs/VPS.md` (§4.1/§4.2/§4.3 corrected numbers + `duplicate()` note),
+  `docs/PORT_DEBT.md` (texture clone gap).
