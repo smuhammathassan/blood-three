@@ -213,6 +213,17 @@ measurable yet (GL is a recording stub).
   (checksum 55224318, 8464/65536 lit) / `bench_render_orbit.main` (4 frames 320x180)
   re-verified after Phase A. Still open: actual Linux VPS run + desktop GL 3.3
   fallback pass.
+  **Round 25 (w214-rebench): re-measured after perf 23B (bbfdf13) on Mesa 26.3.3
+  llvmpipe** (see RESULTS.md Round 25): 300-mesh frame_total 256x256 4.97/7.21 ms
+  (off/on), 640x360 6.27/9.37 ms (was 5.17/11.28 and 6.27/14.04); stub front-end
+  0.55/0.80/0.66/1.01 ms (was 1.06/4.35/1.39/4.76) = **11 % of the frame**, raster
+  89 %; T1→T8 1.8–2.2x; RSS 238 MB. Orbit 24 frames 640x360 shadows on 408–459 ms
+  (was 450–588), stub 1.17 ms/frame (was 5.18), PPM MD5s identical to Round 24
+  (combined checksums changed only by Phase A F32 accumulation). WGSL checksums
+  re-recorded: basic 2302142040, standard 2193663210, physical 1462359560,
+  physical-all 730786740 (w194; w209 sheen/var fixes may change them again).
+  GlEgl_tests + GlEglBackend_tests 23/23 real EGL; bench_render_cpu checksum
+  55224318 / 8464 lit. Still open: Linux VPS run, desktop GL 3.3 fallback.
 
 ## Phase C — handles/ids + boxed NodeKind (remove value-copy storms)
 - `Node` is a ~768 B value struct with a giant inlined `NodeKind`; graph
@@ -235,6 +246,22 @@ measurable yet (GL is a recording stub).
   `PropsView` 128 B return → borrow/out-param.
 - WGSL structural keys: numeric/u64 keys (byte-identical emitted WGSL);
   interned enums for stage/type strings.
+- **Status (Round 23B, w197-perf23B, bbfdf13) + Round 25 re-measure (w214):**
+  most Phase D WebGL hot paths are done: `WebGLBindingStates` numeric state store,
+  `attributeFingerprint` memo, cached uniform node indices, `propsViewInto`
+  (w190); light-uniform payload cache + view setters, shadow-pass views/no clones,
+  boundingSphere memo, texture replay without copies, `findObjectByIdView` wiring
+  (w197). Measured: `fullframe_bench` projectObject+sort 2.23 ms / 27 048 allocs →
+  0.22–0.27 ms / 48 allocs (10x); full frame 1200 meshes no-shadow 5.66 → 2.42 ms
+  (2.34x), shadow 17.02 → 4.84 ms (3.52x), allocs 42 029 → 2 342 / 96 366 → 5 561
+  (−94 %), bytes 30 → 2.6 MB / 108 → 3.4 MB. Real EGL 300-mesh front-end (stub
+  steady) 1.06/4.35/1.39/4.76 → **0.55/0.80/0.66/1.01 ms** (−48 % to −82 %);
+  `projectObject+sort` 0.44–0.52 → 0.06–0.075 ms. Front-end is now ~11 % of every
+  real frame (llvmpipe raster 89 %), so remaining Phase D ideas (draw descriptor
+  cache, numeric WGSL keys, remaining renderObjects per-draw allocs — 1575
+  allocs / 3.5 MB in phase 4) have little whole-frame payoff. WGSL node graph is
+  still the heaviest CPU path (standard 23.6 ms / 134 k allocs, physical-all 73 ms
+  / 342 k allocs after w194; w209 owns `src/nodes`).
 
 ## Phase E — threading + server rendering
 - Blood threads for world-matrix updates, projection/culling/sort, uniform
@@ -280,6 +307,18 @@ measurable yet (GL is a recording stub).
   Linux VPS itself not exercised (macOS + Homebrew Mesa verified); Blood
   threads / pipeline overlap with llvmpipe remain open (Round 23 profile says
   single-thread front-end wins first, then process-level sharding).
+- **Status (Round 25, w214-rebench, after 23B):** the single-thread front-end wins
+  landed (w197): real-frame front-end is 0.55–1.01 ms (11 % of the frame), llvmpipe
+  raster 89 % (4.4–8.4 ms); orbit front-end 1.17 ms/frame. Whole-frame: 640x360
+  no-shadow 6.27 ms (~160 fps), shadow 9.37 ms (~107 fps); 256x256 4.97 / 7.21 ms
+  (~200 / ~140 fps). LP_NUM_THREADS 1→8 = 1.8–2.2x (raster-only 1.9–2.3x; capped by
+  llvmpipe per-frame setup, not the front-end) → 2–4 workers capture most, cap 8.
+  Remaining ideas: (a) reduce draw calls (instancing / merge static meshes) and
+  shader cost (Standard → Lambert/Basic) — the only levers left on real frames;
+  (b) Blood threads are not worth it for the front-end now; keep process-level
+  frame sharding (`tools/render_vps.sh`); (c) pipeline overlap render()/readback
+  would only hide the 0.6–1.0 ms front-end. Shader warm cache unchanged (default
+  Mesa cache; first frame 35–52 ms warm at 256x256, 2.6–5.2 ms at 640x360).
 
 ## Phase F — compiler runtime flags (free experiment)
 - `blood build --release --lto=thin|full --pgo=generate=DIR|use=FILE` exist; benches

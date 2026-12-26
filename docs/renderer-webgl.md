@@ -981,6 +981,47 @@ blood run --release bench_render_cpu_frame.main   # real EGL, or THREE_GL_STUB=1
   env table, Round 23/24 performance, sharding, memory sizing, limits,
   troubleshooting).
 
+### Round 25 — re-measured after perf round 23B (w214-rebench)
+
+Same benches/scene as Rounds 23/24, re-run on shared HEAD `bbfdf13` (after w197
+perf 23B + Phase A F32), Mesa 26.3.3 llvmpipe, load average 5.5–6.5, warm default
+shader cache. Full tables in `bench/RESULTS.md` Round 25.
+
+| config (300 meshes) | **frame_total min** (R23) | stub front-end (R23) | raster min (share) | steady render() med |
+|---|---:|---:|---:|---:|
+| 256x256 shadows off | **4.97 ms** (5.17) | 0.55 ms (1.06) | 4.42 ms (89 %) | 2.77 ms |
+| 256x256 shadows on | **7.21 ms** (11.28) | 0.80 ms (4.35) | 6.41 ms (89 %) | 7.18 ms |
+| 640x360 shadows off | **6.27 ms** (6.27) | 0.66 ms (1.39) | 5.61 ms (89 %) | 3.10 ms |
+| 640x360 shadows on | **9.37 ms** (14.04) | 1.01 ms (4.76) | 8.36 ms (89 %) | 8.84 ms |
+
+- Front-end (stub steady) dropped **48–82 %** (1.06/4.35/1.39/4.76 →
+  0.55/0.80/0.66/1.01 ms); `projectObject+sort` is 0.06–0.075 ms (was 0.44–0.52).
+  Whole-frame: shadow configs 1.5–1.6x faster, no-shadow flat-to-4 % (raster-bound).
+- **Front-end is now ~11 % of every config; llvmpipe raster + driver is 89 %**
+  (was 20–39 % front-end in Round 23). Further Blood-side work moves real frames
+  by < 11 %; the levers left are draw-call count (instancing/merging) and shader
+  cost (Standard → Lambert/Basic).
+- `fullframe_bench` (stub, 1200 meshes): no-shadow best 5.66 → **2.42 ms** (2.34x),
+  shadow best 17.02 → **4.84 ms** (3.52x); allocs 42 029 → 2 342 and 96 366 → 5 561
+  (−94 %), bytes 30 → 2.6 MB / 108 → 3.4 MB; checksums unchanged.
+- Thread scaling (`LP_NUM_THREADS` T1/T4/T8 mins, frame_total): 256 off 8.51/5.07/
+  4.74, 256 on 13.62/7.25/7.33, 640 off 12.06/6.96/5.57, 640 on 17.56/10.18/8.39 →
+  1.8–2.2x (raster-only 1.9–2.3x); 2–4 workers capture most.
+- Orbit bench (24 frames 640x360, T8): shadows on 408–459 ms total / 14.0–16.6 ms
+  steady median (R24: 450–588 / 15.4–17.0); shadows off 227–269 ms; stub 1.17–1.76
+  ms/frame (R24: 5.18); RSS 136 / 103 / 16 MB. PPM MD5s byte-identical to Round 24
+  (`487f7507…` etc.); combined checksums moved only by F32 accumulation
+  (8064790270792416 / 2193485462182548). Shards still byte-identical.
+- Static bench RSS 238 MB max real EGL (was 197 MB), stub 23.5 MB.
+- Deterministic checksums/PPMs unchanged: `21762754 / 21612629 / 68563815 /
+  68266204`; PPM MD5s `5dd91209… / ce72b212… / fbba8993… / 487f7507…`.
+- WGSL checksums re-recorded (w194, may move again with w209): basic 2302142040,
+  standard 2193663210, physical 1462359560, physical-all 730786740.
+- Verified: `GlEgl_tests` + `GlEglBackend_tests` 23/23 real EGL; `bench_render_cpu`
+  real checksum 55224318 / 8464 lit; `bench_render_orbit` real + stub; `bash -n
+  tools/render_vps.sh`, `sh -n bench/run.sh` clean. Still open: Linux VPS run,
+  desktop GL 3.3 fallback.
+
 ### Limitations / known gaps
 
 - No MSAA: llvmpipe's multisample support is not used (`samples > 0` render

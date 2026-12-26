@@ -9,8 +9,9 @@ camera) frame by frame and can split the frame range across several VPS
 instances. Nothing in this path needs X11, Wayland, EGL device nodes or a GPU.
 
 Related reading: `docs/renderer-webgl.md` Phase B (backend selection, semantics,
-limitations), `bench/RESULTS.md` Round 23 (full-frame characterization) and
-Round 24 (orbit batch bench + sharding measurements).
+limitations), `bench/RESULTS.md` Round 23 (full-frame characterization),
+Round 24 (orbit batch bench + sharding measurements) and Round 25 (re-measure
+after perf round 23B: front-end 0.55–1.0 ms = ~11 % of a frame, raster ~89 %).
 
 ```
    render_vps.sh ──► blood build --release bench_render_orbit.main -o build/render_orbit (once)
@@ -164,7 +165,7 @@ Behaviour notes:
 |---|---|---|
 | `THREE_GL_BACKEND` | `egl` | `egl` = try EGL, fall back to stub if it fails (reason in the `backend`/`stub backend unavailable` lines); `stub` = force stub — `render_vps.sh` treats env `THREE_GL_BACKEND=stub` exactly like `--stub` (no PPM check, exit 0); unset/`auto` = EGL when `libEGL` loads |
 | `GALLIUM_DRIVER` | `llvmpipe` | the only software driver on a GPU-less VPS; `THREE_GL_DRIVER=llvmpipe` makes the backend export it itself |
-| `LP_NUM_THREADS` | `$(nproc)` | llvmpipe raster worker threads. Round 23/24: 1→8 gives ~1.5–2.3x frame_total on the 300-mesh scene; 2–4 already capture most of it. **Cap at 8**; don't run more render processes than vCPUs |
+| `LP_NUM_THREADS` | `$(nproc)` | llvmpipe raster worker threads. Round 23/24: 1→8 gives ~1.5–2.3x frame_total; Round 25 (after 23B): 1.8–2.2x (front-end is now only ~0.6–1.0 ms serial, the cap is llvmpipe per-frame setup); 2–4 already capture most of it. **Cap at 8**; don't run more render processes than vCPUs |
 | `MESA_SHADER_CACHE_DIR` | `$HOME/.cache/mesa_shader_cache` | keep Mesa's disk shader cache **ON**. Warm cache: first frame 10–15x faster (Round 23: 588/951 ms cold → 40/88 ms warm; Round 24 orbit: 786 ms cold → 53–72 ms warm). Cache for this scene is 0.4–2.3 MB. Put it on a persistent path if `$HOME` is ephemeral between deploys |
 | `MESA_SHADER_CACHE_DISABLE` | unset | set to `1` only to debug; every process then pays the full ~0.8 s llvmpipe GLSL→LLVM JIT |
 | `BENCH_ORBIT_START/END/STEP/W/H/SHADOWS/PERIOD/DIR` | set from flags | read directly by `bench_render_orbit.main` when you run the binary by hand |
@@ -286,46 +287,57 @@ macOS 26, Mesa 26.3.3 Homebrew, llvmpipe LLVM 23.1.8 128-bit, GLES 3.2), which
 was **shared** during the runs (load average 4.4–7.0). Treat ±30 % as noise;
 the deterministic outputs (checksums, PPM MD5s) are not affected. A Linux VPS
 with fewer/slower cores is proportionally slower; the front-end is
-single-threaded, so core count mainly buys llvmpipe workers (1.5–2.3x from 1→8
+single-threaded, so core count mainly buys llvmpipe workers (1.8–2.2x from 1→8
 threads on this scene).
 
-### 4.1 Static frame (Round 23, `bench_render_cpu_frame_bench.blood`, 300 meshes, 5 lights)
+**Round 25 re-measure (after perf 23B, HEAD bbfdf13, load 5.5–6.5):** the
+front-end got 2–5x faster and is now only ~11 % of a real frame — llvmpipe
+rasterization is ~89 %. The tables below give the current (Round 25) numbers
+first, with Round 23/24 for history. Full data: `bench/RESULTS.md` Round 25.
 
-| config | calls / tris | frame1 warm | steady render() | readback (raster flush) | **frame_total** | stub front-end | raster + driver |
+### 4.1 Static frame (Round 25; `bench_render_cpu_frame_bench.blood`, 300 meshes, 5 lights)
+
+| config | calls / tris | frame1 warm | steady render() med | readback (raster flush) | **frame_total min (Round 23)** | stub front-end (R23) | raster + driver |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 256x256 shadows off | 284 / 12 656 | 38.8 ms | 3.05 ms | 2.00 | **5.17 ms** | 1.06 ms | 4.11 ms (80 %) |
-| 256x256 shadows on | 360 / 15 948 | 55.1 ms | 8.45 ms | 2.10 | **11.28 ms** | 4.35 ms | 6.93 ms (61 %) |
-| 640x360 shadows off | 300 / 13 392 | 3.50 ms | 3.15 ms | 2.36 | **6.27 ms** | 1.39 ms | 4.88 ms (78 %) |
-| 640x360 shadows on | 376 / 16 684 | 8.84 ms | 10.38 ms | 2.98 | **14.04 ms** | 4.76 ms | 9.28 ms (66 %) |
+| 256x256 shadows off | 284 / 12 656 | 35–39 ms | 2.77 ms | 2.07 ms | **4.97 ms** (5.17) | 0.55 ms (1.06) | 4.42 ms (89 %) |
+| 256x256 shadows on | 360 / 15 948 | 48–52 ms | 7.18 ms | 2.38 ms | **7.21 ms** (11.28) | 0.80 ms (4.35) | 6.41 ms (89 %) |
+| 640x360 shadows off | 300 / 13 392 | 2.6–3.0 ms | 3.10 ms | 3.06 ms | **6.27 ms** (6.27) | 0.66 ms (1.39) | 5.61 ms (89 %) |
+| 640x360 shadows on | 376 / 16 684 | 5.2–5.9 ms | 8.84 ms | 3.11 ms | **9.37 ms** (14.04) | 1.01 ms (4.76) | 8.36 ms (89 %) |
 
 `frame_total = render() + readRenderTargetPixels` (llvmpipe defers most
 rasterization to the first readback). Front-end = same binary with
-`THREE_GL_STUB=1`. RSS 197 MB max real EGL, 24 MB stub. LP_NUM_THREADS 1→8:
-~1.5–2x frame_total.
+`THREE_GL_STUB=1`. RSS 238 MB max real EGL, 23.5 MB stub (Round 23: 197 MB).
+LP_NUM_THREADS 1→8: 1.8–2.2x frame_total (T1/T4/T8 mins, 640x360 on:
+17.56 / 10.18 / 8.39 ms). Deterministic checksums/PPMs unchanged from Round 23.
 
-### 4.2 Orbit batch (Round 24, `bench/render_orbit_bench.blood`, 24 frames)
+### 4.2 Orbit batch (Round 25; `bench/render_orbit_bench.blood`, 24 frames)
 
 | run | first frame | steady median | mean/frame | total (24 frames) | RSS (max) |
 |---|---:|---:|---:|---:|---:|
-| 640x360 shadows on, T8, warm cache (3 processes) | 67–180 ms | 15.4–17.0 ms | 18.7–24.5 ms | 450–588 ms | 142–147 MB |
-| 640x360 shadows on, T8, quiet run via `blood run` | 53 ms | 11.3 ms | 12.8 ms | 307 ms | — |
-| 640x360 shadows off, T8 | 38–48 ms | 4.9–7.8 ms | 6.3–9.9 ms | 151–239 ms | 104 MB |
-| 320x180 shadows on, T8 | 57 ms | 10.1 ms | 12.1 ms | 291 ms | — |
-| 640x360 shadows on, T1 / T2 / T4 / T8 | 63–66 ms | 25.5 / 17.8 / 13.4 / 11.3 ms | 28.9 / 19.8 / 15.5 / 12.8 ms | 693 / 476 / 372 / 307 ms | — |
-| stub front-end (`THREE_GL_STUB=1`, 24 frames) | 10.5 ms | 5.2 ms | 5.6 ms | 134 ms | 16 MB |
-| cold shader cache (`MESA_SHADER_CACHE_DIR` fresh) | 786 ms | 15.2 ms | 53.8 ms | 1 291 ms | — |
-| second process, same fresh cache | 113 ms | 15.1 ms | 21.3 ms | 510 ms | — |
-| cache disabled (`MESA_SHADER_CACHE_DISABLE=1`) | 850 ms | 21.3 ms | 61.3 ms | 1 471 ms | — |
+| 640x360 shadows on, T8, warm cache (3 processes, R25) | 65–89 ms | 14.0–16.6 ms | 17.0–19.1 ms | **408–459 ms** | 136 MB |
+| 640x360 shadows on, T8 (Round 24) | 67–180 ms | 15.4–17.0 ms | 18.7–24.5 ms | 450–588 ms | 142–147 MB |
+| 640x360 shadows off, T8 (R25 / R24) | 43–53 / 38–48 ms | 7.7–9.0 / 4.9–7.8 ms | 9.5–11.2 / 6.3–9.9 ms | **227–269** / 151–239 ms | 103 / 104 MB |
+| 320x180 shadows on, T8 (Round 24) | 57 ms | 10.1 ms | 12.1 ms | 291 ms | — |
+| 640x360 shadows on, T1 / T4 / T8 (R25, 2 runs each) | 74–96 ms | 23.2 / 18.8 / 10.0 ms (mins) | 27.1 / 21.2 / 13.5 ms | **650 / 509 / 323 ms** (mins) | — |
+| 640x360 shadows on, T1 / T2 / T4 / T8 (Round 24) | 63–66 ms | 25.5 / 17.8 / 13.4 / 11.3 ms | 28.9 / 19.8 / 15.5 / 12.8 ms | 693 / 476 / 372 / 307 ms | — |
+| stub front-end (`THREE_GL_STUB=1`, 24 frames, R25) | 8–10 ms | **1.17–1.76 ms** | 1.69–2.18 ms | **41–52 ms** | 16 MB |
+| stub front-end (Round 24) | 10.5 ms | 5.2 ms | 5.6 ms | 134 ms | 16 MB |
+| cold shader cache (`MESA_SHADER_CACHE_DIR` fresh, R24) | 786 ms | 15.2 ms | 53.8 ms | 1 291 ms | — |
+| second process, same fresh cache (R24) | 113 ms | 15.1 ms | 21.3 ms | 510 ms | — |
+| cache disabled (`MESA_SHADER_CACHE_DISABLE=1`, R24) | 850 ms | 21.3 ms | 61.3 ms | 1 471 ms | — |
 
 - First frame is the only one paying llvmpipe GLSL→LLVM JIT (~0.5–0.9 s cold;
   50–110 ms warm, dominated by link/upload/FBO setup). Everything after is
-  5–17 ms per 640x360 frame.
+  ~10–17 ms per 640x360 frame with shadows, ~7–9 ms without.
+- PPM output is byte-identical to Round 24 (frame 0000 MD5 `487f7507…` shadows on,
+  `fbba8993…` off). Combined checksums moved only by Phase A F32 accumulation
+  (shadows on `8064790270792416`, off `2193485462182548`).
 - 320x180 is only ~20–25 % faster than 640x360 with shadows on → at this size
   the frame is **per-draw bound**, not fill bound (300 draw calls, 371 with the
   shadow pass, 16 488 triangles — `info.render` counters as reported at the
   last frame; shadows off: 295 / 13 196). Adding pixels is nearly free until
   fill starts to dominate (see §6 for 1080p).
-- Memory: one render process peaks at **~145 MB RSS** shadows on (~104 MB
+- Memory: one render process peaks at **~136 MB RSS** shadows on (~103 MB
   shadows off, ~16 MB stub) including Mesa/LLVM/llvmpipe workers. llvmpipe JIT
   is per process.
 
@@ -333,8 +345,8 @@ rasterization to the first readback). Front-end = same binary with
 
 | item | size |
 |---|---|
-| render process RSS, 640x360 shadows on | ~145 MB (Round 23: 197 MB with the 256x256 + 640x360 sweep in one process) |
-| render process RSS, shadows off | ~104 MB |
+| render process RSS, 640x360 shadows on | ~136 MB (Round 25; Round 24: 142–147 MB; Round 23 static bench 238 MB with the 256x256 + 640x360 sweep in one process, was 197 MB before 23B) |
+| render process RSS, shadows off | ~103 MB |
 | stub front-end process | ~16 MB |
 | binary `build/render_orbit` | ~2.4 MB |
 | Mesa shader cache (this scene) | 0.4–2.3 MB |
@@ -355,8 +367,8 @@ rasterization to the first readback). Front-end = same binary with
 - **2 GB VPS**: one instance at 1080p, or two 640x360 instances with
   `LP_NUM_THREADS` halved — but vCPUs, not RAM, limit throughput.
 - **4 GB VPS**: single instance with `LP_NUM_THREADS=$(nproc)` (cap 8) is the
-  intended configuration; memory is never the limit, the serial front-end and
-  llvmpipe workers are.
+  intended configuration; memory is never the limit, llvmpipe workers are
+  (the serial front-end is only ~0.6–1.0 ms after 23B).
 - Frame count is bounded only by disk: 120 frames at 1080p = 746 MB of PPM.
   Encode and delete, or shard output across instances.
 
@@ -367,7 +379,9 @@ rasterization to the first readback). Front-end = same binary with
   bound there. 1080p is ~9x the pixels of 640x360 (2.07 M vs 230 k): a
   full-screen PBR mesh at 1080p should be budgeted at **~100 ms+/frame** on
   the 8-core dev box (Round 23 estimate), more on a small VPS. Per-draw cost
-  (300 meshes, 5 lights, 2 textures) stays ~5–10 ms regardless of resolution.
+  (300 meshes, 5 lights, 2 textures) stays ~5–9 ms regardless of resolution
+  (Round 25: 640x360 frame_total 6.27 ms no-shadow / 9.37 ms shadow, ~89 %
+  llvmpipe raster).
   Measure your real scene with `--width 1920 --height 1080` before promising
   frame rates.
 - **No MSAA / antialiasing** on llvmpipe (render targets are single-sample);

@@ -2516,11 +2516,15 @@ is byte-identical across each non-listed step):
 |---:|---|---|
 | 732094510 | Round 19 (ddabab7) | original all-features graph, before the w181 fix |
 | 732687750 | b1cadcf … 4612504 (Round 21, audit-50) | w181 `smoothstep` arg-order fix in `src/nodes/TSLCompat.blood` (only src change between Round 19 and Round 21) |
-| **732060960** | current (after w184; unchanged by w188) | w184 iridescence statement fix; allocs 1 279 238, bytes 1 178 312 618, WGSL 169 461 B |
+| 732060960 | w184 … w193 (unchanged by w188) | w184 iridescence statement fix; allocs 1 279 238, bytes 1 178 312 618, WGSL 169 461 B |
+| **730786740** | **current (after w194 / a09b51c; re-measured Round 25 on HEAD bbfdf13, 2026-12-26)** | w194 audit-51 fixes (assignment-as-expression eliminated, lighting-model stack semantics; WGSL 169 461 → 51 KB class shrink): basic **2302142040**, standard **2193663210**, physical **1462359560**, physical all **730786740**; allocs basic 779, standard 134 348, physical 149 781, physical all 341 923; cached frame 1020 unchanged. w209 sheen/variance fixes were not in the shared repo at measurement time and may move these again. |
 
-The Round 19 table cell above records the value as measured at Round 19; the current
-value is 732060960 (basic 2302142040, standard 2193220830, physical 1462186720 and
-cached frame 1020 are unchanged throughout). The w188 `key_cache` collision fix
+**Correction (Round 25):** the earlier "current" line above (732060960 / standard
+2193220830 / physical 1462186720) was stale — those values were already superseded by
+w194 (a09b51c) before Round 25. History of physical-all: 732094510 (Round 19) →
+732687750 (w181) → 732060960 (w184) → **730786740 (w194, current)**. The Round 19 table
+cell records the value as measured at Round 19; the current values are in the bold row
+above (basic/standard/physical unchanged through w188; changed by w194). The w188 `key_cache` collision fix
 (shallow structural-key fingerprint per cache entry, see AUDIT-50) keeps every
 checksum byte-identical and costs one small extra alloc per cached-node key lookup:
 basic 603 → 715, standard 203 009 → 228 567, physical 223 875 → 252 652, physical all
@@ -3240,3 +3244,188 @@ normal accumulation now rounds each write to f32 like three.js):
 - `bench_render_orbit.main` 4 frames 320x180 shadows on: 4 PPMs written, exit 0,
   `combined_checksum=38648253870252`.
 - `bench/run.sh`: `bash -n` clean (targets unchanged).
+
+## Round 25 — re-measure real CPU rendering after perf round 23B (w214-rebench)
+
+Re-measurement of the Round 22/23/24 benches on the shared repo **after perf round 23B
+(bbfdf13, w197)** and the Phase A F32 storage switch, plus a refresh of the WGSL
+checksums. No `src/` change in this round (bench + docs only). Machine: same 8 GB
+Apple Silicon, 8 cores, macOS 26 arm64, Mesa 26.3.3 Homebrew (llvmpipe LLVM 23.1.8
+128-bit, GLES 3.2), **load average 5.5–6.5 from other agents during the runs** (same
+as Round 23/24) — timings are min/median over processes, deterministic outputs
+(checksums, PPMs) are not affected. Default warm Mesa shader cache
+(`~/.cache/mesa_shader_cache`), `THREE_GL_BACKEND=egl GALLIUM_DRIVER=llvmpipe
+LP_NUM_THREADS=8` unless noted.
+
+### 1. `fullframe_bench` (stub GL, 1200 meshes) — Round 22 vs Round 25
+
+Same scene and checksums as Round 22 (`0.435 / -0.682 / 36.435 / 701.610 / 1671.870 /
+1852.350`; 1185 calls / 54 544 tris no-shadow, 1313 / 60 432 shadow). 3 processes,
+median and best ns/frame:
+
+| phase | Round 22 median (best) | Round 25 median range (best) | allocs/frame R22 → R25 | bytes/frame R22 → R25 |
+|---|---|---|---|---:|---:|
+| 1. updateMatrixWorld (clean) | 24 583 | 26.5–29.2 µs (25.9 µs) | 0 → 0 | 0 → 0 |
+| 2. updateMatrixWorld (40 groups moved) | 25 250 | 27.2–68.4 µs (26.5 µs) | 0 → 0 | 0 → 0 |
+| 3. projectObject + sortRenderList | 2 225 708 | 0.300–0.595 ms (**best 0.269 ms**) | 27 048 → **48** | 16 983 272 → **1 071 272** |
+| 4. project+sort + renderObjects | 5 784 459 | 2.26–2.48 ms (**best 2.215 ms**) | 30 195 → **1 575** | 20 021 904 → **3 497 360** |
+| 5. **full frame render() — shadows off** | 6 894 500 (best 5 659 333) | 3.15–5.77 ms (**best 2.420 ms**) | 42 029 → **2 342** (−94.4 %) | 30 268 720 → **2 611 128** (−91.4 %) |
+| 6. **full frame render() — shadows on** | 20 309 209 (best 17 016 250) | 7.53–8.72 ms (**best 4.835 ms**) | 96 366 → **5 561** (−94.2 %) | 107 882 576 → **3 434 552** (−96.8 %) |
+
+- Whole-frame best: **2.42 ms no-shadow (was 5.66 ms, 2.34x)** and **4.84 ms shadow (was
+  17.02 ms, 3.52x)**; medians 2.2x / 2.6x under the same load. projectObject+sort is
+  10x faster (2.23 → 0.22–0.27 ms) with 27 048 → 48 allocs. updateMatrixWorld unchanged
+  (25–30 µs, 0 allocs). Matches w197's reported 2.41 / 4.99 ms and 2342 / 5561 allocs.
+
+### 2. `render_cpu_frame_bench` — real EGL vs stub front-end, Round 23 vs Round 25
+
+8 real processes + 5 stub processes; min / median. `frame_total = sync_render +
+sync_readback` (llvmpipe rasterization forced at readback). Deterministic outputs
+unchanged from Round 23: checksums `21762754 / 21612629 / 68563815 / 68266204`,
+pixels_lit 21 205/65 536 and 47 892/230 400, PPM MD5s `5dd91209…` / `ce72b212…` /
+`fbba8993…` / `487f7507…`, sizes 196 623 / 691 215 B.
+
+| # | config | calls / tris | frame1 warm (min/med) | steady render() med (min) | sync render min | readback min | **frame_total min / med** | R23 frame_total | stub front-end min / med | R23 stub | raster min (share) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 256x256 shadows off | 284 / 12 656 | 35.1 / 39.3 ms | 2.77 (2.58) | 2.65 | 2.07 | **4.97 / 6.80 ms** | 5.17 | **0.553 / 0.560 ms** | 1.06 | 4.42 ms (**89 %**) |
+| 2 | 256x256 shadows on | 360 / 15 948 | 47.8 / 51.7 ms | 7.18 (5.51) | 4.75 | 2.38 | **7.21 / 9.71 ms** | 11.28 | **0.798 / 0.847 ms** | 4.35 | 6.41 ms (**89 %**) |
+| 3 | 640x360 shadows off | 300 / 13 392 | 2.58 / 2.96 ms | 3.10 (2.84) | 2.93 | 3.06 | **6.27 / 7.25 ms** | 6.27 | **0.659 / 0.700 ms** | 1.39 | 5.61 ms (**89 %**) |
+| 4 | 640x360 shadows on | 376 / 16 684 | 5.24 / 5.86 ms | 8.84 (5.19) | 5.50 | 3.11 | **9.37 / 9.78 ms** | 14.04 | **1.005 / 1.059 ms** | 4.76 | 8.36 ms (**89 %**) |
+
+- **Front-end improvement (stub steady median, R23 → R25):** 1.06 → 0.55 ms (−48 %),
+  4.35 → 0.80 ms (−82 %), 1.39 → 0.66 ms (−53 %), 4.76 → 1.01 ms (−79 %). The shadow
+  pass front-end collapsed 5.4x (it was the shadow-pass copies/clones). `projectObject
+  + sortRenderList` alone is now **0.060–0.075 ms** (was 0.44–0.52 ms, ~7x).
+- **Whole-frame improvement (frame_total min, R23 → R25):** 5.17 → 4.97 ms (1.04x),
+  11.28 → 7.21 ms (**1.56x**), 6.27 → 6.27 ms (1.00x), 14.04 → 9.37 ms (**1.50x**).
+  The shadow frames gain most; the no-shadow frames were already raster-dominated.
+- **Front-end vs raster share after 23B:** front-end is now **11 %** of every config
+  (0.55–1.01 ms of 4.97–9.37 ms); llvmpipe raster + driver is **89 %** (4.42–8.36 ms).
+  Round 23 had 20–22 % (no shadows) / 34–39 % (shadows). Front-end CPU is no longer
+  the lever — **llvmpipe rasterization is ~9/10 of the frame** on all four configs.
+- RSS (`/usr/bin/time -l`, bench binary): **238 MB** max real EGL vs 23.5 MB stub
+  (Round 23: 197 MB; +41 MB — Mesa/LLVM JIT pages / build difference, still < 1 GB).
+
+### 3. Thread scaling (`LP_NUM_THREADS=1/2/4/8`, frame_total ms min / median)
+
+6 processes for T1/T4/T8, 3 for T2 (load ≈ 6; mins are the meaningful comparison).
+
+| config | T1 | T2 | T4 | T8 | T1→T8 (min) | raster-only T1→T8 |
+|---|---|---|---|---|---|---|
+| 256x256 shadows off | 8.51 / 9.33 | 6.21 / 6.31 | 5.07 / 7.02 | 4.74 / 7.60 | 1.80x | 7.96→4.19 ms (1.90x) |
+| 256x256 shadows on | 13.62 / 16.61 | 9.69 / 20.27 | 7.25 / 11.04 | 7.33 / 10.71 | 1.86x | 12.82→6.53 ms (1.96x) |
+| 640x360 shadows off | 12.06 / 12.49 | 7.78 / 10.09 | 6.96 / 8.28 | 5.57 / 9.32 | 2.17x | 11.40→4.91 ms (2.32x) |
+| 640x360 shadows on | 17.56 / 24.55 | 12.02 / 12.62 | 10.18 / 13.16 | 8.39 / 12.42 | 2.09x | 16.55→7.38 ms (2.24x) |
+
+Same shape as Round 23 (~1.8–2.2x from 1 to 8 workers; 2–4 workers capture most of
+it). With the front-end now ~0.6–1.0 ms serial, the remaining cap is llvmpipe's
+per-frame binning/setup + worker wake-up, not Blood. `LP_NUM_THREADS=$(nproc)` (cap 8)
+remains right.
+
+### 4. `render_orbit_bench` — 24 frames 640x360, Round 24 vs Round 25
+
+Real EGL T8, warm cache, 3 processes each; RSS from `/usr/bin/time -l`.
+
+| config | first frame | steady median | mean/frame | total 24 frames | RSS max | combined checksum |
+|---|---:|---:|---:|---:|---:|---|
+| shadows on, R25 (3 runs) | 64.7–89.1 ms | 14.04–16.57 ms | 17.0–19.1 ms | **408–459 ms** | 136.0 MB | 8064790270792416 |
+| shadows on, R24 (b1–b3) | 66.7–179.5 ms | 15.43–16.95 ms | 18.7–24.5 ms | 450–588 ms | 142–147 MB | 8064790271667627 |
+| shadows off, R25 (3 runs) | 43.4–53.1 ms | 7.66–8.95 ms | 9.47–11.19 ms | **227–269 ms** | 103.1 MB | 2193485462182548 |
+| shadows off, R24 | 48.0 ms | 7.82 ms | 9.9 ms | 239 ms | 104.1 MB | 2193485463057759 |
+| stub front-end, R25 (3 runs) | 8.1–9.9 ms | **1.17–1.76 ms** | 1.69–2.18 ms | **40.7–52.4 ms** | 15.9 MB | — (no PPMs) |
+| stub front-end, R24 | 10.5 ms | 5.18 ms | 5.6 ms | 134 ms | 16.4 MB | — (no PPMs) |
+
+- Orbit front-end (stub steady median) **5.18 → 1.17 ms (4.4x faster)**; whole-run
+  total ~12–20 % faster under the same load (load-bound raster dominates: 367 ms of
+  the 408 ms shadow run is raster). Front-end share of a real frame: ~8–15 %.
+- `pixels_lit` 46 628–54 550 / 230 400 (unchanged). **PPM bytes are identical to
+  Round 24**: per-frame MD5s `0000 487f75075ba40a5ce756aba85c7bf0ee`,
+  `0001 cad8c83bae0b4c2a2b2512ff0b28f613`, `0006 4fe90824d6a6b648fc41cad3180ac1bc`,
+  `0012 45923dfbf99790fb5241e5064560dfa4`, `0023 5ac9626703d638aa571d315ad8a95d21`;
+  shadows-off `0000 fbba89939b184ffed588e6b6248e8d5e`; 691 215 B each. Set MD5
+  (`md5 -q three_orbit_*.ppm | md5 -q`): shadows on `b1849a7b20609c4586d845cf2664890d`,
+  off `a32e2d3c792a33f29d34f0e125a958ca`.
+- **Combined checksums moved slightly vs Round 24** (8064790271667627 →
+  8064790270792416 on; 2193485463057759 → 2193485462182548 off) although every PPM
+  byte is unchanged: the checksum accumulates pixel values and now sums them as
+  Phase A **F32** instead of F64 (rounding only, not a render change). Record the new
+  values; PPM MD5s are the pixel-exact reference.
+- Sharding re-checked after 23B: `--start 0 --end 4 --step 2` → frames 0000/0002
+  MD5s `487f7507…` / `b13073b2…` identical to the full 24-frame run.
+
+Thread scaling (24 frames, 640x360, shadows on, 2 processes each):
+
+| | T1 | T4 | T8 | T1→T8 |
+|---|---:|---:|---:|---:|
+| steady median | 23.15 / 24.68 ms | 18.83 / 20.33 ms | 9.97 / 11.48 ms | 2.32x |
+| mean/frame | 27.10 / 29.93 ms | 21.21 / 24.43 ms | 13.46 / 15.39 ms | 2.01x |
+| total 24 frames | 650.4 / 718.3 ms | 509.1 / 586.4 ms | 323.1 / 369.3 ms | 2.01x |
+
+All thread counts give `combined_checksum=8064790270792416` and the same PPM MD5s.
+
+### 5. WGSL checksums (`bench_webgpu`, shared HEAD bbfdf13, 2026-12-26)
+
+Re-measured after w194 (a09b51c). **w209 sheen/variance fixes were not yet in the
+shared repo at measurement time and may move these again.**
+
+| graph | checksum | allocs/op | bytes/op | median ns/op |
+|---|---:|---:|---:|---:|
+| WGSLNodeGraph+buildCode basic textured | **2302142040** | 779 | 377 248 | 198 924 |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | **2193663210** | 134 348 | 116 740 896 | 23 616 847 |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | **1462359560** | 149 781 | 147 846 912 | 27 036 021 |
+| WGSLNodeGraph+buildCode physical all (clearcoat+sheen+iridescence+anisotropy, 2 lights) | **730786740** | 341 923 | 302 346 788 | 73 137 083 |
+| WebGPUFrame buildTSLMaterialGraph | 2302144080 | 900 | 396 472 | 184 022 |
+| WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 17823901515 | 1 256 | 536 208 | 263 302 |
+| WebGPUFrame render (draw token sequence, cached) | 1020 | 28.49 | 4 284 | 2 598 |
+
+The stale checksum-history lines in the Round 21 section (physical-all 732060960,
+standard 2193220830, physical 1462186720) are corrected there: the current values are
+the w194 set above (history: 732094510 → 732687750 → 732060960 → **730786740**).
+Physical-all allocs dropped from 1 485 517 (w188) to 341 923 (w194).
+
+### 6. Remaining hotspots / gaps after 23B
+
+- **llvmpipe rasterization is now 89 % of a real frame** on the 300-mesh bench
+  (4.4–8.4 ms of 5.0–9.4 ms) and ~85–92 % in the orbit bench. The front-end is no
+  longer where the time is; further front-end work would move whole-frame time by
+  < 11 %. The remaining raster cost is per-draw setup + binning at 300–376 draws
+  (320x180 was only ~20 % cheaper than 640x360 in Round 24) and fill at higher
+  coverage. Ideas: fewer draw calls (instancing/merging static meshes), cheaper
+  fragment shaders (Standard → Lambert/Basic where possible), larger output only
+  when fill-bound.
+- **Front-end remainder (~0.55–1.0 ms, stub):** still alloc-bound — `renderObjects`
+  per-draw object/material views and the 1575 allocs / 3.5 MB in phase 4; the shadow
+  pass adds ~0.35 ms and ~3200 allocs over no-shadow (0.80 vs 0.55 ms at 256x256).
+  `projectObject+sort` is down to 0.06–0.08 ms. Not worth another dedicated round
+  for real-frame throughput.
+- **Threading:** Blood threads for the front-end are not worth it now (serial 0.6–1.0
+  ms); process-level frame sharding (Round 24) + `LP_NUM_THREADS=$(nproc)` (cap 8)
+  remain the scaling answer. T1→T8 is 1.8–2.2x, capped by llvmpipe per-frame setup.
+- **WGSL node graph** is still the heaviest CPU path in the port (standard 23.6 ms /
+  134 k allocs, physical-all 73 ms / 342 k allocs) — out of scope here (w209 owns
+  `src/nodes`); cached frame render is 2.6 µs / 28.5 allocs.
+- **Open:** actual Linux VPS run, desktop GL 3.3 fallback pass; RSS grew 197 → 238 MB
+  on this box (Mesa/LLVM pages; still well under 1 GB).
+
+### Tests / verification (fresh scratch copy of shared HEAD bbfdf13)
+
+- `blood test src/renderers/gl/GlEgl_tests.blood src/renderers/gl/GlEglBackend_tests.blood`
+  (real EGL): **23/23 passed** (GlEgl_tests 6 + GlEglBackend_tests 17).
+- `bench_render_cpu.main` real: frame1 13.5 ms, steady median 0.602 ms, readback
+  0.591 ms, `pixels_lit=8464/65536`, checksum **55224318**, PPM 196 623 B MD5
+  `69ff7b4bcc2781ee08ddc08d09e000e9`; `THREE_GL_STUB=1`: skipped, exit 0.
+- `bench_render_orbit.main`: real (24 frames 640x360 shadows on/off, T1/T4/T8, step 2
+  shard) and stub — exit 0, deterministic as above.
+- `bench_render_cpu_frame.main`: real 8 runs + stub 5 runs, T1/T2/T4/T8, exit 0.
+- `fullframe_bench` 3 runs, checksums identical.
+- `bench_webgpu.main` exit 0, checksums above.
+- `bash -n tools/render_vps.sh` ok; `sh -n bench/run.sh` ok; `bench/run.sh renderorbit`
+  (stub, 3 frames) exit 0; `bench/run.sh` default target list includes `fullframe
+  cpuframe renderorbit`.
+
+### Files changed
+
+- `bench/RESULTS.md` (this section + Round 21 checksum-history correction),
+  `docs/PORT_DEBT.md` (Phase B/D/E status), `docs/VPS.md` (performance numbers),
+  `docs/renderer-webgl.md` (Phase B Round 25 subsection). No `bench/*.blood` or `src/`
+  changes needed; scratch dir deleted.
