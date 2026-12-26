@@ -3429,3 +3429,239 @@ Physical-all allocs dropped from 1 485 517 (w188) to 341 923 (w194).
   `docs/PORT_DEBT.md` (Phase B/D/E status), `docs/VPS.md` (performance numbers),
   `docs/renderer-webgl.md` (Phase B Round 25 subsection). No `bench/*.blood` or `src/`
   changes needed; scratch dir deleted.
+
+## Round 26 — where the remaining real CPU frame time goes: llvmpipe raster levers (w215-rastertune)
+
+After perf round 23B the front-end is ~11 % of a real frame and llvmpipe raster is
+~89 %. This round adds **`bench/raster_bench.blood`** (entry `bench_raster.main`,
+`bench/run.sh raster`), which renders the **same 300-mesh / 5-light / 2-texture scene
+as `render_cpu_frame_bench`** through the real EGL/llvmpipe backend and varies one
+lever at a time: draw count (300 individual Mesh vs InstancedMesh vs merged static
+geometry), material model (Basic / Lambert / Standard / Physical), resolution
+(256x256 / 640x360 / 1280x720) and shadows (off, map size 256/512/1024, caster count
+0 / 34 / 100). No `src/` change in this round (bench + docs only).
+
+Method: Mesa 26.3.3 Homebrew llvmpipe LLVM 23.1.8 128-bit GLES 3.2, 8 threads
+(`LP_NUM_THREADS=8 GALLIUM_DRIVER=llvmpipe`), warm default shader cache, load average
+4.5–6.5 from other agents. Per config: frame 1 = warm-cache link/upload/draw, 2
+untimed warmup frames, then **8 steady frames timed as `frame_total = render() +
+readRenderTargetPixels`** (the readback forces rasterization). Numbers are **min
+frame_total over 7 processes** (median of the per-process medians in brackets) unless
+noted; front-end (`fe`) is the same config on the recording stub (`THREE_GL_STUB=1`,
+steady `render()` median, no raster), **raster = frame_total_min − fe**. Deterministic
+outputs are identical in all 7 runs. Baseline configs reproduce the
+`render_cpu_frame_bench` checksums exactly (`68563815` 640x360 off, `68266204` 640x360
+on, `21762754` 256x256 off, `274294025` 1280x720 off, pixels_lit 47892/21205/191533).
+
+### 1. Draw count: baseline vs instanced vs merged (640x360, 8 threads)
+
+Instanced = the same 300 transforms bucketed by (2 geometries x 4 material kinds) =
+**8 InstancedMesh draws**; merged = the same transforms baked into geometry with
+`mergeGeometriesDefault` per material kind = **4 draws**. Both use one shared material
+per kind (pool[0]; Standard/Physical mapped) and all of their objects cast/receive
+shadows, so their pixels differ from the baseline's mixed 30-material pools by design
+(instanced vs merged checksums agree within F32 instance-matrix vs F64 baked-vertex
+rounding: 53283057 vs 53282950 off). Instanced objects are `frustumCulled = false`
+(the registry would cull an InstancedMesh by the un-instanced geometry sphere).
+
+| variant | shadows | calls / tris | fe stub | **frame_total min (med)** | raster (share) | render_min | readback med | pixels_lit | checksum |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| baseline (300 Mesh) | off | 300 / 13 392 | 0.547 | **3.36 (5.45) ms** | 2.81 (84 %) | 1.77 | 2.91 | 47892/230400 | 68563815 |
+| instanced (8 draws) | off | 8 / 13 392 | 0.075 | **2.88 (3.79) ms** | 2.80 (97 %) | 0.97 | 2.60 | 47892/230400 | 53283057 |
+| merged (4 draws) | off | 4 / 13 392 | 2.003 | **4.47 (5.11) ms** | 2.46 (55 %) | 2.58 | 2.29 | 47892/230400 | 53282950 |
+| baseline | on 512 | 376 / 16 684 | 0.750 | **6.71 (8.24) ms** | 5.96 (89 %) | 4.03 | 3.46 | 47892/230400 | 68266204 |
+| instanced (8+8 draws, all 300 instances cast) | on 512 | 16 / 26 784 | 0.120 | **5.62 (7.47) ms** | 5.50 (98 %) | 3.16 | 3.68 | 47892/230400 | 52898950 |
+| merged (4+4 draws, all cast) | on 512 | 8 / 26 784 | 1.847 | **7.09 (10.21) ms** | 5.24 (74 %) | 4.53 | 4.17 | 47892/230400 | 52898899 |
+
+- **InstancedMesh is the best lever at 300 objects: 1.17x off (3.36 → 2.88 ms) and
+  1.19x on (6.71 → 5.62 ms)** even with all 300 instances casting shadows. The gain is
+  mostly front-end (0.55 → 0.08 ms, 7.3x; render_min 1.77 → 0.97 ms) plus ~0.2–0.4 ms
+  raster: llvmpipe per-draw setup for 300 tiny draws is small but not zero.
+- **Merged static geometry reduces raster the most (2.81 → 2.46 ms off, 5.96 → 5.24 ms
+  on) but is a net loss in the port today** because the front-end costs **2.0 ms** for
+  the 4 merged meshes vs 0.55 ms for 300 small ones. Cause: `updateObjectGeometryById`
+  (`src/renderers/WebGLRendererPipeline.blood`) passes an owned `BufferGeometry` copy
+  to `WebGLObjects.updateGeometry` once per unique geometry per frame, so 4 merged
+  geometries (12 816 vertices, F64 attributes) are deep-copied every frame (~1.7 ms
+  on this box). Baseline/instanced/sweep share 2 tiny geometry ids (2001/2002) and pay
+  nothing. **Needed src change (w213):** pass a borrowed view / skip the copy when the
+  geometry was already uploaded this frame; merged would then be ~2.5–2.7 ms off
+  (~1.3x baseline) and ~5.5 ms on. Until then prefer InstancedMesh, or give each
+  merged mesh its own explicit `geometry.id` (does not help — the copy is per unique
+  geometry, not per id).
+- Draw count is not the whole story: baseline → instanced cuts calls 37x but
+  frame_total only 1.17x. At 640x360 the frame is now mostly **fragment work** (see
+  §3/§4).
+
+### 2. Material complexity sweep (300 individual Mesh, 640x360, 12 mapped materials per kind)
+
+Same geometry/transforms/lights/shadows as baseline; every mesh uses one material
+kind, all with the 32x32 `map` (baseline pools: Standard 8/24 mapped, Physical mapped,
+Lambert/Basic unmapped).
+
+| material | shadows off: frame_total min (med) | raster | vs Basic | shadows on: frame_total min (med) | raster | vs Basic |
+|---|---:|---:|---:|---:|---:|---:|
+| MeshBasicMaterial | 2.50 (3.10) ms | 2.18 | 1.00x | 2.86 (3.60) ms | 2.34 | 1.00x |
+| MeshLambertMaterial | 2.98 (3.67) ms | 2.60 | 1.19x | 5.10 (6.48) ms | 4.50 | 1.92x |
+| MeshStandardMaterial | 3.56 (4.61) ms | 3.21 | 1.47x | 5.59 (8.45) ms | 4.99 | 2.13x |
+| MeshPhysicalMaterial (clearcoat) | 3.82 (4.82) ms | 3.46 | 1.59x | 5.75 (7.48) ms | 5.21 | 2.23x |
+
+- **Raster cost multiplier on llvmpipe: Basic 1.0x, Lambert 1.2x, Standard 1.5x,
+  Physical 1.6x without shadows; with shadows on: 1.0x / 1.9x / 2.1x / 2.2x** (front-end
+  is 0.32–0.60 ms in all of them). Material choice is the biggest single lever when
+  shadows are on: Basic 2.86 ms vs Physical 5.75 ms = **2.0x**.
+- Note: `mat_basic` and `mat_lambert` produced the **same checksum 45444492** (off and
+  on), while the baseline mixed scene's checksum is unchanged from Round 25 — flag for
+  the material-path owner to confirm the Lambert program is actually shading the
+  sweep materials (not a perf issue; do not rely on that checksum).
+
+### 3. Resolution scaling (baseline, shadows off) and 1080p extrapolation
+
+| resolution | total px | pixels_lit | calls/tris | fe | frame_total min (med) | raster | ms / Mpx (raster) | ns / lit px |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256x256 | 65 536 | 21 205 | 284 / 12 656 | 0.62 | **2.83 (4.22) ms** | 2.21 | 33.7 | 104 |
+| 640x360 | 230 400 | 47 892 | 300 / 13 392 | 0.55 | **3.36 (5.45) ms** | 2.81 | 12.2 | 59 |
+| 1280x720 | 921 600 | 191 533 | 300 / 13 392 | 0.71 | **6.78 (8.95) ms** | 6.07 | 6.6 | 32 |
+
+- Fit on the two larger sizes: **raster ≈ 1.7 ms fixed + 4.7 ns per output pixel**
+  (= ~22 ns per lit pixel at this scene's ~21 % coverage). The 300-draw baseline has
+  ~1.7 ms of fixed per-frame cost (setup/clear/binning/readback) plus linear fill.
+- **1080p extrapolation (1920x1080 = 2.07 M px, ~431 k lit at the same coverage):
+  raster ≈ 1.7 + 9.8 = 11.5 ms, + front-end 0.76 ≈ 12.3 ms/frame shadows off, ~15.4
+  ms/frame with the 512 shadow** on the 8-core dev box at 8 threads. That is ~4.5x
+  the 640x360 raster cost, not 9x (the 1.7 ms fixed part does not scale). A
+  full-screen PBR scene (100 % coverage) is ~5x that fill term — the Round 23
+  "~100 ms/frame at 1080p full-screen PBR" order of magnitude still applies there.
+  Measure the real scene at 1080p before promising frame rates; a small VPS with
+  fewer/slower cores scales roughly with `LP_NUM_THREADS` (see §5).
+
+### 4. Shadows on llvmpipe (baseline 640x360, 512x512 PCF)
+
+| config | calls / tris | fe | frame_total min (med) | raster | Δ vs off | checksum |
+|---|---|---:|---:|---:|---:|---:|
+| shadows off | 300 / 13 392 | 0.55 | **3.36 (5.45) ms** | 2.81 | — | 68563815 |
+| on, map 256, 100 casters | 376 / 16 684 | 0.76 | **6.74 (8.56) ms** | 5.98 | +3.17 ms | 68261765 |
+| on, map 512, 100 casters | 376 / 16 684 | 0.75 | **6.71 (8.24) ms** | 5.96 | +3.15 ms | 68266204 |
+| on, map 1024, 100 casters | 376 / 16 684 | 0.75 | **7.67 (9.09) ms** | 6.92 | +4.11 ms | 68263443 |
+| on, map 512, **0 casters** | 300 / 13 392 | 0.61 | **5.46 (7.06) ms** | 4.85 | +2.04 ms | 68563815 |
+| on, map 512, **34 casters** | 327 / 14 464 | 0.62 | **5.83 (8.29) ms** | 5.21 | +2.40 ms | 68503416 |
+| on, map 512, **100 casters** | 376 / 16 684 | 0.75 | **6.71 (8.24) ms** | 5.96 | +3.15 ms | 68266204 |
+
+- **Shadows roughly double the frame (+3.15 ms, +94 % at 512)**. The cost is mostly
+  **receiver-side**: shadows on with 0 casters already costs +2.04 ms (PCF sampling /
+  shadow-receive shader variant), the 100-caster shadow-map pass adds ~1.1 ms and the
+  front-end ~0.15–0.3 ms. Fewer casters helps a little (34 casters: +0.4 ms over 0,
+  100 casters: +1.25 ms over 0).
+- **Shadow map resolution is a weak lever at this size:** 256 → 512 is flat (6.74 vs
+  6.71), 512 → 1024 adds ~1.0 ms (bigger depth pass + cache footprint). Don't shrink
+  the map expecting a win; turn shadows off on receivers (or use Basic/unlit materials)
+  to avoid the PCF shader cost.
+- Note: instanced/merged shadow-on configs cast from all 300 objects (26 784 tris),
+  so their shadow cost is not directly comparable to the 100-caster baseline; their
+  raster was still 5.50 / 5.24 ms vs baseline 5.96 ms.
+
+### 5. Environment tuning (baseline 640x360 off / on, `BENCH_RASTER_SET=base`, 3 runs each)
+
+**`LP_NUM_THREADS`** (frame_total min, ms; warm cache, load 4.5–6.5):
+
+| threads | shadows off | shadows on 512 | off speedup | on speedup |
+|---|---:|---:|---:|---:|
+| 1 | 9.15 | 14.75 | 1.00x | 1.00x |
+| 2 | 5.68 | 9.13 | 1.61x | 1.62x |
+| 4 | 4.57 | 7.30 | 2.00x | 2.02x |
+| 8 | 3.89 | 6.27 | **2.35x** | **2.35x** |
+
+Same shape as Round 25 (`render_cpu_frame_bench` 1.8–2.2x): 2–4 workers capture most
+of it, 8 workers ~2.35x. Set `LP_NUM_THREADS=$(nproc)` (cap 8–16 on bigger boxes);
+never leave it at 1.
+
+**Mesa shader cache** (fresh `MESA_SHADER_CACHE_DIR` vs warm vs disabled; frame 1 =
+link/JIT + upload + first frame, steady frame_total unaffected):
+
+| cache state | frame1 off / on | frame_total min off / on | cache dir size |
+|---|---:|---:|---:|
+| fresh dir, first process | 379 / 628 ms | 4.11 / 7.31 ms | 620 KB (base configs) |
+| same dir, second process (warm) | 35 / 74 ms | 4.25 / 6.63 ms | — |
+| warm default cache (7-run set) | 33–40 / 45–55 ms (med) | 3.36 / 6.71 ms | — |
+| `MESA_SHADER_CACHE_DISABLE=1` (every process cold) | 403 / 709 ms | 8.55 / 6.91 ms | — |
+
+Keep the cache ON and point `MESA_SHADER_CACHE_DIR` at a persistent dir across deploys
+(warm first frame is **~10x cheaper**: 35–74 ms vs 379–709 ms). Disabling it costs
+~0.4–0.7 s per process/frame 1, which dominates short runs (24-frame orbit: ~1.3–1.5 s
+total vs ~0.4 s).
+
+**Other env vars** (checked against `strings /opt/homebrew/lib/libgallium-26.3.3.dylib`):
+
+- `LP_TILE_SIZE` **does not exist** in Mesa 26.3.3 (not in the binary's option
+  strings) — nothing to tune there. Available LP/GALLIUM knobs are `LP_NUM_THREADS`,
+  `LP_DEBUG`, `LP_PERF`, `LP_NO_RAST`, `LP_NATIVE_VECTOR_WIDTH`, `GALLIUM_DRIVER`,
+  `GALLIUM_THREAD`, `GALLIUM_OVERRIDE_CPU_CAPS`, `GALLIUM_HUD/TRACE/DDEBUG` (debug).
+- `GALLIUM_DRIVER=llvmpipe` (or `THREE_GL_DRIVER=llvmpipe`, exported by the backend as
+  `GALLIUM_DRIVER`) is the working driver. `GALLIUM_DRIVER=softpipe` and `=swrast`
+  **fail to create a screen in this Homebrew Mesa build** (`eglInitialize failed
+  eglGetError=0x3001`, `MESA-EGL: failed to create dri2 screen`) → backend falls back
+  to stub. Only llvmpipe (and zink, which needs a GPU) is built.
+- `LP_NATIVE_VECTOR_WIDTH=256` works (backend line reports `llvmpipe (LLVM 23.1.8, 256
+  bits)`), but **no steady gain**: frame_total 4.41 / 6.58 ms vs 3.89 / 6.27 at 128
+  bits (within load noise; first frame is cold again because the JIT differs, 407 /
+  881 ms). Not recommended; keep the 128-bit default.
+- **GLES3 vs desktop GL 3.3:** the backend always tries GLES3 first and only falls back
+  to desktop GL 3.3 if GLES3 context creation fails; there is no env to force GL3.3
+  (`THREE_GL_BACKEND=egl|stub`, `THREE_GL_STUB=1`, `THREE_GL_DRIVER` only). So the
+  desktop-GL fallback speed comparison is **not measured** (same open gap as Round 25).
+
+### 6. Levers ranked (640x360, 8 threads, baseline = 300 Mesh / mixed materials / shadows off = 3.36 ms)
+
+| # | lever | measured effect | notes |
+|---|---|---|---|
+| 1 | **Shadows off (or Basic/unlit receivers)** | 6.71 → 3.36 ms (**2.0x** frame, −3.15 ms raster) | +2.04 ms is the PCF receive shader even with 0 casters; 100-caster pass ~1.1 ms; map size 256→512 flat, 1024 +1 ms |
+| 2 | **Simpler materials (Physical → Basic)** | 3.82 → 2.50 ms off (**1.53x**); 5.75 → 2.86 ms on (**2.01x**) | Standard 1.47x / Physical 1.59x vs Basic off; with shadows 2.1x / 2.2x |
+| 3 | **Resolution** | 720p → 640x360 **2.0x**; 640x360 → 256x256 1.19x | raster = 1.7 ms + 4.7 ns/px (shadows off); 1080p ≈ 12 ms off / ~15 ms on (extrapolated) |
+| 4 | **InstancedMesh** (one draw per geometry×material bucket) | 3.36 → 2.88 ms off (**1.17x**); 6.71 → 5.62 ms on (**1.19x**) | front-end 0.55 → 0.08 ms (7.3x); 300 → 8 draws; use it for repeated geometry+material; static-merge is better only after the pipeline geometry-copy fix |
+| 5 | **Merged static geometry** | raster 2.81 → 2.46 ms off, 5.96 → 5.24 ms on (**1.14x** raster) | **net loss today** (4.47 ms off, 7.09 ms on) because of the per-frame geometry copy (fe 2.0 ms) — see §1; needs the w213 pipeline fix |
+| 6 | **`LP_NUM_THREADS` 1 → 8** | **2.35x** (9.15 → 3.89 off, 14.75 → 6.27 on) | 2 workers 1.6x, 4 workers 2.0x |
+| 7 | **Fewer shadow casters (100 → 34 → 0)** | 6.71 → 5.83 → 5.46 ms (1.15x / 1.23x) | shadow-map pass is only ~1.1 ms of the +3.15 ms |
+| 8 | **Shadow map 1024 → 512/256** | 7.67 → 6.71 ms (1.14x) | 256 vs 512 no difference |
+| 9 | **Warm Mesa shader cache** | frame 1 379–709 → 35–74 ms (**~10x** first frame) | steady frames unchanged; keep `MESA_SHADER_CACHE_DIR` persistent |
+| — | `LP_NATIVE_VECTOR_WIDTH=256`, `LP_TILE_SIZE`, softpipe | no gain / unavailable | see §5 |
+
+Recommended CPU VPS configuration: `LP_NUM_THREADS=$(nproc)` (cap 8–16), warm
+persistent `MESA_SHADER_CACHE_DIR`, `GALLIUM_DRIVER=llvmpipe` (default); render at
+640x360–720p unless the client needs 1080p; use InstancedMesh for repeated geometry and
+Basic/Lambert for anything that does not need PBR; keep shadow casters to the key
+objects and expect ~2x from shadows alone. The levers were measured one at a time
+(not combined); they act on different parts of the frame (front-end vs fill vs
+shadow pass), so expect them to compound on fill-bound frames.
+
+### 7. Remaining gaps
+
+- **Pipeline per-frame geometry copy** (`updateObjectGeometryById` → owned
+  `BufferGeometry`): costs 2.0 ms/frame for 4 large merged geometries (55 % of merged
+  frame_total); fix belongs to w213. Reported, not edited here (no `src/` edits in
+  this round).
+- `mat_lambert` checksum equals `mat_basic` in the sweep (45444492) — check Lambert
+  shading path with mapped materials.
+- Desktop GL 3.3 fallback still unmeasurable (no env to force it); Linux VPS run still
+  not done; `softpipe`/`swrast` not present in Homebrew Mesa 26.3.3.
+- 1080p is extrapolated from 256/640/720p, not measured directly in this round.
+- RSS: the bench binary peaks at **~288 MB** (20 configs in one process, full pipeline
+  + 20 envs; measured runs 2/3 after compile: 288 / 278 MB). The Blood compiler itself
+  peaks at ~0.9–1.0 GB while building the bench (not the renderer).
+
+### Tests / verification (fresh scratch copy of shared HEAD, 2026-12-26)
+
+- `blood test src/renderers/gl/GlEgl_tests.blood src/renderers/gl/GlEglBackend_tests.blood`
+  (real EGL): **23/23 passed**.
+- `bench_render_cpu.main` real: checksum **55224318**, `pixels_lit=8464/65536` ✓.
+- `bench/run.sh raster` (full 20 configs, 8 threads): exit 0, all checksums stable
+  across 7 processes; `BENCH_RASTER_SET=base` env-tuning runs exit 0; stub run
+  (`THREE_GL_STUB=1`) exit 0 with the same 20 configs as front-end times.
+- `bench/run.sh` default target list now includes `raster`; `sh -n bench/run.sh` ok;
+  `bash -n tools/render_vps.sh` ok.
+
+### Files changed
+
+- `bench/raster_bench.blood` (new), `bench/run.sh` (`raster` target), `bench/RESULTS.md`
+  (this section), `docs/VPS.md` (§4.3 making it faster on CPU + §6 1080p bullet),
+  `docs/renderer-webgl.md` (Phase B Round 26 subsection). No `src/` edits; scratch dir
+  deleted.

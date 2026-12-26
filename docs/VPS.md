@@ -341,6 +341,41 @@ LP_NUM_THREADS 1→8: 1.8–2.2x frame_total (T1/T4/T8 mins, 640x360 on:
   shadows off, ~16 MB stub) including Mesa/LLVM/llvmpipe workers. llvmpipe JIT
   is per process.
 
+### 4.3 Making it faster on CPU (Round 26; `bench/raster_bench.blood`, 300 meshes, 640x360, 8 threads)
+
+llvmpipe raster is ~85–90 % of a real frame after Round 23B, so the remaining
+levers are raster levers. `bench/run.sh raster` renders the same 300-mesh scene as
+baseline / instanced / merged / material sweep / resolution sweep / shadow sweep;
+full tables in `bench/RESULTS.md` Round 26. Baseline = 300 Mesh, mixed materials,
+shadows off = **3.36 ms** frame_total (min over 7 processes).
+
+| lever | measured effect (frame_total min) | notes |
+|---|---|---|
+| **Shadows off** (or Basic receivers) | 6.71 → 3.36 ms (**2.0x**) | +2.04 ms is the PCF receive shader even with 0 casters; the 100-caster shadow-map pass is only ~1.1 ms; map 256→512 flat, 512→1024 +1.0 ms |
+| **Simpler materials** (Physical → Basic) | off 3.82 → 2.50 ms (**1.53x**); on 5.75 → 2.86 ms (**2.01x**) | raster multipliers off: Basic 1.0x, Lambert 1.2x, Standard 1.5x, Physical 1.6x; with shadows: 1.0x / 1.9x / 2.1x / 2.2x |
+| **Resolution** | 1280x720 → 640x360 **2.0x** (6.78 → 3.36); 640x360 → 256x256 1.19x | raster ≈ 1.7 ms + 4.7 ns per output pixel (shadows off); 1080p ≈ **12 ms off / ~15 ms on** (extrapolated) |
+| **InstancedMesh** (1 draw per geometry×material bucket) | off 3.36 → 2.88 ms (**1.17x**); on 6.71 → 5.62 ms (**1.19x**) | 300 → 8 draws, front-end 0.55 → 0.08 ms (7.3x); use for repeated geometry+material |
+| **Merged static geometry** (`mergeGeometries`) | raster 2.81 → 2.46 ms off, 5.96 → 5.24 ms on; **net loss today** (4.47 off / 7.09 on) | front-end 2.0 ms: the pipeline deep-copies each unique large geometry once per frame (`updateObjectGeometryById`) — needs a src fix (w213); prefer InstancedMesh until then |
+| **`LP_NUM_THREADS` 1 → 8** | **2.35x** (9.15 → 3.89 off; 14.75 → 6.27 on) | 2 threads 1.6x, 4 threads 2.0x; use `$(nproc)`, cap 8–16 |
+| **Fewer shadow casters** (100 → 34 → 0) | 6.71 → 5.83 → 5.46 ms (1.15x / 1.23x) | shadow-map pass is a small part of the shadow cost |
+| **Warm shader cache** | frame 1 379–709 ms → 35–74 ms (**~10x** first frame) | steady frames unchanged; keep `MESA_SHADER_CACHE_DIR` persistent |
+
+Env knobs checked on Mesa 26.3.3 Homebrew (`strings libgallium-26.3.3.dylib`):
+`LP_TILE_SIZE` **does not exist**; `GALLIUM_DRIVER=llvmpipe` (or
+`THREE_GL_DRIVER=llvmpipe`) is the only working driver — `softpipe`/`swrast` fail
+to create a screen (`eglInitialize failed 0x3001`) and fall back to stub;
+`LP_NATIVE_VECTOR_WIDTH=256` works (reports 256 bits) but gives no steady gain
+(4.41 / 6.58 ms vs 3.89 / 6.27) and pays a new cold JIT; desktop GL 3.3 cannot be
+forced by env (backend tries GLES3 first), so GLES3 vs GL3.3 speed is unmeasured.
+`MESA_SHADER_CACHE_DISABLE=1` makes every process pay 403 / 709 ms on frame 1.
+
+**CPU VPS recipe:** `LP_NUM_THREADS=$(nproc)` (cap 8–16), warm persistent
+`MESA_SHADER_CACHE_DIR`, `GALLIUM_DRIVER=llvmpipe`; render 640x360–720p unless
+1080p is required; use InstancedMesh for repeated meshes, Basic/Lambert where PBR
+is not needed, shadows only on the key light with few casters. The levers were
+measured one at a time and act on different parts of the frame (front-end, fill,
+shadow pass), so they compound on fill-bound frames.
+
 ## 5. Memory / sizing
 
 | item | size |
@@ -375,15 +410,16 @@ LP_NUM_THREADS 1→8: 1.8–2.2x frame_total (T1/T4/T8 mins, 640x360 on:
 ## 6. Honest limits
 
 - **llvmpipe fill-rate at 1080p.** The measured scene covers only 21–32 % of
-  the frame (pixels_lit 46 628–54 550 of 230 400 at 640x360) and is per-draw
-  bound there. 1080p is ~9x the pixels of 640x360 (2.07 M vs 230 k): a
-  full-screen PBR mesh at 1080p should be budgeted at **~100 ms+/frame** on
-  the 8-core dev box (Round 23 estimate), more on a small VPS. Per-draw cost
-  (300 meshes, 5 lights, 2 textures) stays ~5–9 ms regardless of resolution
-  (Round 25: 640x360 frame_total 6.27 ms no-shadow / 9.37 ms shadow, ~89 %
-  llvmpipe raster).
-  Measure your real scene with `--width 1920 --height 1080` before promising
-  frame rates.
+  the frame (pixels_lit 46 628–54 550 of 230 400 at 640x360). **Round 26
+  scaling:** raster ≈ 1.7 ms fixed + 4.7 ns per output pixel at 8 threads
+  (256x256 / 640x360 / 1280x720 = 2.21 / 2.81 / 6.07 ms raster), so this scene
+  at 1080p (2.07 M px, ~431 k lit) extrapolates to **~12 ms/frame shadows off
+  and ~15 ms with the 512 shadow** on the 8-core dev box — not 9x the 640x360
+  cost, because the fixed part does not scale. A **full-screen PBR** scene
+  (100 % coverage, ~5x the fill term) is the ~100 ms/frame order of magnitude
+  from the Round 23 estimate. A small VPS with fewer/slower cores scales roughly
+  with `LP_NUM_THREADS` (1→8 = 2.35x here). Measure the real scene with
+  `--width 1920 --height 1080` before promising frame rates.
 - **No MSAA / antialiasing** on llvmpipe (render targets are single-sample);
   edges are aliased in the PPMs. No post-processing/TAA in this path.
 - **One implicit GL context per process, single-threaded Blood side, serial GL

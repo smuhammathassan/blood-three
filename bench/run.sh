@@ -2,10 +2,13 @@
 # Run the Blood benchmark suite in release mode.
 #
 #   bench/run.sh                 # all benchmarks
-#   bench/run.sh math geometry   # selected ones (math | geometry | raycast | alloc | scene | animation | render | nodes | ... | cpuframe | renderorbit)
+#   bench/run.sh math geometry   # selected ones (math | geometry | raycast | alloc | scene | animation | render | nodes | ... | cpuframe | renderorbit | raster)
 #
 # renderorbit writes its 24 PPM frames to $BENCH_ORBIT_DIR when set, otherwise to
 # ${TMPDIR:-/tmp}/blood_bench_render_orbit (never into the repo checkout).
+# raster (Round 26) renders the 300-mesh scene as baseline / instanced / merged / material
+# sweep / resolution sweep / shadow sweep on the real EGL/llvmpipe backend; BENCH_RASTER_SET=base
+# restricts it to the two baseline 640x360 configs (env tuning).
 # cpuframe writes its four PPMs (three_cpuframe_<w>x<h>_sh<0|1>.ppm) to $BENCH_CPUFRAME_DIR
 # when set, otherwise to ${TMPDIR:-/tmp}/blood_bench_render_cpu_frame (never into the repo checkout).
 #
@@ -17,7 +20,7 @@ set -eu
 export PATH="$HOME/.blood/bin:$PATH"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe cpuframe renderorbit}
+targets=${*:-math geometry geomutils raycast alloc scene animation render nodes webgpu loaders exporters rendercpu fullframe cpuframe renderorbit raster}
 for t in $targets; do
   case "$t" in
     math) entry=bench_math.main ;;
@@ -36,6 +39,7 @@ for t in $targets; do
     fullframe) entry=bench_fullframe.main ;;
     cpuframe) entry=bench_render_cpu_frame.main ;;
     renderorbit) entry=bench_render_orbit.main ;;
+    raster) entry=bench_raster.main ;;
     *) entry="$t" ;;
   esac
   echo "--- $t ($entry) ---"

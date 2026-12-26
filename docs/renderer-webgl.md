@@ -1022,6 +1022,61 @@ shader cache. Full tables in `bench/RESULTS.md` Round 25.
   tools/render_vps.sh`, `sh -n bench/run.sh` clean. Still open: Linux VPS run,
   desktop GL 3.3 fallback.
 
+### Round 26 — where the remaining raster time goes (w215-rastertune)
+
+New bench `bench/raster_bench.blood` (entry `bench_raster.main`, `bench/run.sh
+raster`) renders the same 300-mesh / 5-light scene through real EGL/llvmpipe and
+varies one lever at a time. 8 threads, warm cache, 7 processes, min frame_total
+(render + readback) at 640x360 unless noted; front-end = stub steady `render()`.
+Full tables and the ranked lever list are in `bench/RESULTS.md` Round 26 and
+`docs/VPS.md` §4.3.
+
+| variant (640x360) | calls / tris | front-end (stub) | frame_total min (med) | raster | vs baseline |
+|---|---:|---:|---:|---:|---:|
+| baseline, shadows off | 300 / 13 392 | 0.55 ms | **3.36 (5.45) ms** | 2.81 ms | 1.00x |
+| instanced (8 InstancedMesh draws, all cast on) | 8 / 13 392 | 0.08 ms | **2.88 (3.79) ms** | 2.80 ms | 1.17x |
+| merged (`mergeGeometries`, 4 draws) | 4 / 13 392 | 2.00 ms | **4.47 (5.11) ms** | 2.46 ms | 0.75x (slower) |
+| baseline, shadows on 512 (100 casters) | 376 / 16 684 | 0.75 ms | **6.71 (8.24) ms** | 5.96 ms | 0.50x (2.0x cost) |
+| instanced, shadows on (all 300 instances cast) | 16 / 26 784 | 0.12 ms | **5.62 (7.47) ms** | 5.50 ms | 0.60x |
+| merged, shadows on | 8 / 26 784 | 1.85 ms | **7.09 (10.21) ms** | 5.24 ms | 0.47x |
+| mat_basic / lambert / standard / physical, off | 300 | 0.32–0.38 ms | 2.50 / 2.98 / 3.56 / 3.82 ms | 2.18 / 2.60 / 3.21 / 3.46 ms | raster 1.0 / 1.19 / 1.47 / 1.59x |
+| mat_basic / lambert / standard / physical, on | 376 | 0.52–0.60 ms | 2.86 / 5.10 / 5.59 / 5.75 ms | 2.34 / 4.50 / 4.99 / 5.21 ms | raster 1.0 / 1.92 / 2.13 / 2.23x |
+| baseline 256x256 / 1280x720, off | 284 / 300 | 0.62 / 0.71 ms | 2.83 / 6.78 ms | 2.21 / 6.07 ms | fill: 4.7 ns/px + 1.7 ms fixed |
+| shadows on 256 / 512 / 1024 map | 376 | 0.75–0.76 ms | 6.74 / 6.71 / 7.67 ms | 5.98 / 5.96 / 6.92 ms | map size weak lever |
+| shadows on 512, 0 / 34 / 100 casters | 300 / 327 / 376 | 0.61–0.75 ms | 5.46 / 5.83 / 6.71 ms | 4.85 / 5.21 / 5.96 ms | +2.04 ms is PCF receive shader |
+
+- Baseline checksums match `render_cpu_frame_bench` exactly (`68563815` off,
+  `68266204` on, `21762754` 256x256, `274294025` 1280x720).
+- **Levers ranked:** shadows off 2.0x; Physical→Basic 1.5x off / 2.0x on;
+  resolution 720p→360p 2.0x (raster = 1.7 ms + 4.7 ns/px → 1080p ≈ 12 ms off /
+  ~15 ms on extrapolated); InstancedMesh 1.17–1.19x (front-end 7.3x lower);
+  merged geometry cuts raster ~1.14x but is a net loss today; `LP_NUM_THREADS`
+  1→8 = 2.35x (T2 1.6x, T4 2.0x); fewer casters 100→34→0 = 1.15x/1.23x; shadow
+  map 1024→512 1.14x; warm shader cache ~10x on frame 1 (379–709 → 35–74 ms).
+- **Port gap found (needs w213 `src/renderers/WebGLRendererPipeline.blood`):**
+  `updateObjectGeometryById` hands an owned `BufferGeometry` copy to
+  `WebGLObjects.updateGeometry` once per unique geometry per frame. For 4 merged
+  geometries (12 816 vertices, F64 attributes) that copy costs ~1.7–2.0 ms/frame
+  (55 % of the merged frame_total, visible on the stub too); baseline/instanced
+  share 2 tiny geometry ids and pay nothing. Passing a borrowed view / skipping
+  the copy when the geometry was already uploaded this frame would make merged
+  static geometry ~2.5–2.7 ms off (1.3x baseline). No `src/` edits this round.
+- **Observation:** the sweep's `mat_lambert` checksum equals `mat_basic`
+  (45444492, off and on) — check whether Lambert shading is applied for mapped
+  Lambert materials (baseline mixed-scene checksums are unaffected).
+- **Env:** `LP_TILE_SIZE` does not exist in Mesa 26.3.3; `GALLIUM_DRIVER=llvmpipe`
+  (or `THREE_GL_DRIVER=llvmpipe`) is the only working driver here —
+  `softpipe`/`swrast` fail EGL init (`0x3001`) and fall back to stub;
+  `LP_NATIVE_VECTOR_WIDTH=256` works (reports 256 bits) but no steady gain
+  (4.41 / 6.58 ms) and a new cold JIT; `MESA_SHADER_CACHE_DISABLE=1` costs
+  403 / 709 ms frame 1 every process; desktop GL 3.3 still cannot be forced by
+  env, so GLES3 vs GL3.3 speed is unmeasured.
+- Bench binary RSS ~288 MB for all 20 configs in one process (compiler ~1 GB
+  during the build, not the renderer). Verified in a fresh scratch copy:
+  `GlEgl_tests` + `GlEglBackend_tests` 23/23 real EGL, `bench_render_cpu`
+  checksum 55224318 / 8464 lit, `bench/run.sh raster` exit 0 (real + stub +
+  `BENCH_RASTER_SET=base`), `sh -n bench/run.sh`, `bash -n tools/render_vps.sh`.
+
 ### Limitations / known gaps
 
 - No MSAA: llvmpipe's multisample support is not used (`samples > 0` render
