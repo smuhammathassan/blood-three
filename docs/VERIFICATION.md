@@ -1,5 +1,52 @@
 # Verification snapshot — `blood test` by area
 
+## Post-sweep-v4 status (docs/checksum reconciliation, HEAD `545372a`, 2026-12-26)
+
+**No full sweep v5 has been run yet — sweep v4 at `3c106ec` is the latest verified
+full sweep.** This block records what changed after it (per-area runs reported in
+commit messages, not a whole-package run):
+
+- Tree at `545372a`: **1,123** source `.blood` files + **908** `*_tests.blood` files =
+  2,031 files; **437,513** lines (310,306 source + 127,207 tests); **4,803**
+  `test "..." { }` blocks. Sweep v4 saw 898 test files / 4,580 blocks (then 1,122
+  sources).
+- **All 3 distinct failures recorded at sweep v4** (4 failed rows — stale `saturate`
+  expectations left by w156's `saturate` → `clamp` lowering) were **fixed by
+  w176-testsat** (`b34899f`): `Schlick_to_F0`, `MeshPhysicalNodeMaterial`,
+  `SpotLightNode`, `TileShadowNodeHelper`; nodes **539/539**, materials/nodes
+  **77/77**. No known failing test at `545372a`.
+- **New test files added after sweep v4** (10 files, 88 blocks):
+  - `src/geometries/GeometryF32Contract_tests.blood` (6) — Phase A f32 contract
+  - `src/helpers/HelperF32Contract_tests.blood` (7)
+  - `src/examples/jsm/geometries/AddonGeometryF32Contract_tests.blood` (3)
+  - `src/textures/TextureDuplicate_tests.blood` (17) — `Texture.duplicate()` (w226)
+  - `src/renderers/webgl/TextureDuplicateUpload_tests.blood` (4)
+  - `src/renderers/common/ClippingContext_tests.blood` (13)
+  - `src/renderers/gl/GlEgl_tests.blood` (6) and `GlEglBackend_tests.blood` (17) —
+    real EGL/llvmpipe backend (23/23 real EGL on macOS + Homebrew Mesa 26.3.3)
+  - `src/renderers/webgpu/nodes/WGSLAssignRegression_tests.blood` (7) — w227-varid
+    audit-56 repros
+  - `src/renderers/webgpu/WebGPUBackend_descriptors_tests.blood` (8)
+  - plus many existing test files updated for Phase A f32 storage / strict
+    `bgu_tag_compat` (core attributes, interleaved buffers, loaders, exporters, TSL
+    emit hardening).
+- **Latest per-area results reported at/after `545372a`** (not a full sweep):
+  w227-varid nodes **552/552**, materials/nodes **77/77**, webgpu **259/259**;
+  w228-testmat materials/nodes **77/77**, materials **115/115**; w226 textures
+  **60/60** (52 executed + 8 cached), `WebGLTextures` **19/19**, `src/renderers/webgl`
+  **244/244** (232 executed + 12 cached), `GlEgl_tests` **6/6**; w211/w210 per-area
+  runs: core **118/118**, geometries **90/90**, objects **103/103**, webgl **244/244**,
+  common **170/170**, lines **36/36**, exporters **56/56**, modifiers **22/22**
+  (the F32-contract test files above were added afterwards by the test agent).
+- **Weak spots / untested**: full sweep v5 pending; Linux VPS run untested; desktop
+  GL 3.3 fallback untested; real EGL exercised on macOS + Homebrew Mesa 26.3.3 only;
+  the recording GL stub / `MockWebGPUDevice` remain the default test backends; wasm
+  build blocked on wasm32 clang / `wasm-ld`; `EventDispatcher.dispatchEvent` cannot
+  invoke listeners (Blood 0.0.22).
+- `bench/RESULTS.md` Round 27 addendum holds the current WGSL checksums as of
+  `545372a` (basic 2302142040, standard 2190910860, physical 1461277740, physical-all
+  730560930, cached frame 1020) and the Phase A/C/D/E bench status.
+
 ## Verified sweep v4 (w173, HEAD `3c106ec`)
 
 Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
@@ -98,8 +145,9 @@ Notes:
 All three are **stale test expectations left by w156 (`06c237b`)**, which changed
 `MathNode.saturate` to lower to `clamp( value, 0.0, 1.0 )` (GLSL has no `saturate`
 builtin). They assert the old `"saturate"` method name / emitted `saturate(` text; the
-port's emitted GLSL is valid and no runtime behaviour is wrong. Not fixed in this
-docs-only task (tests/src untouched).
+port's emitted GLSL is valid and no runtime behaviour is wrong. Not fixed in the
+docs-only task that recorded the sweep; **all three were fixed afterwards by
+w176-testsat (`b34899f`)** — nodes 539/539, materials/nodes 77/77.
 
 | area | test | location | detail |
 |---|---|---|---|

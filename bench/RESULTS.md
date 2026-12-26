@@ -2488,9 +2488,9 @@ blood test src/renderers/common                        169/169 passed (all files
 | benchmark | Round 19 median (allocs/op, bytes/op) | Round 21 median (allocs/op, bytes/op) | checksum |
 |---|---:|---:|---:|
 | WGSLNodeGraph+buildCode basic textured | 196 800 (657, 353 072) | 129 030 (603, 355 936) | 2302142040 (same) |
-| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 44 519 403 (218 138, 202 135 513) | 39 128 660 (203 009, 202 359 205) | 2193220830 (same) |
-| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 50 949 073 (242 482, 220 629 837) | 44 029 667 (223 875, 220 548 145) | 1462186720 (same) |
-| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | 347 720 417 (1 422 334, 1 196 191 174) | 378 441 604 (1 284 542, 1 187 189 454) | 732687750 at Round 21 (w181 delta; 732060960 after w184 — see Round 19 note) |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | 44 519 403 (218 138, 202 135 513) | 39 128 660 (203 009, 202 359 205) | 2193220830 (same at Round 21; **superseded** — 2193663210 after w194, **2190910860** after w227; see Round 27 addendum) |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | 50 949 073 (242 482, 220 629 837) | 44 029 667 (223 875, 220 548 145) | 1462186720 (same at Round 21; **superseded** — 1462359560 after w194, **1461277740** after w227; see Round 27 addendum) |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | 347 720 417 (1 422 334, 1 196 191 174) | 378 441 604 (1 284 542, 1 187 189 454) | 732687750 at Round 21 (w181 delta; 732060960 after w184; 730786740 after w194; **730560930** after w227 — see Round 27 addendum) |
 | WebGPUFrame buildTSLMaterialGraph | 282 730 (778, 372 296) | 154 136 (724, 375 160) | 2302144080 (same) |
 | WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 358 605 (1 096, 507 528) | 232 924 (950, 502 448) | 17823901515 (same) |
 | WebGPUFrame render (draw token sequence, cached) | 9 390 (54.9, 6 203) | 2 755 (27.66, 4 188) | 1020 (same) |
@@ -2517,14 +2517,19 @@ is byte-identical across each non-listed step):
 | 732094510 | Round 19 (ddabab7) | original all-features graph, before the w181 fix |
 | 732687750 | b1cadcf … 4612504 (Round 21, audit-50) | w181 `smoothstep` arg-order fix in `src/nodes/TSLCompat.blood` (only src change between Round 19 and Round 21) |
 | 732060960 | w184 … w193 (unchanged by w188) | w184 iridescence statement fix; allocs 1 279 238, bytes 1 178 312 618, WGSL 169 461 B |
-| **730786740** | **current (after w194 / a09b51c; re-measured Round 25 on HEAD bbfdf13, 2026-12-26)** | w194 audit-51 fixes (assignment-as-expression eliminated, lighting-model stack semantics; WGSL 169 461 → 51 KB class shrink): basic **2302142040**, standard **2193663210**, physical **1462359560**, physical all **730786740**; allocs basic 779, standard 134 348, physical 149 781, physical all 341 923; cached frame 1020 unchanged. w209 sheen/variance fixes were not in the shared repo at measurement time and may move these again. |
+| 730786740 | w194 … w208 (re-measured Round 25 on HEAD bbfdf13, 2026-12-26; **superseded**) | w194 audit-51 fixes (assignment-as-expression eliminated, lighting-model stack semantics; WGSL 169 461 → 51 KB class shrink): basic **2302142040**, standard **2193663210**, physical **1462359560**, physical all **730786740**; allocs basic 779, standard 134 348, physical 149 781, physical all 341 923; cached frame 1020 unchanged. |
+| 731343420 / 2193542970 / 1461007060 | w209 … w226 (boxing + sheen/variance fixes) | w209 Phase C boxing (`Node` 768→360 B, `NodeKind` 488→80 B) + sheen/variance fixes: basic unchanged 2302142040, standard 2193542970, physical 1461007060, physical-all 731343420. |
+| **730560930 / 2190910860 / 1461277740** | **current as of 545372a (w227-varid; re-measured Round 27 addendum below)** | w227 per-construction `std.sync.next_unique_id()` token for unnamed `VarNode` identity (audit-56 P1): CSE hoist disappearance + id shift; semantics verified equivalent (4 audit repros fixed + 4 regression tests). basic **2302142040**, standard **2190910860**, physical **1461277740**, physical-all **730560930**; allocs 784 / 124 275 / 139 661 / 284 530, bytes 313 272 / 63 213 176 / 69 136 376 / 154 527 248; cached frame 1020 unchanged. |
 
 **Correction (Round 25):** the earlier "current" line above (732060960 / standard
 2193220830 / physical 1462186720) was stale — those values were already superseded by
-w194 (a09b51c) before Round 25. History of physical-all: 732094510 (Round 19) →
-732687750 (w181) → 732060960 (w184) → **730786740 (w194, current)**. The Round 19 table
-cell records the value as measured at Round 19; the current values are in the bold row
-above (basic/standard/physical unchanged through w188; changed by w194). The w188 `key_cache` collision fix
+w194 (a09b51c) before Round 25. **Correction (Round 27 addendum, as of 545372a):** the
+w194 row (730786740 / 2193663210 / 1462359560) was itself superseded by w209
+(731343420 / 2193542970 / 1461007060) and then w227 (730560930 / 2190910860 /
+1461277740) — see the "Round 27 addendum" section at the end of this file for the full
+history. The Round 19 table
+cell records the value as measured at Round 19; the current values are in the Round 27
+addendum (basic unchanged throughout; standard/physical moved at w194, w209 and w227). The w188 `key_cache` collision fix
 (shallow structural-key fingerprint per cache entry, see AUDIT-50) keeps every
 checksum byte-identical and costs one small extra alloc per cached-node key lookup:
 basic 603 → 715, standard 203 009 → 228 567, physical 223 875 → 252 652, physical all
@@ -3366,14 +3371,17 @@ All thread counts give `combined_checksum=8064790270792416` and the same PPM MD5
 ### 5. WGSL checksums (`bench_webgpu`, shared HEAD bbfdf13, 2026-12-26)
 
 Re-measured after w194 (a09b51c). **w209 sheen/variance fixes were not yet in the
-shared repo at measurement time and may move these again.**
+shared repo at measurement time and may move these again.** *(Correction, Round 27
+addendum: these four checksums were superseded by w209 then w227 — current values as
+of 545372a are basic 2302142040, standard 2190910860, physical 1461277740, physical-all
+730560930; the table below is kept as the Round 25 snapshot.)*
 
 | graph | checksum | allocs/op | bytes/op | median ns/op |
 |---|---:|---:|---:|---:|
 | WGSLNodeGraph+buildCode basic textured | **2302142040** | 779 | 377 248 | 198 924 |
-| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | **2193663210** | 134 348 | 116 740 896 | 23 616 847 |
-| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | **1462359560** | 149 781 | 147 846 912 | 27 036 021 |
-| WGSLNodeGraph+buildCode physical all (clearcoat+sheen+iridescence+anisotropy, 2 lights) | **730786740** | 341 923 | 302 346 788 | 73 137 083 |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | **2193663210** (superseded; now 2190910860) | 134 348 | 116 740 896 | 23 616 847 |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | **1462359560** (superseded; now 1461277740) | 149 781 | 147 846 912 | 27 036 021 |
+| WGSLNodeGraph+buildCode physical all (clearcoat+sheen+iridescence+anisotropy, 2 lights) | **730786740** (superseded; now 730560930) | 341 923 | 302 346 788 | 73 137 083 |
 | WebGPUFrame buildTSLMaterialGraph | 2302144080 | 900 | 396 472 | 184 022 |
 | WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 17823901515 | 1 256 | 536 208 | 263 302 |
 | WebGPUFrame render (draw token sequence, cached) | 1020 | 28.49 | 4 284 | 2 598 |
@@ -3852,3 +3860,74 @@ never affected its numbers; only the real-EGL benches did.)
 - `bench/RESULTS.md` (this section + Round 26 correction note pointer),
   `docs/VPS.md` (§4.1/§4.2/§4.3 corrected numbers + `duplicate()` note),
   `docs/PORT_DEBT.md` (texture clone gap).
+
+## Round 27 addendum — current WGSL checksum history (as of `545372a`) + Phase A/C/D/E bench status (w232-docsfix)
+
+Docs/checksum reconciliation only (no `src/` or `bench/*.blood` edits). Fresh scratch
+copy of shared HEAD `545372a` (w227-varid), 2026-12-26; `bench_webgpu` re-run under
+`alarm 300`.
+
+### Current WGSL checksum history (as of `545372a`)
+
+`bench_webgpu` (`blood run --release bench_webgpu.main`). The **basic** graph has been
+`2302142040` at every step (never moved); the cached frame render has been `1020` at
+every step. Only standard / physical / physical-all moved:
+
+| step | standard | physical | physical-all | why |
+|---|---:|---:|---:|---|
+| Round 19 (`ddabab7`) | 2193220830 | 1462186720 | 732094510 | original graphs |
+| w181 (Round 21, `b1cadcf`…`4612504`) | 2193220830 | 1462186720 | 732687750 | `smoothstep` arg-order fix in `src/nodes/TSLCompat.blood` (all-features graph only) |
+| w184 (… `w193`) | 2193220830 | 1462186720 | 732060960 | iridescence statement fix (all-features graph only) |
+| w194 (`a09b51c`) | 2193663210 | 1462359560 | 730786740 | audit-51: assignment-as-expression eliminated, lighting-model stack semantics |
+| w209 (boxing + sheen/variance P1) | 2193542970 | 1461007060 | 731343420 | Phase C `Node` 768→360 B / `NodeKind` 488→80 B boxing + sheen/variance fixes |
+| **w227 (`545372a`, current)** | **2190910860** | **1461277740** | **730560930** | per-construction `std.sync.next_unique_id()` token for unnamed `VarNode` identity (audit-56 P1): CSE hoist disappearance + id shift; semantics verified equivalent (4 audit repros fixed + 4 regression tests; nodes 552/552, materials/nodes 77/77, webgpu 259/259) |
+
+### Measured on `545372a` (this reconciliation run, single run)
+
+| benchmark | checksum | allocs/op | bytes/op | median ns/op |
+|---|---:|---:|---:|---:|
+| WGSLNodeGraph+buildCode basic textured | **2302142040** | 784 | 313 272 | 200 523 |
+| WGSLNodeGraph+buildCode standard 2 lights + DFG_LUT | **2190910860** | 124 275 | 63 213 176 | 18 847 250 |
+| WGSLNodeGraph+buildCode physical (anisotropy, 2 lights) | **1461277740** | 139 661 | 69 136 376 | 21 595 375 |
+| WGSLNodeGraph+buildCode physical all (cc+sheen+irid+aniso, 2 lights) | **730560930** | 284 530 | 154 527 248 | 44 607 500 |
+| WebGPUFrame buildTSLMaterialGraph | 2302144080 | 905 | 335 344 | 172 772 |
+| WebGPUFrame buildTSLStandardMaterialGraph (2 lights) | 17823901515 | 1 261 | 419 680 | 259 359 |
+| WebGPUFrame render (draw token sequence, cached) | **1020** | 28.51 | 3 979 | 2 403 |
+| WebGPUFrame program creation (v+f) | 24928800 | 22.39 | 14 357 | 7 671 |
+| WebGPUFrame bind groups | 9792000 | 4.02 | 2 014 | 485 |
+| WebGPUFrame addWebGPUSceneObject (TSL textured) | 227250288 | 1 259 | 429 538 | 192 400 |
+| WebGPUBackend assembleRenderPipelineDescriptor | 5610000 | 2.00 | 840 | 105 |
+| WebGPUPipelineUtils.createRenderPipelineForObject | 36749373397429911552000 | 6.00 | 1 200 | 328 |
+| WebGPUBackend.createRenderPipelineForObject | 36749373397429911552000 | 9.00 | 1 529 | 523 |
+| WebGPUBackend.createProgramFromBuildCode | 15565200 | 44.01 | 7 650 | 10 202 |
+
+The w227 alloc/byte drop vs the Round 25 table (standard 134 348 → 124 275 allocs,
+116.7 → 63.2 MB; physical 149 781 → 139 661, 147.8 → 69.1 MB; physical-all 341 923 →
+284 530, 302.3 → 154.5 MB; basic bytes 377 248 → 313 272) is the Phase C boxing
+landing (w209) plus w227; the byte totals are the same ones recorded in
+`docs/PORT_DEBT.md` Phase C.
+
+### Phase A/C/D/E bench status (reference values after the Phase A F32 switch)
+
+- `fullframe_bench` (stub GL, 1200 meshes) — checksums unchanged since Round 22/25:
+  `0.435 / -0.682 / 36.435 / 701.610 / 1671.870 / 1852.350` (phases 1–6; front-end
+  state hash, independent of texture upload).
+- `render_bench` — checksums unchanged: `100 / 1000 / 600 / 100`
+  (`projectObject+sort` 100, `projectObject+sort` 1000, `renderObjects` 100 items,
+  `renderBufferDirectFull` 1 draw).
+- `render_cpu_frame_bench` (real EGL/llvmpipe, 300 meshes, Round 27 real-map
+  reference; the old black-map values are superseded): 256x256 off `22809252`,
+  256x256 on `22633316`, 640x360 off `71072807`, 640x360 on `70669021` (pixels_lit
+  21 205 / 21 205 / 47 892 / 47 892; see Round 27 §1 for frame times and PPM MD5s).
+- `render_cpu_bench` (64 boxes, real EGL): checksum `55224318`, `pixels_lit=8464/65536`
+  (unchanged since Round 23).
+- `webgpu_bench` values: table above (basic 2302142040, standard 2190910860, physical
+  1461277740, physical-all 730560930, cached frame 1020).
+- Loaders/exporters/geometry_utils/geometry/raycast post-Phase-A reference tables:
+  see "Phase A f32 storage — bench checksum notes (w204-benchfix)" above.
+
+### Files changed (w232-docsfix)
+
+`bench/RESULTS.md` (this section + inline correction notes on the Round 21 history
+table and Round 25 §5 table), `docs/PORT_DEBT.md`, `README.md`, `docs/COVERAGE.md`,
+`docs/VERIFICATION.md`. No `src/`, `tests/` or `bench/*.blood` changes; no commit.

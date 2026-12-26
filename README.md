@@ -5,7 +5,8 @@ A [Blood](https://github.com/anomalyco/blood) port of
 `src/constants.blood`). Blood is a pre-alpha systems language; this project ports
 three.js module by module, keeping three.js's class names, method names (camelCase),
 field defaults and formulas. `f64` is used everywhere because three.js numbers are
-IEEE-754 doubles.
+IEEE-754 doubles; float attribute storage is `f32` (`Float32Array`) since Phase A,
+matching three.js.
 
 Every ported file mirrors one three.js file (`src/math/Vector3.blood` ports
 `three/src/math/Vector3.js`); the doc comment at the top names the source file and
@@ -16,47 +17,48 @@ under `three/examples/jsm`, revision `0fe7e6b`).
 
 ## Status
 
-Snapshot (**2026-12-26, HEAD `1d84531`** — docs refresh round 4, final accuracy pass
-after verified sweep v3 at `07043cc`; waves w103–w169 have landed, perf rounds 12 /
-18 (w160 / w170) and audit-46 are in flight. Re-run the commands below for current
-numbers):
+Snapshot (**2026-12-26, HEAD `545372a`** — docs/checksum reconciliation after Phase
+A/B/C/D/E + w227-varid; waves w173–w228 have landed: Phase A f32 storage done, native
+headless EGL/llvmpipe GL backend + real CPU rendering measurements (Rounds 23–27),
+Phase C boxing (w209), `Texture.duplicate()` (w226), w227 VarNode token; audit-58 in
+flight. Re-run the commands below for current numbers):
 
-- **1,122** source `.blood` files and **898** `*_tests.blood` files = **2,020** files
-- **421,455 lines** total (**305,125** source + **116,330** tests), **4,580**
+- **1,123** source `.blood` files and **908** `*_tests.blood` files = **2,031** files
+- **437,513 lines** total (**310,306** source + **127,207** tests), **4,803**
   `test "..." { }` blocks, 0 empty files
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.
-  `Addons.blood` and its test; **376** test files / **1,992** blocks / **165,493**
+  `Addons.blood` and its test; **377** test files / **2,038** blocks / **166,661**
   source lines) plus Blood-only files: `src/examples/demo/SceneDemo.blood`,
-  `src/web/WebDemo.blood` (wasm entry), `src/renderers/gl/Gl.blood` + `gl_stub.c`,
+  `src/web/WebDemo.blood` (wasm entry), `src/renderers/gl/Gl.blood` + `GlEgl.blood`
+  + `gl_stub.c` + the native EGL/llvmpipe backend (`gl_backend.c`, `gl_egl_*.c/.inc/.h`),
   and the three WebGPU Blood-only helpers `src/renderers/webgpu/WebGPUFrame.blood`,
   `WebGPUMockDevice.blood`, `nodes/WGSLNodeGraph.blood`
-- **Tests** — **verified sweep v3** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
-  w145, HEAD `07043cc` dirty tree): 1,032 row-files / **891 distinct test files**,
-  **5,136 picked / 4,346 executed / 5,127 passed / 9 failed / 0 refused / 0 skipped**
-  (790 cached; `picked = passed + failed + refused`; 9 failed = 5 distinct tests, the
-  `src/renderers` rows re-list the same tests in `webgpu` / `webgpu/nodes`). **All 5
-  failures at that snapshot have since been fixed:**
-  (1) compile `targetScene` lights — `304a3d6` (`WebGLRenderer_tests` 16/16);
-  (2) DFG_LUT single binding + (3) distinct WGSL texture names — `w151-wgslreapply`
-  (re-applied w143; `WGSLNodeGraph` 31/31, `WebGPUFrame_tsl` 10/10, `WebGPUBackend`
-  39/39); (4) `WebGPURenderer` API surface — `w147-webgpufix` (landed; setAnimationLoop
-  / host bridge / dispose delegate to common `Renderer`); (5) `EffectComposer.setSize`
-  buffer aliasing — `w142-ppfix` (`304a3d6`; Postprocessing 39/39). Every other area
-  in sweep v3 was 0 failed / 0 refused, and all 35 `examples/jsm` families were
-  **100%** (e.g. loaders 346/346, tsl 408/408, nodes 521/521, materials/nodes 77/77,
-  webxr 30/30). No full re-sweep has been run since v3; the test waves after it
-  (w144: 59 files / 66 new tests; w150 `ShaderValidity_tests` 9 tests incl. negative
-  controls; w154: 21 files / 100 tests; w162: 50 files; w164: 19 files / 42 tests)
-  are reported per-area in the commit log and per-area counts are now higher than
-  sweep v3: nodes **539** blocks, tsl **466**, postprocessing **105**, webgpu **239**,
-  common **169**, extras **122**, utils **93**, renderers (recursive) **873**, jsm
-  total **1,992**. The w99 and w114 sweeps are kept in VERIFICATION.md as historical
-  record.
+- **Tests** — **verified sweep v4** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
+  w173, HEAD `3c106ec`): 1,035 row-files / **894 distinct test files**,
+  **5,357 picked / 4,309 executed / 5,353 passed / 4 failed / 0 refused / 0 skipped**
+  (1,048 cached; `picked = passed + failed + refused`; 4 failed = 3 distinct stale
+  `saturate` → `clamp` expectations, the `src/materials` row re-lists the
+  `materials/nodes` one). **All 3 distinct failures at sweep v4 have since been fixed
+  by w176-testsat** (`b34899f`; nodes 539/539, materials/nodes 77/77). Every other
+  area in sweep v4 was 0 failed / 0 refused, and all 35 `examples/jsm` families were
+  **100%** (loaders 346/346, tsl 466/466, nodes 539 blocks, materials/nodes 77/77,
+  webxr 30/30, webgl 239/239, webgpu 239/239). **No full sweep v5 has been run** —
+  per-area runs after v4 (reported in commit messages) are now higher: nodes **552**
+  blocks, webgpu **259**, materials/nodes **77**, webgl **244**, tsl **466**,
+  postprocessing **105**, common **170**, extras **122**, utils **93**, renderers
+  (recursive) **873**, jsm total **2,038**; tree now has 908 test files / 4,803
+  blocks. New test files since sweep v4 (10 files, 88 blocks): the F32 contract tests
+  (`GeometryF32Contract_tests` 6, `HelperF32Contract_tests` 7,
+  `AddonGeometryF32Contract_tests` 3), `TextureDuplicate_tests` (17),
+  `TextureDuplicateUpload_tests` (4), `ClippingContext_tests` (13), `GlEgl_tests` (6)
+  + `GlEglBackend_tests` (17) (real EGL), `WGSLAssignRegression_tests` (7),
+  `WebGPUBackend_descriptors_tests` (8). The w99/v2/v3/v4 sweeps are kept in
+  VERIFICATION.md as historical record.
 - **Coverage** (see [docs/COVERAGE.md](docs/COVERAGE.md); three.js checkout
   `0fe7e6b`, 1,255 `.js` files: 766 under `src/` + 489 under `examples/jsm/`):
   **1,092 matched, 163 missing** by basename (1,119 Blood files in the mirrored
-  rows; **100% effective** coverage — the three new WebGPU helpers are Blood-only).
+  rows; **100% effective** coverage — the Blood-only helpers are extra).
   - `src/`: **143 missing** = **127** intentionally bundled shader files
     (`ShaderChunk/*` 109, `ShaderLib/*` 18) + **16** folded/renamed files
     (5 `math/interpolants` → `Interpolant.blood`; `Nodes.js`/`TSL.js` barrels;
@@ -71,13 +73,17 @@ numbers):
     `data`), the 14 loader files previously missing (`SVGLoader`, `TTFLoader`,
     `MaterialX*`, `ColladaComposer`, `IFFParser`, `LWO2Parser`) and `Addons.js`
     (via `Addons.blood`).
-- 1 C file: `src/renderers/gl/gl_stub.c` (link stub for the `gl_*` FFI imports)
+- C files: `src/renderers/gl/gl_stub.c` (link stub for the `gl_*` FFI imports) plus
+  the native headless GL backend (`gl_backend.c`, `gl_egl_*.c/.inc/.h`, generated by
+  `tools/gen_gl_egl_backend.py`; dlopen EGL surfaceless + Mesa llvmpipe, stub fallback)
 - 1 JS glue + demo + build script under `web/` (`gl_glue.js` 730 lines, `demo.html`,
-  `build.sh`), 13 benchmark files under `bench/` (12 run by `bench/run.sh` by default —
+  `build.sh`), **18** benchmark files under `bench/` (`bench/run.sh` runs 17 by default —
   `math`, `geometry`, `geomutils`, `raycast`, `alloc`, `scene`, `animation`, `render`,
-  `nodes`, `webgpu`, `loaders`, `exporters`; `post_bench` is run directly as
+  `nodes`, `webgpu`, `loaders`, `exporters`, `rendercpu`, `fullframe`, `cpuframe`,
+  `renderorbit`, `raster`; `post_bench` is run directly as
   `blood run --release bench_post.main`) plus `run.sh`, `package.blood`,
-  `RESULTS.md` (see [bench/RESULTS.md](bench/RESULTS.md))
+  `RESULTS.md` (see [bench/RESULTS.md](bench/RESULTS.md)); `tools/render_vps.sh` +
+  `docs/VPS.md` for batch rendering on a Linux VPS
 
 ```sh
 find src -type f -name '*.blood' | wc -l                    # all .blood files
@@ -108,13 +114,13 @@ grep -rhE '^\s*test "' src --include='*_tests.blood' | wc -l
 | `src/extras/*` (core, curves, lib) | `src/extras/` | 27 | 26 | partial — all pure math ported; `PMREMGenerator` implements the real GPU pipeline (cube target, equirect/cube copy, GGX convolution + integration mips, spherical-Gaussian blur, `fromSceneGpu` 6-face CubeCamera capture — w111/w115); `BackgroundBlurGenerator` has the GPU path (`fromTextureGpu`, `BackgroundBlur*` shaders — w115); `CubeMapGenerator` keeps the pure surface plus real GPU `*With` entry points (w157: `fromTextureWith`, `renderWith`, `compileCubemapShaderWith`/`compileEquirectangularShaderWith`), and `PMREMGenerator` has `*With` renderer/pipeline variants (w157: `fromEquirectangularWith`, `fromCubemapWith`, `fromSceneWith`, `applyPMREMWith`, `blurWith`, `compile*With`, `disposeWith`); `lib/earcut.js` folded into `Earcut.blood` |
 | `src/renderers/*.js` (WebGLRenderer, targets, pipeline) | `src/renderers/` | 5 | 6 | partial — facade + render targets + `WebGLRendererPipeline`; `render()` → `renderPipeline` walks the live scene graph (drawables resolved via the `register*` registry), runs the GPU shadow depth pass (incl. VSM blur), uploads light/shadow uniforms, compiles programs (incl. custom `ShaderMaterial`), replays texture units, reuses transmission targets, draws Color/texture backgrounds, calls `Object3D` render hooks; **PMREM / equirect background / blur / dfgLUT / colour space landed** (w110/w111/w113/w115/w117); **display-node quad-pass API landed** (w134/w140: `renderNodeMaterialQuad`, `copyTextureToTexture` GPU + CPU paths, `NodeFrame` display-node dispatch, TemporalReproject/Denoise `executePlan`); w136 test-exposed fixes (texture source fingerprint re-upload, `initTexture`, compile lights, recursive struct uniforms); w142 `EffectComposer` buffer aliasing fix; `compile` targetScene lights fixed in `304a3d6`; audit-43 P0s fixed by w148 (`b.vars` declarations, Stack-wrapped Denoise MRT), w153 (TemporalReproject 2-output MRT resolve, Denoise per-attachment formats, MSAA quad-target resolve), w156 (audit-44: `saturate`→`clamp`, `uv`→`vUv` varying, `b.vars` dedupe, loop header-before-body, gnd decl order, valid Denoise tap ids, `tr_uniform` stable ids 1289→20 uniforms; glslc-validated) and w167 (audit-45: `ConditionalNode` statement branches emitted as real statements, Denoise variance/filter/resolve accumulations real, TemporalReproject resolve 434 KB→297 KB); w157 `QuadMesh.render` real, `CubeRenderTarget.bindRenderer`; w163 perf round 14 (texture upload ~9×, uniform upload 2.4×); remaining caveats in [docs/renderer-webgl.md](docs/renderer-webgl.md) |
 | `src/renderers/shaders/*` | `src/renderers/shaders/` | 132 | 5 | ported — bundled: `ShaderChunk` (all chunks as `str` constants), `ShaderLib`, `UniformsLib`, `UniformsUtils`, `DFGLUTData` |
-| `src/renderers/webgl/*` | `src/renderers/webgl/` | 30 | 30 | partial — pure logic ported; all GL calls go through the `three.gl.Gl` extern service; audit-9 gaps fixed (light uniforms, compile, texture units, uniform groups, transmission RT, copy binding), audit-33 fixes landed (interpolated attribute/VAO/RT keys, `WebGLTextures` upload/bind, InstancedMesh divisors, facade sync), w136 (texture source fingerprint re-upload, `initTexture`, recursive struct/struct-array uniforms); some seams stubbed/recorded (see deviations); 239/239 tests |
+| `src/renderers/webgl/*` | `src/renderers/webgl/` | 30 | 30 | partial — pure logic ported; all GL calls go through the `three.gl.Gl` extern service; audit-9 gaps fixed (light uniforms, compile, texture units, uniform groups, transmission RT, copy binding), audit-33 fixes landed (interpolated attribute/VAO/RT keys, `WebGLTextures` upload/bind, InstancedMesh divisors, facade sync), w136 (texture source fingerprint re-upload, `initTexture`, recursive struct/struct-array uniforms); some seams stubbed/recorded (see deviations); **244/244** tests (w226) |
 | `src/renderers/common/*` | `src/renderers/common/` | 72 | 73 | partial — state/bookkeeping + pure subsystems ported; `Renderer.init()` + `Renderer.render()` → `pipelineRender()` (default `drawingPipelineProject` walks a registered scene root through `StandardDrawingPipeline`); `Animation` controller (`setAnimationLoop`/`runAnimationFrame`) landed in w104; **w109 end-to-end WebGPU frame with the recording mock device** (`WebGPUFrame.blood` + `WebGPUMockDevice.blood`); w132 a41fix (`getMaxAnisotropy` → `WebGLCapabilities`, `coordinateSystem` → `WebGLCoordinateSystem`/`WebGPUCoordinateSystem`, `CubeRenderTarget.fromEquirectangularTextureGpu` six-face conversion); `QuadMesh.renderNodeMaterial` → `renderNodeMaterialQuad`, `Bindings.update*` wired (w134); w157 `QuadMesh.render` is real (`renderNodeMaterialQuad` + `renderCommon` via `renderScene`), `CubeRenderTarget.bindRenderer` attaches a pipeline so the id-only `fromEquirectangularTexture` delegates to the real six-face GPU conversion; backend GPU submission still hook-driven (`WebGPUDeviceOps`); 169 blocks |
 | `src/renderers/webgl-fallback/*` | `src/renderers/webgl-fallback/` | 12 | 13 | partial — `WebGLBackend.draw` wired and called by `common.Renderer` when a WebGL backend is attached, draw/framebuffer/copies over `three.gl.Gl`, `WebGLBufferRenderer`, `GLSLNodeBuilder` + `utils/*` (`WebGLTypes.blood` is extra); lifecycle/manager hooks still stub |
-| `src/renderers/webgpu/*` | `src/renderers/webgpu/` | 39 | 42 | partial — constants, descriptors, format tables, WGSL parser ported; `WebGPUBackend` implements the hook-driven lifecycle (`beginRender`/`finishRender`/`draw`/`clear`/compute/copies/texture+render-target init), render bundles, query hooks, program creation from WGSL `buildCode`, uploads/managers/diagnostics (w104) over the `WebGPUDeviceOps` table; `WGSLNodeBuilder` stateful descriptor-driven codegen is ported; **w109 mock device + end-to-end frame** (`WebGPUFrame.blood`, `WebGPUMockDevice.blood`); **w112/w116/w120 live WGSL node-graph traversal round 3** (`nodes/WGSLNodeGraph.blood`: core/math/texture/flow/function/data/material nodes, Buffer/UniformArray/StorageBuffer/StorageTexture/Parameter/Shadow/PMREM/Environment/Lights/OverrideContext/Range/builtins, Physical/Phong/Toon/Basic lighting models, anisotropy/clearcoat/iridescence/sheen, split-assign, wrapFunctions emission, SetNode components, sRGB storage formats, mip/face uploads, caching, compute); w151-wgslreapply (DFG_LUT stable texture id + distinct WGSL texture names, single DFG_LUT binding); w147-webgpufix (`WebGPURenderer` API surface: setAnimationLoop / host bridge / dispose delegate to common `Renderer`); real JS `wgpu_*` glue stays host-side; webgpu 239 blocks, webgpu/nodes 76 |
+| `src/renderers/webgpu/*` | `src/renderers/webgpu/` | 39 | 42 | partial — constants, descriptors, format tables, WGSL parser ported; `WebGPUBackend` implements the hook-driven lifecycle (`beginRender`/`finishRender`/`draw`/`clear`/compute/copies/texture+render-target init), render bundles, query hooks, program creation from WGSL `buildCode`, uploads/managers/diagnostics (w104) over the `WebGPUDeviceOps` table; `WGSLNodeBuilder` stateful descriptor-driven codegen is ported; **w109 mock device + end-to-end frame** (`WebGPUFrame.blood`, `WebGPUMockDevice.blood`); **w112/w116/w120 live WGSL node-graph traversal round 3** (`nodes/WGSLNodeGraph.blood`: core/math/texture/flow/function/data/material nodes, Buffer/UniformArray/StorageBuffer/StorageTexture/Parameter/Shadow/PMREM/Environment/Lights/OverrideContext/Range/builtins, Physical/Phong/Toon/Basic lighting models, anisotropy/clearcoat/iridescence/sheen, split-assign, wrapFunctions emission, SetNode components, sRGB storage formats, mip/face uploads, caching, compute); w151-wgslreapply (DFG_LUT stable texture id + distinct WGSL texture names, single DFG_LUT binding); w147-webgpufix (`WebGPURenderer` API surface: setAnimationLoop / host bridge / dispose delegate to common `Renderer`); real JS `wgpu_*` glue stays host-side; w227-varid unnamed VarNode token (audit-56 P1); webgpu **259** blocks, webgpu/nodes **76** |
 | `src/renderers/webxr/*` | `src/renderers/webxr/` | 3 | 3 | stubbed/partial — session/controller state only; XR objects are opaque `u64` handles |
 | (Blood-only) WebGL2 FFI contract | `src/renderers/gl/` | — | 1 + `gl_stub.c` | extern service `three.gl.Gl` (173 `gl_*` imports) |
-| `src/nodes/*` (TSL, node materials) | `src/nodes/` | 225 | 226 | partial/ported — node core, TSL operators, WGSL/GLSL node builder tables; `build_node` runs per-node `setup`, `TextureNode.generate`, `NodeMaterial.build`, `LightsNode.setup` graph invoked via `NodeMaterial.build`; real graphs for `ShadowNode`/`ShadowFilterNode`, IES/Projector/RectArea/PointShadow lights, Hash/Range, UVUtils, anisotropy, `PMREMNode.setup` (w95/w98), Denoise/TemporalReproject/ReprojectedBeauty (w102/w113); `ClippingNode` fixed (w103); `DynamicLightsNode` batching + `PMREMNode` cubeTexture sampling fixed (w120); `AssignNode` split-assign + `ColorSpaceNode` gamut/transfer (w132); perf round 6 (`NodeBuilder.build` 1.9–2×, `NodeMaterial.build` 1.85×, w108); w159 TSL discarded-assign fixes in 17 nodes + `ReprojectedBeauty.reproject`; w167 `ConditionalNode` statement branches emitted as real statements; w169 9 TSL bug fixes (`curlNoise` sign + signed imul32, `Discard` no-else select, `TAAUtils` single-If per neighbour + valid tags, POM trunc step count, HHW `R4_STEPS[k]`, `VolumetricLightingModel` named targets + `offsetNode`, `StackNode` statement `Operator`/`Math` items); open: MaterialX CPU-only, `TSLCore`/`StackNode` closure builders, `Matrix2` `NodeValue`, `StackNode` broader statement emission (see `src/nodes/NODES_CORE.md`); nodes 539 blocks |
+| `src/nodes/*` (TSL, node materials) | `src/nodes/` | 225 | 226 | partial/ported — node core, TSL operators, WGSL/GLSL node builder tables; `build_node` runs per-node `setup`, `TextureNode.generate`, `NodeMaterial.build`, `LightsNode.setup` graph invoked via `NodeMaterial.build`; real graphs for `ShadowNode`/`ShadowFilterNode`, IES/Projector/RectArea/PointShadow lights, Hash/Range, UVUtils, anisotropy, `PMREMNode.setup` (w95/w98), Denoise/TemporalReproject/ReprojectedBeauty (w102/w113); `ClippingNode` fixed (w103); `DynamicLightsNode` batching + `PMREMNode` cubeTexture sampling fixed (w120); `AssignNode` split-assign + `ColorSpaceNode` gamut/transfer (w132); perf round 6 (`NodeBuilder.build` 1.9–2×, `NodeMaterial.build` 1.85×, w108); w159 TSL discarded-assign fixes in 17 nodes + `ReprojectedBeauty.reproject`; w167 `ConditionalNode` statement branches emitted as real statements; w169 9 TSL bug fixes (`curlNoise` sign + signed imul32, `Discard` no-else select, `TAAUtils` single-If per neighbour + valid tags, POM trunc step count, HHW `R4_STEPS[k]`, `VolumetricLightingModel` named targets + `offsetNode`, `StackNode` statement `Operator`/`Math` items); open: MaterialX CPU-only, `TSLCore`/`StackNode` closure builders, `Matrix2` `NodeValue`, `StackNode` broader statement emission (see `src/nodes/NODES_CORE.md`); w209 Node 768→360 B / NodeKind 488→80 B boxing; w227-varid; nodes **552** blocks |
 | `examples/jsm/*` | `src/examples/jsm/` | 489 across 36 subdirs + `Addons.js` | 478 across 35 subdirs (469 mirrored + 9 helper) + `Addons.blood` | partial — see below |
 | (Blood-only) demo | `src/examples/demo/` | — | 1 + tests | `SceneDemo.blood` smoke test (geometries, materials, scene graph, lights, camera projection, `Mesh.raycast`, colour, `AnimationMixer`) |
 | (Blood-only) wasm entry | `src/web/` | — | 1 | `WebDemo.blood` — `@export("three_webgl_demo")` wasm entry taking `(ctx_handle, canvas_w, canvas_h)` |
@@ -164,11 +170,59 @@ grep -rhE '^\s*test "' src --include='*_tests.blood' | wc -l
 Detailed per-family audit findings are in the session audit ledger (`AUDIT.md` in the
 session scratch dir — the individual `AUDIT-32..45` report files were lost with the
 temp dir and survive as summaries; summarized in [docs/PORTING.md](docs/PORTING.md),
-through AUDIT-45 fixed and AUDIT-46 in flight).
+through AUDIT-45 fixed; AUDIT-46 and later now have reports in `docs/audits/`).
 
 ### What is new since the first version
 
-- **Latest landings (w149 → w169, since docs refresh round 3)**:
+- **Latest landings (w173 → w228, since docs refresh round 4 — Phase A/B/C/D/E)**:
+  see [docs/PORT_DEBT.md](docs/PORT_DEBT.md) for phase status and
+  [bench/RESULTS.md](bench/RESULTS.md) Rounds 22–27 + Round 27 addendum.
+  - **Phase A f32 attribute storage — DONE**: `AttributeArray.F32(Vec<f32>)` is the
+    default for all 16 geometry generators, helpers, `InterleavedBuffer`,
+    `unwrapUVs`/`BufferGeometryUtils`, loaders, addon geometries, `GaussianSplatUtils`
+    and all upload/hash paths (native f32 bytes, no per-element conversion); float
+    attributes 8 → 4 B/elem (BoxGeometry 288 B vs 576 B, SphereGeometry 32×16 69.8 KB
+    vs 139.6 KB); strict `bgu_tag_compat` typed-array constructors (mixed F32/F64 →
+    `None`/`null`); documented gaps: PLY `double` F64, DRACO normalized-int F64, USD
+    `skinIndex` F64, `computeMorphedAttributes` F64.
+  - **Phase B native headless GL backend — DONE**: `src/renderers/gl/` EGL
+    surfaceless + Mesa llvmpipe backend (`gl_backend.c`, `gl_egl_*`, `GlEgl`), GLES3
+    fixes, stub fallback when EGL is absent; verified end-to-end on macOS + Homebrew
+    Mesa 26.3.3 (GLES 3.2, LLVM 23.1.8); `GlEgl_tests` 6/6 + `GlEglBackend_tests`
+    17/17. Real CPU frames measured (Rounds 23–27).
+  - **Phase C boxing — IN PROGRESS**: w209 `Node` 768 → 360 B, `NodeKind` 488 → 80 B
+    (WGSL standard bytes 116.7 → 63.2 MB, physical 147.8 → 69.1 MB, physical-all
+    302.3 → 154.5 MB); w227-varid per-construction token for unnamed `VarNode`
+    identity (audit-56 P1; checksums standard 2190910860, physical 1461277740,
+    physical-all 730560930, basic 2302142040 / cached frame 1020). Remaining ideas:
+    `Mat3`/`Mat4` boxing in `NodeValue` (136 B), update-type strings (120 B).
+  - **Phase D hot-path numeric keys/enums — DONE-ish**: perf rounds 12–23C;
+    `fullframe_bench` allocs/frame 42 029 → 1 196 (off) / 96 366 → 4 124 (on), bytes
+    30.3 → 1.25 MB / 107.9 → 2.06 MB; `renderObjects` 100 items 133 → 55 µs;
+    `projectObject+sort` 1000 meshes 272 → 94 µs; real-EGL front-end now ~11 % of the
+    frame, llvmpipe raster 89 %.
+  - **Phase E server rendering / VPS — DONE (Linux VPS itself untested)**:
+    `bench/render_orbit_bench.blood` (pure-function frames, byte-identical shards) +
+    `tools/render_vps.sh` + `docs/VPS.md`; Round 26 raster levers: instancing
+    1.17–1.19x, material model 1.5–2.9x, shadows ~2x, resolution ~2x, threads 2.35x;
+    merged static geometry front-end fixed to 0.044 ms (was 2.0 ms); Round 27 real-map
+    re-measure after `Texture.duplicate()`.
+  - **Phase F compiler flags — done**: `--lto=thin` ~10 % free, `--lto=full`
+    0.80–0.86x on projectObject/renderObjects but slow link, PGO not worth it.
+  - **w226 `Texture.duplicate()`**: three.js `clone()` semantics (`new + copy`, bumps
+    `version`) because Blood reserves `clone` as a method name; added to `Texture` and
+    all 15 texture subtypes; the four real-EGL benches now sample real maps (Round 27
+    cpuframe checksums 22809252 / 22633316 / 71072807 / 70669021).
+  - **w227-varid**: audit-56 P1 unnamed `VarNode` identity (4 audit repros fixed + 4
+    regression tests; nodes 552/552, materials/nodes 77/77, webgpu 259/259).
+  - **w176 / w228**: stale `saturate`→`clamp` test expectations fixed (all sweep-v4
+    failures closed); `vec3_n` ConvertNode, matcap `.MaterialReference`, lightMap
+    `MaterialNode` resolved vs three.js (materials 115/115, materials/nodes 77/77).
+  - **Audits 46–57**: reports committed under `docs/audits/` (`AUDIT-46.md` …
+    `AUDIT-57.md`); AUDIT-46…55 findings fixed in the waves above; AUDIT-58 in flight.
+  - **New docs**: `docs/PORT_DEBT.md` (phase plan + status), `docs/VPS.md` (Ubuntu
+    batch-render runbook), `bench/RESULTS.md` Rounds 22–27 + Round 27 addendum.
+- **Earlier landings (w149 → w169, since docs refresh round 3)**:
   - **w150 `shadercheck`**: independent GLSL/WGSL validity validator
     (`src/renderers/ShaderValidity_tests.blood`, 1,835 lines, 9 tests + negative
     controls) that compiles/validates emitted shader text; exposed the `saturate`/
@@ -212,7 +266,7 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
     Tube 1.4×, Lathe 1.8×, Extrude 1.3×, Earcut/triangulate allocs −80%).
   - **w159 `tslscan`**: TSL discarded-assign fixes in 17 nodes +
     `ReprojectedBeauty.reproject` real graph.
-  - **w160 / w170 perf rounds 12 / 18 — in flight** (no RESULTS.md sections yet);
+  - **w160 / w170 perf rounds 12 / 18** (landed in `9cad651` — see the Rounds 12/18 notes above);
     **w166 perf round 16 landed** (WebGPU layer CPU perf, `bench/webgpu_bench.blood`:
     `WGSLNodeGraph` standard graph 413 ms → 74.5 ms, physical 514 ms → 94 ms, bytes
     3.69 GB → 420 MB, basic 253 µs → 168 µs; builder moves, `graphCountUsage`
@@ -413,11 +467,14 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
 - **`bench/`** — 13 benchmark files: `math_bench`, `geometry_bench`,
   `geometry_utils_bench`, `raycast_bench`, `alloc_bench`, `scene_bench`,
   `animation_bench`, `render_bench`, `nodes_bench`, `webgpu_bench`, `loaders_bench`,
-  `exporters_bench`, `post_bench` (+ `package.blood`, `run.sh`, `RESULTS.md`).
-  `run.sh` defaults to 12 targets incl. `webgpu` (`post_bench` is run directly:
+  `exporters_bench`, `post_bench`, `fullframe_bench`, `render_cpu_bench`,
+  `render_cpu_frame_bench`, `render_orbit_bench`, `raster_bench` (+ `package.blood`,
+  `run.sh`, `RESULTS.md`). `run.sh` defaults to 17 targets incl. `webgpu`, `rendercpu`,
+  `fullframe`, `cpuframe`, `renderorbit`, `raster` (`post_bench` is run directly:
   `blood run --release bench_post.main`). [bench/RESULTS.md](bench/RESULTS.md) has
-  sections for **Rounds 1, 2, 4–11 and 13–17** (no Round-3 section; Rounds 12 / 18
-  = w160 / w170 are **in flight**):
+  sections for **Rounds 1, 2, 4–27** (no Round-3 section; Rounds 12/18 landed in
+  `9cad651`, Rounds 19–27 in the w181–w226 waves; Round 27 addendum = current WGSL
+  checksums as of `545372a`):
   - Round 1: raycast attribute borrows, geometry pre-sizing, read-only attribute
     views — raycast hit 34× faster, 615 → 0.03 allocs/op.
   - Round 2: scene graph / animation / renderer hot paths (allocation-free
@@ -453,25 +510,42 @@ through AUDIT-45 fixed and AUDIT-46 in flight).
     + in-place output, USDZ Builder, mergeVertices bytes −52%, unwrapUVs numeric
     keys, GLTFLoader views, PLY colors.
 
+  - Rounds 22–27 (Phase A/B/C/D/E): `fullframe_bench` CPU frame path (1200 meshes:
+    42 029 → 1 196 allocs/frame no-shadow, 96 366 → 4 124 with shadows; bytes 30.3 →
+    1.25 MB / 107.9 → 2.06 MB; no-shadow 5.66 → 2.42 ms, shadow 17.02 → 4.84 ms,
+    2.3–3.5×); `render_bench` (`renderObjects` 100 items 133 → 55 µs,
+    `projectObject+sort` 1000 meshes 272 → 94 µs); Phase C boxing (WGSL standard
+    graph 23.6 ms / 124 k allocs / 63.2 MB, physical-all 44.6 ms / 285 k allocs /
+    154.5 MB after w209+w227; was 203 k allocs / 202 MB pre-Phase A); real EGL CPU
+    rendering (Mesa llvmpipe, 300 meshes: 640x360 **~5–7 ms/frame no-shadow / ~7–10 ms
+    with a 512 shadow**, 256x256 ~3.9–6.0 ms; front-end 11 %, raster 89 %; RSS
+    ~200–240 MB; LP_NUM_THREADS 1→8 1.8–2.2x); VPS batch path (`docs/VPS.md`);
+    WGSL checksum history in the Round 27 addendum.
+
   **Perf summary vs three.js** (from `bench/RESULTS.md` and the comparison scripts;
   the machine is a shared 8 GB M1, so wall times are noisy — allocs/bytes are the
   deterministic columns): CPU geometry/math 1.7–34× faster; scene graph ~4.5–5×;
   loaders 2–10×; exporters up to ~300×; texture upload ~9×; uniform upload 2.4×;
-  `renderBufferDirectFull` 1.49 µs vs three.js 1.67 µs; `projectObject` 1000 meshes
-  still slower; GPU work identical (same shaders/GL calls — not benchmarked on a real
-  driver). **Memory caveat**: `BufferAttribute` stores `f64`, so attribute memory is
-  ~2× three.js's `Float32Array`; a future memory-opt plan (f32 attribute storage,
-  boxed `NodeKind`, CSE for node graphs) is recorded in `bench/RESULTS.md` but not
-  implemented.
-- **Docs**: refreshed (round 4, final accuracy pass at HEAD `1d84531`) [README.md](README.md),
+  `renderBufferDirectFull` 1.07–1.49 µs vs three.js 1.67 µs; `projectObject+sort`
+  1000 meshes 272 → 94 µs (now **faster than three.js 157.6 µs**); `renderObjects`
+  100 items 133 → 55 µs (~4× faster, 3.2× fewer allocs, 7.4× fewer bytes). GPU work
+  on the stub is identical (same shaders/GL calls); the **real CPU rendering** path
+  (EGL/llvmpipe) is measured on the port only — three.js was not run on llvmpipe for
+  comparison. **Memory**: Phase A F32 storage now matches three.js `Float32Array`
+  (4 B/elem, was 8 B/elem f64); Phase C boxing cut WGSL graph memory ~3× (standard
+  202 → 63 MB, physical-all 302 → 154.5 MB); remaining memory-opt ideas (`Mat3`/`Mat4`
+  boxing, update-type strings, descriptor cache) are in `docs/PORT_DEBT.md`.
+- **Docs**: refreshed (round 4 at HEAD `1d84531`; counts/checksums/phase status
+  reconciled at HEAD `545372a`) [README.md](README.md),
   [docs/PORTING.md](docs/PORTING.md), [docs/COVERAGE.md](docs/COVERAGE.md),
-  [docs/VERIFICATION.md](docs/VERIFICATION.md),
+  [docs/VERIFICATION.md](docs/VERIFICATION.md), [docs/PORT_DEBT.md](docs/PORT_DEBT.md),
+  [docs/VPS.md](docs/VPS.md),
   [docs/renderer-webgpu.md](docs/renderer-webgpu.md),
   [docs/renderer-webgl.md](docs/renderer-webgl.md),
   [docs/renderer-webgl-glue-notes.md](docs/renderer-webgl-glue-notes.md),
-  `src/nodes/NODES_CORE.md`, and the audit ledger (`AUDIT.md` in the session scratch
-  dir; reports AUDIT-32..45 were lost with the temp dir and rebuilt as summaries —
-  ledger through `AUDIT-45` fixed, `AUDIT-46` in flight).
+  `src/nodes/NODES_CORE.md`, and the audit reports `docs/audits/AUDIT-46.md` …
+  `AUDIT-57.md` (AUDIT-32..45 were lost with the temp dir and survive as summaries
+  in PORTING.md / the session ledger; AUDIT-58 in flight).
 
 ## Build and test
 
@@ -483,7 +557,7 @@ blood test                      # run every test in the package
 blood test src/math/Vector3_tests.blood   # one test file
 blood check                     # type / ownership / effects check
 blood lint                      # lint (rules in blood-lint.json)
-bench/run.sh                    # release benchmarks (12 targets; post_bench separately)
+bench/run.sh                    # release benchmarks (17 targets; post_bench separately; real-EGL benches need Mesa/EGL)
 web/build.sh                    # wasm build for web/demo.html (needs wasm-ld)
 ```
 
@@ -512,22 +586,16 @@ ffi: .Some { value: Ffi {
   function-pointer hooks (see [docs/renderer-webgpu.md](docs/renderer-webgpu.md)).
 - Tests are verified per-area in scratch copies (see CONVENTIONS.md
   "Verification"); a whole-package `blood test` / `blood check` is not run as one
-  command. The verified sweep v2 (`3610f98`) is kept as historical record;
-  The verified sweep v3 ([docs/VERIFICATION.md](docs/VERIFICATION.md), w145,
-  `07043cc` dirty tree) covered 891 distinct test files / 5,136 picked tests
-  (5,127 passed, 9 failed = 5 distinct tests, 0 refused); **all 5 failures were fixed
-  afterwards** (w142/`304a3d6`, w151, w147). No full sweep has been re-run since v3;
-  the post-v3 test waves (w144, w150, w154, w162, w164) added tests per area. The
-  latest audits are `AUDIT-37` (PMREM/WGSL/a36fix verification), `AUDIT-38` (WGSL
-  round 2 gaps, fixed by w120/w122), `AUDIT-39` (equirect cube faces, TIFF/VTK loader
-  bugs, fixed), `AUDIT-40` (OBJ loader P0 + w125 regressions, fixed by w131),
-  `AUDIT-41` (hardcoded/stub sweep: 0 P0 / 7 P1; 1–4 fixed by w132, 5–7 fixed by
-  w157), `AUDIT-42` (test quality, addressed by hardening + w141), `AUDIT-43`
-  (quad-pass / VRML / testbugfix verification: 2 P0s + P1s, fixed by w148/w153/w156/
-  w167), `AUDIT-44` (glslc quad/display shader validation, fixed by w156),
-  `AUDIT-45` (glslc all display + standard shaders 0 errors; ConditionalNode comment
-  P0 + Denoise accumulations + resolve size, fixed by w167) and `AUDIT-46` (**in
-  flight**); the ledger (`AUDIT.md`, summaries) is in the session scratch dir.
+  command. The latest verified full sweep is **v4** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
+  w173, `3c106ec`): 1,035 row-files / 894 distinct test files, 5,357 picked / 4,309
+  executed / 5,353 passed / 4 failed (3 distinct stale `saturate`→`clamp` expectations)
+  / 0 refused; **all 3 were fixed afterwards** by w176-testsat (`b34899f`). **No full
+  sweep v5 has been run** — the tree at `545372a` has 908 test files / 4,803 blocks
+  and per-area runs since v4 are in VERIFICATION.md's post-sweep-v4 block. Sweeps
+  v2 (`3610f98`) and v3 (`07043cc`) are kept as historical record. Audits 46–57 have
+  reports in `docs/audits/` (46–55 fixed in the waves above, 56 P1 fixed by
+  w227-varid, 57 landed in `b20afc8`); **AUDIT-58 is in flight**; earlier audits
+  37–45 are summarized above.
 
 ## Key conventions
 
@@ -634,10 +702,15 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
   whose graph contains a closure), and a module-level mutable listener registry is
   not expressible either. `dispatchEvent` therefore cannot invoke registered
   listeners; hosts wire event-driven hooks through explicit callbacks.
-- **No real GPU / DOM runtime — recording stubs only.** Native `blood test` links
-  `gl_stub.c` (returns zeros, records uniforms/draws) and WebGPU frames run against
-  `MockWebGPUDevice` (records descriptors/writes/submits); no real GL driver, no
-  `wgpu_*` glue, no DOM/WebXR/Audio. The wasm build (`web/build.sh`,
+- **No real GPU / DOM runtime in tests — recording stub + optional native headless
+  GL.** Native `blood test` links `gl_stub.c` (returns zeros, records uniforms/draws);
+  WebGPU frames run against `MockWebGPUDevice` (records descriptors/writes/submits);
+  no `wgpu_*` glue, no DOM/WebXR/Audio. A **native headless EGL + Mesa llvmpipe
+  backend** (`src/renderers/gl/gl_backend.c`, `GlEgl`) can render real frames on CPU
+  when EGL is present (verified on macOS + Homebrew Mesa 26.3.3; falls back to the
+  stub otherwise) — that is how the real CPU rendering numbers in Rounds 23–27 were
+  measured. No real GPU driver has rendered a frame yet; the desktop GL 3.3 fallback
+  and a Linux VPS run are untested. The wasm build (`web/build.sh`,
   `src/web/WebDemo.blood`, `web/gl_glue.js` covering all 173 ops) is blocked only by
   missing wasm32 clang / `wasm-ld`.
 - **Host-hook boundaries for external decoders** — DRACO decode (and
@@ -654,9 +727,12 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
   global `Math.random`.
 - **`ColorManagement` fixes the working colour space to linear-sRGB** (no pluggable
   registry / no sRGB transfer config); `Color` stores linear values.
-- **Typed arrays.** `BufferAttribute` wraps an `AttributeArray` enum (`F64(Vec<f64>)`,
-  `U32(Vec<u32>)`, `U16(Vec<u16>)`, `U8(Vec<u8>)`, `I8`, `I16`, `I32`) instead of
-  JS TypedArrays; `is*` type flags, `toJSON`/`fromJSON` and `userData` are dropped.
+- **Typed arrays.** `BufferAttribute` wraps an `AttributeArray` enum
+  (`F32(Vec<f32>)` — the default for geometry/loader/helper float attributes since
+  Phase A, matching `Float32Array` — plus `F64(Vec<f64>)`, `U32`, `U16`, `U8`, `I8`,
+  `I16`, `I32`) instead of JS TypedArrays; `is*` type flags, `toJSON`/`fromJSON` and
+  `userData` are dropped. Documented F64 leftovers: PLY `double`, DRACO normalized-int,
+  USD `skinIndex`, `computeMorphedAttributes`, non-float `InterleavedBuffer` kinds.
 - **Constants and barrels.** `constants.js` is flattened into `three.constants`
   (`FrontSide`, `TrianglesDrawMode`, …). `Three.js`, `Three.Core.js`, `Three.WebGPU.js`
   etc. become namespace-holder structs listing their module map (no re-export lists).
@@ -677,13 +753,16 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
 
 ## Roadmap / what's left
 
-1. **In-flight waves** — perf rounds 12 / 18 (**w160**, **w170**) and **audit-46**
-   are in flight; their results are not in the tree/docs yet. Everything from sweep v3
-   and audits 44/45 is fixed; w166 (perf round 16) has landed.
-2. **Real-runtime validation** — the recording GL stub and `MockWebGPUDevice` are the
-   only backends exercised; run the frame paths against a real WebGL2 driver and a
-   host `WebGPUDeviceOps` (`wgpu_*` JS glue) implementation. No real GPU has rendered
-   a frame yet.
+1. **In-flight waves** — **audit-58** is in flight (reports AUDIT-46…57 are committed
+   under `docs/audits/`; everything from sweep v4 and audits 44–57 is fixed). Phase C
+   (boxing) is in progress; Phases A/B/D/E/F are done (Phase E: Linux VPS untested).
+   A full test sweep v5 has not been run.
+2. **Real-runtime validation** — the recording GL stub / `MockWebGPUDevice` are the
+   default test backends; the native headless **EGL/llvmpipe CPU backend** is verified
+   on macOS + Homebrew Mesa 26.3.3 (Rounds 23–27), but the **desktop GL 3.3 fallback**
+   and a **Linux VPS run** are untested, and no real GPU driver has rendered a frame
+   yet. Still needed: a real WebGL2 driver run and a host `WebGPUDeviceOps` (`wgpu_*`
+   JS glue) implementation.
 3. **Wasm build** — install `wasm-ld`/wasm32 clang and verify `web/build.sh` end to
    end with `web/demo.html` (the `@export` entry and all 173 `gl_*` glue ops exist).
 4. **EventDispatcher callbacks** — `dispatchEvent` cannot invoke registered listeners
@@ -738,30 +817,36 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
     (MaterialX→TSL, LWO3 tree builder, USDComposer features, GLTF decoder extensions,
     FBX NURBS/morph dict, TDS multi-material, TTF CFF, SVG CSS/gradients, PLY custom
     mapping); `KTX2Exporter`/`EXRExporter` render-target readback variants.
-11. **Performance & memory** — Rounds 1, 2, 4–11, 13–17 are recorded in
-    `bench/RESULTS.md`; remaining ideas are listed per round there (renderer
-    `projectObject` id→index hash lookups, EXR Huffman table zero-fill, GLTFExporter
-    normalized fallback / min-max Vec allocs, BufferGeometryUtils key slices, unwrapUVs
-    edge clones, GLTFLoader owned `gl_ext` clones, PLY temp Vecs, USDZ interpolation).
-    Memory: f64 `BufferAttribute` storage costs ~2× three.js; planned (not implemented)
-    memory-opt: f32 attribute storage, boxed `NodeKind`, CSE for node graphs.
+11. **Performance & memory** — Rounds 1, 2, 4–27 are recorded in
+    `bench/RESULTS.md` (Phase A/B/C/D/E status in `docs/PORT_DEBT.md`); remaining
+    ideas: Phase C `Mat3`/`Mat4` boxing in `NodeValue` (136 B), update-type strings
+    (120 B); Phase D draw descriptor cache, index key string, render-orchestration
+    bytes (~1575 allocs / 3.5 MB in fullframe phase 4); Round 26 raster levers
+    (instancing 1.17–1.19x, material model 1.5–2.9x, shadows ~2x, resolution ~2x,
+    threads 2.35x) — llvmpipe raster is ~89 % of a real CPU frame; earlier per-round
+    ideas (EXR Huffman zero-fill, GLTFExporter min-max Vec allocs, BufferGeometryUtils
+    key slices, unwrapUVs edge clones, PLY temp Vecs, USDZ interpolation). Memory:
+    Phase A f32 storage now matches three.js `Float32Array` (4 B/elem); Phase C
+    boxing cut WGSL graph memory ~3×.
 12. **Small docs/gaps** — `nodes` barrels (`Nodes.js`, `TSL.js`) and
     `nodes/functions/material/*` are folded/aliased by design; whole-package
     `blood check` / `blood test` is run per-area in scratch copies, not as one
-    package; `bench/RESULTS.md` "How to run" still says "all four suites" and lists
-    only the original four (stale header; the table below it and `run.sh` are
-    current); no full test sweep has been re-run since sweep v3 (per-area runs only);
-    audit reports AUDIT-32..45 were lost with the temp dir and exist as summaries;
-    some per-area test counts in older docs reflect sweep-v3 block counts.
+    package; **no full test sweep has been run since sweep v4 (`3c106ec`, 894 test
+    files / 5,357 picked) — v5 is pending** (per-area runs only since then; tree now
+    908 test files / 4,803 blocks); audit reports AUDIT-32..45 were lost with the
+    temp dir and exist as summaries (AUDIT-46..57 are in `docs/audits/`, 58 in
+    flight); some per-area test counts in older docs reflect sweep-v3/v4 block
+    counts; `docs/VPS.md` §4 numbers were just refreshed by w226 (Round 27).
 
 ## Known issues / open work
 
 Concrete next steps, in rough priority order:
 
-1. **In-flight waves** — w160/w170 (perf rounds 12/18), audit-46.
+1. **In-flight waves** — audit-58; Phase C remaining ideas (`Mat3`/`Mat4` boxing,
+   update-type strings); sweep v5 pending.
 2. **Real driver / host glue** — `wgpu_*` JS implementation of `WebGPUDeviceOps`;
-   real WebGL2 driver run of the frame path (only the recording stub has been used);
-   wasm32 build toolchain.
+   real WebGL2 driver run of the frame path; desktop GL 3.3 fallback + Linux VPS run
+   of the native EGL backend; wasm32 build toolchain.
 3. **WebGPU traversal leftovers** — close the remaining `WGSLNodeGraph.unsupported`
    items and route descriptor-path materials through the live traversal.
 4. **WebGL background/blur edge cases** — `BackgroundBlur` with
@@ -786,7 +871,9 @@ Concrete next steps, in rough priority order:
    multi-material, TTF CFF, SVG CSS/gradients, PLY custom mapping; host-hook
    codec boundaries stay (DRACO/rhino3dm/Basis/Zstd/EXR PIZ).
 10. **Performance & memory** — remaining hot spots listed in `bench/RESULTS.md`;
-    future memory-opt plan (f32 attributes, boxed `NodeKind`, CSE).
+    remaining memory-opt ideas are tracked in `docs/PORT_DEBT.md` (Phase A f32
+    storage and Phase C boxing landed; `Mat3`/`Mat4` boxing, update-type strings,
+    descriptor cache remain).
 
 ## Source layout
 
@@ -799,7 +886,8 @@ Concrete next steps, in rough priority order:
   namespace.
 - `src/renderers/` — renderer facades (`WebGLRenderer`, `WebGLRendererPipeline`,
   targets), `shaders/`, `webgl/`, `common/`, `webgl-fallback/`, `webgpu/`, `webxr/`,
-  and the Blood-only `gl/` FFI service (`Gl.blood` + `gl_stub.c`).
+  and the Blood-only `gl/` FFI service (`Gl.blood` + `gl_stub.c`) + native headless
+  EGL/llvmpipe backend (`GlEgl.blood`, `gl_backend.c`, `gl_egl_*.c/.inc/.h`).
 - `src/nodes/` — TSL node system (see `src/nodes/NODES_CORE.md`).
 - `src/examples/jsm/` — addons (35 subdirs: controls, loaders, exporters,
   postprocessing, tsl, inspector, …; plus root `Addons.blood`); `src/examples/demo/`
@@ -807,7 +895,9 @@ Concrete next steps, in rough priority order:
 - `web/` — `gl_glue.js`, `demo.html`, `build.sh` (Wasm host glue).
 - `bench/` — release-mode micro-benchmarks (`workspace.blood` member `three_bench`),
   results in `bench/RESULTS.md`.
-- `tools/coverage.sh` — regenerates `docs/COVERAGE.md` (`THREE_DIR=/path/to/three`).
-- `CONVENTIONS.md`, `docs/` (`PORTING.md`, `COVERAGE.md`, `renderer-webgl.md`,
+- `tools/coverage.sh` — regenerates `docs/COVERAGE.md` (`THREE_DIR=/path/to/three`);
+  `tools/render_vps.sh` — VPS batch rendering (sharding + ffmpeg); `tools/gen_gl_egl_backend.py`
+  — generates the EGL/llvmpipe wrapper layer.
+- `CONVENTIONS.md`, `docs/` (`PORTING.md`, `COVERAGE.md`, `PORT_DEBT.md`, `VPS.md`, `audits/`, `renderer-webgl.md`,
   `renderer-webgl-glue-notes.md`, `renderer-webgpu.md`), `package.blood`,
   `workspace.blood`, `blood-lint.json`.
