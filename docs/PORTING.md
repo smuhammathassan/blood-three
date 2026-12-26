@@ -5,15 +5,18 @@ This file records, per module, how much of three.js **r189dev** is ported, how m
 tests exist, the notable deviations, which files are surface-only stubs, and what the
 independent audits found.
 
-All numbers below are a **snapshot** taken **2026-12-26, HEAD `4e72a93`** (docs refresh
-round 6; tree includes Phase A/B/C/D/E from `PORT_DEBT.md`, perf rounds 18–27 and
-waves w173–w240; docs-only commits after `73c1ef6` are w232/w233/w234 and this round,
-code/test commits in between are w230-a57fix, w231-matcapuv, w237-wgsluv, w238-geodispose
-and the w236/w239/w240 tests; the latest verified full sweep is **sweep v4 at
-`3c106ec`** (w173), **sweep v5 is pending**; audits 46–58 are in `docs/audits/`
-(AUDIT-58 = PASS, 5 P2), audit-59/60 are in flight; re-run the commands at the bottom
+All numbers below are a **snapshot** taken **2026-12-26, HEAD `c40c1c9`** (docs refresh
+round 7; tree includes Phase A/B/C/D/E from `PORT_DEBT.md`, perf rounds 18–27 and
+waves w173–w254; code/test waves since round 6 are w241-testwgslmatcap, w243-a58fix,
+w245-verify5 (full sweep v5 at `f034115`), w248-a59fix, w249-cityfix and
+w251-testroom; the latest verified full sweep is **sweep v5 at `f034115`** — its 3
+failures are resolved by targeted post-v5 fixes (w249/w251), no new full sweep has
+been run; audits 46–60 are in `docs/audits/` (AUDIT-58 P2s fixed by w243/w247,
+AUDIT-59 fixed by w248-a59fix, AUDIT-60 P1s in flight with w246); w254-testa59
+(2 stale Pmrem tests + audit-59 regression tests, uncommitted) and w253-sanity (bench
+compile check) are pending and NOT counted below; re-run the commands at the bottom
 of this file). Test counts are both `*_tests.blood` files and `test "..." { }` blocks;
-per-area counts are recomputed from the tree at HEAD, not from sweep v4.
+per-area counts are recomputed from the tree at HEAD, not from sweep v5.
 
 ## Summary
 
@@ -37,26 +40,29 @@ per-area counts are recomputed from the tree at HEAD, not from sweep v4.
 | `src/renderers` (top) | 5 | 6 | 11 | 155 | 10,375 | partial (facade + targets + `WebGLRendererPipeline`; audit-33/35/36 fixes landed, PMREM/equirect/blur/dfgLUT/colour space w110–w117; w134/w140 quad-pass API; w136 testbugfix; w142 ppfix + `compile` targetScene lights `304a3d6`; audit-43 P0s fixed by w148/w153; audit-44 quad GLSL fixes w156; audit-45 `ConditionalNode` statements + Denoise accumulations + resolve 434→297 KB w167; w163 perf round 14; `ShaderValidity_tests` w150; perf rounds 20/23B/23C (w176/w197/w213); audit-47 duplicate-id fix since; **audit-57 P1s/P2 fixed by w230-a57fix** (`copyMaterialInto` restores scratch version; 2 new pipeline tests)) |
 | `src/renderers/gl` | — | 2 + C backend (`gl_stub.c`, `gl_backend.c`, `gl_egl_*`) | 3 | 25 | 354 | Blood-only FFI contract (173 `gl_*` ops) + `GlEgl` native-backend service; `Gl_tests` 2, `GlEgl_tests` 6, `GlEglBackend_tests` 17 (real EGL) |
 | `src/renderers/shaders` | 132 | 5 | 5 | 21 | 8,038 | ported (bundled) |
-| `src/renderers/webgl` | 30 | 30 | 29 | 290 | 15,691 | partial (GL via `three.gl.Gl`; audit-9 + audit-33 + audit-36 fixes landed; w136 texture source fingerprint / `initTexture` / recursive struct uniforms; w163 perf round 14: texture upload ~9×, `WebGLUniforms.upload` 2.4× allocs −95%; w197 perf 23B + w213 perf 23C; audit-47 fixes; **w230-a57fix** (`WebGLLights.setup` truncates per-type state arrays before push; `WebGLUniforms` fixed-input array/mat2/matrix-array uploads; fullframe allocs 1196→961 / 4124→1797); **w238-geodispose** (`WebGLAttributes.removeByPrefix` + `invalidateGeometryMemo`, GL buffer leak fixed); w239/w240 tests; 287/290+ reported, 290 blocks) |
+| `src/renderers/webgl` | 30 | 30 | 29 | 290 | 15,691 | partial (GL via `three.gl.Gl`; audit-9 + audit-33 + audit-36 fixes landed; w136 texture source fingerprint / `initTexture` / recursive struct uniforms; w163 perf round 14: texture upload ~9×, `WebGLUniforms.upload` 2.4× allocs −95%; w197 perf 23B + w213 perf 23C; audit-47 fixes; **w230-a57fix** (`WebGLLights.setup` truncates per-type state arrays before push; `WebGLUniforms` fixed-input array/mat2/matrix-array uploads; fullframe allocs 1196→961 / 4124→1797); **w238-geodispose** (`WebGLAttributes.removeByPrefix` + `invalidateGeometryMemo`, GL buffer leak fixed); w239/w240 tests; **w248-a59fix** (audit-59: `copyMaterialInto`/`copyMaterial` `c.version = m.version`, `setupView` sorts lights, `V1fArray` 1-element `F64Vec`, guarded `destroyGeometryById` memory decrement; webgl 293 incl. probes, 290 blocks) |
 | `src/renderers/common` | 72 (incl. 9 nodes + 3 extras) | 73 (incl. 9 nodes + 3 extras) | 52 | 183 | 13,058 | partial (`Renderer.init`/`render` → `pipelineRender`; animation loop + host rAF bridge; default project hook wired; end-to-end WebGPU frame via `WebGPUFrame`; w132 `getMaxAnisotropy`/`coordinateSystem`/`CubeRenderTarget` GPU conversion; w134 `QuadMesh.renderNodeMaterial`/`Bindings.update*`; w157 `QuadMesh.render` real + `renderCommon`, `CubeRenderTarget.bindRenderer`; `ClippingContext_tests` 13 blocks; perf rounds 21/23C on RenderList/RendererPipeline; 170 blocks executed) |
 | `src/renderers/webgl-fallback` | 12 | 13 | 6 | 46 | 6,138 | partial (`WebGLBackend.draw` wired; backend + buffer renderer + GLSLNodeBuilder + utils) |
-| `src/renderers/webgpu` | 39 | 42 (+3 Blood-only) | 39 | 259 | 14,858 | partial (pure parts + hook-driven backend lifecycle + stateful `WGSLNodeBuilder` codegen + mock device + end-to-end frame w109 + live `WGSLNodeGraph` traversal rounds 1–3 w112/w116/w120; w151 DFG_LUT stable id + distinct WGSL texture names; w147 `WebGPURenderer` API surface landed; w194 statement emission; w209 NodeKind boxing; w227 VarNode identity token; **w237-wgsluv** (`graphBuildTexture` consults `context.get_uv_node`, usage/key `.Context` arm, context-sensitive texture cache gate, top-level context id/usage); JS `wgpu_*` glue host-side; 259 blocks, nodes **86**) |
+| `src/renderers/webgpu` | 39 | 42 (+3 Blood-only) | 39 | 259 | 14,858 | partial (pure parts + hook-driven backend lifecycle + stateful `WGSLNodeBuilder` codegen + mock device + end-to-end frame w109 + live `WGSLNodeGraph` traversal rounds 1–3 w112/w116/w120; w151 DFG_LUT stable id + distinct WGSL texture names; w147 `WebGPURenderer` API surface landed; w194 statement emission; w209 NodeKind boxing; w227 VarNode identity token; **w237-wgsluv** (`graphBuildTexture` consults `context.get_uv_node`, usage/key `.Context` arm, context-sensitive texture cache gate, top-level context id/usage); w241 WGSL matcap/context tests (+6); JS `wgpu_*` glue host-side; 265 blocks, nodes **92**) |
 | `src/renderers/webxr` | 3 | 3 | 1 | 10 | 1,023 | stubbed/partial (state only) |
-| `src/nodes` | 225 | 226 | 159 | 553 | 26,695 | partial/ported (real shadow/light graphs, Denoise/TemporalReproject full, PMREMNode cubeTexture + DynamicLightsNode setLights w120, AssignNode split-assign + ColorSpaceNode gamut/transfer w132; w159 discarded-assign fixes in 17 nodes; w167 `ConditionalNode` statement branches; w169 9 TSL bug fixes (`curlNoise`, `Discard`, `TAAUtils`, POM, HHW, `VolumetricLightingModel`, `StackNode` statement `Operator`/`Math`); w194 assignment-as-expression eliminated + lighting-model stack semantics; w209 `Node` 768→360 B / `NodeKind` 488→80 B boxing; w227 unnamed `VarNode` token; **w231-matcapuv** (`NodeContext.get_uv_node`/`with_get_uv`, `MeshMatcapNodeMaterial.setup_variants` wraps `materialReference('matcap','texture')` in `ContextNode(get_uv_node=matcapUV)` like three.js, `TextureNode` uv fallback explicit uvNode > `context.get_uv_node` > `uv(channel)`, `TextureNode_tests` 9/9); perf rounds 6/19; see `NODES_CORE.md`; 553 blocks) |
+| `src/nodes` | 225 | 226 | 159 | 553 | 26,695 | partial/ported (real shadow/light graphs, Denoise/TemporalReproject full, PMREMNode cubeTexture + DynamicLightsNode setLights w120, AssignNode split-assign + ColorSpaceNode gamut/transfer w132; w159 discarded-assign fixes in 17 nodes; w167 `ConditionalNode` statement branches; w169 9 TSL bug fixes (`curlNoise`, `Discard`, `TAAUtils`, POM, HHW, `VolumetricLightingModel`, `StackNode` statement `Operator`/`Math`); w194 assignment-as-expression eliminated + lighting-model stack semantics; w209 `Node` 768→360 B / `NodeKind` 488→80 B boxing; w227 unnamed `VarNode` token; **w231-matcapuv** (`NodeContext.get_uv_node`/`with_get_uv`, `MeshMatcapNodeMaterial.setup_variants` wraps `materialReference('matcap','texture')` in `ContextNode(get_uv_node=matcapUV)` like three.js, `TextureNode` uv fallback explicit uvNode > `context.get_uv_node` > `uv(channel)`, `TextureNode_tests` 9/9); **w243-a58fix** (audit-58 P2: `MaterialReferenceNode` explicit-material texture fallback, wrapper `get_node_type` setup type); perf rounds 6/19; see `NODES_CORE.md`; 555 blocks) |
 | `src/examples/jsm` (35 subdirs + `Addons.blood`) | 489 across 36 subdirs + `Addons.js` | 478 (469 mirrored + 9 helper) | 377 | 2,038 | 166,661 | partial (see below; all 35 families 100% of tests passing in sweep v4; w176/w198/w200/w202/w210/w211/w226 F32 + duplicate tests since; perf rounds 13/15/17) |
 | `src/examples/demo` (Blood-only) | — | 1 | 1 | 8 | 213 | smoke test |
 | `src/web` (Blood-only) | — | 1 | 0 | 0 | 90 | wasm entry `WebDemo.blood` (`@export("three_webgl_demo")`) |
 
-Repo totals at snapshot (HEAD `4e72a93`): **1,123** source files + **908** test files =
-**2,031** `.blood` files, **438,718 lines** (**310,456** source + **128,262** tests),
-**4,817** test blocks, 0 empty files. (At `545372a`: 2,031 files / 437,513 lines
-(310,306 + 127,207) / 4,803 blocks — the +1,205 lines / +14 blocks since are the
-w230–w240 src + test additions: `src/nodes` +1 block (`TextureNode_tests` 9/9),
-`src/renderers/webgl` +11 blocks (290), `src/renderers` top +2 blocks (155), plus test
-edits in the existing files (`WebGLLights`, `WebGLUniforms`, `WebGLAttributes`,
-`WebGLGeometries`, `WebGLState`, `WebGLShadowMap`, `WebGLRendererPipeline`,
-`WGSLNodeGraph`); no new test files, still 908. `webgpu/nodes` was already 86 blocks
-at `545372a` — the older "76" in some docs was stale and is now corrected.) Reference: three.js `src` = 766 `.js` files / 191,157
+Repo totals at snapshot (HEAD `c40c1c9`): **1,123** source files + **908** test files =
+**2,031** `.blood` files, **439,277 lines** (**310,539** source + **128,738** tests),
+**4,826** test blocks, 0 empty files. (At `4e72a93`: 2,031 files / 438,718 lines
+(310,456 + 128,262) / 4,817 blocks; at `545372a`: 437,513 lines / 4,803 blocks. The
++559 lines / +9 blocks since `4e72a93` are post-sweep-v5 additions in existing test
+files: `WGSLNodeGraph_tests` 34 → 40 blocks (w241, webgpu/nodes **92/92**),
+`NodeMaterials_tests` 21 → 22 and `MaterialReferenceNode_tests` 6 → 8 (w243),
+`RoomEnvironment_tests` f32 expectations (w251) and `TextureDuplicate_tests`
+(w243 pmremVersion reset); no new test files, still 908. The +14 blocks / +1,205 lines
+from `545372a` → `4e72a93` were the w230–w240 additions (`src/nodes` +1,
+`src/renderers/webgl` +11 → 290, `src/renderers` top +2 → 155, plus edits in
+`WebGLLights`, `WebGLUniforms`, `WebGLAttributes`, `WebGLGeometries`, `WebGLState`,
+`WebGLShadowMap`, `WebGLRendererPipeline`, `WGSLNodeGraph`).) Reference: three.js `src` = 766 `.js` files / 191,157
 lines; `examples/jsm` = 489 `.js` files / 234,868 lines. (The
 `src/renderers/gl/Gl.blood`, `src/renderers/gl/GlEgl.blood`,
 `src/examples/demo/SceneDemo.blood`, `src/web/WebDemo.blood` and the three Blood-only
@@ -164,14 +170,18 @@ The full per-phase notes live in [PORT_DEBT.md](PORT_DEBT.md); the short version
   **2190910860**, physical **1461277740**, physical-all **730560930**, cached frame
   **1020**. Allocs/bytes: basic 784 / 313,272; standard 124,275 / 63.2 MB; physical
   139,661 / 69.1 MB; physical-all 284,530 / 154.5 MB.
-- **Tests** — verified **sweep v4** at `3c106ec` (w173, [VERIFICATION.md](VERIFICATION.md)):
-  1,035 row-files / 894 distinct test files, 5,357 picked / 4,309 executed / 5,353
-  passed / 4 failed / 0 refused / 0 skipped (4 failed = 3 distinct stale `saturate`
-  expectations, fixed by w176-testsat). **No full sweep v5 yet**; tree now has 908 test
-  files / 4,817 blocks; post-v4 per-area runs: nodes 552/552 (553 blocks; `TextureNode`
-  9/9 at w236), materials/nodes 77/77 (w236), materials 115/115, webgpu 259/259,
-  webgpu/nodes 86/86 (w236/w237), webgl 287/290+ (w239/w240; 290 blocks), textures
-  60/60, common 170/170 (183 blocks).
+- **Tests** — verified **sweep v5** at `f034115` (w245, [VERIFICATION.md](VERIFICATION.md)):
+  1,050 row-files / 905 distinct test files, 5,689 picked / 4,985 executed / 5,686
+  passed / 3 failed / 0 refused / 0 skipped (704 cached). **All 3 failures are resolved**
+  by targeted post-v5 fixes (no new full sweep): `RoomEnvironment` instanced boxes —
+  stale f64 tolerance, w250 root cause + w251-testroom f32 expectations (environments
+  8/8, InstancedMesh 8/8); `CarGenerator`/`PersonGenerator` — w249-cityfix city parts
+  F32 (VehicleAndPeople 6/6, generators 36/36). w248-a59fix introduced no new failures
+  but revealed 2 stale `Pmrem` tests from w243's `pmremVersion` reset (w254-testa59
+  updating, pending); w253-sanity bench compile check pending. Tree now has 908 test
+  files / 4,826 blocks; post-v5 per-area runs: nodes 555 blocks, materials/nodes 78
+  blocks, webgpu 265 blocks, webgpu/nodes 92/92 (w241), webgl 293 incl. probes (w248;
+  290 blocks), common 183 blocks, textures 60/60, tsl 480.
 
 ## Audit summary (session `AUDIT*.md` ledger)
 
@@ -420,10 +430,11 @@ honest status of "ported but not yet working":
   accumulations, named `trNeighbor`/`trNeighborC` vars → 297 KB, gnd validity test;
   ConditionalNode 5/5, Denoise 17/17, Temporal 17/17, ShaderValidity 9/9, QuadPass
   24/24).
-- **AUDIT-46 … AUDIT-58** — reports are in [audits/](audits/) (AUDIT-46.md …
-  AUDIT-58.md); **audit-59 / audit-60 are in flight**. Their findings were fixed in
-  the perf/Phase A/B/C waves above and the w173–w240 waves (audit-57's two P1s were
-  fixed by w230-a57fix), in short:
+- **AUDIT-46 … AUDIT-60** — reports are in [audits/](audits/) (AUDIT-46.md …
+  AUDIT-60.md); AUDIT-58's 5 P2s were fixed by w243-a58fix/w247, AUDIT-59 by
+  w248-a59fix, and AUDIT-60's 2 P1s are in flight with w246. Their findings were fixed
+  in the perf/Phase A/B/C waves above and the w173–w254 waves (audit-57's two P1s
+  were fixed by w230-a57fix), in short:
   - **AUDIT-46** (verification of w166–w169 + w171 docs): P1 regression in w169
     TAAUtils `sampleCurrentDepth` (closest/farthest position texels never update) plus
     w167/w169 findings — fixed in the w179/w185 follow-up waves.
@@ -480,11 +491,31 @@ honest status of "ported but not yet working":
     texture ref (only the `material_props` snapshot resolves); `NodeMaterial.setup_environment`
     always requests `'texture'` for envMap (stale comment); wrapper `get_node_type`
     returns `'texture'`/`'cubeTexture'` instead of `vec4`; matcapUV / gradientMap
-    contexts missing from PORT_DEBT. w231/w237 closed the matcapUV context in GLSL and
-    WGSL; the other P2s are documented gaps in [PORT_DEBT.md](PORT_DEBT.md)
-    ("Audit-58 P2 notes"), no fix wave yet; gradientMap/envMap contexts are being
-    checked by audit-60.
-  - **Audit-59 / audit-60** — in flight (no report in `docs/audits/` at this snapshot).
+    contexts missing from PORT_DEBT. **Fixed by w243-a58fix (`f6f67a9`) / w247**:
+    `Texture.to_copy` resets `pmremVersion` to 0; `MaterialReferenceNode` resolves an
+    explicit-material texture ref from the context material; `setup_environment` uses
+    the `cubeTexture` path for a cube-flagged envMap; wrapper `get_node_type` returns
+    the setup node type (`vec4`/`float`/`color`). Remaining: `ToonLightingModel`
+    gradientMap `.context` unmodelled, explicit standard-material texture refs
+    unrepresentable, `TextureNode` type always `vec4` (see [PORT_DEBT.md](PORT_DEBT.md)
+    "Audit-58 P2 notes").
+  - **AUDIT-59** (report committed at `d3bbde3`): P1-1 `copyMaterialInto` restored the
+    scratch version and dropped the source `material.version` (needsUpdate never
+    recompiled); P1-2 `WebGLLights.setupView` indexed lights unsorted while `setup`
+    sorted them; P2-1 `V1fArray` 1-element `F64Vec` uploaded nothing; P2-2
+    `destroyGeometryById` decremented memory for untracked/double dispose; P2-3
+    shadow-only write-back wiped by truncate(0); P2-4 `spotLightMatrix` length quirk
+    (mirrors three.js). **Fixed by w248-a59fix (`0dca39d`)**: `c.version = m.version`
+    in `copyMaterialInto`/`copyMaterial`; `setupView` sorts like `setup`; `V1fArray`
+    1-element `F64Vec` uploads; guarded memory decrement. Fullframe allocs 962/1798,
+    checksums unchanged; webgl 293 incl. probes, common 183. Remaining notes:
+    `setupView` `lights.clone()` alloc, `spotLightMatrix` quirk, shadow-only
+    write-back, id-0 geometry.
+  - **AUDIT-60** (report committed at `186e979`): PASS on w231/w236/w237 behaviour,
+    2 P1 + 6 P2 (WGSL) — P1-1 context cache gate must cover cacheable ancestors of a
+    context-sensitive Texture; P1-2 matcap fragment needs vertex-root varyings.
+    **P1s in flight with w246**; w241 added 6 WGSL matcap/context tests
+    (webgpu/nodes 92/92).
 - **Waves after the w99 sweep (w103–w118, landed)**:
   - **w103 `sweepfix`**: all 20 failures + 22 refusals from w99 resolved
     (postprocessing, webxr, textures, nodes MaterialX/Clipping/Conditional/Property/
@@ -647,8 +678,12 @@ honest status of "ported but not yet working":
       287/290+; lights setup/change/shrink, uniform arrays, light updates across
       frames, alphaTest scratch version, geometry dispose/memo); docs rounds
       w232/w233/w234 (counts, Phases A–E, NODES_CORE.md, checksum reconciliation);
-      AUDIT-58 report at `495df66`; **w241 tests** (webgpu/nodes, in flight).
-      Sweep v5 still pending.
+      AUDIT-58 report at `495df66`; **w241-testwgslmatcap** (6 WGSL matcap/context
+      tests, webgpu/nodes 92/92); **w243-a58fix** (audit-58 P2s, 2 test expectations
+      updated by w247); **w245-verify5** (full sweep v5 at `f034115`); **w248-a59fix**
+      (audit-59); **w249-cityfix** (city generator parts F32); **w251-testroom**
+      (RoomEnvironment f32 expectations); w254-testa59 (2 stale Pmrem tests +
+      audit-59 regression tests) and w253-sanity (bench compile check) pending.
 
 ## Per-module notes
 
@@ -1157,10 +1192,14 @@ the texture cache gate is context-sensitive (`Texture { uvNode: None }` with a s
 `buildWGSLNodeGraphWithContext` / `buildWGSLComputeGraphWithContext` thread the
 context id/usage (WGSL probe emits `textureSample(matcap, ..., matcapUV formula)`;
 checksums unchanged: basic 2302142040, standard 2190910860, physical 1461277740,
-physical-all 730560930, frame 1020; `WGSLNodeBuilder` 29/29). Audits 46–58 landed
-(see the audit summary; AUDIT-58 = PASS, 5 P2), **audit-59/60 in flight**.
+physical-all 730560930, frame 1020; `WGSLNodeBuilder` 29/29). Audits 46–60 landed
+(see the audit summary; AUDIT-58 P2s fixed by w243/w247, AUDIT-59 fixed by
+w248-a59fix, AUDIT-60 P1s in flight with w246); w241 added 6 WGSL matcap/context
+tests (webgpu/nodes **92/92**).
 Remaining WGSL traversal gaps: `forceUVContext` not ported; gradientMap/envMap
-contexts unmodelled (audit-60 pending); two iridescence models in one shader
+contexts unmodelled; AUDIT-60 P1s — context cache gate must cover cacheable
+ancestors of a context-sensitive Texture, matcap fragment needs vertex-root
+varyings (w246 in flight); two iridescence models in one shader
 collide on fixed preamble variable names (audit-48 P2-5); duplicate-id `Const` nodes
 emit zero (audit-50/51 P2 — `graphBuildNodeImpl` keyed by node id); `Mat3`/`Mat4`
 boxing in `NodeValue` and update-type strings (Phase C remaining ideas); descriptor
@@ -1450,17 +1489,20 @@ Status by area, with the remaining partial ports called out:
 - **File coverage** — `src/` 623/766 (100% excluding 127 bundled shader files and
   16 folded/alias files); `examples/jsm/` 469/469 = 100% excluding `libs/`;
   `libs/` (20 vendored JS modules) intentionally not ported. Effective coverage 100%.
-- **Test status** — verified **sweep v4** (`docs/VERIFICATION.md`, w173, `3c106ec`):
-  1,035 row-files / 894 distinct test files, **5,357 picked / 4,309 executed / 5,353
-  passed / 4 failed / 0 refused / 0 skipped** (1,048 cached). The 4 failed rows = 3
-  distinct stale `saturate` → `clamp` expectations, **all fixed by w176-testsat**
-  (`b34899f`; nodes 539/539, materials/nodes 77/77). **No full sweep v5 has been
-  run.** Current tree: 908 test files / 4,817 blocks (438,718 lines). Post-v4
-  per-area results: nodes 552/552 (553 blocks; `TextureNode` 9/9 w236),
-  materials/nodes 77/77 (w236), materials 115/115, webgpu 259/259, webgpu/nodes
-  86/86 (w236/w237), webgl 287/290+ (w239/w240; 290 blocks), textures 60/60,
-  common 170/170 (183 blocks), GlEgl 6/6 + GlEglBackend 17/17 real EGL. Ten new
-  test files (88 blocks) landed after sweep v4:
+- **Test status** — verified **sweep v5** (`docs/VERIFICATION.md`, w245, `f034115`):
+  1,050 row-files / 905 distinct test files, **5,689 picked / 4,985 executed / 5,686
+  passed / 3 failed / 0 refused / 0 skipped** (704 cached). **All 3 failures are
+  resolved by targeted post-v5 fixes** (no new full sweep): `RoomEnvironment` instanced
+  boxes (stale f64 tolerance; w250 root cause + w251-testroom f32 expectations,
+  environments 8/8, InstancedMesh 8/8) and `CarGenerator`/`PersonGenerator`
+  (w249-cityfix city parts F32; VehicleAndPeople 6/6, generators 36/36). w248-a59fix
+  introduced no new failures but revealed 2 stale `Pmrem` tests from w243's
+  `pmremVersion` reset (w254-testa59 updating, pending); w253-sanity bench compile
+  check pending. Current tree: 908 test files / 4,826 blocks (439,277 lines). Post-v5
+  per-area results: nodes 555 blocks, materials/nodes 78 blocks, webgpu 265 blocks,
+  webgpu/nodes 92/92 (w241), webgl 293 incl. probes (w248; 290 blocks), common 183
+  blocks, textures 60/60, GlEgl 6/6 + GlEglBackend 17/17 real EGL. Ten new test files
+  (88 blocks) landed after sweep v4:
   `GeometryF32Contract_tests` (6), `HelperF32Contract_tests` (7),
   `AddonGeometryF32Contract_tests` (3), `TextureDuplicate_tests` (17),
   `TextureDuplicateUpload_tests` (4), `ClippingContext_tests` (13), `GlEgl_tests` (6),
@@ -1469,21 +1511,24 @@ Status by area, with the remaining partial ports called out:
 - **Audit-43/44/45** — fixed (see the audit summary above): quad-pass GLSL validity
   (w148/w153/w156), `ConditionalNode` statement branches + Denoise accumulations +
   resolve size (w167). Details in [renderer-webgl.md](renderer-webgl.md).
-- **Audits 46–58** — reports in [audits/](audits/) for 46–58 (AUDIT-58 = PASS, 5 P2);
-  audit-59/60 in flight. Fixes and open items summarized in the audit section above.
-  Open at this snapshot: audit-48 P2-5 two iridescence models naming; audit-51 P2
-  duplicate-id `Const` nodes emit zero; audit-56 P2 extra Material/FunctionCall clones;
-  **audit-58 P2s** (see [PORT_DEBT.md](PORT_DEBT.md) "Audit-58 P2 notes"):
-  `Texture.to_copy` carries `pmremVersion` + base `compareFunction`;
-  `MaterialReferenceNode` ignores explicit-material texture/non-base-scalar refs;
-  `NodeMaterial.setup_environment` always `'texture'` for envMap (stale comment);
-  wrapper `get_node_type` returns `'texture'`/`'cubeTexture'` not `vec4`; gradientMap /
-  envMap contexts unmodelled (audit-60 pending). Audit-57 P1s/P2 are fixed by
-  w230-a57fix.
+- **Audits 46–60** — reports in [audits/](audits/) for 46–60 (AUDIT-58 = PASS, 5 P2
+  fixed by w243/w247; AUDIT-59 fixed by w248-a59fix; AUDIT-60 = PASS on w231/w236/w237
+  with 2 P1 + 6 P2, P1s in flight with w246). Fixes and open items summarized in the
+  audit section above. Open at this snapshot: audit-48 P2-5 two iridescence models
+  naming; audit-51 P2 duplicate-id `Const` nodes emit zero; audit-56 P2 extra
+  Material/FunctionCall clones; **audit-58 remaining** (see [PORT_DEBT.md](PORT_DEBT.md)
+  "Audit-58 P2 notes"): `Texture.to_copy` still copies base `compareFunction`
+  (harmless), explicit standard-material texture refs unrepresentable, `TextureNode`
+  type always `vec4`, `ToonLightingModel` gradientMap `.context` unmodelled;
+  **audit-59 remaining**: `setupView` `lights.clone()` alloc, `spotLightMatrix` quirk,
+  shadow-only write-back, id-0 geometry; **audit-60 P1s** (w246): WGSL context cache
+  gate must cover cacheable ancestors, matcap vertex-root varyings. Audit-57 P1s/P2
+  are fixed by w230-a57fix.
 - **Matcap/context path gaps** — matcapUV `get_uv_node` is closed in GLSL (w231) and
   WGSL (w237); still missing: `UVUtils.replaceDefaultUV` legacy callback, three.js
-  `forceUVContext`, gradientMap/envMap `.context(...)` overrides; geometry `id == 0`
-  hashed-key limitation for `WebGLAttributes.removeByPrefix("0/")` (w238).
+  `forceUVContext`, gradientMap `.context(...)` override; `getTransformedUV`/`flipY`
+  for implicit-UV textures (audit-60 P2); geometry `id == 0` hashed-key limitation for
+  `WebGLAttributes.removeByPrefix("0/")` (w238) and `destroyGeometryById(0)`.
 - **EventDispatcher callbacks** — `dispatchEvent` cannot invoke registered listeners
   in Blood 0.0.22: listener ids are stored and `addEventListener`/`removeEventListener`/
   `hasEventListener`/`listenerCount` behave as in three.js, but a `fn` pointer in
