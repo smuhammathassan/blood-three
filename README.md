@@ -17,18 +17,22 @@ under `three/examples/jsm`, revision `0fe7e6b`).
 
 ## Status
 
-Snapshot (**2026-12-26, HEAD `4e72a93`** — docs refresh round 6; waves w173–w240 have
+Snapshot (**2026-12-26, HEAD `0dca39d`** — docs refresh round 7; waves w173–w254 have
 landed: Phase A f32 storage done, native headless EGL/llvmpipe GL backend + real CPU
 rendering measurements (Rounds 23–27), Phase C boxing (w209), `Texture.duplicate()`
 (w226), w227 VarNode token, **w230-a57fix** (audit-57 P1/P2 fixed), **w231-matcapuv**
 + **w237-wgsluv** (matcap/context `get_uv_node` in GLSL and WGSL), **w238-geodispose**
-(GL buffer leak fixed), w236/w239/w240 tests; AUDIT-58 report present (PASS, 5 P2);
-audit-59/60 in flight; docs-only commits after `73c1ef6` are w232/w233/w234 and this
-round. Re-run the commands below for current numbers):
+(GL buffer leak fixed), w236/w239/w240/w241 tests, **w243-a58fix** (audit-58 P2s),
+**w245-verify5** (full sweep v5 at `f034115`), **w248-a59fix** (audit-59 P1/P2),
+**w249-cityfix** (city generator parts F32), **w251-testroom** (RoomEnvironment f32
+expectations); AUDIT-46…60 reports present (58 P2s fixed; 59 fixed; 60 P1s in flight
+with w246); w254-testa59 (2 stale Pmrem tests) and w253-sanity bench compile check
+pending. Re-run the commands below for current numbers):
 
 - **1,123** source `.blood` files and **908** `*_tests.blood` files = **2,031** files
-- **438,718 lines** total (**310,456** source + **128,262** tests), **4,817**
-  `test "..." { }` blocks, 0 empty files (at `545372a`: 437,513 lines / 4,803 blocks)
+- **439,277 lines** total (**310,539** source + **128,738** tests), **4,826**
+  `test "..." { }` blocks, 0 empty files (at `4e72a93`: 438,718 lines / 4,817 blocks;
+  at `545372a`: 437,513 lines / 4,803 blocks)
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.
   `Addons.blood` and its test; **377** test files / **2,038** blocks / **166,661**

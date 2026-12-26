@@ -101,6 +101,40 @@ tag/`bgu_tag_compat` mismatch), so the fallback empty `BufferGeometry` has `posi
 The RoomEnvironment failure is independent (InstancedMesh matrix / Matrix4.decompose path).
 No refusals, skips, exclusions or omissions were reported by any area.
 
+### Post-sweep-v5 fixes (targeted runs only — **sweep v5 at `f034115` is still the latest full sweep**)
+
+All 3 sweep-v5 failures are resolved by targeted per-area runs after the sweep; no new
+full sweep has been run since (numbers above are NOT rewritten):
+
+| sweep-v5 failure | root cause / fix | who | result |
+|---|---|---|---|
+| `RoomEnvironment new: instanced boxes` (environments) | stale f64 tolerance in the test — `InstancedMesh.instanceMatrix` is F32 (`Float32Array`); root cause confirmed by **w250**, test updated to exact f32 values (box0/box5 pos/scale, count 6 / itemSize 16, matrix elements) | w250 (root cause) + **w251-testroom** (`b1ee756`) | environments **8/8**, `InstancedMesh` **8/8**, math 250 |
+| `CarGenerator body and full geometry` + `PersonGenerator walk and stand geometry` (generators) | city generator parts now build F32: `CityGeneratorUtils` partId, Car/Person/Skyscraper custom attributes + instanced `paintColor`/`personSeed` — `mergeGeometriesDefault` no longer returns `.None` on the F32/F64 tag mismatch | **w249-cityfix** (landed in checkpoint `f118022`) | `VehicleAndPeople` **6/6**, generators **36/36** |
+
+Other post-v5 notes:
+- **w248-a59fix** (`0dca39d`, audit-59 fixes: `copyMaterialInto`/`copyMaterial`
+  `c.version = m.version`; `setupView` sorts lights like `setup`; `V1fArray` 1-element
+  `F64Vec`; `destroyGeometryById` memory decrement guarded; fullframe allocs
+  962/1798, checksums unchanged) introduced **no new failures** in the reported runs
+  (webgl 293 incl. probes, common 183) but **revealed 2 stale `Pmrem` tests** left by
+  w243's `pmremVersion` reset (`Texture.to_copy` now resets `pmremVersion` to 0 like
+  three.js `clone()`). **w254-testa59 is updating them — pending** at this docs refresh.
+- **w253-sanity** bench compile check: **pending** (no result in the repo at this
+  refresh).
+- Tree at current HEAD (post-v5 fixes): **1,123** source + **908** `*_tests.blood` =
+  **2,031** `.blood` files, **439,277** lines (310,539 source + 128,738 tests),
+  **4,826** `test "..." { }` blocks (sweep v5 recorded 4,823 at `d3bbde3`; `4e72a93`
+  had 4,817). No new test files since sweep v5 — the delta is added tests in existing
+  files: `WGSLNodeGraph_tests` 34 → 40 blocks (w241, 6 new matcap/context tests;
+  webgpu/nodes **92/92**), `NodeMaterials_tests` 21 → 22 and `MaterialReferenceNode_tests`
+  6 → 8 (w243), plus expectation edits in `RoomEnvironment_tests` (w251) and
+  `TextureDuplicate_tests` (w243 pmremVersion reset).
+- Not re-verified after the fixes: `src/nodes` **555** blocks, `materials/nodes` **78**
+  blocks, `webgpu` **265** blocks, `webgpu/nodes` **92** blocks are the current tree
+  counts (w241/w243/w247 test edits); the numbers reported by those agents are
+  webgpu/nodes 92/92 (w241), materials/nodes 77/77 at w236 (now 78 blocks, w243/w247
+  updated expectations).
+
 
 ## Post-sweep-v4 status (docs refresh round 6, HEAD `4e72a93`, 2026-12-26)
 

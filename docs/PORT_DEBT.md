@@ -475,24 +475,62 @@ original baseline at the start of the effort.)*
   unprofiled, ~0.89x on projectObject 100, neutral elsewhere). Recommendation stands:
   `--lto=thin` for release benches; revisit PGO only with a whole-workspace profile.
 
-## Audits 46–58 (reports in `docs/audits/`)
+## Audits 46–60 (reports in `docs/audits/`)
 
-- Reports present: `AUDIT-46.md` … `AUDIT-58.md` (AUDIT-46/47/48/49/50/51/52/53/54/55
+- Reports present: `AUDIT-46.md` … `AUDIT-60.md` (AUDIT-46/47/48/49/50/51/52/53/54/55
   landed and their findings fixed in the perf/Phase A/B/C waves above; AUDIT-56 P1
   unnamed `VarNode` identity fixed by w227-varid; AUDIT-57 landed, report committed in
   `b20afc8`, both P1s + P2s fixed by **w230-a57fix**; AUDIT-58 report committed at
-  `495df66`).
-- **AUDIT-58 — PASS with 5 P2 notes (no P0/P1)** on `5da8f0e` (w226/w225/w228/w229):
-  `Texture.to_copy` copies `pmremVersion` (three.js `clone()` resets 0) and base
-  `compareFunction`; `MaterialReferenceNode` ignores an explicit-material texture ref
-  (only the `material_props` snapshot resolves); `NodeMaterial.setup_environment`
-  always requests `'texture'` for envMap (stale "no cube flag" comment); wrapper
-  `get_node_type` returns `'texture'`/`'cubeTexture'` instead of `vec4`; matcapUV /
-  gradientMap `.context(...)` gaps were missing from this file (w231 closed matcapUV).
-  All 5 are documented in the gaps section below; **no fix wave has landed for the
-  P2 notes at this snapshot**.
-- **AUDIT-59 / AUDIT-60: in flight** (no report in `docs/audits/` at this snapshot;
-  audit-60 is checking the gradientMap/envMap contexts).
+  `495df66`, P2s fixed by **w243-a58fix** / **w247**; AUDIT-59 report committed at
+  `d3bbde3`, fixed by **w248-a59fix**; AUDIT-60 report committed at `186e979`, P1s
+  in flight with **w246**).
+- **AUDIT-58 — PASS with 5 P2 notes (no P0/P1)** on `5da8f0e` (w226/w225/w228/w229).
+  Status of the 5 notes after **w243-a58fix** (`f6f67a9`) + **w247** (test expectation
+  updates): **fixed** —
+  1. `Texture.to_copy` now resets `pmremVersion` to 0 (three.js `clone()` resets it;
+     `TextureDuplicate_tests` updated);
+  2. `MaterialReferenceNode` explicit-material texture ref falls back to the context
+     material (no context texture leak) — `MaterialReferenceNode_tests` +2 blocks;
+  3. `NodeMaterial.setup_environment` uses the `cubeTexture` path for a cube-flagged
+     envMap (`setup_variants` no longer always requests `'texture'`);
+  4. wrapper `get_node_type` returns the setup node type (`vec4`/`float`/`color`)
+     instead of `'texture'`/`'cubeTexture'` (the `TextureNode` type itself is still
+     always `vec4` — unrepresentable in the current `NodeKind` type model);
+  5. matcapUV context closed in GLSL (w231) / WGSL (w237); gradientMap still open
+     (see below).
+  **Remaining documented gaps (not regressions)**: `ToonLightingModel` gradientMap
+  `.context({getUV, getTextureLevel})` is not modelled; explicit standard-material
+  texture refs are unrepresentable in the current material-ref model; `TextureNode`
+  type is always `vec4`. Details in the updated notes section below.
+- **AUDIT-59 — report at `d3bbde3`; P1s + P2s fixed by w248-a59fix (`0dca39d`).**
+  Findings: P1-1 regression (`copyMaterialInto` restored the scratch material version
+  and so dropped the source `material.version` → `needsUpdate`/`setAlphaTest` never
+  recompiled); P1-2 pre-existing (`WebGLLights.setupView` indexed lights in unsorted
+  traversal order while `setup` sorted them → colours/directions mismatched); P2-1
+  `V1fArray` 1-element `F64Vec` uploaded nothing; P2-2 `destroyGeometryById` memory
+  counter decremented on untracked/double dispose; P2-3 shadow-only write-back wiped
+  by `setup`'s truncate(0); P2-4 `spotLightMatrix.len()` can exceed the layout count
+  (mirrors three.js). Fixed in w248: `copyMaterialInto`/`copyMaterial` set
+  `c.version = m.version` so `needsUpdate` recompiles; `setupView` sorts lights like
+  `setup`; `V1fArray` 1-element `F64Vec` uploads; `destroyGeometryById` decrements
+  memory only when the geometry is tracked. Fullframe allocs **962 / 1798** (off/on),
+  bytes **1.03 / 1.16 MB**, checksums unchanged; webgl **293** (incl. audit probes),
+  common **183**. **Remaining notes** (documented, not fixed): `setupView`'s
+  `lights.clone()` allocation per frame; `spotLightMatrix` can grow past the layout
+  count when spots have neither shadow nor map (same as three.js); shadow-only
+  registration (`registerShadowLight` without `registerLight`) no longer reaches the
+  main pass; id-0 geometry keys (`<hash>/…`) are not freed by `destroyGeometryById(0)`.
+- **AUDIT-60 — report at `186e979`; PASS on the requested w231/w236/w237 behaviour
+  with 2 P1 + 6 P2 (WGSL). P1s in flight with w246.** P1-1: the WGSL context-sensitive
+  texture cache gate only covers the Texture node itself, so a cacheable
+  Operator/Math/Convert ancestor of a context-sensitive Texture is reused across
+  contexts (`context(expr, getUV)` over an expression containing a texture samples the
+  first context's UV); P1-2: matcap fragment graph needs the vertex root to emit
+  `v_positionViewDirection` / `v_normalViewGeometry` varyings (no production matcap
+  frame vertex root; other materials unaffected). P2s: w237 WGSL tests not committed
+  (w241 added 6), `graphKeyAppend` `.Context` ignores other context fields, no
+  `getTransformedUV`/`flipY` for implicit-UV textures, `forceUVContext`/gradientMap
+  context gaps.
 - Older AUDIT-32..45 reports were lost with the session temp dir and survive only as
   summaries in `docs/PORTING.md` / the session audit ledger.
 
@@ -562,30 +600,52 @@ original baseline at the start of the effort.)*
   tests). Full-suite numbers as reported by the test agents; docs agent did not re-run
   them.
 
-### Audit-58 P2 notes (documented gaps, no fix wave yet)
+### Audit-58 P2 notes — fixed by w243-a58fix (`f6f67a9`) / w247; remaining gaps
 
-1. **`Texture.to_copy` superset**: copies `pmremVersion` (three.js `Texture.copy()`
-   does not; `clone()` has 0) and copies `compareFunction` in the base copy (three.js
-   copies it only in `DepthTexture.copy`; harmless since base default is `None` and
-   Depth/CubeDepth copy it explicitly). `TextureDuplicate_tests` asserts the
-   `pmremVersion` carry.
-2. **`MaterialReferenceNode` explicit-material refs ignored for textures and
-   non-base scalars**: `resolve_texture` / the explicit `resolve_value` branch read
-   only the `material_props` snapshot; `materialReference("map","texture",
-   Some(material))` builds a default uniform instead of the material's map. three.js
-   uses `this.material ?? state.material`. No internal caller hits it (only opacity on
-   base Material is tested).
-3. **`NodeMaterial.setup_environment` always requests `'texture'`** for `envMap`; the
-   comment "Blood Texture has no cube flag" is stale (`Texture.isCubeTexture` exists
-   since w226) and a cube-flagged envMap gets a `sampler2D` uniform. `cubeTexture`
-   path itself works; limited to node-material envMap (EnvironmentNode uses
-   pmremTexture handles).
-4. **Wrapper `get_node_type`** returns `'texture'`/`'cubeTexture'` for a
-   `MaterialReferenceNode` instead of `vec4` (three.js returns the setup node's type);
-   `node_setup` replaces the node before build so impact is low.
+1. **`Texture.to_copy` superset — FIXED (w243)**: `to_copy` now resets
+   `pmremVersion` to 0 like three.js `clone()` (`TextureDuplicate_tests` updated to
+   the new expectation; this reset is what left 2 stale `Pmrem` tests, being updated
+   by w254-testa59). `compareFunction` is still copied in the base copy (three.js
+   copies it only in `DepthTexture.copy`; harmless, base default is `None` and
+   Depth/CubeDepth copy it explicitly).
+2. **`MaterialReferenceNode` explicit-material refs — FIXED (w243)**: an explicit
+   `materialReference("map","texture", Some(material))` now resolves the material's
+   texture from the context material (no context texture leak to an explicit ref);
+   `MaterialReferenceNode_tests` grew 6 → 8 blocks. **Remaining**: explicit
+   *standard*-material texture refs (non-context material object) are still
+   unrepresentable in the current material-ref model; only the `material_props`
+   snapshot resolves.
+3. **`NodeMaterial.setup_environment` envMap — FIXED (w243)**: a cube-flagged envMap
+   now takes the `cubeTexture` path instead of always requesting `'texture'`; the
+   stale "no cube flag" comment is gone.
+4. **Wrapper `get_node_type` — FIXED (w243)**: returns the setup node's type
+   (`vec4` / `float` / `color`) for a `MaterialReferenceNode` instead of
+   `'texture'`/`'cubeTexture'`. **Remaining**: `TextureNode` type itself is always
+   `vec4` in the current type model.
 5. **MatcapUV / gradientMap contexts**: matcapUV closed in GLSL (w231) and WGSL
-   (w237); `ToonLightingModel` gradientMap `.context({getUV, getTextureLevel})` and
-   envMap context remain unmodelled (audit-60 pending).
+   (w237); `ToonLightingModel` gradientMap `.context({getUV, getTextureLevel})`
+   remains **unmodelled** (audit-60 notes it as still open).
+
+### Post-sweep-v5 fixes (targeted, w249–w254)
+
+- **City generator parts F32 — w249-cityfix (landed in checkpoint `f118022`)**:
+  `CityGeneratorUtils` `partId`, `CarGenerator` / `PersonGenerator` /
+  `SkyscraperGenerator` custom attributes + instanced `paintColor` / `personSeed`
+  now build F32 (`Float32BufferAttribute`) like three.js. `mergeGeometriesDefault`
+  no longer returns `.None` on the F32/F64 tag mismatch (`bgu_tag_compat`), so
+  `buildCarGeometry` / `buildPersonGeometry` produce real geometries. Fixes the 2
+  generator failures recorded in sweep v5: `VehicleAndPeople` **6/6**, generators
+  **36/36**.
+- **RoomEnvironment instanced boxes test — w250 (root cause) + w251-testroom
+  (`b1ee756`)**: the sweep-v5 failure was a stale f64 tolerance in the test;
+  `InstancedMesh.instanceMatrix` is F32 (`Float32Array`). Test now asserts exact
+  f32 values (box0/box5 pos/scale, count 6 / itemSize 16, matrix elements).
+  environments **8/8**, `InstancedMesh` **8/8**, math 250. With w249 this resolves
+  all 3 sweep-v5 failures (no new full sweep run — sweep v5 at `f034115` remains
+  the latest full sweep).
+- **Pmrem stale tests — w254-testa59 (pending)**: w248's audit-59 fixes revealed 2
+  stale `Pmrem` tests from w243's `pmremVersion` reset; w254 is updating them.
+- **w253-sanity** bench compile check: pending (no result in repo).
 
 ## Known language-level gaps (clone fidelity)
 
