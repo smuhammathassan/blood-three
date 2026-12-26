@@ -129,6 +129,41 @@ measurable yet (GL is a recording stub).
          GridHelper:27, PolarGridHelper:29), `BufferGeometryUtils_tests` lines
          80/87/382/383, `ExtrudeGeometry_tests.blood:68`,
          `LatheGeometry_tests.blood:56`.
+  - **Status (w211-f32gaps, 2026-12-26): AUDIT-53/54 P2 type-kind fidelity fixes.**
+    - `BufferGeometryUtils.bgu_tag_compat` no longer collapses `.F32` into `.F64`:
+      typed-array constructors are compared like three.js (`Float32Array` vs
+      `Float64Array` are different). `mergeAttributes`, `mergeGeometries` (+ morph
+      targets) and `interleaveAttributes` now return `None` on mixed F32/F64 (three.js
+      `null`, "Attributes must have the same type"); F32+F32 -> F32, F64+F64 -> F64
+      (PLY `double` preserved), non-float mismatches still rejected.
+      `InterleavedBuffer.array` is still `Vec<f32>`: same-kind non-float interleave
+      (e.g. U16+U16) builds an f32 interleaved buffer (three.js keeps Uint16Array), and
+      F64+F64 interleave rounds to f32 storage — documented gap.
+    - `BufferGeometryLoader`: JSON typed-array kinds now match three.js
+      `getTypedArray` (`Float32Array` -> `.F32` rounded, `Float64Array` -> `.F64`, other
+      integer kinds unchanged). Interleaved morph de-interleave emits `.F32` (f32
+      storage round-trip exact; three.js keeps the InterleavedBufferAttribute view).
+      Non-float interleaved kinds (`Uint16Array`, ...) still widen to f32
+      `InterleavedBuffer` storage (documented deviation).
+    - `unwrapUVs.uw_remapAttribute`: preserves the source attribute kind for ALL kinds
+      (was F64 for non-float), copies `usage`, `name`, `gpuType` (three.js
+      `remapAttribute`), and `rebuildGeometry` now remaps `morphAttributes` through the
+      new vertex list like three.js (was copied unremapped). Interleaved attributes are
+      not supported (Blood `attributes` holds plain `BufferAttribute`).
+    - `GLTFExporter`: `gltf_attr_subtract` (non-relative morph deltas) now keeps the
+      source typed-array kind and `normalized` flag like three.js `attribute.clone()` +
+      `setX/Y/Z/W` (was always F64/false); `EXT_mesh_gpu_instancing` translation/
+      rotation/scale/color attributes are F32 (`Float32BufferAttribute`) like three.js
+      `new Float32Array(...)` (accessor min/max now computed on f32-rounded values;
+      serialized bytes unchanged). Bench checksums unchanged (exporters/loaders/
+      geometry_utils all match the w204 reference table).
+    - Tests: w198's 4 "mixes F32/F64 succeeds" tests now fail and need updating to
+      expect `None`/`null` for a genuine Float64Array: `BufferGeometryUtils_tests.blood`
+      lines 283 (`mergeAttributes: mixes native F32 and F64 float arrays`), 335
+      (`mergeGeometries: F32 BoxGeometry + F64 loader-style geometry`), 368
+      (`mergeGeometries: mixed F32/F64 morph targets`), 379
+      (`interleaveAttributes: mixes native F32 and F64 float arrays`). Same-kind
+      F32/F32 and F64/F64 assertions in those tests stay valid.
   - **Status (w210-a54fix, 2026-12-26): AUDIT-54 P2/P3 follow-ups (Phase A remainder).**
     - `LineSegmentsGeometry.new`: template `position` / `uv` attributes are now
       `Float32BufferAttribute` (F32, `from_f64`) like three.js (they were F64;
