@@ -310,9 +310,15 @@ pub struct WebGLPipeline {
     /// Cached light-uniform payload (13 `UniformInput`s in `LIGHT_UNIFORM_NAMES`
     /// order), rebuilt only when the light-state values change; uploaded per draw
     /// from views (no per-draw `UniformInput` trees / array-name strings).
+    /// Reusable owned material for `renderObjectsDraw` (base material copied in
+    /// place instead of allocating a fresh Material per draw; `drawMaterialInUse`
+    /// guards nested/re-entrant draws, which fall back to `copyMaterial`).
+    pub drawMaterial: three.materials.Material = three.materials.Material.new()
+    pub drawMaterialInUse: bool = false
     pub lightUniformPayload: Vec<three.webgl.UniformInput> = Vec.new()
     pub lightUniformSnapCur: Vec<f64> = Vec.new()
     pub lightUniformSnapPrev: Vec<f64> = Vec.new()
+    pub lightUniformSnapVersion: u64 = 0
     /// Memoized bounding sphere for registered geometries that carry no
     /// `boundingSphere` (keyed by geometry id + position/morph version signature).
     pub geoSphereSigById: std.Map<u64, u64> = std.Map.new<u64, u64>()
@@ -659,6 +665,14 @@ pub fn copyMaterial(m: three.materials.Material) -> three.materials.Material {
     c.type = m.type.clone()
     c.to_copy(m)
     return c
+}
+
+/// Copy `m` into an existing owned `Material` (`c`), reusing its buffers/strings
+/// when unchanged (no allocation once warm for the common built-in material).
+pub fn copyMaterialInto(mut c: three.materials.Material, m: three.materials.Material) {
+    c.id = m.id
+    if c.type != m.type { c.type = m.type.clone() }
+    c.to_copy(m)
 }
 
 /// Owned copy of a `Scene`.
@@ -2451,7 +2465,7 @@ pub fn copyObjectForRender(mut c: three.core.Object3D, o: three.core.Object3D) {
 }
 
 /// JS `renderObjects( renderList, scene, camera )`.
-pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, items: Vec<three.webgl.RenderItem>, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderObjects(mut r: WebGLRenderer, mut p: WebGLPipeline, items: view Vec<three.webgl.RenderItem>, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let hasOverride = scene.overrideMaterial is .Some(_)
     let n = items.len()
     // Resolve object ids to scene-graph paths in one O(nodes) walk (the old
@@ -2566,28 +2580,56 @@ pub fn WebGLRenderer.renderObjectsDraw(
             }
         }
     }
+    // Copy the registered base material into the reusable scratch material (no
+    // per-draw Material allocation). A re-entrant draw (e.g. from an onBeforeRender
+    // hook) finds the scratch busy and falls back to an owned copy.
+    if p.drawMaterialInUse {
+        match p.materialIndex(materialId) {
+            .Some(mi) => {
+                match p.materialsById.get_view(mi) {
+                    .Some(baseMaterial) => {
+                        let matCopy = copyMaterial(baseMaterial)
+                        r.renderObjectDraw(mut p, item, matCopy, geometry, mut object, scene, camera)
+                    }
+                    .None => {
+                        let baseMaterial = three.materials.Material.new()
+                        r.renderObjectDraw(mut p, item, baseMaterial, geometry, mut object, scene, camera)
+                    }
+                }
+            }
+            .None => {
+                let baseMaterial = three.materials.Material.new()
+                r.renderObjectDraw(mut p, item, baseMaterial, geometry, mut object, scene, camera)
+            }
+        }
+        return
+    }
+    let mutScratch = three.materials.Material.new()
+    std.mem.swap(mut mutScratch, mut p.drawMaterial)
+    p.drawMaterialInUse = true
+    let mutFound = false
     match p.materialIndex(materialId) {
         .Some(mi) => {
             match p.materialsById.get_view(mi) {
                 .Some(baseMaterial) => {
-                    let matCopy = copyMaterial(baseMaterial)
-                    r.renderObjectDraw(mut p, item, matCopy, geometry, mut object, scene, camera)
+                    copyMaterialInto(mut mutScratch, baseMaterial)
+                    mutFound = true
                 }
-                .None => {
-                    let baseMaterial = three.materials.Material.new()
-                    r.renderObjectDraw(mut p, item, baseMaterial, geometry, mut object, scene, camera)
-                }
+                .None => {}
             }
         }
-        .None => {
-            let baseMaterial = three.materials.Material.new()
-            r.renderObjectDraw(mut p, item, baseMaterial, geometry, mut object, scene, camera)
-        }
+        .None => {}
     }
+    if mutFound == false {
+        copyMaterialInto(mut mutScratch, three.materials.Material.new())
+    }
+    r.renderObjectDraw(mut p, item, mutScratch, geometry, mut object, scene, camera)
+    p.drawMaterialInUse = false
+    std.mem.swap(mut mutScratch, mut p.drawMaterial)
 }
 
 /// JS `renderObject( object, scene, camera, geometry, material, group )`.
-pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: view three.materials.Material, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let found = findObjectShallowById(scene.object, item.object_id)
     let object = match found {
         .Some(o) => o
@@ -2611,7 +2653,7 @@ pub fn WebGLRenderer.renderObject(mut r: WebGLRenderer, mut p: WebGLPipeline, it
 }
 
 /// Draw body of `renderObject` with the geometry passed as a borrowed view.
-pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: three.materials.Material, geometry: view three.core.BufferGeometry, mut object: three.core.Object3D, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
+pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline, item: three.webgl.RenderItem, materialIn: view three.materials.Material, geometry: view three.core.BufferGeometry, mut object: three.core.Object3D, scene: view three.scenes.Scene, camera: view three.cameras.Camera) needs { three.gl.Gl, three.webgl.TexGl } {
     let material = materialIn
     // object.onBeforeRender( renderer, scene, camera, geometry, material, group )
     let hookArgs = three.core.RenderHookArgs {
@@ -2635,11 +2677,11 @@ pub fn WebGLRenderer.renderObjectDraw(mut r: WebGLRenderer, mut p: WebGLPipeline
     // material.onBeforeRender has no field on the Blood Material struct.
 
     if material.transparent == true && material.side == three.constants.DoubleSide && material.forceSinglePass == false {
-        let back = material.clone()
+        let back = copyMaterial(material)
         back.side = three.constants.BackSide
         back.needsUpdate()
         r.renderBufferDirectFull(mut p, camera, scene, geometry, back, object, item.group)
-        let front = back.clone()
+        let front = copyMaterial(back)
         front.side = three.constants.FrontSide
         front.needsUpdate()
         r.renderBufferDirectFull(mut p, camera, scene, geometry, front, object, item.group)
@@ -2660,7 +2702,7 @@ pub fn WebGLRenderer.renderBufferDirectFull(
     camera: view three.cameras.Camera,
     scene: view three.scenes.Scene,
     geometry: view three.core.BufferGeometry,
-    material: three.materials.Material,
+    material: view three.materials.Material,
     object: view three.core.Object3D,
     group: Option<three.core.GeometryGroup>
 ) needs { three.gl.Gl, three.webgl.TexGl } {
@@ -3550,6 +3592,11 @@ priv fn buildLightPayload(ls: view three.webgl.LightState, mut payload: Vec<thre
 
 /// Refresh the cached light-uniform payload if the light state values changed.
 priv fn ensureLightPayload(mut p: WebGLPipeline) {
+    // Fast path: no light-state value written since the payload was last validated.
+    let lv = p.lights.state.valueVersion
+    if p.lightUniformSnapVersion == lv && p.lightUniformPayload.len() == 16u64 {
+        return
+    }
     let mutCur = std.mem.take(mut p.lightUniformSnapCur)
     fillLightSnapshot(p.lights.state, mut mutCur)
     let prev = std.mem.take(mut p.lightUniformSnapPrev)
@@ -3567,6 +3614,7 @@ priv fn ensureLightPayload(mut p: WebGLPipeline) {
     // reuse the two snapshot buffers (prev := cur, cur := old prev)
     p.lightUniformSnapPrev = mutCur
     p.lightUniformSnapCur = prev
+    p.lightUniformSnapVersion = lv
 }
 
 /// Upload the `WebGLLights.state` values (three.js `getProgram` assigns them to the
@@ -3930,7 +3978,7 @@ pub fn WebGLRenderer.setProgram(
     camera: view three.cameras.Camera,
     scene: view three.scenes.Scene,
     geometry: view three.core.BufferGeometry,
-    material: three.materials.Material,
+    material: view three.materials.Material,
     object: view three.core.Object3D,
     flags: ObjectFlags
 ) -> u64 needs { three.gl.Gl, three.webgl.TexGl } {
@@ -4154,7 +4202,7 @@ priv fn spCameraUniforms(
     r: WebGLRenderer,
     mut p: WebGLPipeline,
     camera: view three.cameras.Camera,
-    material: three.materials.Material,
+    material: view three.materials.Material,
     mut p_uniforms: three.webgl.WebGLUniforms,
     ctx: three.gl.GlContext
 ) needs { three.gl.Gl, three.webgl.TexGl } {
@@ -4338,7 +4386,7 @@ priv fn spUploadObjectUniforms(
 priv fn spRefreshMaterial(
     r: WebGLRenderer,
     mut p: WebGLPipeline,
-    material: three.materials.Material,
+    material: view three.materials.Material,
     scene: view three.scenes.Scene,
     camera: view three.cameras.Camera,
     mutMPi: Option<u64>,
@@ -4470,7 +4518,7 @@ priv fn spRefreshMaterial(
 @inline(never)
 priv fn spShaderUniformsNeedUpdate(
     mut p: WebGLPipeline,
-    material: three.materials.Material,
+    material: view three.materials.Material,
     si: u64,
     mut p_uniforms: three.webgl.WebGLUniforms,
     ctx: three.gl.GlContext
@@ -4617,7 +4665,9 @@ priv fn rbBatchedMultiDraw(
 /// JS `renderScene( currentRenderList, scene, camera, viewport )`.
 pub fn WebGLRenderer.renderScene(mut r: WebGLRenderer, mut p: WebGLPipeline, listIndex: u64, scene: view three.scenes.Scene, camera: view three.cameras.Camera, viewport: Option<three.math.Vector4>) needs { three.gl.Gl, three.webgl.TexGl } {
     if listIndex >= p.renderLists.items.len() { return }
-    let list = p.renderLists.items[listIndex].clone()
+    // Take the list out (no RenderList / bucket Vec clone); renderObjects borrows
+    // each bucket through a view, then the list goes back into the registry.
+    let list = std.mem.take(mut p.renderLists.items[listIndex])
     // currentRenderState.setupLightsView( camera )
     r.setupLightsView(mut p, camera)
     if r._clippingEnabled {
@@ -4632,9 +4682,10 @@ pub fn WebGLRenderer.renderScene(mut r: WebGLRenderer, mut p: WebGLPipeline, lis
         }
         .None => {}
     }
-    if list.opaque.len() > 0u64 { r.renderObjects(mut p, list.opaque.clone(), scene, camera) }
-    if list.transmissive.len() > 0u64 { r.renderObjects(mut p, list.transmissive.clone(), scene, camera) }
-    if list.transparent.len() > 0u64 { r.renderObjects(mut p, list.transparent.clone(), scene, camera) }
+    if list.opaque.len() > 0u64 { r.renderObjects(mut p, list.opaque, scene, camera) }
+    if list.transmissive.len() > 0u64 { r.renderObjects(mut p, list.transmissive, scene, camera) }
+    if list.transparent.len() > 0u64 { r.renderObjects(mut p, list.transparent, scene, camera) }
+    p.renderLists.items[listIndex] = list
     let caps = p.state.enabledCapabilities
     p.state.buffers.depth.setTest(mut caps, move r.gl, true)
     p.state.enabledCapabilities = caps
@@ -4704,7 +4755,7 @@ pub fn WebGLRenderer.renderTransmissionPass(
         clipping.setGlobalState(r.clippingPlanes, camera.matrixWorldInverse)
         p.clipping = clipping
     }
-    r.renderObjects(mut p, opaqueObjects.clone(), copyScene(scene), copyCamera(camera))
+    r.renderObjects(mut p, opaqueObjects, copyScene(scene), copyCamera(camera))
     match p.renderTargetViewIndex(mutTarget.target.width.to_u64()) {
         .Some(i) => {
             let textures = p.textures
@@ -6502,6 +6553,7 @@ pub fn applyShadowMapTextureToLights(
         p.lights.state.pointShadowMatrix[index] = st.matrix
         p.lights.state.pointShadow[index] = su
     }
+    p.lights.state.valueVersion += 1u64
 }
 
 /// JS `shadowMap.render( shadowsArray, scene, camera )` frame-path entry.
@@ -7314,17 +7366,14 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
     r._localClippingEnabled = r.localClippingEnabled
     r._clippingEnabled = p.clipping.init(r.clippingPlanes, r._localClippingEnabled)
     let listIdx = p.renderLists.get(scene.object.id, p.renderListStack.len())
-    let list = p.renderLists.items[listIdx].clone()
-    list.init()
-    p.renderLists.items[listIdx] = list
+    // Reset the stored list in place (no RenderList / bucket Vec clone per frame).
+    p.renderLists.items[listIdx].init()
     p.renderListStack.push(listIdx)
     p.currentRenderList = .Some(listIdx)
 
     p.info.render.frame += 1u64
     r.projectObject(mut p, scene.object, camera, 0u64, r.sortObjects)
-    let finished = p.renderLists.items[listIdx].clone()
-    finished.finish()
-    p.renderLists.items[listIdx] = finished
+    p.renderLists.items[listIdx].finish()
     if r.sortObjects { r.sortRenderList(mut p) }
 
     p._renderBackground = true
@@ -7356,12 +7405,18 @@ pub fn WebGLRenderer.renderPipeline(mut r: WebGLRenderer, mut p: WebGLPipeline, 
     }
     let skipSceneRender = mutSkipSceneRender
     if !skipSceneRender {
-        let cur = p.renderLists.items[listIdx].clone()
-        let opaqueObjects = cur.opaque.clone()
-        let transmissiveObjects = cur.transmissive.clone()
+        // Only touch the bucket lists when there is a transmission pass to feed
+        // (take the list out, clone the two buckets it consumes, put it back).
+        let mutOpaque: Vec<three.webgl.RenderItem> = Vec.new()
+        let mutTransmissive: Vec<three.webgl.RenderItem> = Vec.new()
+        let hasTransmissive = p.renderLists.items[listIdx].transmissive.len() > 0u64
+        if hasTransmissive {
+            mutOpaque = p.renderLists.items[listIdx].opaque.clone()
+            mutTransmissive = p.renderLists.items[listIdx].transmissive.clone()
+        }
         r.setupLights(mut p)
-        if transmissiveObjects.len() > 0u64 {
-            r.renderTransmissionPass(mut p, opaqueObjects.clone(), transmissiveObjects.clone(), copyScene(scene), copyCamera(camera))
+        if hasTransmissive {
+            r.renderTransmissionPass(mut p, mutOpaque, mutTransmissive, copyScene(scene), copyCamera(camera))
         }
         if p._renderBackground {
             let bgCamCopy = copyCamera(camera)

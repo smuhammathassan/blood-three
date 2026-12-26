@@ -69,12 +69,16 @@ pub const U_GL_ACTIVE_UNIFORMS: i32 = 0x8B86
 
 // Empty-texture handle singletons (three.js `emptyTexture`, `emptyShadowTexture`,
 // `emptyCubeShadowTexture`, `emptyArrayTexture`, `empty3dTexture`, `emptyCubeTexture`).
+/// The non-2D empty-texture handles use a high synthetic range (top byte 0xE0,
+/// like `DFG_LUT_TEXTURE_ID`) so they never collide with real texture ids (which
+/// start at 1), and unregistered sentinels resolve to "bind 0" in
+/// `replayTextureUnits` instead of binding some unrelated real texture.
 pub const EMPTY_TEXTURE: u64 = 0u64
-pub const EMPTY_SHADOW_TEXTURE: u64 = 1u64
-pub const EMPTY_CUBE_SHADOW_TEXTURE: u64 = 2u64
-pub const EMPTY_ARRAY_TEXTURE: u64 = 3u64
-pub const EMPTY_3D_TEXTURE: u64 = 4u64
-pub const EMPTY_CUBE_TEXTURE: u64 = 5u64
+pub const EMPTY_SHADOW_TEXTURE: u64 = 0xE000000000000001u64
+pub const EMPTY_CUBE_SHADOW_TEXTURE: u64 = 0xE000000000000002u64
+pub const EMPTY_ARRAY_TEXTURE: u64 = 0xE000000000000003u64
+pub const EMPTY_3D_TEXTURE: u64 = 0xE000000000000004u64
+pub const EMPTY_CUBE_TEXTURE: u64 = 0xE000000000000005u64
 
 /// Kind tag of a `UniformInput`.
 @derive(Eq, Copy)
@@ -136,6 +140,15 @@ pub fn UniformInput.vec3_fixed(x: f64, y: f64, z: f64) -> UniformInput {
     mutFixed[0] = x
     mutFixed[1] = y
     mutFixed[2] = z
+    return UniformInput { kind: .F64Vec, fixed: mutFixed, has_fixed: true }
+}
+/// Allocation-free `vec4` input (stack `[f64; 16]` payload).
+pub fn UniformInput.vec4_fixed(x: f64, y: f64, z: f64, w: f64) -> UniformInput {
+    let mutFixed: [f64; 16] = [0.0; 16]
+    mutFixed[0] = x
+    mutFixed[1] = y
+    mutFixed[2] = z
+    mutFixed[3] = w
     return UniformInput { kind: .F64Vec, fixed: mutFixed, has_fixed: true }
 }
 /// Allocation-free `mat3` input.
@@ -455,6 +468,10 @@ pub struct UniformNode {
     pub setter: UniformSetter = .None
     pub seq: Vec<UniformNode> = Vec.new()
     pub map: std.Map<str, u64> = std.Map.new()
+    /// Cached dotted/bracketed lookup name for a child of a structured uniform
+    /// (`prefix.name` / `prefix[index]`), so repeated uploads do not rebuild it.
+    pub full_name: str = ""
+    pub full_prefix: str = ""
 }
 
 pub fn UniformNode.single(id: str, type_: i32, size: u64, addr: u64) -> UniformNode {
@@ -1608,19 +1625,34 @@ priv fn is_uniform_index(s: str) -> bool {
 /// Nodes are moved out of their container and put back (no `UniformNode` clone);
 /// flat lookups borrow the value through `get_view` and skip the name join when
 /// there is no prefix.
+/// Full lookup name of a structured-uniform child (`prefix.name` / `prefix[i]`),
+/// cached on the node after the first upload (no string rebuild per refresh).
+priv fn nodeFullName(mut node: UniformNode, prefix: str) -> str {
+    if node.full_name != "" && node.full_prefix == prefix {
+        return node.full_name.clone()
+    }
+    let full = if is_uniform_index(node.id) {
+        "${prefix}[${node.id}]"
+    } else {
+        "${prefix}.${node.id}"
+    }
+    node.full_name = full.clone()
+    node.full_prefix = prefix.clone()
+    return full
+}
+
 priv fn uploadNode(move ctx: three.gl.GlContext, mut node: UniformNode, prefix: str, values: std.Map<str, three.core.Uniform>, mut textures: TextureUnits) needs { three.gl.Gl } {
     if node.kind == 2 {
         let full = if prefix == "" {
             node.id.clone()
-        } else if is_uniform_index(node.id) {
-            "${prefix}[${node.id}]"
         } else {
-            "${prefix}.${node.id}"
+            nodeFullName(mut node, prefix)
         }
         let n = node.seq.len()
         for i in 0..n {
             let child = std.mem.take(mut node.seq[i])
-            uploadNode(move ctx, mut child, full.clone(), values, mut textures)
+            let childPrefix = full.clone()
+            uploadNode(move ctx, mut child, childPrefix, values, mut textures)
             node.seq[i] = move child
         }
         return
@@ -1628,30 +1660,62 @@ priv fn uploadNode(move ctx: three.gl.GlContext, mut node: UniformNode, prefix: 
     if prefix == "" {
         match values.get_view(node.id) {
             .Some(v) => {
-                let input = UniformInput.from_uniform(v)
-                // The node's cache is not persisted across uploads (same observable
-                // GL recording as the previous clone-per-upload path): clear it so
-                // the setter always issues the upload.
                 node.cache.clear()
-                node.setValue(move ctx, input, mut textures)
+                uploadUniformView(mut node, move ctx, v, mut textures)
             }
             .None => {}
         }
         return
     }
-    let full = if is_uniform_index(node.id) {
-        "${prefix}[${node.id}]"
-    } else {
-        "${prefix}.${node.id}"
-    }
+    let full = nodeFullName(mut node, prefix)
     match values.get_view(full) {
         .Some(v) => {
-            let input = UniformInput.from_uniform(v)
             node.cache.clear()
-            node.setValue(move ctx, input, mut textures)
+            uploadUniformView(mut node, move ctx, v, mut textures)
         }
         .None => {}
     }
+}
+
+/// Upload one `three.core.Uniform` value to `node` without allocating: scalars,
+/// vectors of length 1..4 and 3x3/4x4 matrices go through the stack-fixed
+/// `UniformInput` constructors (no `Vec` clone per uniform per refresh); larger
+/// arrays keep the owned `from_uniform` conversion.
+priv fn uploadUniformView(mut node: UniformNode, move ctx: three.gl.GlContext, v: view three.core.Uniform, mut textures: TextureUnits) needs { three.gl.Gl } {
+    let input = match v.value {
+        .F64(x) => UniformInput.f64(x)
+        .I64(x) => UniformInput.i64(x)
+        .Bool(b) => UniformInput.bool(b)
+        .Str(_) => UniformInput.missing()
+        .F64Vec(xs) => {
+            let n = xs.len()
+            if n == 1u64 {
+                UniformInput.f64(xs[0])
+            } else if n == 2u64 {
+                UniformInput.vec2_fixed(xs[0], xs[1])
+            } else if n == 3u64 {
+                UniformInput.vec3_fixed(xs[0], xs[1], xs[2])
+            } else if n == 4u64 {
+                UniformInput.vec4_fixed(xs[0], xs[1], xs[2], xs[3])
+            } else if n == 9u64 {
+                let m: [f64; 9] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8]]
+                UniformInput.mat3_fixed(m)
+            } else if n == 16u64 {
+                let m: [f64; 16] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]]
+                UniformInput.mat4_fixed(m)
+            } else {
+                let out = Vec.new<f64>()
+                for i in 0..n { out.push(xs[i]) }
+                UniformInput.vec(move out)
+            }
+        }
+        .I64Vec(xs) => {
+            let out = Vec.new<i64>()
+            for i in 0..xs.len() { out.push(xs[i]) }
+            UniformInput.ivec(move out)
+        }
+    }
+    node.setValueView(move ctx, input, mut textures)
 }
 
 /// `WebGLUniforms.upload( gl, seq, values, textures )`.
