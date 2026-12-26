@@ -92,11 +92,6 @@ pub struct WGSLNodeGraph {
     pub cache_pending: std.Map<str, bool> = std.Map.new<str, bool>()
     /// Current graphBuildNode recursion depth (diagnostic guard).
     pub rec_depth: u64 = 0u64
-    /// Hoisted assignment statements: node id -> target snippet. WGSL has no
-    /// assignment-as-expression, so an `AssignNode` built in expression context emits
-    /// `<target> = <source>;` as a flow line and evaluates to the target; memoized so a
-    /// chained target (`addAssign` on a previous assignment) emits its statement once.
-    pub assign_cache: std.Map<u64, str> = std.Map.new<u64, str>()
     /// Per-node inferred TSL type cache (avoids exponential DAG re-inference).
     pub type_cache: std.Map<u64, str> = std.Map.new<u64, str>()
     /// Structural node-key cache by node id (top-level keys). `node.id` is not guaranteed
@@ -166,7 +161,6 @@ fn graphBeginStage(mut g: WGSLNodeGraph, stage: str) {
     g.stage_attributes = Vec.new()
     g.stage_codes = Vec.new()
     g.declared = std.Map.new<str, bool>()
-    g.assign_cache = std.Map.new<u64, str>()
     g.nodeBuilder.shader_stage = stage.clone()
 }
 
@@ -489,18 +483,19 @@ fn graphKeyAppend(mut out: str, n: three.nodes.Node, depth: u64) {
             out.push("code:")
             out.push(code)
         },
-        .FunctionCall { code, parameters, named_keys, named_values, .. } => {
+        .FunctionCall { data } => {
+            let d = data.view()
             out.push("fn:")
-            out.push(code)
+            out.push(d.code)
             out.push("(")
-            for i in 0..parameters.len() {
-                graphKeyAppend(mut out, parameters[i], depth + 1u64)
+            for i in 0..d.parameters.len() {
+                graphKeyAppend(mut out, d.parameters[i], depth + 1u64)
                 out.push(",")
             }
-            for i in 0..named_values.len() {
-                out.push(named_keys[i])
+            for i in 0..d.named_values.len() {
+                out.push(d.named_keys[i])
                 out.push("=")
-                graphKeyAppend(mut out, named_values[i], depth + 1u64)
+                graphKeyAppend(mut out, d.named_values[i], depth + 1u64)
                 out.push(",")
             }
             out.push(")")
@@ -570,13 +565,14 @@ fn graphKeyAppend(mut out: str, n: three.nodes.Node, depth: u64) {
             out.push(":")
             graphKeyAppendBool(mut out, instanced)
         },
-        .UniformArray { element_type, buffer_count, .. } => {
+        .UniformArray { data } => {
+            let d = data.view()
             out.push("uarr:")
             out.push(n.name)
             out.push(":")
-            out.push(element_type)
+            out.push(d.element_type)
             out.push(":")
-            out.push_u64(buffer_count)
+            out.push_u64(d.buffer_count)
         },
         .Buffer { buffer_type, buffer_count, .. } => {
             out.push("buf:")
@@ -915,9 +911,10 @@ fn graphCountUsageChildren(mut g: WGSLNodeGraph, n: three.nodes.Node, stage: str
             graphCountUsage(mut g, textureNode, stage)
             match levelNode { .Some(x) => graphCountUsage(mut g, x, stage), .None => {} }
         },
-        .FunctionCall { parameters, named_values, .. } => {
-            for v in parameters { graphCountUsage(mut g, v, stage) }
-            for v in named_values { graphCountUsage(mut g, v, stage) }
+        .FunctionCall { data } => {
+            let d = data.view()
+            for v in d.parameters { graphCountUsage(mut g, v, stage) }
+            for v in d.named_values { graphCountUsage(mut g, v, stage) }
         },
         .StorageTexture { uvNode, storeNode, .. } => {
             match uvNode { .Some(x) => graphCountUsage(mut g, x, stage), .None => {} }
@@ -1285,8 +1282,9 @@ fn graphBuildNodeInner(mut g: WGSLNodeGraph, n: three.nodes.Node, type_name: str
         .Parameter => {
             return g.builder.format(n.name.clone(), type_name, output)
         },
-        .UniformArray { element_type, buffer_count, buffer_type, value, .. } => {
-            return graphBuildUniformArray(mut g, n, element_type, buffer_count, buffer_type, value, output)
+        .UniformArray { data } => {
+            let d = data.view()
+            return graphBuildUniformArray(mut g, n, d.element_type.clone(), d.buffer_count, d.buffer_type.clone(), d.value.clone(), output)
         },
         .Buffer { buffer_type, buffer_count, .. } => {
             return graphBuildBuffer(mut g, n, buffer_type, buffer_count, output)
@@ -1370,8 +1368,9 @@ fn graphBuildNodeInner(mut g: WGSLNodeGraph, n: three.nodes.Node, type_name: str
         .Code { code, includes, language } => {
             return graphBuildCode(mut g, n, code, includes, language, output)
         },
-        .FunctionCall { code, includes, language, pure, parameters, uses_named, named_keys, named_values, ret_type } => {
-            return graphBuildFunctionCall(mut g, n, code, includes, language, pure, parameters, uses_named, named_keys, named_values, output)
+        .FunctionCall { data } => {
+            let d = data.view()
+            return graphBuildFunctionCall(mut g, n, d.code.clone(), d.includes.clone(), d.language.clone(), d.pure, d.parameters.clone(), d.uses_named, d.named_keys.clone(), d.named_values.clone(), output)
         },
         // --- data nodes ---
         .StructType { .. } => {
@@ -1791,22 +1790,13 @@ fn graphBuildVar(mut g: WGSLNodeGraph, n: three.nodes.Node, child: three.nodes.N
 /// expression evaluates to the target (`target = source; ... target ...`). This mirrors
 /// three.js's `.assign()` (StackNode statement + reference to the target variable) and
 /// keeps the nested accumulator chains (`x.assign(a).addAssign(b).mulAssign(c)`) linear:
-/// each `AssignNode` emits one statement, memoized by node id, and later references
-/// (including a later `AssignNode` whose target is the earlier one) reuse the target.
+/// each `AssignNode` emits one statement per occurrence (three.js AssignNode is not
+/// cacheable; repeated builds of the same node id must emit each assignment).
 /// When swizzle assignment is unavailable (WGSL backend) and the target is a reordered
 /// multi-component split (`v.zy = rhs`), the source is stored in a temporary and each
 /// target component is assigned separately (AssignNode.blood split-assign rule).
 fn graphBuildAssign(mut g: WGSLNodeGraph, n: three.nodes.Node, target: three.nodes.Node, source: three.nodes.Node, output: str) -> str {
     let target_type = graphNodeType(mut g, target)
-    let id = n.id
-    if id != 0u64 {
-        match g.assign_cache.lookup(id) {
-            .Some(cached) => {
-                if cached != "" { return g.builder.format(cached, target_type, output) }
-            },
-            .None => {}
-        }
-    }
     let needs_split = three.nodes.assign_target_needs_split_assign(target, g.nodeBuilder)
     if needs_split == true {
         // Assignment targets must be built as references, never bound to a cached `let`.
@@ -1839,7 +1829,6 @@ fn graphBuildAssign(mut g: WGSLNodeGraph, n: three.nodes.Node, target: three.nod
             },
             _ => {}
         }
-        if id != 0u64 { g.assign_cache.insert(id, target_snippet.clone()) }
         return g.builder.format(target_snippet, target_type, output)
     }
     // Assignment targets must be built as references, never bound to a cached `let`
@@ -1849,7 +1838,6 @@ fn graphBuildAssign(mut g: WGSLNodeGraph, n: three.nodes.Node, target: three.nod
     g.no_cache_depth -= 1u64
     let source_snippet = graphBuildNode(mut g, source, target_type.clone())
     graphLine(mut g, "${target_snippet} = ${source_snippet}")
-    if id != 0u64 { g.assign_cache.insert(id, target_snippet.clone()) }
     return g.builder.format(target_snippet, target_type, output)
 }
 
@@ -2530,7 +2518,7 @@ fn graphBuildConvertNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str)
 fn graphBuildMaterialReferenceNode(mut g: WGSLNodeGraph, n: three.nodes.Node, output: str) -> str {
     match n.kind {
         .MaterialReference { property, input_type, material } => {
-            let r = three.nodes.MaterialReferenceNode.new(property, input_type, material)
+            let r = three.nodes.MaterialReferenceNode.new(property, input_type, three.nodes.tsl_unbox_material_opt(material))
             let u = r.setup(g.nodeBuilder)
             return graphBuildNode(mut g, u, output)
         },
