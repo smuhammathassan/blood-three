@@ -3501,19 +3501,46 @@ Lambert/Basic unmapped).
 
 | material | shadows off: frame_total min (med) | raster | vs Basic | shadows on: frame_total min (med) | raster | vs Basic |
 |---|---:|---:|---:|---:|---:|---:|
-| MeshBasicMaterial | 2.50 (3.10) ms | 2.18 | 1.00x | 2.86 (3.60) ms | 2.34 | 1.00x |
-| MeshLambertMaterial | 2.98 (3.67) ms | 2.60 | 1.19x | 5.10 (6.48) ms | 4.50 | 1.92x |
-| MeshStandardMaterial | 3.56 (4.61) ms | 3.21 | 1.47x | 5.59 (8.45) ms | 4.99 | 2.13x |
-| MeshPhysicalMaterial (clearcoat) | 3.82 (4.82) ms | 3.46 | 1.59x | 5.75 (7.48) ms | 5.21 | 2.23x |
+| MeshBasicMaterial | 2.24 (2.98) ms | 1.94 | 1.00x | 2.74 (3.44) ms | 2.29 | 1.00x |
+| MeshLambertMaterial | 2.92 (3.66) ms | 2.52 | 1.30x | 5.46 (6.24) ms | 4.84 | 2.11x |
+| MeshStandardMaterial | 3.73 (7.04) ms | 3.37 | 1.74x | 7.32 (11.49) ms | 6.72 | 2.93x |
+| MeshPhysicalMaterial (clearcoat) | 4.19 (5.78) ms | 3.84 | 1.98x | 6.87 (8.39) ms | 6.27 | 2.74x |
 
-- **Raster cost multiplier on llvmpipe: Basic 1.0x, Lambert 1.2x, Standard 1.5x,
-  Physical 1.6x without shadows; with shadows on: 1.0x / 1.9x / 2.1x / 2.2x** (front-end
-  is 0.32–0.60 ms in all of them). Material choice is the biggest single lever when
-  shadows are on: Basic 2.86 ms vs Physical 5.75 ms = **2.0x**.
-- Note: `mat_basic` and `mat_lambert` produced the **same checksum 45444492** (off and
-  on), while the baseline mixed scene's checksum is unchanged from Round 25 — flag for
-  the material-path owner to confirm the Lambert program is actually shading the
-  sweep materials (not a perf issue; do not rely on that checksum).
+- **Raster cost multiplier on llvmpipe: Basic 1.0x, Lambert 1.3x, Standard 1.7x,
+  Physical 2.0x without shadows; with shadows on: 1.0x / 2.1x / 2.9x / 2.7x** (front-end
+  is 0.30–0.62 ms in all of them). Material choice is the biggest single lever when
+  shadows are on: Basic 2.74 ms vs Standard 7.32 ms = **2.7x**.
+- Checksums (identical in all 7 runs): Basic `66441159` off / `66441159` on (unlit, so
+  shadows do not change it); Lambert `54513426` off / `54262855` on (receives the
+  shadow map); Standard `55199559` / `55007056`; Physical `54844135` / `54664068`.
+- **Correction note (w222, post-Round 26):** the table above replaces the original
+  Round 26 sweep, whose `mat_basic` and `mat_lambert` both read checksum `45444492`.
+  That was **not** a Lambert/Program bug: `make_texture` built the map as
+  `dt.texture.clone()` and never called `needsUpdate()`. three.js `Texture.clone()` is
+  `new Texture().copy(this)` and `copy()` bumps `version` (0 → 1), so the clone
+  uploads on first use; Blood's derived `clone()` keeps `version == 0`, and
+  `WebGLTextures.setTexture2D(View)` only uploads when `version > 0` (the same gate
+  as three.js). So every `map` in the bench sampled black: all 47 892 lit pixels of
+  `mat_basic` and `mat_lambert` were exactly `(0,0,0)` (Standard/Physical only showed
+  their emissive `(3,2,5)`), hence the identical checksum. The Lambert program was
+  compiled and bound correctly (`lambert,...` cache key, 1 program, `MaterialParams`
+  kind `Lambert`, 12 `MeshLambertMaterial`s registered) — the sweep materials were
+  never swapped to Basic. Fix: `t.needsUpdate()` after the clone in
+  `bench/raster_bench.blood::make_texture`. With the map actually uploaded, Lambert
+  differs from Basic off and on and its shadow-on frame time rises as expected.
+  Same correction applies to the Round 26 baseline numbers used for the intro and
+  the other tables: re-measured 640x360 baseline = **3.71 (4.94) ms off / checksum
+  `71072807`**, **5.94 (10.98) ms on 512 / checksum `70669021`** (fe 0.46 / 0.73,
+  raster 3.25 / 5.21 ms; was 3.36 / 6.71 ms with checksums `68563815` / `68266204`).
+  The other Round 26 tables (instanced, merged, resolution, shadows, env tuning) were
+  measured with the same black map and are **not** re-measured here; treat them as
+  relative/indicative until re-run on the fixed bench. Note `bench/render_cpu_frame_bench.blood`,
+  `render_orbit_bench.blood` and `fullframe_bench.blood` share the same
+  `dt.texture.clone()` pattern and are expected to have the same black-map issue
+  (and `render_cpu_frame_bench` still prints the old `68563815`-family checksums).
+  Longer-term port fix (not done here, outside bench scope): give `Texture` a
+  three.js-faithful `clone()` (`new + to_copy`, which bumps `version` and deep-copies
+  the source) instead of the compiler-derived shallow copy.
 
 ### 3. Resolution scaling (baseline, shadows off) and 1080p extrapolation
 

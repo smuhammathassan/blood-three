@@ -347,18 +347,31 @@ llvmpipe raster is ~85–90 % of a real frame after Round 23B, so the remaining
 levers are raster levers. `bench/run.sh raster` renders the same 300-mesh scene as
 baseline / instanced / merged / material sweep / resolution sweep / shadow sweep;
 full tables in `bench/RESULTS.md` Round 26. Baseline = 300 Mesh, mixed materials,
-shadows off = **3.36 ms** frame_total (min over 7 processes).
+shadows off = **3.71 ms** frame_total (min over 7 processes; corrected — see note
+below and `bench/RESULTS.md` Round 26 §2 correction note).
 
 | lever | measured effect (frame_total min) | notes |
 |---|---|---|
-| **Shadows off** (or Basic receivers) | 6.71 → 3.36 ms (**2.0x**) | +2.04 ms is the PCF receive shader even with 0 casters; the 100-caster shadow-map pass is only ~1.1 ms; map 256→512 flat, 512→1024 +1.0 ms |
-| **Simpler materials** (Physical → Basic) | off 3.82 → 2.50 ms (**1.53x**); on 5.75 → 2.86 ms (**2.01x**) | raster multipliers off: Basic 1.0x, Lambert 1.2x, Standard 1.5x, Physical 1.6x; with shadows: 1.0x / 1.9x / 2.1x / 2.2x |
+| **Shadows off** (or Basic receivers) | 5.94 → 3.71 ms (**1.6x**, baseline 512 map) | +2.04 ms is the PCF receive shader even with 0 casters (pre-correction figure); the 100-caster shadow-map pass is only ~1.1 ms; map 256→512 flat, 512→1024 +1.0 ms |
+| **Simpler materials** (Standard/Physical → Basic) | off 4.19 → 2.24 ms (**1.87x**); on 7.32 → 2.74 ms (**2.67x**) | raster multipliers off: Basic 1.0x, Lambert 1.3x, Standard 1.7x, Physical 2.0x; with shadows: 1.0x / 2.1x / 2.9x / 2.7x; Basic 2.74 ms on vs Standard 7.32 ms = 2.7x |
 | **Resolution** | 1280x720 → 640x360 **2.0x** (6.78 → 3.36); 640x360 → 256x256 1.19x | raster ≈ 1.7 ms + 4.7 ns per output pixel (shadows off); 1080p ≈ **12 ms off / ~15 ms on** (extrapolated) |
 | **InstancedMesh** (1 draw per geometry×material bucket) | off 3.36 → 2.88 ms (**1.17x**); on 6.71 → 5.62 ms (**1.19x**) | 300 → 8 draws, front-end 0.55 → 0.08 ms (7.3x); use for repeated geometry+material |
 | **Merged static geometry** (`mergeGeometries`) | raster 2.81 → 2.46 ms off, 5.96 → 5.24 ms on; **net loss today** (4.47 off / 7.09 on) | front-end 2.0 ms: the pipeline deep-copies each unique large geometry once per frame (`updateObjectGeometryById`) — needs a src fix (w213); prefer InstancedMesh until then |
 | **`LP_NUM_THREADS` 1 → 8** | **2.35x** (9.15 → 3.89 off; 14.75 → 6.27 on) | 2 threads 1.6x, 4 threads 2.0x; use `$(nproc)`, cap 8–16 |
 | **Fewer shadow casters** (100 → 34 → 0) | 6.71 → 5.83 → 5.46 ms (1.15x / 1.23x) | shadow-map pass is a small part of the shadow cost |
 | **Warm shader cache** | frame 1 379–709 ms → 35–74 ms (**~10x** first frame) | steady frames unchanged; keep `MESA_SHADER_CACHE_DIR` persistent |
+
+**Correction (post-Round 26):** the original material-sweep table had Basic and
+Lambert at the same checksum (`45444492`) because the bench's `map` texture was
+never uploaded (`dt.texture.clone()` without `needsUpdate()`; Blood's derived
+`clone()` leaves `version == 0`, so `WebGLTextures.setTexture2D` skips the upload
+and every mapped pixel rendered black). Fixed in `bench/raster_bench.blood`; the
+material row and baseline above are the corrected 7-process measurements. The
+material lever is now **larger** (Physical 1.9x off / 2.5x on vs Basic; Standard
+2.7x on) and the shadow lever on the baseline is smaller (1.6x vs 2.0x); ranking
+(shadows off / simpler materials first, then resolution, InstancedMesh) is
+unchanged. The instanced/merged/resolution/shadow rows are still the
+pre-correction numbers (same black map) and only indicative until re-run.
 
 Env knobs checked on Mesa 26.3.3 Homebrew (`strings libgallium-26.3.3.dylib`):
 `LP_TILE_SIZE` **does not exist**; `GALLIUM_DRIVER=llvmpipe` (or
