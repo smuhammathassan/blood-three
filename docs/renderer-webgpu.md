@@ -600,6 +600,32 @@ What actually remains:
 
 ## Renderer wiring (`WebGPURenderer`)
 
+**Round 28 updates (Sweep v7 clean — webgpu 276/276, webgpu/nodes 103/103, common 188/188):**
+- **Render bundles wired end-to-end**: `Renderer._renderBundle` now falls back to
+  `WebGPUBackend.{beginBundle, finishBundle, addBundleByContextId}` when hooks are
+  absent and `p.hasWebGPU == true`, and `RendererPipeline.{registerBundleRef,
+  projectBundles}` lets `Renderer.render()` record a `GPURenderBundle` on Frame 1
+  and replay it via `executeBundles` with zero re-recorded draws on cached frames
+  (rebuilding on `bundleGroupVersion` bump).
+- **Cached WebGPU frame fast path**: `RenderContexts` default-canvas fast cache,
+  `RenderLists.take`/`put_move` swap, `Lighting` `pop()` + in-place `setLights`,
+  `WebGPUBackend.{beginRenderView, finishRenderView, drawDrawable}` + zero-alloc
+  single-canvas pass descriptor + `resetWebGPUSets` capacity reuse cut
+  `WebGPUFrame render (cached)` **3.42 → 1.25 µs** (1.12 µs `--lto=thin`), allocs
+  **27.7 → 5.78** (−79%), bytes **3 361 → 1 659 B** (−51%), checksum `1020` unchanged.
+- **WGSL/Nodes (Phase C part 2 + AUDIT-61 P2-3/4/5)**: boxed `NodeValue.Mat3`/`Mat4`
+  and `NodeData.output_node`, context-scoped `expr_cache` + per-context usage counting,
+  iterative `graphCollectVaryingNodes` with depth cap 200, `.Property { varying: true }`
+  vertex tracking, `get_texture_level_node`/`force_uv_context`/`ToonLightingModel`
+  `gradientMap` support, and `NodeBuilder.optimize_tsl_cse` cut WGSL build times
+  **2.0–2.7×** and bytes **25–39%** with all WGSL checksums unchanged.
+- **Remaining blocker for real GPU-driven execution**: Blood-side APIs for indirect
+  draws (`drawIndirect`/`drawIndexedIndirect`/`dispatchWorkgroupsIndirect`), render
+  bundles, and merged dirty-range buffer updates (`updateAttribute`) are ported, but
+  real GPU execution / GPU frustum culling / persistent mapped GPU buffers remain
+  blocked on a native WebGPU C FFI (`wgpu-native` / Dawn) or browser JS `wgpu_*` host
+  bridge (currently mock-device only).
+
 `WebGPURenderer.new(parameters, ops)` picks `backendKind = "WebGPUBackend"`
 (or `"WebGLBackend"` with `forceWebGL`), sets `fallbackEnabled = !forceWebGL`,
 builds `StandardNodeLibrary.new()` and constructs `backendInstance` for the

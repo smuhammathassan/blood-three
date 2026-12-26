@@ -17,32 +17,26 @@ under `three/examples/jsm`, revision `0fe7e6b`).
 
 ## Status
 
-**FINAL: sweep v6 clean (0 failures, 0 refused) at HEAD `18a47c9`.**
+**FINAL: sweep v7 clean (0 failures, 0 refused) — Round 28 perf + fidelity waves.**
 
-Snapshot (**2026-12-26, HEAD `18a47c9`** — docs refresh round 8; waves w173–w260 have
-landed: Phase A f32 storage done, native headless EGL/llvmpipe GL backend + real CPU
-rendering measurements (Rounds 23–27), Phase C boxing (w209), `Texture.duplicate()`
-(w226), w227 VarNode token, **w230-a57fix** (audit-57 P1/P2 fixed), **w231-matcapuv**
-+ **w237-wgsluv** (matcap/context `get_uv_node` in GLSL and WGSL), **w238-geodispose**
-(GL buffer leak fixed), w236/w239/w240/w241 tests, **w243-a58fix** (audit-58 P2s),
-**w245-verify5** (full sweep v5 at `f034115`), **w246-a60fix** (audit-60 P1s fixed),
-**w248-a59fix** (audit-59 P1/P2), **w249-cityfix** (city generator parts F32),
-**w251-testroom** (RoomEnvironment f32 expectations), **w252-testcity** (city
-generator F32 contract test file, +10 blocks), **w254-testa59** (audit-59 regression
-tests +7 blocks; webgl 294), **w256-testwgslctx** (WGSL context/varying tests,
-webgpu/nodes 99), **w258-pmremfix** (renderer-owned texture copies carry
-`pmremVersion` — PMREM / background-blur regen fixed, `Pmrem` 17/17),
-**w259-vclipfix** (WGSL vertex varying auto-flow dedupe; matcap vertex assigns each
-varying once), **w260-verify6** (FINAL verified test sweep v6 at `18a47c9`).
-AUDIT-46…61 reports present (58 P2s fixed; 59 fixed by w248; 60 P1s fixed by w246;
-61 = PASS core, findings resolved by w256/w258/w259, remaining minor P2 notes).
-Re-run the commands below for current numbers):
+Snapshot (**2026-12-26, Round 28** — built on `18a47c9`/`ec969ee`; landed
+`DrawDescriptor` cache + material-id draw variant + WebGL orchestration/subsystem
+fast paths + `WebGLPrograms.releaseProgram` fix + post-upload CPU texture drop +
+Phase C part 2 boxed `NodeValue.Mat3`/`Mat4` & `NodeData.output_node` +
+`WGSLNodeGraph` fast paths & AUDIT-61 P2-3/4/5 fixes + `ToonLightingModel`
+`gradientMap` / `TextureNode` non-`vec4` / `optimize_tsl_cse` + WebGPU render bundle
+wiring & cached-frame fast path + opt-in `--lto=thin` in `bench/run.sh` /
+`tools/render_vps.sh`; full sweep v7 clean across all 56 areas + `demo` + `gl` +
+top-level 3 files, 0 failed / 0 refused / 0 skipped). Historical wave log w173–w260
+preserved in `docs/PORT_DEBT.md` and `docs/PORTING.md`. Re-run the commands below
+for current numbers:
 
-- **1,123** source `.blood` files and **909** `*_tests.blood` files = **2,032** files
-- **440,994 lines** total (**310,654** source + **130,340** tests), **4,850**
-  `test "..." { }` blocks, 0 empty files (at `7d97eed`: 2,032 files / 440,558 lines /
-  4,843 blocks; at `4e72a93`: 2,031 files / 438,718 lines / 4,817 blocks; at
-  `545372a`: 437,513 lines / 4,803 blocks)
+- **1,123** source `.blood` files and **911** `*_tests.blood` files = **2,034** files
+- **445,717 lines** total (**313,074** source + **132,643** tests), **4,889**
+  `test "..." { }` blocks, 0 empty files (at `18a47c9`: 2,032 files / 440,994 lines /
+  4,850 blocks; +2 new test files `WebGLDrawDescriptor_tests.blood` (14) and
+  `WebGLTextureDrop_tests.blood` (5) + 20 strengthened test blocks authored by an
+  independent test agent)
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.
   `Addons.blood` and its test; **378** test files / **2,048** blocks / **166,661**
@@ -52,36 +46,18 @@ Re-run the commands below for current numbers):
   + `gl_stub.c` + the native EGL/llvmpipe backend (`gl_backend.c`, `gl_egl_*.c/.inc/.h`),
   and the three WebGPU Blood-only helpers `src/renderers/webgpu/WebGPUFrame.blood`,
   `WebGPUMockDevice.blood`, `nodes/WGSLNodeGraph.blood`
-- **Tests** — **verified sweep v6** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
-  w260, HEAD `18a47c9`): 1,051 row-files / **906 distinct test files**,
-  **5,753 picked / 5,059 executed / 5,753 passed / 0 failed / 0 refused / 0 skipped**
-  (694 cached; `picked = passed + failed + refused + skipped`). All 23 EGL tests
-  (`GlEgl_tests` 6 + `GlEglBackend_tests` 17) ran fresh on real Mesa EGL. Delta vs
-  sweep v5 (`f034115`, 5,689 picked / 5,686 passed / 3 failed): +64 picked, +74
-  executed, +67 passed, −3 failed; changed areas: materials 115→**116**,
-  materials/nodes 77→**78**, renderers 989→**1,009** (webgl 290→**294**,
-  webgpu 259→**272**, webgpu/nodes 86→**99**), nodes 553→**555**, environments
-  7+1 failed→**8** passed (w251), generators 36 (2 failed)→**46** passed (w249 +
-  w252). The 3 sweep-v5 failures were fixed by w249-cityfix / w251-testroom; the 2
-  stale `Pmrem` tests were fixed by **w258-pmremfix** (`Pmrem` 17/17); the w246
-  duplicate-vertex-varying defect (audit-61 P2-1) was fixed by **w259-vclipfix**;
-  **w256-testwgslctx** added the WGSL context/varying tests (webgpu/nodes 99/99).
-  Per-area blocks at `18a47c9`: renderers recursive **1,009** (webgl 294, common
-  183, webgpu 272, webgpu/nodes 99), nodes **555**, materials **116**,
-  materials/nodes **78**, tsl **480**, postprocessing **105**, generators **46**,
-  jsm total **2,048**; tree has 909 test files / 4,850 blocks (block counts
-  recomputed from the tree at `18a47c9`; +7 blocks / +436 lines since `7d97eed`
-  (w256 WGSL context/varying tests, webgpu/nodes 92→99, plus w258's `Pmrem` test
-  updates; +33 blocks / +2,276 lines since `4e72a93`).
-  New test files since sweep v4 (11 files, 98 blocks):
-  the F32 contract tests
-  (`GeometryF32Contract_tests` 6, `HelperF32Contract_tests` 7,
-  `AddonGeometryF32Contract_tests` 3), `TextureDuplicate_tests` (17),
-  `TextureDuplicateUpload_tests` (4), `ClippingContext_tests` (13), `GlEgl_tests` (6)
-  + `GlEglBackend_tests` (17) (real EGL), `WGSLAssignRegression_tests` (7),
-  `WebGPUBackend_descriptors_tests` (8) and `CityGeneratorF32Contract_tests` (10,
-  w252). Sweep v4 (`3c106ec`) and older w99/v2/v3 sweeps are kept in VERIFICATION.md
-  as historical record.
+- **Tests** — **verified sweep v7** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
+  Round 28): 1,053 row-files / **908 distinct test files** (plus explicit
+  `src/examples/demo` 8/8, `src/renderers/gl` 25/25, and top-level 3 files 15/15 =
+  all 911 test files), **5,809 picked / 5,809 passed / 0 failed / 0 refused / 0
+  skipped** (1,407 cached; `picked = passed + failed + refused + skipped`). All 23
+  EGL tests (`GlEgl_tests` 6 + `GlEglBackend_tests` 17) ran fresh on real Mesa 26.3.3
+  llvmpipe EGL. Delta vs sweep v6 (`18a47c9`, 5,753 picked / 5,753 passed): +56 picked,
+  +56 passed (+39 unique new test blocks across 2 new files + 27 updated/strengthened
+  test files: renderers recursive 1,009→**1,041**, webgl 294→**298**, common
+  183→**188**, webgpu 272→**276**, webgpu/nodes 99→**103**, nodes 555→**562**).
+  All previous sweeps (v6 at `18a47c9` and earlier) are kept in VERIFICATION.md as
+  historical record.
 - **Coverage** (see [docs/COVERAGE.md](docs/COVERAGE.md); three.js checkout
   `0fe7e6b`, 1,255 `.js` files: 766 under `src/` + 489 under `examples/jsm/`):
   **1,092 matched, 163 missing** by basename (1,119 Blood files in the mirrored

@@ -326,8 +326,34 @@ original baseline at the start of the effort.)*
     fallback order is explicit `uvNode` > `context.get_uv_node` > `uv(channel)`; WGSL
     `graphBuildTexture` / usage+key traversal consult `context.get_uv_node` (see
     "Audit-57/58 follow-ups, matcap/context path, renderer fixes" below).
-  - Remaining ideas: `Mat3`/`Mat4` boxing inside `NodeValue` (136 B), update-type
-    strings (120 B).
+  - **Status (Round 28, 2026-12-26): Phase C DONE (part 2 landed).**
+    - Boxed `NodeValue.Mat3(std.Box<Matrix3>)` and `NodeValue.Mat4(std.Box<Matrix4>)`
+      (`NodeUtils.blood`, `NodeValue.mat3`/`mat4` helpers) plus boxed
+      `NodeData.output_node: Option<std.Box<Node>>` (`NodeBuilder.blood`);
+      WGSL bytes dropped another 25–39%: basic 313 → **192 KB**, standard
+      63.2 → **46.1 MB**, physical 69.1 → **51.9 MB**, physical-all
+      154.5 → **102.3 MB**; times dropped >2× (basic 228 → **83 µs**, standard
+      25.6 → **12.8 ms**, physical 31.2 → **14.7 ms**, physical-all
+      65.6 → **30.7 ms**; 73 µs / 11.6 ms / 12.5 ms / 27.4 ms with `--lto=thin`),
+      all WGSL checksums unchanged.
+    - `Node.update_type` / `update_before_type` / `update_after_type` remain `str`
+      (verified public API constraint: `NodeUpdateType.*` constants and multiple test
+      suites assert string values directly); hot-path string allocations in
+      `tsl_vec_type` / `tsl_vec_from_mat` replaced with static literals instead.
+    - General TSL CSE pass added: `NodeBuilder.optimize_tsl_cse(root)` (exact
+      structural keys, no reassociation, respects `Loop`/`Context`/`Assign`/`Var`
+      boundaries).
+    - AUDIT-61 P2-3/4/5 closed: context-scoped `expr_cache` + per-context
+      `graphCountUsage` (restores intra-context CSE without cross-context collisions
+      or duplicate `let` bindings), iterative `graphCollectVaryingNodes` with depth
+      cap 200 (eliminates stack overflow on deep id-0 trees), and `.Property { varying: true }`
+      vertex write tracking.
+    - Node fidelity leftovers closed: `TextureNode` non-`vec4` `node_type`
+      (`DepthFormat` → `float`, `IntType` → `ivec4`, `UnsignedIntType` → `uvec4`),
+      `NodeContext.get_texture_level_node` / `force_uv_context`,
+      `UVUtils.replaceDefaultUVNode`, `MaterialProps.gradientMap` +
+      `materialReferenceWithProps`, and `ToonLightingModel.getGradientIrradiance`
+      using `ContextNode(get_uv, get_texture_level(0.0))` matching three.js.
 
 ## Phase D — numeric keys/enums on hot paths
 - `WebGLBindingStates.states: Map<str, BindingState>` (key built by string
@@ -358,23 +384,58 @@ original baseline at the start of the effort.)*
   still the heaviest CPU path (standard 23.6 ms / 134 k allocs, physical-all 73 ms
   / 342 k allocs after w194; w209 owns `src/nodes`).
 
-- **Status (final-ish, 2026-12-26, as of HEAD `18a47c9` (status unchanged since `545372a`)): Phase D DONE-ish** (perf
-  rounds 12–23C; see `bench/RESULTS.md`):
-  - `fullframe_bench` (stub GL, 1200 meshes): allocs/frame 42 029 → 1 196 → **961**
-    (off) and 96 366 → 4 124 → **1 797** (on) after w230-a57fix; bytes/frame
-    30.3 → 1.25 → **1.03 MB** (off) and 107.9 → 2.06 → **1.16 MB** (on) (the w213
-    scratch material version drift is gone: `copyMaterialInto` restores the scratch
-    `version`; checksums unchanged).
-  - `render_bench`: `renderObjects` 100 items 133 → 55 µs; `projectObject+sort` 1000
-    meshes 272 → 94 µs (faster than three.js 157.6 µs); checksums unchanged
-    (100 / 1000 / 600 / 100).
-  - Real EGL: front-end is ~11 % of the frame (0.55–1.01 ms), llvmpipe raster 89 %
-    (4.4–8.4 ms) — further Phase D work moves whole-frame time by < 11 %.
-  - Remaining ideas (low whole-frame payoff): draw descriptor cache, index key string
-    (string-interpolated key on geometry switch), remaining render-orchestration bytes
-    (~1575 allocs / 3.5 MB in fullframe phase 4). WGSL node graph is still the heaviest
-    CPU path (standard ~18.8 ms / 124 k allocs, physical-all ~44.6 ms / 285 k allocs
-    after w209+w227; w209/w227 owned `src/nodes`).
+- **Status (Round 28, 2026-12-26): Phase D DONE.**
+  - Landed in Round 28 on top of Rounds 12–23C:
+    - **`DrawDescriptor` cache + `setProgramFast`** in `WebGLRendererPipeline.blood`
+      keyed by `(material_id, geometry_id, variantBits)` with full invalidation
+      guards (`material.version`, registry/params/lights versions,
+      `WebGLPrograms.releaseVersion`, per-material `explicitVersion`,
+      `clippingEpoch`, `wireframe`, `vertexColors` + `color.itemSize`, `toneMapped`/
+      `toneMapping`, `outputColorSpace`, default RT vs renderTarget, `fog`, clipping
+      counts, `tangent`, index presence/version/count) + O(1) `bindingProgramVec`.
+    - **Material-id draw variant** in `renderObjects` (hoists `drawMaterial` once
+      per bucket instead of per-draw `copyMaterialInto`).
+    - **Hot-path numeric/bitmask upgrades**: `WebGLAttributes` numeric `geoIndexCache`
+      (`getIndexFast`/`updateAndGetIndexFast`, removes `geometryIndexKeyCached`
+      string builds), `WebGLState.EnabledCapabilities` bitmask fast path for the 7
+      standard GL capabilities, `WebGLUniforms` cached numeric slots (`receiveShadow`,
+      `toneMappingExposure`, camera/light/shadow-map slots), `RenderObject` exact
+      `u64` `% 4294967291u64` in `hashString64`/`hashArray64`.
+    - **Orchestration & subsystem sync**: `WebGLPipeline.placeholder()`, dirty-versioned
+      `syncFromPipeline()` + zero-alloc `copyFrom` for `renderLists`/`renderStates`/
+      `state`, `renderBackgroundWithCamera`/`setupLightsView` taking views (removed
+      per-frame 1,200-mesh `Scene` tree clone), shadow-pass O(N) path index + in-place
+      depth `MaterialParams` cache + `shadowMapUniformIds` dedupe, `WebGLLights`
+      `spotLightMatrix` truncation + zero-alloc stack-index `setupView`, id-0
+      `WebGLGeometries` hashed-key (`"h<hash>/"`) disposal, `WebGLPrograms.releaseProgram`
+      destroy-before-pop fix + stale-program recompilation after release.
+    - **CPU texture drop after GPU upload (Item 6)**: `replayTextureUnits` frees CPU
+      pixel `Vec<u8>` buffers from renderer copies (`textureRefValues`,
+      `matTexRefValues`, `materialParamsById`) once `WebGLTextures.isUploadedAtVersion`
+      confirms upload (skips `.Video`, preserves metadata, re-uploads on version bump).
+    - **WebGPU cached frame & render bundles (Item 2)**: wired `Renderer._renderBundle`
+      absent-hook fallbacks to `WebGPUBackend.{beginBundle, finishBundle,
+      addBundleByContextId}` + `RendererPipeline.{registerBundleRef, projectBundles}`;
+      zero-alloc `WebGPUBackend.drawDrawable` + `RenderContexts`/`RenderLists`/
+      `Lighting` fast paths cut cached WebGPU frame **3.42 → 1.25 µs** (1.12 µs
+      `--lto=thin`), allocs **27.7 → 5.78** (−79%), bytes **3 361 → 1 659 B**
+      (−51%), checksum `1020` unchanged. Real GPU-driven indirect draws / GPU culling /
+      persistent mapped GPU buffers remain blocked on a native WebGPU FFI (`wgpu-native`
+      / Dawn) or browser JS `wgpu_*` host bridge (mock device only today).
+  - Measured Round 28 results (all checksums unchanged):
+    - `fullframe_bench` (stub GL, 1200 meshes): shadows off **695.5 µs** (best 669.5 µs;
+      133 allocs, **91.3 KB** vs R25 2.42 ms / 962 allocs / 1.03 MB); shadows on
+      **808.7 µs** (best 805.8 µs; 164 allocs, **146.5 KB** vs R25 4.84 ms / 1 798
+      allocs / 1.16 MB).
+    - `render_bench` (stub GL): `renderObjects` 100 items **48.4 µs** (best 45.2 µs),
+      `renderBufferDirectFull` **445.4 ns** (best 413.0 ns; vs three.js 1.67 µs).
+    - Real EGL 300-mesh front-end (stub steady): **0.20–0.27 ms** (**5.1–6.2%** of
+      the 3.4–5.0 ms real llvmpipe frame; raster 93.8–94.9%).
+  - Remaining non-perf / architectural notes: shadow-only registration
+    (`registerShadowLight` without `registerLight`) still only applies to direct
+    `renderShadowMap` callers (full `render()` requires registering shadow lights as
+    lights, matching three.js); `auto-flow` stays scoped to plain-clip vertex roots
+    so hand-pinned vertex shaders keep byte-identical output.
 
 ## Phase E — threading + server rendering
 - Blood threads for world-matrix updates, projection/culling/sort, uniform
@@ -468,12 +529,12 @@ original baseline at the start of the effort.)*
   and gives only ~0.89x on projectObject 100, neutral elsewhere. Recommendation:
   enable `--lto=thin` for release benches; revisit PGO with a whole-workspace profile.
 
-- **Status (2026-12-26): Phase F done.** `--lto=thin` ~10 % free on
-  renderObjects / full frame (build not slower); `--lto=full` 0.80–0.86x on
-  projectObject/renderObjects but ~1.0x on `renderBufferDirectFull` and a slow
-  single-threaded link; PGO not worth it with a bench-only profile (warns 99/108 units
-  unprofiled, ~0.89x on projectObject 100, neutral elsewhere). Recommendation stands:
-  `--lto=thin` for release benches; revisit PGO only with a whole-workspace profile.
+- **Status (Round 28, 2026-12-26): Phase F done (opt-in `--lto=thin` wired).**
+  `blood run` does not accept `--lto`; `blood build --release --lto=thin` gives a
+  consistent −7% to −30% on `bench_webgpu` and −3% to −9% on real EGL `cpuframe`,
+  while stub `bench_render` showed mixed/negative sensitivity on Apple Silicon. Added
+  opt-in `BENCH_LTO=thin` to `bench/run.sh` and `--lto thin` (`RENDER_ORBIT_LTO`) to
+  `tools/render_vps.sh`. PGO remains not worth enabling with a bench-only profile.
 
 ## Audits 46–61 (reports in `docs/audits/`)
 

@@ -220,7 +220,33 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `18a47c9`, docs refresh round 8; full sweep v6 clean at `18a47c9` — webgl 294/294, common 183/183, renderers recursive 1,009/1,009, 0 failed / 0 refused)
+## Renderer status and remaining gaps (Round 28; full sweep v7 clean — webgl 298/298, common 188/188, renderers recursive 1,041/1,041, 25/25 fresh EGL, 0 failed / 0 refused)
+
+**Landed in Round 28 (Waves 1–2):**
+- **`DrawDescriptor` cache + `setProgramFast`** (`WebGLRendererPipeline.blood`): caches
+  resolved program & material-prop slots per `(material_id, geometry_id, variantBits)`
+  with full invalidation guards (material/geometry/params/lights versions,
+  `WebGLPrograms.releaseVersion`, per-material `explicitVersion`, `clippingEpoch`,
+  `wireframe`, `vertexColors` + `color.itemSize`, `toneMapped`/`toneMapping`,
+  `outputColorSpace`, default RT vs renderTarget, `fog`, clipping counts, `tangent`,
+  index presence/version/count) + O(1) `bindingProgramVec`.
+- **Material-id draw variant & subsystem fast paths**: `renderObjects` hoists
+  `drawMaterial` per bucket; `WebGLAttributes` numeric `geoIndexCache`
+  (`getIndexFast`/`updateAndGetIndexFast`); `WebGLState.EnabledCapabilities` bitmask;
+  `WebGLUniforms` cached numeric slots; dirty-versioned `syncFromPipeline()` +
+  zero-alloc `copyFrom`; `WebGLPipeline.placeholder()`; view-based
+  `renderBackgroundWithCamera`/`setupLightsView` (eliminates per-frame Scene tree
+  clone); shadow-pass O(N) path index + in-place depth `MaterialParams` cache;
+  `WebGLLights` `spotLightMatrix` truncation + zero-alloc stack-index `setupView`;
+  id-0 `WebGLGeometries` hashed-key (`"h<hash>/"`) disposal; `WebGLPrograms.releaseProgram`
+  destroy-before-pop fix + post-release recompilation.
+- **Post-upload CPU texture drop**: `replayTextureUnits` frees CPU pixel `Vec<u8>`
+  buffers from renderer copies once `WebGLTextures.isUploadedAtVersion` confirms
+  upload (skips `.Video`, preserves metadata, re-uploads cleanly on version bump).
+- Measured (stub GL, 1200 meshes): `fullframe` shadows off **695.5 µs** / 133 allocs /
+  **91.3 KB** (R25: 2.42 ms / 962 / 1.03 MB); shadows on **808.7 µs** / 164 allocs /
+  **146.5 KB** (R25: 4.84 ms / 1 798 / 1.16 MB); `renderBufferDirectFull` **445.4 ns**;
+  300-mesh real EGL front-end **0.20–0.27 ms** (**5–6%** of frame; raster 94–95%).
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is (Phase A/B/C/D/E status summary is at the end of this

@@ -3931,3 +3931,130 @@ landing (w209) plus w227; the byte totals are the same ones recorded in
 `bench/RESULTS.md` (this section + inline correction notes on the Round 21 history
 table and Round 25 §5 table), `docs/PORT_DEBT.md`, `README.md`, `docs/COVERAGE.md`,
 `docs/VERIFICATION.md`. No `src/`, `tests/` or `bench/*.blood` changes; no commit.
+
+---
+
+## Round 28 — WebGL DrawDescriptor cache, CPU texture drop, Phase C part 2 (`Mat3`/`Mat4` boxing + WGSL fast paths + TSL CSE), WebGPU cache/bundles, `--lto=thin` evaluation
+
+Measured on macOS ARM64 (8 GB, Mesa 26.3.3 llvmpipe, LLVM 23.1.8, Blood 0.0.22).
+All checksums across every benchmark remained **100% bit-for-bit identical** to the
+`ec969ee` baseline and prior Rounds 25–27 reference values.
+
+### Summary of changes
+1. **Wave 1 (WebGL front-end & orchestration — Items 1, 5, 7)**:
+   - `DrawDescriptor` cache in `WebGLRendererPipeline.blood` keyed by
+     `(material_id, geometry_id, variantBits)` with full invalidation guards
+     (material/geometry/params/lights versions, `WebGLPrograms.releaseVersion`,
+     per-material `explicitVersion`, `clippingEpoch`, `wireframe`, `vertexColors`,
+     `color.itemSize`, `toneMapped`/`toneMapping`, `outputColorSpace`, default RT vs
+     renderTarget, `fog`, clipping plane counts, `tangent`, index presence/version/count)
+     + `setProgramFast` + `bindingProgramVec` O(1) lookup.
+   - Material-id draw variant in `renderObjects` (hoists `drawMaterial` once per
+     material run instead of per-draw `copyMaterialInto`).
+   - Numeric `geoIndexCache` (`getIndexFast`/`updateAndGetIndexFast`) in
+     `WebGLAttributes.blood` (removes `geometryIndexKeyCached` string builds);
+     `EnabledCapabilities` bitmask fast path in `WebGLState.blood`; cached numeric
+     uniform slots in `WebGLUniforms.blood`; dirty-versioned `syncFromPipeline()` +
+     zero-alloc `copyFrom` in `WebGLRenderer.blood`/`WebGLState`/`WebGLRenderLists`/
+     `WebGLRenderStates`; `WebGLPipeline.placeholder()` replacing 15 full struct
+     allocs; `renderBackgroundWithCamera`/`setupLightsView` taking views (eliminates
+     per-frame 1,200-mesh `Scene` tree deep clone!); shadow-pass O(N) path index +
+     in-place depth `MaterialParams` cache + `shadowMapUniformIds` dedupe; fixed
+     `WebGLLights` `spotLightMatrix` truncation + zero-alloc stack-index `setupView`;
+     fixed `WebGLGeometries` id-0 hashed key (`"h<hash>/"`) disposal; fixed
+     `WebGLPrograms.releaseProgram` destroy-before-pop bug and `setProgram`/`getProgram`
+     recompilation after release.
+2. **Wave 2 (CPU texture drop — Item 6)**:
+   - `WebGLTextures.isUploadedAtVersion(id, version)` + post-upload drop of CPU
+     pixel `Vec<u8>`s from pipeline copies (`textureRefValues`, `matTexRefValues`,
+     `materialParamsById`) in `replayTextureUnits` (skips `.Video`, preserves all
+     dimensions/mip metadata, tracks `droppedCpuTextureBytes`, re-uploads cleanly on
+     re-registration with bumped version).
+3. **Wave 3 (Phase C part 2 + WGSL/Nodes — Items 3, 4, 5, 7)**:
+   - Boxed `NodeValue.Mat3(std.Box<Matrix3>)` / `Mat4(std.Box<Matrix4>)` and boxed
+     `NodeData.output_node: Option<std.Box<Node>>`; `Node.update_type` kept as `str`
+     for 1:1 public API fidelity (static literals in `tsl_vec_type` instead).
+   - `RenderObject` exact `u64` `% 4294967291u64` in `hashString64`/`hashArray64`
+     (eliminated `fmod` hotspot).
+   - `WGSLNodeGraph`: O(1) amortized `graphLine`/`graphStageCodes`, `recorded_type()`
+     fast path, `allow_fast_key_cache` O(1) key hits, `node_has_setup` skip (~85% of
+     nodes), direct `mut g.nodeBuilder`, iterative `graphCollectVaryingNodes` with
+     depth cap 200 (AUDIT-61 P2-4), `.Property { varying: true }` vertex-write
+     tracking (AUDIT-61 P2-5), context-scoped `expr_cache` + per-context usage
+     counting (AUDIT-61 P2-3).
+   - Node fidelity leftovers: `TextureNode` non-`vec4` `node_type` (`DepthFormat` ->
+     `float`, `IntType` -> `ivec4`, `UnsignedIntType` -> `uvec4`), `NodeContext`
+     `get_texture_level_node` + `force_uv_context`, `UVUtils.replaceDefaultUVNode`,
+     `MaterialProps.gradientMap` + `materialReferenceWithProps`, `ToonLightingModel`
+     `gradientMap` via `ContextNode(get_uv, get_texture_level(0.0))`, general TSL
+     `NodeBuilder.optimize_tsl_cse` pass (exact structural keys, no reassociation).
+4. **Wave 4 (WebGPU cached frame & render bundles + LTO — Items 2, 9)**:
+   - Wired `Renderer._renderBundle` absent-hook fallbacks into
+     `WebGPUBackend.{beginBundle, finishBundle, addBundleByContextId}` +
+     `RendererPipeline.{registerBundleRef, projectBundles}` for end-to-end bundle
+     recording and cached replay through `Renderer.render()`.
+   - Eliminated per-frame allocations on the cached WebGPU path: `RenderContexts`
+     default-canvas fast cache, `RenderLists.take`/`put_move` swap, `Lighting`
+     `pop()` + in-place `setLights`, `backend_update_timestamp_uid` dead-string skip,
+     `WebGPUBackend.{beginRenderView, finishRenderView, drawDrawable}` + zero-alloc
+     single-canvas pass descriptor fast path + `resetWebGPUSets` capacity reuse.
+   - Added opt-in `BENCH_LTO=off|thin|full` in `bench/run.sh` and `--lto off|thin|full`
+     (`RENDER_ORBIT_LTO`) in `tools/render_vps.sh`.
+
+### Before / After — WebGL CPU hot path (`THREE_GL_STUB=1`, `--release`)
+
+| benchmark | Round 25 (`18a47c9`) | Session baseline (`ec969ee`) | **Round 28 (now)** | speedup vs base / R25 | allocs/op (base → now) | bytes/op (base → now) | checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fullframe`: 5. full frame — shadows off (1200 meshes) | 2 420 µs (best) | 1 707.2 µs | **695.5 µs** (best 669.5 µs; 646.8 µs scratch) | **2.45× / 3.48×** | 332 → **133** (R25: 962) | 969 KB → **91.3 KB** (−90.6%; R25: 1.03 MB) | `1671.870` (unchanged) |
+| `fullframe`: 6. full frame — shadows on (1200 + 400 casters) | 4 835 µs (best) | 2 295.3 µs | **808.7 µs** (best 805.8 µs; 796.0 µs scratch) | **2.84× / 5.98×** | 437 → **164** (R25: 1 798) | 1 050 KB → **146.5 KB** (−86.0%; R25: 1.16 MB) | `1852.350` (unchanged) |
+| `render_bench`: `renderObjects` (100 items) | 55.5 µs | 81.8 µs | **48.4 µs** (best 45.2 µs; 36.6 µs scratch) | **1.69× / 1.15×** | 51.0 → 51.2 | 64.4 KB → 64.5 KB | `600.000` (unchanged) |
+| `render_bench`: `renderBufferDirectFull` (1 draw) | 656 ns | 743.5 ns | **445.4 ns** (best 413.0 ns; 369.3 ns scratch) | **1.67× / 1.47×** | 1.132 → 1.146 | 3 087 B → 3 093 B | `100.000` (unchanged) |
+| `cpuframe` STUB 256×256 off / on (300 meshes) | 0.55 / 0.80 ms | 0.54 / 0.76 ms | **0.210 / 0.274 ms** (best 0.195 / 0.253 ms) | **2.57× / 2.77×** | — | — | stub front-end |
+| `cpuframe` STUB 640×360 off / on (300 meshes) | 0.66 / 1.01 ms | 0.54 / 0.76 ms | **0.202 / 0.258 ms** (best 0.200 / 0.256 ms) | **3.27× / 3.91× vs R25** | — | — | stub front-end |
+
+### Before / After — Real EGL / llvmpipe (`LP_NUM_THREADS=8`, `--release`)
+
+| config (300 meshes, real Mesa 26.3.3 llvmpipe) | R25/R27 `frame_total_ms` | **Round 28 `frame_total_ms`** | `steady_best_ms` | stub front-end share | checksum |
+|---|---:|---:|---:|---:|---:|
+| `cpuframe` 256×256 shadows off | 4.97 ms | **3.405 ms** | 1.819 ms | 0.210 ms (**6.2%**; raster 93.8%) | `22809252` (unchanged) |
+| `cpuframe` 256×256 shadows on | 7.21 ms | **4.402 ms** | 2.405 ms | 0.274 ms (**6.2%**; raster 93.8%) | `22633316` (unchanged) |
+| `cpuframe` 640×360 shadows off | 6.27 ms | **3.655 ms** (`--lto=thin`: **3.549 ms**) | 1.466 ms | 0.202 ms (**5.5%**; raster 94.5%) | `71072807` (unchanged) |
+| `cpuframe` 640×360 shadows on | 9.37 ms | **5.042 ms** (`--lto=thin`: **4.866 ms**) | 2.412 ms | 0.258 ms (**5.1%**; raster 94.9%) | `70669021` (unchanged) |
+| `raster_bench` base 640×360 off / on | — | **3.378 / 5.165 ms** (min 3.114 / 4.800 ms) | — | — | `71072807` / `70669021` |
+
+*Item 8 (Threading) validation*: With front-end now down to **0.20–0.27 ms** (**5.1–6.2%**
+of a real 300-mesh llvmpipe frame; raster 93.8–94.9%), threading the WebGL front-end has a
+< 6% ceiling and is confirmed not worthwhile; process-level frame sharding
+(`tools/render_vps.sh`) + `LP_NUM_THREADS` remains the optimal scaling path.
+
+### Before / After — `webgpu_bench` (`--release` and `BENCH_LTO=thin`)
+
+| benchmark | `ec969ee` baseline (`--release`) | **Round 28 `--release`** | **Round 28 `--lto=thin`** | speedup (base → R28 / thin) | allocs/op (base → now) | bytes/op (base → now) | checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `WGSLNodeGraph` basic textured | 228.5 µs | **83.3 µs** (best 65.2 µs) | **73.0 µs** | **2.74× / 3.13×** | 784 → **627** (−20%) | 313.3 KB → **192.3 KB** (−38.6%) | `2302142040` |
+| `WGSLNodeGraph` standard 2 lights + DFG | 25.59 ms | **12.77 ms** (best 12.40 ms) | **11.55 ms** | **2.00× / 2.22×** | 124 275 → 127 011 | 63.2 MB → **46.1 MB** (−27.0%) | `2190910860` |
+| `WGSLNodeGraph` physical (aniso, 2 lights) | 31.24 ms | **14.65 ms** (best 14.41 ms) | **12.52 ms** | **2.13× / 2.50×** | 139 661 → 140 754 | 69.1 MB → **51.9 MB** (−24.9%) | `1461277740` |
+| `WGSLNodeGraph` physical all | 65.62 ms | **30.65 ms** (best 30.02 ms) | **27.39 ms** | **2.14× / 2.40×** | 284 530 → **278 348** | 154.5 MB → **102.3 MB** (−33.8%) | `730560930` |
+| `WebGPUFrame buildTSLMaterialGraph` | 172.8 µs | **67.6 µs** | **62.5 µs** | **2.56× / 2.76×** | 905 → **748** | 335.3 KB → **215.0 KB** | `2302144080` |
+| `WebGPUFrame buildTSLStandardMaterialGraph` | 259.4 µs | **104.8 µs** | **95.7 µs** | **2.47× / 2.71×** | 1 261 → **1 018** | 419.7 KB → **297.2 KB** | `17823901515` |
+| `WebGPUFrame bind groups` | 485 ns | **427 ns** | **295 ns** | **1.14× / 1.64×** | 4.02 → 4.02 | 2 014 B → 2 014 B | `9792000` |
+| `WebGPUFrame addWebGPUSceneObject` | 192.4 µs | **94.8 µs** | **87.0 µs** | **2.03× / 2.21×** | 1 259 → **1 107** | 429.5 KB → **309.7 KB** | `227250288` |
+| **`WebGPUFrame render (cached)`** | **3 420 ns** (w232: 2 403 ns) | **1 251 ns** (best 1 236 ns) | **1 120 ns** | **2.73× / 3.05×** | **27.7 → 5.78** (−79.1%) | **3 361 B → 1 659 B** (−50.6%) | **`1020`** |
+| `WebGPUBackend.createRenderPipelineForObject` | 523 ns | **412 ns** | **306 ns** | **1.27× / 1.71×** | 9.00 → 9.00 | 1 529 B → 1 529 B | unchanged |
+
+### `--lto=thin` evaluation (Item 9)
+- `blood run` does not accept `--lto`; only `blood build --release --lto=thin` does.
+- On `bench_webgpu`, `--lto=thin` delivers a consistent **−7% to −30%** speedup across
+  every row (`physical all` 30.65 → 27.39 ms, `cached frame` 1.25 → 1.12 µs, `bind groups`
+  427 → 295 ns). On real EGL `cpuframe`, `--lto=thin` gives −3% to −9% (3.655 → 3.549 ms
+  off, 5.042 → 4.866 ms on).
+- On stub `bench_render`, ThinLTO was mixed/negative on Apple Silicon (e.g.
+  `renderBufferDirectFull` 369 → 655 ns due to cross-module over-inlining / core
+  scheduling). Therefore `--lto=thin` is exposed as **opt-in** (`BENCH_LTO=thin` in
+  `bench/run.sh`, `--lto thin` / `RENDER_ORBIT_LTO=thin` in `tools/render_vps.sh`) rather
+  than forced globally.
+
+### Spot-check checksums (all unchanged)
+- `loaders_bench`: `OBJLoader.parse` `70609704.072` (336.8 µs, 902.4 KB)
+- `exporters_bench`: `GLTFExporter JSON` `4646258.100`, `GLB` `3770970.600`
+- `geometry_bench`: `BoxGeometry(1,1,1,1,1,1)` `24990000.000`

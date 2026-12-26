@@ -10,8 +10,9 @@ instances. Nothing in this path needs X11, Wayland, EGL device nodes or a GPU.
 
 Related reading: `docs/renderer-webgl.md` Phase B (backend selection, semantics,
 limitations), `bench/RESULTS.md` Round 23 (full-frame characterization),
-Round 24 (orbit batch bench + sharding measurements) and Round 25 (re-measure
-after perf round 23B: front-end 0.55–1.0 ms = ~11 % of a frame, raster ~89 %).
+Round 24 (orbit batch bench + sharding measurements), Round 25, and Round 28
+(after DrawDescriptor/orchestration optimizations: front-end 0.20–0.27 ms = **~5–6 %**
+of a real 300-mesh frame, llvmpipe raster **~94–95 %**).
 
 ```
    render_vps.sh ──► blood build --release bench_render_orbit.main -o build/render_orbit (once)
@@ -155,6 +156,7 @@ Behaviour notes:
 | `--threads N` | `LP_NUM_THREADS` | `$(nproc)` | llvmpipe worker threads (cap at 8; 2–4 capture most of it) |
 | `--bin PATH` | `RENDER_ORBIT_BIN` | `build/render_orbit` | use this prebuilt binary as-is, never build; error (`rc=2`) if missing/not executable |
 | `--rebuild` | `REBUILD=1` | off | force `blood build` even if the binary is current (ignored with `--bin`) |
+| `--lto off\|thin\|full` | `RENDER_ORBIT_LTO` | `off` | LTO mode passed to `blood build --release` (`thin` gives ~3–9% on real EGL frames and ~7–30% on WGSL) |
 | `--stub` | `THREE_GL_STUB=1` | off | front-end only smoke test (no rasterization, no PPMs, exit 0); `THREE_GL_BACKEND=stub` in the env has the same effect |
 | `--encode` | `FPS` (24) | off | run ffmpeg after rendering → `<out>.mp4`; encodes only `[start, end)` stride `step` (stale PPMs in `<out>` excluded) |
 | `--ffmpeg` | — | — | validate args, print the ffmpeg command and exit 0 — before any build/render/write |

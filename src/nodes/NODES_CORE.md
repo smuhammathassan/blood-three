@@ -55,8 +55,24 @@ module-level mutable state. The port therefore uses:
 - **`NodeValue`** (`NodeUtils.blood`): enum modelling raw JS values (Null/Bool/F64/Str/
   Vector2/3/4/Color/Matrix3/Matrix4). `src/math/Matrix2.blood` exists (with tests); only
   the `Matrix2` variant of `NodeValue` is still absent (`NodeUtils.blood:6`).
-  `NodeValue` is 136 B (`Matrix3`/`Matrix4` inline); boxing `Mat3`/`Mat4` is a remaining
-  Phase C idea.
+  **Round 28 (Phase C part 2)**: `NodeValue.Mat3(std.Box<Matrix3>)` and
+  `NodeValue.Mat4(std.Box<Matrix4>)` are now boxed (`NodeValue.mat3(m)` / `.mat4(m)`
+  constructors; `.view()` / `.get()` readers), alongside boxed
+  `NodeData.output_node: Option<std.Box<Node>>` (`NodeBuilder.blood`), cutting WGSL
+  build bytes a further 25–39% (physical-all 154.5 → 102.3 MB). `Node.update_type` /
+  `update_before_type` / `update_after_type` stay `str` to preserve the public
+  `NodeUpdateType.*` string API.
+- **General TSL CSE & node fidelity (Round 28)**:
+  - `NodeBuilder.optimize_tsl_cse(root)` hoists repeated pure subexpressions into
+    named `cse_N` `VarNode`s inside a `Stack` without reassociation, respecting
+    `Loop`/`Context`/`Assign`/`Var` boundaries.
+  - `TextureNode.sync()` sets non-`vec4` `node_type` (`DepthFormat` → `float`,
+    `IntType` → `ivec4`, `UnsignedIntType` → `uvec4`).
+  - `NodeContext` gained `get_texture_level_node` + `force_uv_context` (`with_get_texture_level`,
+    `with_force_uv_context`), `UVUtils.replaceDefaultUVNode`, `MaterialProps.gradientMap` +
+    `materialReferenceWithProps`, and `ToonLightingModel.getGradientIrradiance` now
+    routes `gradientMap` through `ContextNode(get_uv, get_texture_level(0.0))` in both
+    GLSL and WGSL.
 
 ## WGSL statement emission (w194)
 

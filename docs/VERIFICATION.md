@@ -1,6 +1,96 @@
 # Verification snapshot — `blood test` by area
 
-**FINAL: sweep v6 clean (0 failures, 0 refused) at HEAD `18a47c9`.**
+**FINAL: sweep v7 clean (0 failures, 0 refused) — Round 28 perf + fidelity waves.**
+
+## Verified sweep v7 (Round 28)
+
+Full sweep taken 2026-12-26 across all 56 swept areas (plus explicit `src/examples/demo`,
+`src/renderers/gl`, and the 3 top-level files `src/Three_tests.blood`,
+`src/utils_tests.blood`, `src/examples/jsm/Addons_tests.blood`) with Mesa 26.3.3 llvmpipe
+EGL enabled (`THREE_GL_BACKEND=egl GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=8`). One
+`blood test <area> --format=json` at a time, each wrapped in
+`perl -e 'alarm 240; exec @ARGV'`. During the initial sweep pass, 1 pre-existing test
+(`RendererPipeline.defaultGetRenderObject returns the FIRST matching render object`)
+failed on our new `drawableByObjMat` map overwriting duplicate `(object_id, material_id)`
+entries; fixed (`!contains` guard) and all 6 renderer areas (`src/renderers`, `webgl`,
+`common`, `webgpu`, `webgpu/nodes`, `gl`) were re-run to 0 failures.
+**1053 row-files / 908 distinct test files (plus 3 top-level + `demo` = all 911 test files),
+5809 picked / 5809 passed / 0 failed / 0 refused / 0 skipped** (1407 cached verdicts from
+the initial sweep / parent-directory runs; `picked = passed + failed + refused + skipped`,
+`picked = executed + cached`). Tree totals: 1,123 source + 911 `*_tests.blood` =
+2,034 `.blood` files, 445,717 lines (313,074 source + 132,643 tests), 4,889 `test "..." { }`
+blocks.
+
+| area | files | picked | executed | passed | failed | refused | skipped | cached | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| src/math | 24 | 250 | 250 | 250 | 0 | 0 | 0 | 0 |  |
+| src/core | 14 | 124 | 124 | 124 | 0 | 0 | 0 | 0 |  |
+| src/objects | 14 | 103 | 103 | 103 | 0 | 0 | 0 | 0 |  |
+| src/cameras | 6 | 36 | 36 | 36 | 0 | 0 | 0 | 0 |  |
+| src/scenes | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/lights | 11 | 35 | 35 | 35 | 0 | 0 | 0 | 0 |  |
+| src/geometries | 23 | 96 | 96 | 96 | 0 | 0 | 0 | 0 |  |
+| src/materials | 39 | 116 | 116 | 116 | 0 | 0 | 0 | 0 | incl. nodes |
+| src/materials/nodes | 20 | 78 | 29 | 78 | 0 | 0 | 0 | 49 | 49 cached from materials run |
+| src/textures | 18 | 77 | 77 | 77 | 0 | 0 | 0 | 0 |  |
+| src/animation | 8 | 86 | 86 | 86 | 0 | 0 | 0 | 0 |  |
+| src/loaders | 18 | 52 | 52 | 52 | 0 | 0 | 0 | 0 |  |
+| src/extras | 26 | 132 | 132 | 132 | 0 | 0 | 0 | 0 |  |
+| src/helpers | 14 | 72 | 72 | 72 | 0 | 0 | 0 | 0 |  |
+| src/audio | 5 | 24 | 24 | 24 | 0 | 0 | 0 | 0 |  |
+| src/renderers | 148 | 1041 | 334 | 1041 | 0 | 0 | 0 | 707 | incl. all subdirs (+WebGLDrawDescriptor, +WebGLTextureDrop) |
+| src/renderers/webgl | 29 | 298 | 53 | 298 | 0 | 0 | 0 | 245 | 245 cached from parent run (53 re-executed) |
+| src/renderers/common | 52 | 188 | 37 | 188 | 0 | 0 | 0 | 151 | 151 cached from parent run (37 re-executed) |
+| src/renderers/webgpu | 39 | 276 | 68 | 276 | 0 | 0 | 0 | 208 | 208 cached from parent run (68 re-executed) |
+| src/renderers/webgpu/nodes | 6 | 103 | 56 | 103 | 0 | 0 | 0 | 47 | 47 cached from parent run (56 re-executed) |
+| src/nodes | 159 | 562 | 562 | 562 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/animation | 2 | 5 | 5 | 5 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/capabilities | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/controls | 9 | 95 | 95 | 95 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/csm | 4 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/curves | 5 | 38 | 38 | 38 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/effects | 4 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/environments | 3 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/exporters | 8 | 61 | 61 | 61 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/generators | 8 | 46 | 46 | 46 | 0 | 0 | 0 | 0 | incl. CityGeneratorF32Contract_tests |
+| src/examples/jsm/geometries | 9 | 38 | 38 | 38 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/gpgpu | 3 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/helpers | 14 | 74 | 74 | 74 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/inspector | 15 | 135 | 135 | 135 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/interaction | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/interactive | 2 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lighting | 2 | 15 | 15 | 15 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lights | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lines | 7 | 37 | 37 | 37 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/loaders | 57 | 353 | 353 | 353 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/materials | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/math | 11 | 39 | 39 | 39 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/misc | 17 | 63 | 63 | 63 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/modifiers | 4 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/objects | 13 | 76 | 76 | 76 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/offscreen | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/physics | 3 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/pipelines | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/postprocessing | 25 | 105 | 105 | 105 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/renderers | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/shaders | 35 | 85 | 85 | 85 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/textures | 1 | 2 | 2 | 2 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/transpiler | 2 | 24 | 24 | 24 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/tsl | 74 | 480 | 480 | 480 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/utils | 15 | 107 | 107 | 107 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/webxr | 14 | 30 | 30 | 30 | 0 | 0 | 0 | 0 |  |
+| **TOTAL** | **1053** | **5809** | **4402** | **5809** | **0** | **0** | **0** | **1407** | 908 distinct test files |
+
+Extra explicit runs outside the 56-row table (all 0 failed, 0 refused, 0 skipped):
+- `src/renderers/gl`: **25 picked / 23 executed / 25 passed** (all 23 real Mesa EGL tests `GlEgl_tests` 6 + `GlEglBackend_tests` 17 ran fresh).
+- `src/examples/demo`: **8 picked / 8 executed / 8 passed**.
+- Top-level 3 (`src/Three_tests.blood`, `src/utils_tests.blood`, `src/examples/jsm/Addons_tests.blood`): **15 picked / 15 executed / 15 passed**.
+
+Delta vs sweep v6 (`18a47c9`, 5,753 picked / 5,753 passed / 0 failed): **+56 picked, +56 passed, 0 failed, 0 refused, 0 skipped** across the 56-row table (+39 unique new test blocks in 2 new files `WebGLDrawDescriptor_tests.blood` (14) and `WebGLTextureDrop_tests.blood` (5), plus strengthened tests in `webgl` +4, `common` +5, `webgpu/nodes` +4, `nodes` +7 — all authored by an independent test agent under strict test-ownership policy).
+
+### Failures / refusals
+
+**None.** 0 failed, 0 refused, 0 skipped across all 56 areas + 3 extra runs.
 
 ## Verified sweep v6 (w260, HEAD `18a47c9`)
 
