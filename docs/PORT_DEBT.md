@@ -320,6 +320,12 @@ original baseline at the start of the effort.)*
     token, structural hash removed; checksums standard 2190910860, physical 1461277740,
     physical-all 730560930, basic 2302142040 / cached frame 1020 unchanged; CSE hoist
     disappearance + id shift, semantics verified equivalent.
+  - Landed (w231-matcapuv / w237-wgsluv): `NodeContext.get_uv_node` + `with_get_uv`,
+    `MeshMatcapNodeMaterial.setup_variants` wraps `materialReference('matcap','texture')`
+    in a `ContextNode` with `get_uv_node = matcapUV(...)` like three.js; `TextureNode`
+    fallback order is explicit `uvNode` > `context.get_uv_node` > `uv(channel)`; WGSL
+    `graphBuildTexture` / usage+key traversal consult `context.get_uv_node` (see
+    "Audit-57/58 follow-ups, matcap/context path, renderer fixes" below).
   - Remaining ideas: `Mat3`/`Mat4` boxing inside `NodeValue` (136 B), update-type
     strings (120 B).
 
@@ -354,8 +360,11 @@ original baseline at the start of the effort.)*
 
 - **Status (final-ish, 2026-12-26, as of HEAD `545372a`): Phase D DONE-ish** (perf
   rounds 12–23C; see `bench/RESULTS.md`):
-  - `fullframe_bench` (stub GL, 1200 meshes): allocs/frame 42 029 → 1 196 (off) and
-    96 366 → 4 124 (on); bytes/frame 30.3 → 1.25 MB (off) and 107.9 → 2.06 MB (on).
+  - `fullframe_bench` (stub GL, 1200 meshes): allocs/frame 42 029 → 1 196 → **961**
+    (off) and 96 366 → 4 124 → **1 797** (on) after w230-a57fix; bytes/frame
+    30.3 → 1.25 → **1.03 MB** (off) and 107.9 → 2.06 → **1.16 MB** (on) (the w213
+    scratch material version drift is gone: `copyMaterialInto` restores the scratch
+    `version`; checksums unchanged).
   - `render_bench`: `renderObjects` 100 items 133 → 55 µs; `projectObject+sort` 1000
     meshes 272 → 94 µs (faster than three.js 157.6 µs); checksums unchanged
     (100 / 1000 / 600 / 100).
@@ -468,13 +477,115 @@ original baseline at the start of the effort.)*
 
 ## Audits 46–58 (reports in `docs/audits/`)
 
-- Reports present: `AUDIT-46.md` … `AUDIT-57.md` (AUDIT-46/47/48/49/50/51/52/53/54/55
+- Reports present: `AUDIT-46.md` … `AUDIT-58.md` (AUDIT-46/47/48/49/50/51/52/53/54/55
   landed and their findings fixed in the perf/Phase A/B/C waves above; AUDIT-56 P1
   unnamed `VarNode` identity fixed by w227-varid; AUDIT-57 landed, report committed in
-  `b20afc8`).
-- **AUDIT-58: in flight** (no report in `docs/audits/` at this snapshot).
+  `b20afc8`, both P1s + P2s fixed by **w230-a57fix**; AUDIT-58 report committed at
+  `495df66`).
+- **AUDIT-58 — PASS with 5 P2 notes (no P0/P1)** on `5da8f0e` (w226/w225/w228/w229):
+  `Texture.to_copy` copies `pmremVersion` (three.js `clone()` resets 0) and base
+  `compareFunction`; `MaterialReferenceNode` ignores an explicit-material texture ref
+  (only the `material_props` snapshot resolves); `NodeMaterial.setup_environment`
+  always requests `'texture'` for envMap (stale "no cube flag" comment); wrapper
+  `get_node_type` returns `'texture'`/`'cubeTexture'` instead of `vec4`; matcapUV /
+  gradientMap `.context(...)` gaps were missing from this file (w231 closed matcapUV).
+  All 5 are documented in the gaps section below; **no fix wave has landed for the
+  P2 notes at this snapshot**.
+- **AUDIT-59 / AUDIT-60: in flight** (no report in `docs/audits/` at this snapshot;
+  audit-60 is checking the gradientMap/envMap contexts).
 - Older AUDIT-32..45 reports were lost with the session temp dir and survive only as
   summaries in `docs/PORTING.md` / the session audit ledger.
+
+## Audit-57/58 follow-ups, matcap/context path, renderer fixes (w230–w240, 2026-12-26)
+
+- **w231-matcapuv (GLSL) + w237-wgsluv (WGSL) — matcap `get_uv_node` path**:
+  - `NodeContext` gained `get_uv_node: Option<Node>` and `with_get_uv(node)`
+    (`src/nodes/ContextNode.blood` / `NodeContext.blood`); `MeshMatcapNodeMaterial.setup_variants`
+    wraps `materialReference('matcap','texture')` in `ContextNode(context(get_uv_node =
+    matcapUV(...)))` matching three.js `MeshMatcapNodeMaterial.js:62`
+    (`.context({getUV: () => matcapUV})`).
+  - GLSL (`src/nodes/TextureNode.blood`): `TextureNode` uv fallback order is now
+    **explicit `uvNode` > `builder.context.get_uv_node` > `uv(channel)`** — a matcap
+    texture node with no explicit uv samples the `matcapUV` formula, not `uv()`.
+  - WGSL (`src/renderers/webgpu/nodes/WGSLNodeGraph.blood`): `graphBuildTexture`
+    consults `nodeBuilder.context.get_uv_node`; the `graphCountUsageChildren` and
+    `graphKeyAppend` `.Context` arms include `get_uv_node` (usage counting + structural
+    key); the texture cache gate is context-sensitive (`Texture { uvNode: None }` with
+    a set `context.get_uv_node` is never bound/cached across contexts); top-level
+    `buildWGSLNodeGraphWithContext` / `buildWGSLComputeGraphWithContext` thread the
+    context id/usage. WGSL probe emits `textureSample(matcap, ..., matcapUV formula)`.
+    WGSL checksums unchanged (basic 2302142040, standard 2190910860, physical
+    1461277740, physical-all 730560930, cached frame 1020).
+  - Tests (w236): `src/materials/nodes` **77/77**, `TextureNode_tests` **9/9**,
+    `src/renderers/webgpu/nodes` **86/86** (was 76 blocks; +10), `WGSLNodeBuilder`
+    29/29. The matcap tests (`MeshMatcapNodeMaterial_tests` 2 blocks,
+    `NodeMaterials_tests` 21 blocks) now expect a `ContextNode` wrapping the
+    `MaterialReferenceNode` (suite total 77 blocks).
+  - Remaining gaps: `UVUtils.replaceDefaultUV` legacy callback is still not ported as a
+    callback (nodes doc); three.js `forceUVContext` is **not ported** (the
+    `context.get_uv_node` override is only consumed by `TextureNode` / matcap);
+    gradientMap (`ToonLightingModel`) and envMap (`NodeMaterial.setup_environment`)
+    `.context({getUV, getTextureLevel})` overrides are not modelled — audit-60 is
+    checking those contexts (pending).
+- **w230-a57fix (audit-57 P1/P2)**:
+  - `WebGLLights.setup` truncates all per-type state arrays (`directional`,
+    `directionalShadow`, `directionalShadowMap`, `directionalShadowMatrix`, `spot`,
+    `spotLightMap`, `spotShadow`, `spotShadowMap`, `spotLightMatrix`, `rectArea`,
+    `point`, `pointShadow`, `pointShadowMap`, `pointShadowMatrix`, `hemi`) before
+    pushing, so repeated frames no longer grow the arrays or leave stale light
+    uniforms (ambient is accumulated into the local `r/g/b`); the light-payload
+    `valueVersion` fast path now fires with lights (audit-57 P1-1 closed).
+  - `WebGLUniforms` fixed-input uploads: `applySetterView` `.V1fArray`…`.V4fArray`
+    read the `v.fixed` payload (not `v.nums` only) and `applySetter` `.M2`/`.M2Array`
+    upload mat2 / matrix-array values from fixed inputs (audit-57 P1-NEW closed).
+  - `copyMaterialInto` restores the scratch material `version` after the draw, so the
+    alphaTest scratch-version drift (audit-57 P2) is gone.
+  - `fullframe_bench` (stub, 1200 meshes): allocs/frame **1196 → 961** (off) /
+    **4124 → 1797** (on), bytes **1.03 MB** (off) / **1.16 MB** (on); checksums
+    unchanged. Tests: webgl 244 at w230, common 183, all renderer suites pass.
+- **w238-geodispose — GL buffer leak on geometry dispose**:
+  - `WebGLAttributes.removeByPrefix(ctx, "<id>/")` deletes every fingerprinted key
+    under that geometry id (not only one key) and `WebGLGeometries` calls it plus
+    `WebGLAttributes.invalidateGeometryMemo(id)` on geometry dispose, so the
+    `geometryAttributeKeyCached` memo cannot return a stale key after a same-version
+    attribute replacement. Fixes the GL buffer leak where disposed geometries kept
+    their buffers.
+  - Limitation: geometry `id == 0` (default id) still hashes keys under `"0/"`, so
+    `removeByPrefix("0/")` would also drop sibling default-id geometries — three.js
+    uses a WeakMap so this cannot happen there; internal code assigns real ids before
+    registration.
+- **w239 / w240 tests (independent, no src changes)**: webgl **287/290+** passing
+  (290 blocks in tree; `WebGLLights` setup/change/shrink incl. stale-uniform removal,
+  `WebGLUniforms` fixed-input array/mat2/matrix-array uploads, light updates across
+  frames, alphaTest scratch version restore, `WebGLGeometries` `destroyGeometryById`
+  / `removeByPrefix`, `WebGLAttributes` memo invalidation, `WebGLState` / shadow-map
+  tests). Full-suite numbers as reported by the test agents; docs agent did not re-run
+  them.
+
+### Audit-58 P2 notes (documented gaps, no fix wave yet)
+
+1. **`Texture.to_copy` superset**: copies `pmremVersion` (three.js `Texture.copy()`
+   does not; `clone()` has 0) and copies `compareFunction` in the base copy (three.js
+   copies it only in `DepthTexture.copy`; harmless since base default is `None` and
+   Depth/CubeDepth copy it explicitly). `TextureDuplicate_tests` asserts the
+   `pmremVersion` carry.
+2. **`MaterialReferenceNode` explicit-material refs ignored for textures and
+   non-base scalars**: `resolve_texture` / the explicit `resolve_value` branch read
+   only the `material_props` snapshot; `materialReference("map","texture",
+   Some(material))` builds a default uniform instead of the material's map. three.js
+   uses `this.material ?? state.material`. No internal caller hits it (only opacity on
+   base Material is tested).
+3. **`NodeMaterial.setup_environment` always requests `'texture'`** for `envMap`; the
+   comment "Blood Texture has no cube flag" is stale (`Texture.isCubeTexture` exists
+   since w226) and a cube-flagged envMap gets a `sampler2D` uniform. `cubeTexture`
+   path itself works; limited to node-material envMap (EnvironmentNode uses
+   pmremTexture handles).
+4. **Wrapper `get_node_type`** returns `'texture'`/`'cubeTexture'` for a
+   `MaterialReferenceNode` instead of `vec4` (three.js returns the setup node's type);
+   `node_setup` replaces the node before build so impact is low.
+5. **MatcapUV / gradientMap contexts**: matcapUV closed in GLSL (w231) and WGSL
+   (w237); `ToonLightingModel` gradientMap `.context({getUV, getTextureLevel})` and
+   envMap context remain unmodelled (audit-60 pending).
 
 ## Known language-level gaps (clone fidelity)
 

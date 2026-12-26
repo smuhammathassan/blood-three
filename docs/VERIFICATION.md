@@ -1,15 +1,17 @@
 # Verification snapshot — `blood test` by area
 
-## Post-sweep-v4 status (docs/checksum reconciliation, HEAD `545372a`, 2026-12-26)
+## Post-sweep-v4 status (docs refresh round 6, HEAD `4e72a93`, 2026-12-26)
 
 **No full sweep v5 has been run yet — sweep v4 at `3c106ec` is the latest verified
 full sweep.** This block records what changed after it (per-area runs reported in
 commit messages, not a whole-package run):
 
-- Tree at `545372a`: **1,123** source `.blood` files + **908** `*_tests.blood` files =
-  2,031 files; **437,513** lines (310,306 source + 127,207 tests); **4,803**
-  `test "..." { }` blocks. Sweep v4 saw 898 test files / 4,580 blocks (then 1,122
-  sources).
+- Tree at `4e72a93`: **1,123** source `.blood` files + **908** `*_tests.blood` files =
+  2,031 files; **438,718** lines (310,456 source + 128,262 tests); **4,817**
+  `test "..." { }` blocks. (At `545372a`: 2,031 files / 437,513 lines (310,306 +
+  127,207) / 4,803 blocks; the +14 blocks are `src/nodes` +1 `TextureNode`, webgl
+  +11, `src/renderers` top +2 from w230–w240.) Sweep v4 saw 898 test files / 4,580
+  blocks (then 1,122 sources).
 - **All 3 distinct failures recorded at sweep v4** (4 failed rows — stale `saturate`
   expectations left by w156's `saturate` → `clamp` lowering) were **fixed by
   w176-testsat** (`b34899f`): `Schlick_to_F0`, `MeshPhysicalNodeMaterial`,
@@ -38,6 +40,19 @@ commit messages, not a whole-package run):
   runs: core **118/118**, geometries **90/90**, objects **103/103**, webgl **244/244**,
   common **170/170**, lines **36/36**, exporters **56/56**, modifiers **22/22**
   (the F32-contract test files above were added afterwards by the test agent).
+  After `545372a`: **w230-a57fix** webgl **244/244** (244 blocks then), common
+  **183/183**, all renderer suites pass; **w231/w236** materials/nodes **77/77**,
+  `TextureNode` **9/9**, webgpu/nodes **86/86**; **w237-wgsluv** webgpu/nodes
+  **86/86**, `WGSLNodeBuilder` **29/29**; **w238-geodispose** geometry dispose tests;
+  **w239/w240** webgl **287/290+** (290 blocks in tree; lights setup/change/shrink,
+  uniform fixed-input arrays, light updates across frames, alphaTest scratch
+  version, geometry dispose / memo invalidation, state / shadow-map tests).
+  **w241** (webgpu/nodes tests) was in flight when this block was written. These
+  numbers are as reported by the implementer/test agents; the docs agent did not
+  re-run the suites.
+- **Audits**: `docs/audits/AUDIT-46.md` … `AUDIT-58.md` present (AUDIT-57 P1s/P2
+  fixed by w230-a57fix; AUDIT-58 = PASS with 5 P2 documented in `docs/PORT_DEBT.md`);
+  audit-59/60 in flight.
 - **Weak spots / untested**: full sweep v5 pending; Linux VPS run untested; desktop
   GL 3.3 fallback untested; real EGL exercised on macOS + Homebrew Mesa 26.3.3 only;
   the recording GL stub / `MockWebGPUDevice` remain the default test backends; wasm

@@ -220,7 +220,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `545372a`, docs refresh round 5)
+## Renderer status and remaining gaps (HEAD `4e72a93`, docs refresh round 6)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is (Phase A/B/C/D/E status summary is at the end of this
@@ -381,7 +381,8 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   `WebGLUniforms.upload` 2.4× faster (allocs 18.6× fewer, bytes 13× fewer),
   `EffectComposer.render_dt` ~13% faster; `WebGLRendererFramePath_tests` and related
   suites 147/147.
-- **Audits 46–57** — landed (reports in [audits/](audits/); AUDIT-58 in flight):
+- **Audits 46–58** — landed (reports in [audits/](audits/); AUDIT-58 = PASS with 5 P2;
+  audit-59/60 in flight):
   - AUDIT-46 (perf 17-era) → fixes in w176/w182/w184/w188 (perf round 20/21,
     `setProgram` write-back, BindingStates duplicate-id first-wins, RenderList rank,
     `key_cache` fingerprint poison).
@@ -393,13 +394,47 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   - AUDIT-52/53/54 (Phase A f32, VPS runner) → PASS; P2s folded into w199–w211.
   - AUDIT-55/56 (w209-nodebox) → boxing PASS; P1 unnamed `VarNode` identity fixed by
     w227-varid.
-  - **AUDIT-57 (w213-perf23C, report at `b20afc8`) — two P1s OPEN at `545372a`**:
-    (1) light payload `valueVersion` fast path never fires with lights
-    (`WebGLLights.setup` appends) so light values can go stale; (2) **P1-NEW**
-    uniform upload view path corrupts array-of-scalar / vec2–4 / mat2 uniforms —
-    `applySetterView` `.V1fArray`…`.V4fArray` read `v.nums` only (fixed payloads
-    upload zeros) and `applySetter` `.M2`/`.M2Array` do the same. P2: scratch
-    material `version` drift on alphaTest. See [audits/AUDIT-57.md](audits/AUDIT-57.md).
+  - **AUDIT-57 (w213-perf23C, report at `b20afc8`) — both P1s + P2 FIXED by
+    w230-a57fix**: (1) light payload `valueVersion` fast path never fired with lights
+    because `WebGLLights.setup` appended -> `setup` now **truncates every per-type
+    state array** (`directional`, `directionalShadow`, `directionalShadowMap`,
+    `directionalShadowMatrix`, `spot`, `spotLightMap`, `spotShadow`, `spotShadowMap`,
+    `spotLightMatrix`, `rectArea`, `point`, `pointShadow`, `pointShadowMap`,
+    `pointShadowMatrix`, `hemi`) before pushing, so the length is exactly this frame's
+    layout count (no growth, no stale light uniforms, shrink is automatic) and the
+    fast path fires; (2) **P1-NEW** uniform upload view path corrupted array-of-scalar
+    / vec2–4 / mat2 uniforms (`applySetterView` `.V1fArray`…`.V4fArray` read `v.nums`
+    only, so fixed payloads uploaded zeros; `applySetter` `.M2`/`.M2Array` likewise)
+    -> fixed-input array / mat2 / matrix-array uploads read the `v.fixed` payload; P2
+    scratch material `version` drift on alphaTest -> `copyMaterialInto` restores the
+    scratch `version`. `fullframe_bench` (stub, 1200 meshes) allocs/frame **1196 →
+    961** (off) / **4124 → 1797** (on), bytes **1.03 MB / 1.16 MB** (was 1.25 / 2.06),
+    checksums unchanged. w230: webgl 244, common 183, all renderer suites pass.
+    See [audits/AUDIT-57.md](audits/AUDIT-57.md).
+  - **AUDIT-58 (report at `495df66`, on `5da8f0e`) — PASS, 5 P2 notes, no P0/P1**:
+    `Texture.to_copy` carries `pmremVersion` (three.js clone resets 0) and copies base
+    `compareFunction`; `MaterialReferenceNode` ignores explicit-material texture refs
+    (only `material_props` snapshot resolves); `NodeMaterial.setup_environment` always
+    `'texture'` for envMap (stale comment); wrapper `get_node_type` returns
+    `'texture'`/`'cubeTexture'` not `vec4`; matcapUV/gradientMap `.context(...)` gaps.
+    w231 (GLSL) + w237 (WGSL) closed the matcapUV context; the rest are documented in
+    [PORT_DEBT.md](PORT_DEBT.md) "Audit-58 P2 notes" (no fix wave yet; audit-60 is
+    checking gradientMap/envMap contexts).
+  - **w238-geodispose — GL buffer leak fixed**: `WebGLAttributes.removeByPrefix(ctx,
+    "<id>/")` deletes every fingerprinted key under a geometry id (not just one) and
+    `WebGLGeometries` calls it + `WebGLAttributes.invalidateGeometryMemo(id)` on
+    geometry dispose, so disposed geometries release all GL buffers and the
+    `geometryAttributeKeyCached` memo cannot return a stale key after a same-version
+    attribute replacement. Limitation: geometry `id == 0` keys hash under `"0/"`, so
+    `removeByPrefix("0/")` would also drop sibling default-id geometries (three.js
+    uses a WeakMap); internal code assigns real ids before registration.
+  - **w239/w240 tests (independent)**: webgl **287/290+** passing (290 blocks in
+    tree; docs agent did not re-run): `WebGLLights` setup / change / shrink (stale
+    uniforms removed), `WebGLUniforms` fixed-input array / mat2 / matrix-array
+    uploads, light updates across frames, alphaTest scratch-version restore,
+    `WebGLGeometries` `destroyGeometryById` / `removeByPrefix` (sibling ids 61 vs 610
+    survive), `WebGLAttributes` memo invalidation, `WebGLState` and `WebGLShadowMap`
+    suites.
 
 **Phase A/B/C/D/E + perf rounds 12/20/23B/23C/27 (pointers):**
 
@@ -428,8 +463,9 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   light-payload cache + view setters, shadow-pass views/no clones, boundingSphere
   memo, texture replay without copies, `findObjectByIdView`), Round 23C (w213:
   renderPipeline/renderScene in-place lists, scratch material, views). Numbers:
-  `fullframe_bench` (stub, 1200 meshes) allocs/frame 42,029 → 1,196 (off) / 96,366 →
-  4,124 (on), bytes 30.3 → 1.25 MB / 107.9 → 2.06 MB; `render_bench` `renderObjects`
+  `fullframe_bench` (stub, 1200 meshes) allocs/frame 42,029 → 1,196 → **961** (off) /
+  96,366 → 4,124 → **1,797** (on), bytes 30.3 → 1.25 → **1.03 MB** / 107.9 → 2.06 →
+  **1.16 MB** (w230-a57fix; checksums unchanged); `render_bench` `renderObjects`
   100 items 133 → 55 µs, `projectObject+sort` 1000 meshes 272 → 94 µs (faster than
   three.js 157.6 µs), checksums unchanged (100 / 1000 / 600 / 100); real-frame
   front-end 0.55–1.01 ms = **11 %** of the frame, raster 89 %. Remaining ideas (low
@@ -468,7 +504,8 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   6.98; baseline 640x360 3.94 / 6.58, 256x256 3.22, 1280x720 7.14, checksums
   71072807 / 70669021 / 22809252 / 284376423).
 
-**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `545372a`):**
+**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `4e72a93`; see the
+audit list above for the w230/w238 fixes and audit-58 P2 notes):**
 
 - **Plain `registerMesh` still drops material maps** — `WebGLRendererPipeline.registerMesh`
   only stores `materialParamsForBase(material)` (opacity / side / alphaTest) when the
@@ -633,8 +670,10 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   recording stub remains the default/fallback backend and what the tests force
   (`gl_rec_reset`), while the native EGL/llvmpipe backend (`gl_backend.c`, Phase B)
   is real and exercised by `GlEgl_tests`/`GlEglBackend_tests` and the four real-EGL
-  benches; AUDIT-43/44/45 are fixed (w148/w153/w156/w167), audits 46–57 landed
-  (audit-57's two P1s open, see above), AUDIT-58 in flight.
+  benches; AUDIT-43/44/45 are fixed (w148/w153/w156/w167), audits 46–57 landed and
+  fixed (audit-57 P1s/P2 by w230-a57fix), AUDIT-58 is PASS with 5 P2 documented in
+  PORT_DEBT, audit-59/60 in flight. `src/renderers/webgl` has 290 blocks (w239/w240
+  report 287/290+ passing).
 
 ### `scene.environment` / PMREM — implemented (w111)
 
@@ -1269,9 +1308,11 @@ now use it. Full notes in [PORT_DEBT.md](PORT_DEBT.md) "Known language-level gap
 - Not yet exercised: desktop GL 3.3 core fallback pass (GLES3 always succeeds
   first on Mesa), and Linux VPS (same code path; runbook `docs/VPS.md` above
   unchanged). Real EGL is exercised on macOS + Homebrew Mesa 26.3.3 only.
-- **Audit-57 P1s open at `545372a`** (see [audits/AUDIT-57.md](audits/AUDIT-57.md)):
+- **Audit-57 P1s were open at `545372a`** (see [audits/AUDIT-57.md](audits/AUDIT-57.md)):
   the uniform view upload path (`applySetterView` `.V1fArray`…`.V4fArray`/`.M2`/
-  `.M2Array`) reads `v.nums` only, so `v.fixed` array/mat2 payloads upload zeros;
-  and the light-payload `valueVersion` fast path never fires with lights
-  (`WebGLLights.setup` appends) so light values can go stale. Tests/benches in the
-  audit reproduced these on the stub GL record.
+  `.M2Array`) read `v.nums` only, so `v.fixed` array/mat2 payloads uploaded zeros;
+  and the light-payload `valueVersion` fast path never fired with lights
+  (`WebGLLights.setup` appended) so light values could go stale. Tests/benches in the
+  audit reproduced these on the stub GL record. **Both fixed by w230-a57fix** (see
+  the audit list above; `WebGLLights.setup` truncates per-type arrays, fixed-input
+  array/mat2/matrix-array uploads, scratch `version` restored).

@@ -296,7 +296,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated at HEAD `545372a`; WGSL round 3 w120, w151, w147, w194, w209, w227; docs refresh round 5)
+## Remaining gaps (updated at HEAD `4e72a93`; WGSL round 3 w120, w151, w147, w194, w209, w227, w231/w237 matcap context; docs refresh round 6)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -323,8 +323,9 @@ WGSL texture identity dedupe (single binding) and suffixed colliding texture nam
 delegate to the embedded common `Renderer`; the animation-loop test expectation was
 corrected to frame 3; `WGSLNodeGraph` O(n²) clone removal cut its test from 75 s to
 1.5 s). **Sweep v4 (w173, `3c106ec`)** was clean for the WebGPU area; current blocks
-at `545372a`: webgpu **259** (259/259 at w227), webgpu/nodes **76**, common **183**
-(183/183 at w223). No full sweep v5 has been run. **Perf rounds 16 / 19 / 21**
+at `4e72a93`: webgpu **259** (259/259 at w227), webgpu/nodes **86** (86/86 at
+w236/w237; the earlier "76" was stale), common **183** (183/183 at w223). No full
+sweep v5 has been run. **Perf rounds 16 / 19 / 21**
 (`bench/webgpu_bench.blood`, w166 / w180 / w180-perf21):
 - Round 16 (w166): `NodeBuilder` clone removal from the traversal hot path,
   `graphCountUsage` rewrite and a top-level structural key cache cut the
@@ -348,8 +349,37 @@ assignment-as-expression in WGSL (statement emission, lighting-model stack
 semantics; physical-all WGSL 169 KB → ~51 KB class); **w209** boxed `NodeKind`
 (Phase C); **w227-varid** fixed audit-56 P1 (unnamed `VarNode` identity via
 `std.sync.next_unique_id()` token, `var_ids` keyed by token, structural hash
-removed). Audits 46–57 landed (reports in [audits/](audits/)), **audit-58 in
+removed). **w237-wgsluv** fixed the WGSL matcap context path (below). Audits 46–58
+landed (reports in [audits/](audits/); AUDIT-58 = PASS, 5 P2), **audit-59/60 in
 flight**.
+
+### w231/w236/w237 — matcap `get_uv_node` context in GLSL and WGSL
+
+- **GLSL (w231-matcapuv)**: `NodeContext.get_uv_node` + `with_get_uv`
+  (`src/nodes/ContextNode.blood`); `MeshMatcapNodeMaterial.setup_variants` wraps
+  `materialReference('matcap','texture')` in a `ContextNode(context(get_uv_node =
+  matcapUV(...)))` matching three.js `MeshMatcapNodeMaterial.js:62`; `TextureNode`
+  uv fallback order is **explicit `uvNode` > `builder.context.get_uv_node` >
+  `uv(channel)`** (`TextureNode.blood:203-210`).
+- **WGSL (w237-wgsluv, `WGSLNodeGraph.blood`)**: `graphBuildTexture` consults
+  `nodeBuilder.context.get_uv_node` when the texture node has no explicit `uvNode`;
+  the `graphCountUsageChildren` and `graphKeyAppend` `.Context` arms include
+  `get_uv_node` (usage count + structural key); the texture cache gate is
+  context-sensitive — a `Texture { uvNode: None }` with a set
+  `context.get_uv_node` is never bound/cached across contexts (`:1205-1208`); the
+  top-level `buildWGSLNodeGraphWithContext` / `buildWGSLComputeGraphWithContext`
+  thread the context id and count `get_uv_node` usage (`:2905-2922, 2996-3009`).
+  The WGSL probe emits `textureSample(matcap, ..., matcapUV formula)` (was `uv`).
+  WGSL checksums unchanged (basic 2302142040, standard 2190910860, physical
+  1461277740, physical-all 730560930, cached frame 1020); `WGSLNodeBuilder` 29/29.
+- **Tests (w236)**: `src/materials/nodes` **77/77**, `TextureNode_tests` **9/9**,
+  `src/renderers/webgpu/nodes` **86/86** (86 blocks; the earlier "76" was stale).
+  `w241` is adding further webgpu/nodes tests (in flight).
+- **Remaining gaps**: `UVUtils.replaceDefaultUV` legacy callback is not ported as a
+  callback; three.js `forceUVContext` is **not ported** (only `TextureNode` /
+  matcap consumes `context.get_uv_node`); gradientMap (`ToonLightingModel`) and
+  envMap (`NodeMaterial.setup_environment`) `.context({getUV, getTextureLevel})`
+  overrides are unmodelled — audit-60 is checking those contexts (pending).
 
 ### Current WGSL checksums / allocs / bytes (`bench_webgpu`, measured at `545372a`)
 
@@ -460,6 +490,10 @@ What actually remains:
     fingerprint depth-1 can collide on duplicate ids (w188 poison mitigates);
   - **Clones (audit-56 P2)**: `MaterialReferenceNode` / `graphBuildFunctionCall`
     extra Material/`Node` clones after boxing (correctness unaffected);
+  - **Context overrides (w231/w237, audit-58/60)**: matcapUV `get_uv_node` closed in
+    GLSL and WGSL; `forceUVContext` not ported; gradientMap / envMap contexts
+    unmodelled (audit-60 pending); `UVUtils.replaceDefaultUV` legacy callback not
+    ported;
   - **Material graph bridging**: `WebGPUFrame.buildMaterialGraph` (the descriptor
     path used when `use_tsl_graph == false` for `MeshBasicMaterial` /
     `MeshStandardMaterial`) is kept for the hand-built descriptor output asserted by
@@ -517,8 +551,8 @@ What actually remains:
   order, Denoise tap ids, `tr_uniform` 1,289→20 uniforms; glslc 0 errors), w167
   (audit-45: `ConditionalNode` statement branches emitted as real statements, real
   Denoise accumulations, resolve 434→297 KB); details in
-  [renderer-webgl.md](renderer-webgl.md). Audits 46–57 landed (see
-  [audits/](audits/)); **AUDIT-58 in flight**.
+  [renderer-webgl.md](renderer-webgl.md). Audits 46–58 landed (see
+  [audits/](audits/); AUDIT-58 = PASS, 5 P2); **audit-59/60 in flight**.
 - **Known failing test** — none in the WebGPU area: the last sweep-v3 failure
   (`WebGPURenderer API surface`, `WebGPUBackend_tests.blood`, `3 != 1` frame counter
   after one tick) was fixed by **w147 `webgpufix`**; `WebGPURenderer.blood` has
@@ -527,7 +561,8 @@ What actually remains:
   w151 re-applied the DFG_LUT / distinct-texture-name fixes. Sweep v4 (w173) was
   clean for this area; no full sweep v5 has been run. w227-varid added 4 audit-56
   regression tests (`WGSLAssignRegression_tests` 7 blocks); webgpu 259/259,
-  webgpu/nodes 76, common 183/183.
+  webgpu/nodes **86** (86/86 at w236/w237; the older "76" was stale), common
+  183/183. w237-wgsluv kept all WGSL checksums unchanged.
 - **PMREM / equirect background / background blur** — landed on the WebGL renderer
   pipeline (`src/extras/PMREMGenerator.blood`, `BackgroundBlurGenerator.blood`,
   `WebGLRendererPipeline.backgroundBlurEntries` / `backgroundCubeEntries`, w111/w115/
