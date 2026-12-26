@@ -41,29 +41,31 @@ pending. Re-run the commands below for current numbers):
   + `gl_stub.c` + the native EGL/llvmpipe backend (`gl_backend.c`, `gl_egl_*.c/.inc/.h`),
   and the three WebGPU Blood-only helpers `src/renderers/webgpu/WebGPUFrame.blood`,
   `WebGPUMockDevice.blood`, `nodes/WGSLNodeGraph.blood`
-- **Tests** — **verified sweep v4** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
-  w173, HEAD `3c106ec`): 1,035 row-files / **894 distinct test files**,
-  **5,357 picked / 4,309 executed / 5,353 passed / 4 failed / 0 refused / 0 skipped**
-  (1,048 cached; `picked = passed + failed + refused`; 4 failed = 3 distinct stale
-  `saturate` → `clamp` expectations, the `src/materials` row re-lists the
-  `materials/nodes` one). **All 3 distinct failures at sweep v4 have since been fixed
-  by w176-testsat** (`b34899f`; nodes 539/539, materials/nodes 77/77). Every other
-  area in sweep v4 was 0 failed / 0 refused, and all 35 `examples/jsm` families were
-  **100%** (loaders 346/346, tsl 466/466, nodes 539 blocks, materials/nodes 77/77,
-  webxr 30/30, webgl 239/239, webgpu 239/239). **No full sweep v5 has been run** —
-  per-area runs after v4 (reported in commit messages) are now higher: nodes **552**
-  (553 blocks; `TextureNode` 9/9), webgpu **259**, webgpu/nodes **86/86**,
-  materials/nodes **77/77**, webgl **287/290+** (290 blocks), tsl **480**,
-  postprocessing **105**, common **183**, extras **132**, utils **107**, renderers
-  (recursive) **989**, jsm total **2,038**; tree now has 908 test files / 4,817
-  blocks (block counts recomputed from the tree at `4e72a93`; +14 blocks / +1,205
-  lines since `545372a` from w230–w240 src+test edits in existing files). New test files since sweep v4 (10 files, 88 blocks): the F32 contract tests
+- **Tests** — **verified sweep v5** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
+  w245, HEAD `f034115`): 1,050 row-files / **905 distinct test files**,
+  **5,689 picked / 4,985 executed / 5,686 passed / 3 failed / 0 refused / 0 skipped**
+  (704 cached; `picked = passed + failed + refused + skipped`). **All 3 failures are
+  now resolved** by targeted post-v5 fixes (no new full sweep has been run):
+  `RoomEnvironment new: instanced boxes` was a stale f64 tolerance — w250 confirmed
+  `InstancedMesh.instanceMatrix` is F32, **w251-testroom** (`b1ee756`) updated the
+  test to exact f32 values (environments 8/8, InstancedMesh 8/8); `CarGenerator` /
+  `PersonGenerator` geometry failures were fixed by **w249-cityfix** (city generator
+  parts F32; `VehicleAndPeople` 6/6, generators 36/36). **w248-a59fix** introduced no
+  new failures but revealed 2 stale `Pmrem` tests from w243's `pmremVersion` reset —
+  **w254-testa59 updating them (pending)**; **w253-sanity** bench compile check
+  pending. Post-v5 per-area reports: nodes **555** blocks, materials/nodes **78**
+  blocks, webgpu **265** blocks, webgpu/nodes **92/92** (w241), webgl **293** incl.
+  probes (w248), common **183**, tsl **480**, postprocessing **105**, renderers
+  (recursive) **995**, jsm total **2,038**; tree now has 908 test files / 4,826
+  blocks (block counts recomputed from the tree at `0dca39d`; +9 blocks / +559
+  lines since `4e72a93` from w241/w243 test additions in existing files). New test
+  files since sweep v4 (10 files, 88 blocks): the F32 contract tests
   (`GeometryF32Contract_tests` 6, `HelperF32Contract_tests` 7,
   `AddonGeometryF32Contract_tests` 3), `TextureDuplicate_tests` (17),
   `TextureDuplicateUpload_tests` (4), `ClippingContext_tests` (13), `GlEgl_tests` (6)
   + `GlEglBackend_tests` (17) (real EGL), `WGSLAssignRegression_tests` (7),
-  `WebGPUBackend_descriptors_tests` (8). The w99/v2/v3/v4 sweeps are kept in
-  VERIFICATION.md as historical record.
+  `WebGPUBackend_descriptors_tests` (8). Sweep v4 (`3c106ec`) and older
+  w99/v2/v3 sweeps are kept in VERIFICATION.md as historical record.
 - **Coverage** (see [docs/COVERAGE.md](docs/COVERAGE.md); three.js checkout
   `0fe7e6b`, 1,255 `.js` files: 766 under `src/` + 489 under `examples/jsm/`):
   **1,092 matched, 163 missing** by basename (1,119 Blood files in the mirrored
@@ -622,16 +624,18 @@ ffi: .Some { value: Ffi {
   function-pointer hooks (see [docs/renderer-webgpu.md](docs/renderer-webgpu.md)).
 - Tests are verified per-area in scratch copies (see CONVENTIONS.md
   "Verification"); a whole-package `blood test` / `blood check` is not run as one
-  command. The latest verified full sweep is **v4** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
-  w173, `3c106ec`): 1,035 row-files / 894 distinct test files, 5,357 picked / 4,309
-  executed / 5,353 passed / 4 failed (3 distinct stale `saturate`→`clamp` expectations)
-  / 0 refused; **all 3 were fixed afterwards** by w176-testsat (`b34899f`). **No full
-  sweep v5 has been run** — the tree at `4e72a93` has 908 test files / 4,817 blocks
-  and per-area runs since v4 are in VERIFICATION.md's post-sweep-v4 block. Sweeps
-  v2 (`3610f98`) and v3 (`07043cc`) are kept as historical record. Audits 46–58 have
-  reports in `docs/audits/` (46–55 fixed in the waves above, 56 P1 fixed by
-  w227-varid, 57 landed in `b20afc8` and fixed by w230-a57fix, 58 = PASS with 5 P2);
-  **audit-59/60 are in flight**; earlier audits 37–45 are summarized above.
+  command. The latest verified full sweep is **v5** ([docs/VERIFICATION.md](docs/VERIFICATION.md),
+  w245, `f034115`): 1,050 row-files / 905 distinct test files, 5,689 picked / 4,985
+  executed / 5,686 passed / 3 failed / 0 refused / 0 skipped (704 cached); **all 3
+  failures are resolved afterwards** by w249-cityfix (generators) and w251-testroom
+  (RoomEnvironment f32 expectations) via targeted per-area runs — no new full sweep
+  has been run. The tree at `0dca39d` has 908 test files / 4,826 blocks; post-v5
+  per-area fixes are in VERIFICATION.md's "Post-sweep-v5 fixes" note. Sweeps v2
+  (`3610f98`), v3 (`07043cc`) and v4 (`3c106ec`) are kept as historical record.
+  Audits 46–60 have reports in `docs/audits/` (46–55 fixed in the waves above, 56 P1
+  fixed by w227-varid, 57 landed in `b20afc8` and fixed by w230-a57fix, 58 = PASS
+  with 5 P2 fixed by w243/w247, 59 fixed by w248-a59fix, 60 P1s in flight with w246);
+  earlier audits 37–45 are summarized above.
 
 ## Key conventions
 
@@ -868,22 +872,25 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
 12. **Small docs/gaps** — `nodes` barrels (`Nodes.js`, `TSL.js`) and
     `nodes/functions/material/*` are folded/aliased by design; whole-package
     `blood check` / `blood test` is run per-area in scratch copies, not as one
-    package; **no full test sweep has been run since sweep v4 (`3c106ec`, 894 test
-    files / 5,357 picked) — v5 is pending** (per-area runs only since then; tree now
-    908 test files / 4,817 blocks); audit reports AUDIT-32..45 were lost with the
-    temp dir and exist as summaries (AUDIT-46..58 are in `docs/audits/`, 59/60 in
-    flight); some per-area test counts in older docs reflect sweep-v3/v4 block
-    counts; `docs/VPS.md` §4 numbers were just refreshed by w226 (Round 27).
+    package; **no full test sweep has been run since sweep v5 (`f034115`, 905 test
+    files / 5,689 picked; its 3 failures resolved by post-v5 targeted fixes w249/w251,
+    no new full sweep)**; tree now 908 test files / 4,826 blocks; audit reports
+    AUDIT-32..45 were lost with the temp dir and exist as summaries (AUDIT-46..60
+    are in `docs/audits/`, 60 P1s in flight with w246); some per-area test counts in
+    older docs reflect sweep-v3/v4/v5 block counts; `docs/VPS.md` §4 numbers were
+    refreshed by w226 (Round 27).
 
 ## Known issues / open work
 
 Concrete next steps, in rough priority order:
 
-1. **In-flight waves** — audit-59/60; audit-58 P2 notes (`Texture.to_copy`
-   pmremVersion, MaterialReference explicit-material textures, envMap `'texture'`,
-   wrapper `get_node_type`); matcap/context leftovers (`forceUVContext`,
-   `replaceDefaultUV` callback, gradientMap/envMap contexts); Phase C remaining ideas
-   (`Mat3`/`Mat4` boxing, update-type strings); sweep v5 pending.
+1. **In-flight waves** — audit-60 P1s (w246: WGSL context cache gate ancestors,
+   matcap vertex-root varyings); w254-testa59 (2 stale Pmrem tests); w253-sanity
+   (bench compile check); audit-59 remaining notes (`setupView` `lights.clone()`
+   alloc, `spotLightMatrix` quirk, shadow-only write-back, id-0 geometry); matcap/
+   context leftovers (`forceUVContext`, `replaceDefaultUV` callback, gradientMap
+   context; `getTransformedUV`/`flipY` for implicit-UV textures); Phase C remaining
+   ideas (`Mat3`/`Mat4` boxing, update-type strings).
 2. **Real driver / host glue** — `wgpu_*` JS implementation of `WebGPUDeviceOps`;
    real WebGL2 driver run of the frame path; desktop GL 3.3 fallback + Linux VPS run
    of the native EGL backend; wasm32 build toolchain.
