@@ -220,7 +220,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `7d97eed`, docs refresh round 7)
+## Renderer status and remaining gaps (HEAD `18a47c9`, docs refresh round 8; full sweep v6 clean at `18a47c9` — webgl 294/294, common 183/183, renderers recursive 1,009/1,009, 0 failed / 0 refused)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is (Phase A/B/C/D/E status summary is at the end of this
@@ -381,8 +381,10 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   `WebGLUniforms.upload` 2.4× faster (allocs 18.6× fewer, bytes 13× fewer),
   `EffectComposer.render_dt` ~13% faster; `WebGLRendererFramePath_tests` and related
   suites 147/147.
-- **Audits 46–60** — landed (reports in [audits/](audits/); AUDIT-58 = PASS with 5 P2
-  fixed by w243/w247; AUDIT-59 fixed by w248-a59fix; AUDIT-60 P1s fixed by w246-a60fix):
+- **Audits 46–61** — landed (reports in [audits/](audits/); AUDIT-58 = PASS with 5 P2
+  fixed by w243/w247; AUDIT-59 fixed by w248-a59fix; AUDIT-60 P1s fixed by w246-a60fix;
+  AUDIT-61 = PASS core with findings resolved by w256/w258/w259, remaining minor
+  P2-3/4/5 notes):
   - AUDIT-46 (perf 17-era) → fixes in w176/w182/w184/w188 (perf round 20/21,
     `setProgram` write-back, BindingStates duplicate-id first-wins, RenderList rank,
     `key_cache` fingerprint poison).
@@ -524,7 +526,7 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   6.98; baseline 640x360 3.94 / 6.58, 256x256 3.22, 1280x720 7.14, checksums
   71072807 / 70669021 / 22809252 / 284376423).
 
-**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `7d97eed`; see the
+**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `18a47c9`; see the
 audit list above for the w230/w238/w243/w248 fixes):**
 
 - **Plain `registerMesh` still drops material maps** — `WebGLRendererPipeline.registerMesh`
@@ -695,8 +697,11 @@ audit list above for the w230/w238/w243/w248 fixes):**
   fixed by w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix. `src/renderers/webgl` has
   **294** blocks (w248 reported 293 incl. audit probes; w254-testa59 added 7 audit-59
   regression test blocks in `WebGLRendererPipeline_tests`, `WebGLLights_tests`,
-  `WebGLUniforms_tests`, `WebGLGeometries_tests`, committed in `1cef156`; renderers
-  recursive 1,002 blocks).
+  `WebGLUniforms_tests`, `WebGLGeometries_tests`, committed in `1cef156`; w258-pmremfix
+  made `copyTextureOwned`/`copyTextureRef`/`registerMaterialSlot`/`textureSlotRef`
+  carry `pmremVersion`, fixing PMREM/background-blur regeneration and the 2 stale
+  `Pmrem` tests — `WebGLRendererPmrem_tests` **17/17**; renderers recursive **1,009**
+  blocks; webgl **294/294** in sweep v6 at `18a47c9`).
 
 ### `scene.environment` / PMREM — implemented (w111)
 

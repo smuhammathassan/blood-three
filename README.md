@@ -608,9 +608,10 @@ through AUDIT-45 fixed; AUDIT-46 and later now have reports in `docs/audits/`).
   [docs/renderer-webgl.md](docs/renderer-webgl.md),
   [docs/renderer-webgl-glue-notes.md](docs/renderer-webgl-glue-notes.md),
   `src/nodes/NODES_CORE.md`, and the audit reports `docs/audits/AUDIT-46.md` …
-  `AUDIT-60.md` (AUDIT-32..45 were lost with the temp dir and survive as summaries
+  `AUDIT-61.md` (AUDIT-32..45 were lost with the temp dir and survive as summaries
   in PORTING.md / the session ledger; AUDIT-58 = PASS, 5 P2 fixed by w243/w247;
-  AUDIT-59 fixed by w248-a59fix; AUDIT-60 P1s fixed by w246-a60fix).
+  AUDIT-59 fixed by w248-a59fix; AUDIT-60 P1s fixed by w246-a60fix; AUDIT-61 = PASS
+  core, findings resolved by w256/w258/w259, remaining minor P2 notes).
 
 ## Build and test
 

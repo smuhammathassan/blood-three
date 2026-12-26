@@ -819,7 +819,7 @@ the full surface and state machine, with `Audio`/`AudioListener` embedding `Obje
 `AudioContext.getContext()` returns a fresh value (no process singleton). Playback,
 decoding and DSP are the host's job.
 
-### `src/helpers` — 13/13 (13 test files, 61 blocks)
+### `src/helpers` — 13/13 (14 test files, 72 blocks)
 
 Each helper embeds the `Line`/`LineSegments`/`Mesh` it builds (`object`), computes
 geometry in Blood, and has no GL: where three.js renders through the renderer, the
@@ -981,7 +981,7 @@ Real-EGL benches: `bench/render_cpu_bench.blood` (64 boxes, checksum 55224318),
 chunks in JS order), `UniformsLib.blood`, `UniformsUtils.blood`, `DFGLUTData.blood`.
 5 test files, 21 blocks. GLSL is plain text; `${...}` placeholders stay verbatim.
 
-### `src/renderers/webgl` — 30/30 files (29 test files, 290 blocks, 15,714 lines)
+### `src/renderers/webgl` — 30/30 files (29 test files, 294 blocks, 15,714 lines)
 
 Pure logic is ported file-by-file (`WebGLPrograms`, `WebGLProgram`, `WebGLState`,
 `WebGLTextures`, `WebGLLights`, `WebGLShadowMap`, `WebGLBackground`,
@@ -1100,7 +1100,7 @@ texture utils, several as stub/recorded GL state (`WebGLAttributeUtils`,
 `WebGLUtils`, `WebGLTimestampQueryPool`, `WebGLState` parts); lifecycle/manager
 hooks remain stubs. 6 test files, 46 blocks.
 
-### `src/renderers/webgpu` — 39/39 three.js files + 3 Blood-only (39 test files, 265 blocks, 14,858 lines)
+### `src/renderers/webgpu` — 39/39 three.js files + 3 Blood-only (39 test files, 272 blocks, 14,955 lines)
 
 Fully ported: all 23 descriptor files, `WebGPUConstants`, `WebGPUCapabilities`, and
 the pure tables/decision helpers in `WebGPUUtils`, `WebGPUTextureUtils`,
@@ -1210,10 +1210,14 @@ the texture cache gate is context-sensitive (`Texture { uvNode: None }` with a s
 `buildWGSLNodeGraphWithContext` / `buildWGSLComputeGraphWithContext` thread the
 context id/usage (WGSL probe emits `textureSample(matcap, ..., matcapUV formula)`;
 checksums unchanged: basic 2302142040, standard 2190910860, physical 1461277740,
-physical-all 730560930, frame 1020; `WGSLNodeBuilder` 29/29). Audits 46–60 landed
+physical-all 730560930, frame 1020; `WGSLNodeBuilder` 29/29). Audits 46–61 landed
 (see the audit summary; AUDIT-58 P2s fixed by w243/w247, AUDIT-59 fixed by
-w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix); w241 added 6 WGSL matcap/context
-tests (webgpu/nodes **92/92**).
+w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix, AUDIT-61 = PASS core with findings
+resolved by w256/w258/w259); w241 added 6 WGSL matcap/context tests, w246 fixed
+the audit-60 P1s (context cache gate ancestors, matcap vertex-root varyings),
+w256-testwgslctx added 9 context/varying tests + updated 3 stale ones, w259-vclipfix
+deduped vertex varying auto-flow (webgpu/nodes **99/99**, webgpu **272/272** in
+sweep v6).
 Remaining WGSL traversal gaps: `forceUVContext` not ported; gradientMap context
 unmodelled; AUDIT-60 P2s — `graphKeyAppend` `.Context` ignores context fields other
 than child + `get_uv_node`, no `getTransformedUV`/`flipY` for implicit-UV textures;
@@ -1237,7 +1241,7 @@ objects are opaque `u64` handles; `setSession` records the handle; renderer call
 and frame pose reads are the host's job. `update` takes plain `InputFrame` /
 `InputSourceState` data.
 
-### `src/nodes` — 226 files vs 225 (159 test files, 555 blocks, 26,733 lines)
+### `src/nodes` — 226 files vs 225 (159 test files, 555 blocks, 26,744 lines)
 
 Design and per-file list: [../src/nodes/NODES_CORE.md](../src/nodes/NODES_CORE.md).
 One `Node` struct + `NodeKind` enum (48 variants; large variants boxed since w209 —
@@ -1527,9 +1531,10 @@ Status by area, with the remaining partial ports called out:
 - **Audit-43/44/45** — fixed (see the audit summary above): quad-pass GLSL validity
   (w148/w153/w156), `ConditionalNode` statement branches + Denoise accumulations +
   resolve size (w167). Details in [renderer-webgl.md](renderer-webgl.md).
-- **Audits 46–60** — reports in [audits/](audits/) for 46–60 (AUDIT-58 = PASS, 5 P2
+- **Audits 46–61** — reports in [audits/](audits/) for 46–61 (AUDIT-58 = PASS, 5 P2
   fixed by w243/w247; AUDIT-59 fixed by w248-a59fix; AUDIT-60 = PASS on w231/w236/w237
-  with 2 P1 + 6 P2, P1s fixed by w246-a60fix). Fixes and open items summarized in the
+  with 2 P1 + 6 P2, P1s fixed by w246-a60fix; AUDIT-61 = PASS core, findings resolved
+  by w256/w258/w259, remaining minor P2-3/4/5 notes). Fixes and open items summarized in the
   audit section above. Open at this snapshot: audit-48 P2-5 two iridescence models
   naming; audit-51 P2 duplicate-id `Const` nodes emit zero; audit-56 P2 extra
   Material/FunctionCall clones; **audit-58 remaining** (see [PORT_DEBT.md](PORT_DEBT.md)
@@ -1573,8 +1578,7 @@ Status by area, with the remaining partial ports called out:
   `QuadMesh.render` real; w163 perf round 14 (texture upload ~9×, uniform upload
   2.4×); perf rounds 20/23B/23C (w176/w197/w213); Phase A F32 attributes (native f32
   upload bytes); real EGL rendering Rounds 23–27. Remaining (minor, see
-  [renderer-webgl.md](renderer-webgl.md)): audit-57 P1-NEW uniform view upload path;
-  plain `registerMesh` stores base params only; cube/data environment `TextureRef`
+  [renderer-webgl.md](renderer-webgl.md)): plain `registerMesh` stores base params only; cube/data environment `TextureRef`
   subtype; BatchedMesh batching textures caller-supplied; instanced morph texture;
   `registerInstancedMesh*` on pipeline only; facade→pipeline push-back limited;
   material arrays/groups, custom sort comparators, `Material.onBeforeRender`/
@@ -1598,7 +1602,7 @@ Status by area, with the remaining partial ports called out:
   creation synchronous, no cross-frame resource caching in the frame builder,
   `WebGLBackend` lifecycle hooks, simplified XR textures/transient
   attachments/texture-usage decisions, `Mat3`/`Mat4` boxing in `NodeValue`.
-- **Nodes / TSL** — 226 files (553 blocks), TSL expressions generate GLSL,
+- **Nodes / TSL** — 226 files (555 blocks), TSL expressions generate GLSL,
   `NodeMaterial.build` invokes `LightsNode.setup`; real shadow/light graphs
   (`ShadowNode`, `ShadowFilterNode`, `IESSpotLightNode`, `ProjectorLightNode`,
   `RectAreaLightNode`, `PointShadowNode`, `Hash`/`RangeNode`, `PMREMNode.setup` with
@@ -1679,9 +1683,10 @@ Status by area, with the remaining partial ports called out:
   NodeKind debt** (Node 360 B). Remaining ideas: `Mat3`/`Mat4` boxing, update-type
   strings, draw descriptor cache, index key string, Linux VPS run, desktop GL 3.3
   fallback, per-round lists in `bench/RESULTS.md`.
-- **Audits** — reports `AUDIT-46.md` … `AUDIT-60.md` in [audits/](audits/)
+- **Audits** — reports `AUDIT-46.md` … `AUDIT-61.md` in [audits/](audits/)
   (AUDIT-58 = PASS, 5 P2 fixed by w243/w247; AUDIT-59 fixed by w248-a59fix;
-  AUDIT-60 P1s fixed by w246-a60fix). AUDIT-32..45 survive only as
+  AUDIT-60 P1s fixed by w246-a60fix; AUDIT-61 = PASS core, findings resolved by
+  w256/w258/w259, remaining minor P2-3/4/5 notes). AUDIT-32..45 survive only as
   summaries in this file (the
   session temp dir was lost): AUDIT-33 fixed by w92, AUDIT-34 by w95/w98/w102/w103,
   AUDIT-35 renderer P0/P1 by w105/w110, AUDIT-36 by w113, AUDIT-37 by w121/w122,

@@ -220,7 +220,7 @@ Requirements / known blockers, all reported by the script with a message:
   (`web/build.sh` rewrites the `ffi` block to `ld_flags` in a temp copy for the
   wasm build).
 
-## Current status (docs refresh round 7, HEAD `7d97eed`, 2026-12-26)
+## Current status (docs refresh round 8, HEAD `18a47c9`, 2026-12-26; full sweep v6 clean at `18a47c9` — 0 failed / 0 refused, all 23 EGL tests fresh pass)
 
 - Done: the wasm entry exists (`src/web/WebDemo.blood`, `@export("three_webgl_demo")`),
   `package.blood` carries the `ffi` block + `caps: [.Stdio]`, and the 173/173
@@ -231,7 +231,8 @@ Requirements / known blockers, all reported by the script with a message:
   with the recording stub as the fallback when EGL is absent (`THREE_GL_STUB=1` /
   `THREE_GL_BACKEND=stub` force it; `gl_rec_reset` always forces it for tests).
   `GlEgl.blood` exposes the native helpers; `GlEgl_tests` 6/6 + `GlEglBackend_tests`
-  17/17 run on real EGL; real CPU frames measured in Rounds 23–27; VPS runner
+  17/17 run on real EGL (fresh pass in sweep v6 at `18a47c9`); real CPU frames
+  measured in Rounds 23–27; VPS runner
   `tools/render_vps.sh` + [VPS.md](VPS.md). So the JS glue path is superseded for
   native builds — it is only the browser/wasm implementation.
 - Still open: `wasm-ld` / wasm32 clang not installed; no real `.wasm` built or

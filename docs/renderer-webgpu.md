@@ -296,7 +296,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated at HEAD `7d97eed`; WGSL round 3 w120, w151, w147, w194, w209, w227, w231/w237 matcap context, w241 tests, w243 audit-58 P2s, w246 audit-60 P1s, w248 audit-59; docs refresh round 7)
+## Remaining gaps (updated at HEAD `18a47c9`; WGSL round 3 w120, w151, w147, w194, w209, w227, w231/w237 matcap context, w241 tests, w243 audit-58 P2s, w246 audit-60 P1s, w248 audit-59, w256 WGSL context/varying tests, w259 vertex varying dedupe; docs refresh round 8; full sweep v6 clean at `18a47c9` — webgpu 272/272, webgpu/nodes 99/99, 0 failed / 0 refused)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -323,10 +323,11 @@ WGSL texture identity dedupe (single binding) and suffixed colliding texture nam
 delegate to the embedded common `Renderer`; the animation-loop test expectation was
 corrected to frame 3; `WGSLNodeGraph` O(n²) clone removal cut its test from 75 s to
 1.5 s). **Sweep v4 (w173, `3c106ec`)** was clean for the WebGPU area; current blocks
-at `7d97eed`: webgpu **265** blocks (w241 added 6), webgpu/nodes **92** (92/92 at
-w241; 86/86 at w236/w237 and w246; the earlier "76" was stale), common **183**
-(183/183 at w223). Sweep v5 at `f034115` covered webgpu 259/259 and webgpu/nodes 86/86 (clean
-for both); no full sweep has been run since v5. **Perf rounds 16 / 19 / 21**
+at `18a47c9`: webgpu **272** blocks (w241 added 6, w256 added 7), webgpu/nodes **99**
+(99/99 at w256/w259; 92/92 at w241; 86/86 at w236/w237 and w246; the earlier "76"
+was stale), common **183** (183/183 at w223). Sweep v5 at `f034115` covered webgpu
+259/259 and webgpu/nodes 86/86; **sweep v6 at `18a47c9` is clean** (webgpu
+**272/272**, webgpu/nodes **99/99**, 0 failed / 0 refused). **Perf rounds 16 / 19 / 21**
 (`bench/webgpu_bench.blood`, w166 / w180 / w180-perf21):
 - Round 16 (w166): `NodeBuilder` clone removal from the traversal hot path,
   `graphCountUsage` rewrite and a top-level structural key cache cut the
@@ -350,10 +351,11 @@ assignment-as-expression in WGSL (statement emission, lighting-model stack
 semantics; physical-all WGSL 169 KB → ~51 KB class); **w209** boxed `NodeKind`
 (Phase C); **w227-varid** fixed audit-56 P1 (unnamed `VarNode` identity via
 `std.sync.next_unique_id()` token, `var_ids` keyed by token, structural hash
-removed). **w237-wgsluv** fixed the WGSL matcap context path (below). Audits 46–60
+removed). **w237-wgsluv** fixed the WGSL matcap context path (below). Audits 46–61
 landed (reports in [audits/](audits/); AUDIT-58 = PASS, 5 P2 fixed by w243/w247;
 AUDIT-59 fixed by w248-a59fix; AUDIT-60 = PASS on w231/w236/w237 with 2 P1 + 6 P2,
-P1s fixed by w246-a60fix (`1cef156`)).
+P1s fixed by w246-a60fix (`1cef156`); AUDIT-61 = PASS core, findings resolved by
+w256-testwgslctx / w258-pmremfix / w259-vclipfix, remaining minor P2-3/4/5 notes).
 
 ### w231/w236/w237 — matcap `get_uv_node` context in GLSL and WGSL
 
@@ -401,7 +403,7 @@ P1s fixed by w246-a60fix (`1cef156`)).
   `.context({getUV, getTextureLevel})` is unmodelled (envMap cube path fixed by
   w243); `getTransformedUV`/`flipY` for implicit-UV textures (audit-60 P2).
 
-### Current WGSL checksums / allocs / bytes (`bench_webgpu`, measured at `545372a`)
+### Current WGSL checksums / allocs / bytes (`bench_webgpu`, measured at `545372a`; unchanged through `18a47c9`)
 
 Full history table: `bench/RESULTS.md` Round 27 addendum. Basic has been
 `2302142040` and the cached frame `1020` at every step; standard / physical /
@@ -572,16 +574,18 @@ What actually remains:
   order, Denoise tap ids, `tr_uniform` 1,289→20 uniforms; glslc 0 errors), w167
   (audit-45: `ConditionalNode` statement branches emitted as real statements, real
   Denoise accumulations, resolve 434→297 KB); details in
-  [renderer-webgl.md](renderer-webgl.md). Audits 46–60 landed (see
+  [renderer-webgl.md](renderer-webgl.md). Audits 46–61 landed (see
   [audits/](audits/); AUDIT-58 P2s fixed by w243/w247, AUDIT-59 fixed by
-  w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix).
+  w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix, AUDIT-61 = PASS core with
+  findings resolved by w256/w258/w259).
 - **Known failing test** — none in the WebGPU area: the last sweep-v3 failure
   (`WebGPURenderer API surface`, `WebGPUBackend_tests.blood`, `3 != 1` frame counter
   after one tick) was fixed by **w147 `webgpufix`**; `WebGPURenderer.blood` has
   `setAnimationLoop`/`getAnimationLoop`/`setAnimationLoopHost`/`dispose` delegating
   to the embedded common renderer, and the animation-loop test now expects frame 3.
   w151 re-applied the DFG_LUT / distinct-texture-name fixes. Sweep v4 (w173) was
-  clean for this area; no full sweep v5 has been run. w227-varid added 4 audit-56
+  clean for this area; sweep v6 at `18a47c9` is clean for the whole suite (webgpu
+  272/272, webgpu/nodes 99/99). w227-varid added 4 audit-56
   regression tests (`WGSLAssignRegression_tests` 7 blocks); webgpu 259/259,
   webgpu/nodes **86** (86/86 at w236/w237; the older "76" was stale), common
   183/183. w237-wgsluv kept all WGSL checksums unchanged.
