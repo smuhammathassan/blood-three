@@ -1,5 +1,7 @@
 # Verification snapshot — `blood test` by area
 
+**FINAL: sweep v6 clean (0 failures, 0 refused) at HEAD `18a47c9`.**
+
 ## Verified sweep v6 (w260, HEAD `18a47c9`)
 
 Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
@@ -198,17 +200,17 @@ tag/`bgu_tag_compat` mismatch), so the fallback empty `BufferGeometry` has `posi
 The RoomEnvironment failure is independent (InstancedMesh matrix / Matrix4.decompose path).
 No refusals, skips, exclusions or omissions were reported by any area.
 
-### Post-sweep-v5 fixes (targeted runs only — **sweep v5 at `f034115` is still the latest full sweep**)
+### Post-sweep-v5 fixes (historical — targeted runs only; **superseded by sweep v6 at `18a47c9` above**, which verified all of these clean)
 
-All 3 sweep-v5 failures are resolved by targeted per-area runs after the sweep; no new
-full sweep has been run since (numbers above are NOT rewritten):
+All 3 sweep-v5 failures were resolved by targeted per-area runs after sweep v5 (later
+confirmed by full sweep v6; numbers in the v5 table above are NOT rewritten):
 
 | sweep-v5 failure | root cause / fix | who | result |
 |---|---|---|---|
 | `RoomEnvironment new: instanced boxes` (environments) | stale f64 tolerance in the test — `InstancedMesh.instanceMatrix` is F32 (`Float32Array`); root cause confirmed by **w250**, test updated to exact f32 values (box0/box5 pos/scale, count 6 / itemSize 16, matrix elements) | w250 (root cause) + **w251-testroom** (`b1ee756`) | environments **8/8**, `InstancedMesh` **8/8**, math 250 |
 | `CarGenerator body and full geometry` + `PersonGenerator walk and stand geometry` (generators) | city generator parts now build F32: `CityGeneratorUtils` partId, Car/Person/Skyscraper custom attributes + instanced `paintColor`/`personSeed` — `mergeGeometriesDefault` no longer returns `.None` on the F32/F64 tag mismatch | **w249-cityfix** (landed in checkpoint `f118022`) | `VehicleAndPeople` **6/6**, generators **36/36** |
 
-Other post-v5 notes (snapshot HEAD `7d97eed` + untracked `CityGeneratorF32Contract_tests.blood`):
+Other post-v5 notes (historical snapshot HEAD `7d97eed` + untracked `CityGeneratorF32Contract_tests.blood`; the 2 stale `Pmrem` tests were fixed by **w258-pmremfix** — `copyTextureOwned`/`copyTextureRef`/`registerMaterialSlot`/`textureSlotRef` carry `pmremVersion`, `Pmrem` 17/17; w256 added the WGSL context/varying tests, webgpu/nodes **99/99**; w259-vclipfix deduped vertex varying auto-flow; all clean in sweep v6):
 - **w248-a59fix** (`0dca39d`, audit-59 fixes: `copyMaterialInto`/`copyMaterial`
   `c.version = m.version`; `setupView` sorts lights like `setup`; `V1fArray` 1-element
   `F64Vec`; `destroyGeometryById` memory decrement guarded; fullframe allocs
@@ -218,7 +220,8 @@ Other post-v5 notes (snapshot HEAD `7d97eed` + untracked `CityGeneratorF32Contra
   three.js `clone()`). **w254-testa59** has landed its audit-59 regression tests
   (`WebGLRendererPipeline_tests`, `WebGLLights_tests`, `WebGLUniforms_tests`,
   `WebGLGeometries_tests`: +7 blocks, committed in `1cef156`; webgl now **294**
-  blocks) — **the 2 stale `Pmrem` tests are still pending** at this refresh.
+  blocks) — the 2 stale `Pmrem` tests were still pending at that refresh (fixed
+  later by **w258-pmremfix**, `Pmrem` 17/17).
 - **w246-a60fix** (`1cef156`, audit-60 P1 fixes): `graphBuildContextNode` bumps
   `no_cache_depth` when `get_uv_node` differs (both context UVs emit); `VaryingNode`
   auto-flows to the vertex stage for plain-clip roots (matcap full graph assigns
@@ -249,8 +252,8 @@ Other post-v5 notes (snapshot HEAD `7d97eed` + untracked `CityGeneratorF32Contra
 
 ## Post-sweep-v4 status (docs refresh round 6, HEAD `4e72a93`, 2026-12-26)
 
-> **Superseded by sweep v5 (HEAD `f034115`, above) and its "Post-sweep-v5 fixes"
-> note. Kept as historical record of the round-6 refresh.**
+> **Superseded by sweep v5 (HEAD `f034115`) and sweep v6 (HEAD `18a47c9`, top of
+> file). Kept as historical record of the round-6 refresh.**
 
 **No full sweep v5 had been run at that time — sweep v4 at `3c106ec` was the latest
 verified full sweep.** This block records what changed after it (per-area runs
