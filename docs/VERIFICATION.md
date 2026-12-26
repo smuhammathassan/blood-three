@@ -1,5 +1,102 @@
 # Verification snapshot — `blood test` by area
 
+## Verified sweep v6 (w260, HEAD `18a47c9`)
+
+Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
+`18a47c9` (clean tree at copy time; shared HEAD was still `18a47c9` with a clean tree
+when the sweep finished). One `blood test <area> --format=json` at a time, each wrapped in
+`perl -e 'alarm 300; exec @ARGV'`; every area ran whole-directory (no per-file batching,
+no timeouts, no OOM kills, no retries, no EGL flakes). **1051 row-files / 906 distinct
+test files, 5753 picked / 5059 executed / 5753 passed / 0 failed / 0 refused / 0 skipped**
+(694 of the passes were cached verdicts from the parent-directory runs in the same scratch;
+`picked = passed + failed + refused + skipped`, `picked = executed + cached`). No stray
+scratch/probe test files were present. Tree at `18a47c9`: 1,123 source + 909
+`*_tests.blood` = 2,032 `.blood` files, 440,994 lines, 4,850 `test "..." { }` blocks;
+the 3 test files outside any swept area are `src/Three_tests.blood`,
+`src/utils_tests.blood`, `src/examples/jsm/Addons_tests.blood`.
+
+| area | files | picked | executed | passed | failed | refused | skipped | cached | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| src/math | 24 | 250 | 250 | 250 | 0 | 0 | 0 | 0 |  |
+| src/core | 14 | 124 | 124 | 124 | 0 | 0 | 0 | 0 |  |
+| src/objects | 14 | 103 | 103 | 103 | 0 | 0 | 0 | 0 |  |
+| src/cameras | 6 | 36 | 36 | 36 | 0 | 0 | 0 | 0 |  |
+| src/scenes | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 | fresh (not cached) this sweep |
+| src/lights | 11 | 35 | 35 | 35 | 0 | 0 | 0 | 0 |  |
+| src/geometries | 23 | 96 | 96 | 96 | 0 | 0 | 0 | 0 |  |
+| src/materials | 39 | 116 | 116 | 116 | 0 | 0 | 0 | 0 | incl. nodes |
+| src/materials/nodes | 20 | 78 | 29 | 78 | 0 | 0 | 0 | 49 | 49 cached from materials run |
+| src/textures | 18 | 77 | 77 | 77 | 0 | 0 | 0 | 0 |  |
+| src/animation | 8 | 86 | 86 | 86 | 0 | 0 | 0 | 0 |  |
+| src/loaders | 18 | 52 | 52 | 52 | 0 | 0 | 0 | 0 |  |
+| src/extras | 26 | 132 | 132 | 132 | 0 | 0 | 0 | 0 |  |
+| src/helpers | 14 | 72 | 72 | 72 | 0 | 0 | 0 | 0 |  |
+| src/audio | 5 | 24 | 24 | 24 | 0 | 0 | 0 | 0 |  |
+| src/renderers | 146 | 1009 | 1009 | 1009 | 0 | 0 | 0 | 0 | incl. all subdirs |
+| src/renderers/webgl | 29 | 294 | 51 | 294 | 0 | 0 | 0 | 243 | 243 cached from renderers run (51 re-executed) |
+| src/renderers/common | 52 | 183 | 34 | 183 | 0 | 0 | 0 | 149 | 149 cached from renderers run (34 re-executed) |
+| src/renderers/webgpu | 39 | 272 | 65 | 272 | 0 | 0 | 0 | 207 | 207 cached from renderers run (65 re-executed) |
+| src/renderers/webgpu/nodes | 6 | 99 | 53 | 99 | 0 | 0 | 0 | 46 | 46 cached from webgpu run (53 re-executed) |
+| src/nodes | 159 | 555 | 555 | 555 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/animation | 2 | 5 | 5 | 5 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/capabilities | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/controls | 9 | 95 | 95 | 95 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/csm | 4 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/curves | 5 | 38 | 38 | 38 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/effects | 4 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/environments | 3 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/exporters | 8 | 61 | 61 | 61 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/generators | 8 | 46 | 46 | 46 | 0 | 0 | 0 | 0 | incl. CityGeneratorF32Contract_tests |
+| src/examples/jsm/geometries | 9 | 38 | 38 | 38 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/gpgpu | 3 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/helpers | 14 | 74 | 74 | 74 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/inspector | 15 | 135 | 135 | 135 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/interaction | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/interactive | 2 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lighting | 2 | 15 | 15 | 15 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lights | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/lines | 7 | 37 | 37 | 37 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/loaders | 57 | 353 | 353 | 353 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/materials | 3 | 14 | 14 | 14 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/math | 11 | 39 | 39 | 39 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/misc | 17 | 63 | 63 | 63 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/modifiers | 4 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/objects | 13 | 76 | 76 | 76 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/offscreen | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/physics | 3 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/pipelines | 1 | 3 | 3 | 3 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/postprocessing | 25 | 105 | 105 | 105 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/renderers | 2 | 9 | 9 | 9 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/shaders | 35 | 85 | 85 | 85 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/textures | 1 | 2 | 2 | 2 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/transpiler | 2 | 24 | 24 | 24 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/tsl | 74 | 480 | 480 | 480 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/utils | 15 | 107 | 107 | 107 | 0 | 0 | 0 | 0 |  |
+| src/examples/jsm/webxr | 14 | 30 | 30 | 30 | 0 | 0 | 0 | 0 |  |
+| **TOTAL** | **1051** | **5753** | **5059** | **5753** | **0** | **0** | **0** | **694** | 906 distinct test files |
+
+Notes:
+- `files` is the per-row sum; parent `src/materials`, `src/renderers` and `src/renderers/webgpu`
+  rows include their subdirectories (whose rows are cached re-runs), hence 1051 rows vs 906
+  distinct covered test files (909 `*_tests.blood` in the tree minus the 3 top-level files
+  listed above).
+- All renderer rows incl. `GlEgl_tests` (6) and `GlEglBackend_tests` (17) — 23 EGL tests —
+  ran fresh (`cached=false`, engine `native`, observation `Complete`) on Mesa real EGL with
+  no retries and no flakes.
+- Delta vs sweep v5 (`f034115`, 5689 picked / 4985 executed / 5686 passed / 3 failed / 704
+  cached): **+64 picked, +74 executed, +67 passed, -3 failed, -10 cached**. Areas that
+  changed: `materials` 115→116 (+1, w243/w247 MaterialReference/Texture), `materials/nodes`
+  77→78, `renderers` 989→1009 (+20: `webgl` 290→294 w254 audit-59 tests, `webgpu` 259→272,
+  `webgpu/nodes` 86→99 w241/w256 WGSL tests), `nodes` 553→555, `environments` 7+1 failed →
+  8 passed (w251-testroom RoomEnvironment f32 fix), `generators` 36 (2 failed) → 46 passed
+  (8 files: w249-cityfix Car/Person F32 + w252 CityGeneratorF32Contract_tests 10 blocks).
+  All 3 sweep-v5 failures are now passing; no other area changed counts.
+
+### Failures / refusals
+
+**None.** 0 failed, 0 refused, 0 skipped, 0 omitted, no exclusions reported by any of the 57
+area runs (`ok=true`, `exit_code=0` for every run).
+
 ## Verified sweep v5 (w245, HEAD `f034115`)
 
 Fresh full sweep taken 2026-12-26 in a fresh scratch copy of the shared repo at
