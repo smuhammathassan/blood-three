@@ -17,7 +17,7 @@ under `three/examples/jsm`, revision `0fe7e6b`).
 
 ## Status
 
-Snapshot (**2026-12-26, HEAD `0dca39d`** — docs refresh round 7; waves w173–w254 have
+Snapshot (**2026-12-26, HEAD `7d97eed`** + untracked `CityGeneratorF32Contract_tests.blood` — docs refresh round 7; waves w173–w254 have
 landed: Phase A f32 storage done, native headless EGL/llvmpipe GL backend + real CPU
 rendering measurements (Rounds 23–27), Phase C boxing (w209), `Texture.duplicate()`
 (w226), w227 VarNode token, **w230-a57fix** (audit-57 P1/P2 fixed), **w231-matcapuv**
@@ -25,18 +25,21 @@ rendering measurements (Rounds 23–27), Phase C boxing (w209), `Texture.duplica
 (GL buffer leak fixed), w236/w239/w240/w241 tests, **w243-a58fix** (audit-58 P2s),
 **w245-verify5** (full sweep v5 at `f034115`), **w248-a59fix** (audit-59 P1/P2),
 **w249-cityfix** (city generator parts F32), **w251-testroom** (RoomEnvironment f32
-expectations); AUDIT-46…60 reports present (58 P2s fixed; 59 fixed; 60 P1s in flight
-with w246); w254-testa59 (2 stale Pmrem tests) and w253-sanity bench compile check
-pending. Re-run the commands below for current numbers):
+expectations), **w246-a60fix** (audit-60 P1s fixed), **w254-testa59** (audit-59
+regression tests +7 blocks; 2 stale Pmrem tests still pending), **w252-testcity**
+(new city generator F32 contract test file); AUDIT-46…60 reports present (58 P2s
+fixed; 59 fixed; 60 P1s fixed by w246); w253-sanity bench compile check pending.
+Re-run the commands below for current numbers):
 
-- **1,123** source `.blood` files and **908** `*_tests.blood` files = **2,031** files
-- **439,277 lines** total (**310,539** source + **128,738** tests), **4,826**
-  `test "..." { }` blocks, 0 empty files (at `4e72a93`: 438,718 lines / 4,817 blocks;
-  at `545372a`: 437,513 lines / 4,803 blocks)
+- **1,123** source `.blood` files and **909** `*_tests.blood` files = **2,032** files
+- **440,558 lines** total (**310,639** source + **129,919** tests), **4,843**
+  `test "..." { }` blocks, 0 empty files (at `4e72a93`: 2,031 files / 438,718 lines /
+  4,817 blocks; at `545372a`: 437,513 lines / 4,803 blocks)
 - **478** addon source files under `src/examples/jsm/` (35 of 36 three.js subdirs;
   only `libs/` is absent; 469 mirrored files + 9 helper/registry files incl.
-  `Addons.blood` and its test; **377** test files / **2,038** blocks / **166,661**
-  source lines) plus Blood-only files: `src/examples/demo/SceneDemo.blood`,
+  `Addons.blood` and its test; **378** test files / **2,048** blocks / **166,661**
+  source lines; incl. the new `generators/city/CityGeneratorF32Contract_tests` 10
+  blocks) plus Blood-only files: `src/examples/demo/SceneDemo.blood`,
   `src/web/WebDemo.blood` (wasm entry), `src/renderers/gl/Gl.blood` + `GlEgl.blood`
   + `gl_stub.c` + the native EGL/llvmpipe backend (`gl_backend.c`, `gl_egl_*.c/.inc/.h`),
   and the three WebGPU Blood-only helpers `src/renderers/webgpu/WebGPUFrame.blood`,
@@ -52,20 +55,25 @@ pending. Re-run the commands below for current numbers):
   `PersonGenerator` geometry failures were fixed by **w249-cityfix** (city generator
   parts F32; `VehicleAndPeople` 6/6, generators 36/36). **w248-a59fix** introduced no
   new failures but revealed 2 stale `Pmrem` tests from w243's `pmremVersion` reset —
-  **w254-testa59 updating them (pending)**; **w253-sanity** bench compile check
-  pending. Post-v5 per-area reports: nodes **555** blocks, materials/nodes **78**
-  blocks, webgpu **265** blocks, webgpu/nodes **92/92** (w241), webgl **293** incl.
-  probes (w248), common **183**, tsl **480**, postprocessing **105**, renderers
-  (recursive) **995**, jsm total **2,038**; tree now has 908 test files / 4,826
-  blocks (block counts recomputed from the tree at `0dca39d`; +9 blocks / +559
-  lines since `4e72a93` from w241/w243 test additions in existing files). New test
-  files since sweep v4 (10 files, 88 blocks): the F32 contract tests
+  **w254-testa59** has landed its audit-59 regression tests (+7 blocks; webgl 294
+  blocks) but **the 2 stale `Pmrem` tests are still pending**; **w246-a60fix** fixed
+  the audit-60 P1s (WGSL context cache gate ancestors, matcap vertex-root varyings);
+  **w253-sanity** bench compile check pending. Post-v5 per-area reports: nodes **555**
+  blocks, materials/nodes **78** blocks, webgpu **265** blocks, webgpu/nodes **92/92**
+  (w241; 86/86 w246), webgl **293** incl. probes (w248; 294 blocks now), common
+  **183**, tsl **480**, postprocessing **105**, renderers (recursive) **1,002**, jsm
+  total **2,048**; tree now has 909 test files / 4,843 blocks (block counts recomputed
+  from the tree at `7d97eed` + untracked `CityGeneratorF32Contract_tests.blood`;
+  +26 blocks / +1,840 lines since `4e72a93`: w241 +6, w243 +3, w254 +7, w252 new
+  file +10 blocks / 744 lines). New test files since sweep v4 (11 files, 98 blocks):
+  the F32 contract tests
   (`GeometryF32Contract_tests` 6, `HelperF32Contract_tests` 7,
   `AddonGeometryF32Contract_tests` 3), `TextureDuplicate_tests` (17),
   `TextureDuplicateUpload_tests` (4), `ClippingContext_tests` (13), `GlEgl_tests` (6)
   + `GlEglBackend_tests` (17) (real EGL), `WGSLAssignRegression_tests` (7),
-  `WebGPUBackend_descriptors_tests` (8). Sweep v4 (`3c106ec`) and older
-  w99/v2/v3 sweeps are kept in VERIFICATION.md as historical record.
+  `WebGPUBackend_descriptors_tests` (8) and `CityGeneratorF32Contract_tests` (10,
+  w252). Sweep v4 (`3c106ec`) and older w99/v2/v3 sweeps are kept in VERIFICATION.md
+  as historical record.
 - **Coverage** (see [docs/COVERAGE.md](docs/COVERAGE.md); three.js checkout
   `0fe7e6b`, 1,255 `.js` files: 766 under `src/` + 489 under `examples/jsm/`):
   **1,092 matched, 163 missing** by basename (1,119 Blood files in the mirrored
@@ -244,8 +252,8 @@ through AUDIT-45 fixed; AUDIT-46 and later now have reports in `docs/audits/`).
     include `get_uv_node`, context-sensitive texture cache gate, top-level context
     id/usage; WGSL checksums unchanged; materials/nodes 77/77, `TextureNode` 9/9,
     webgpu/nodes 86/86, `WGSLNodeBuilder` 29/29. Remaining: `replaceDefaultUV`
-    legacy callback, `forceUVContext` not ported, gradientMap/envMap contexts pending
-    audit-60.
+    legacy callback, `forceUVContext` not ported, gradientMap context (envMap cube
+    path fixed by w243).
   - **w238-geodispose**: `WebGLAttributes.removeByPrefix` deletes all `<id>/`
     fingerprinted keys + `invalidateGeometryMemo`; GL buffer leak on geometry dispose
     fixed; geometry id 0 hashed-key limitation documented. **w239/w240 tests**: webgl
@@ -253,10 +261,10 @@ through AUDIT-45 fixed; AUDIT-46 and later now have reports in `docs/audits/`).
     frames, alphaTest scratch version, geometry dispose/memo).
   - **Audits 46–58**: reports committed under `docs/audits/` (`AUDIT-46.md` …
     `AUDIT-58.md`); AUDIT-46…57 findings fixed in the waves above (57 by w230);
-    **AUDIT-58 = PASS with 5 P2 notes** (documented in `docs/PORT_DEBT.md`: Texture
-    `to_copy` pmremVersion/compareFunction, MaterialReference explicit-material
-    textures, envMap always `'texture'`, wrapper `get_node_type`); **audit-59/60 in
-    flight**.
+    **AUDIT-58 = PASS with 5 P2 notes** — fixed by w243-a58fix/w247 (Texture
+    `to_copy` pmremVersion, MaterialReference explicit-material textures, envMap
+    cube path, wrapper `get_node_type`; remaining: gradientMap context, explicit
+    standard-material texture refs, `TextureNode` type always vec4).
   - **New docs**: `docs/PORT_DEBT.md` (phase plan + status), `docs/VPS.md` (Ubuntu
     batch-render runbook), `bench/RESULTS.md` Rounds 22–27 + Round 27 addendum.
 - **Earlier landings (w149 → w169, since docs refresh round 3)**:
@@ -573,7 +581,8 @@ through AUDIT-45 fixed; AUDIT-46 and later now have reports in `docs/audits/`).
   202 → 63 MB, physical-all 302 → 154.5 MB); remaining memory-opt ideas (`Mat3`/`Mat4`
   boxing, update-type strings, descriptor cache) are in `docs/PORT_DEBT.md`.
 - **Docs**: refreshed (round 4 at HEAD `1d84531`; counts/checksums/phase status
-  reconciled at `545372a`; round 6 recount + w230–w240 landings at HEAD `4e72a93`)
+  reconciled at `545372a`; round 6 recount + w230–w240 landings at HEAD `4e72a93`;
+  round 7 recount + w241–w254 landings at HEAD `7d97eed`)
   [README.md](README.md),
   [docs/PORTING.md](docs/PORTING.md), [docs/COVERAGE.md](docs/COVERAGE.md),
   [docs/VERIFICATION.md](docs/VERIFICATION.md), [docs/PORT_DEBT.md](docs/PORT_DEBT.md),
@@ -582,8 +591,9 @@ through AUDIT-45 fixed; AUDIT-46 and later now have reports in `docs/audits/`).
   [docs/renderer-webgl.md](docs/renderer-webgl.md),
   [docs/renderer-webgl-glue-notes.md](docs/renderer-webgl-glue-notes.md),
   `src/nodes/NODES_CORE.md`, and the audit reports `docs/audits/AUDIT-46.md` …
-  `AUDIT-58.md` (AUDIT-32..45 were lost with the temp dir and survive as summaries
-  in PORTING.md / the session ledger; AUDIT-58 = PASS, 5 P2; audit-59/60 in flight).
+  `AUDIT-60.md` (AUDIT-32..45 were lost with the temp dir and survive as summaries
+  in PORTING.md / the session ledger; AUDIT-58 = PASS, 5 P2 fixed by w243/w247;
+  AUDIT-59 fixed by w248-a59fix; AUDIT-60 P1s fixed by w246-a60fix).
 
 ## Build and test
 
@@ -629,12 +639,13 @@ ffi: .Some { value: Ffi {
   executed / 5,686 passed / 3 failed / 0 refused / 0 skipped (704 cached); **all 3
   failures are resolved afterwards** by w249-cityfix (generators) and w251-testroom
   (RoomEnvironment f32 expectations) via targeted per-area runs — no new full sweep
-  has been run. The tree at `0dca39d` has 908 test files / 4,826 blocks; post-v5
+  has been run. The tree at `7d97eed` (+ untracked w252 test) has 909 test files /
+  4,843 blocks; post-v5
   per-area fixes are in VERIFICATION.md's "Post-sweep-v5 fixes" note. Sweeps v2
   (`3610f98`), v3 (`07043cc`) and v4 (`3c106ec`) are kept as historical record.
   Audits 46–60 have reports in `docs/audits/` (46–55 fixed in the waves above, 56 P1
   fixed by w227-varid, 57 landed in `b20afc8` and fixed by w230-a57fix, 58 = PASS
-  with 5 P2 fixed by w243/w247, 59 fixed by w248-a59fix, 60 P1s in flight with w246);
+  with 5 P2 fixed by w243/w247, 59 fixed by w248-a59fix, 60 P1s fixed by w246-a60fix);
   earlier audits 37–45 are summarized above.
 
 ## Key conventions
@@ -793,11 +804,15 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
 
 ## Roadmap / what's left
 
-1. **In-flight waves** — **audit-59/60** are in flight (reports AUDIT-46…58 are
-   committed under `docs/audits/`; everything from sweep v4 and audits 44–57 is fixed,
-   AUDIT-58 is PASS with 5 P2 documented in PORT_DEBT). Phase C (boxing) is in
-   progress; Phases A/B/D/E/F are done (Phase E: Linux VPS untested). A full test
-   sweep v5 has not been run.
+1. **In-flight waves** — **w254-testa59** (2 stale Pmrem tests still pending;
+   audit-59 regression tests landed) and **w253-sanity** (bench compile check) are
+   pending. Reports AUDIT-46…60 are committed under `docs/audits/`; everything from
+   sweep v5's 3 failures is resolved (w249/w251), audits 44–57 are fixed, AUDIT-58's
+   P2s fixed by w243/w247, AUDIT-59 fixed by w248-a59fix, AUDIT-60 P1s fixed by
+   w246-a60fix. Phase C
+   (boxing) is in progress; Phases A/B/D/E/F are done (Phase E: Linux VPS untested).
+   **Sweep v5 at `f034115` is the latest full sweep** — no full sweep has been run
+   since.
 2. **Real-runtime validation** — the recording GL stub / `MockWebGPUDevice` are the
    default test backends; the native headless **EGL/llvmpipe CPU backend** is verified
    on macOS + Homebrew Mesa 26.3.3 (Rounds 23–27), but the **desktop GL 3.3 fallback**
@@ -874,9 +889,9 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
     `blood check` / `blood test` is run per-area in scratch copies, not as one
     package; **no full test sweep has been run since sweep v5 (`f034115`, 905 test
     files / 5,689 picked; its 3 failures resolved by post-v5 targeted fixes w249/w251,
-    no new full sweep)**; tree now 908 test files / 4,826 blocks; audit reports
+    no new full sweep)**; tree now 909 test files / 4,843 blocks; audit reports
     AUDIT-32..45 were lost with the temp dir and exist as summaries (AUDIT-46..60
-    are in `docs/audits/`, 60 P1s in flight with w246); some per-area test counts in
+    are in `docs/audits/`, 60 P1s fixed by w246-a60fix); some per-area test counts in
     older docs reflect sweep-v3/v4/v5 block counts; `docs/VPS.md` §4 numbers were
     refreshed by w226 (Round 27).
 
@@ -884,8 +899,7 @@ All are documented in the individual file headers and CONVENTIONS.md; the global
 
 Concrete next steps, in rough priority order:
 
-1. **In-flight waves** — audit-60 P1s (w246: WGSL context cache gate ancestors,
-   matcap vertex-root varyings); w254-testa59 (2 stale Pmrem tests); w253-sanity
+1. **In-flight waves** — w254-testa59 (2 stale Pmrem tests); w253-sanity
    (bench compile check); audit-59 remaining notes (`setupView` `lights.clone()`
    alloc, `spotLightMatrix` quirk, shadow-only write-back, id-0 geometry); matcap/
    context leftovers (`forceUVContext`, `replaceDefaultUV` callback, gradientMap

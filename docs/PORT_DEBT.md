@@ -483,7 +483,8 @@ original baseline at the start of the effort.)*
   `b20afc8`, both P1s + P2s fixed by **w230-a57fix**; AUDIT-58 report committed at
   `495df66`, P2s fixed by **w243-a58fix** / **w247**; AUDIT-59 report committed at
   `d3bbde3`, fixed by **w248-a59fix**; AUDIT-60 report committed at `186e979`, P1s
-  in flight with **w246**).
+  fixed by **w246-a60fix** (`1cef156`); w254-testa59 landed the audit-59 regression
+  tests, 2 stale Pmrem tests still pending).
 - **AUDIT-58 — PASS with 5 P2 notes (no P0/P1)** on `5da8f0e` (w226/w225/w228/w229).
   Status of the 5 notes after **w243-a58fix** (`f6f67a9`) + **w247** (test expectation
   updates): **fixed** —
@@ -521,16 +522,20 @@ original baseline at the start of the effort.)*
   registration (`registerShadowLight` without `registerLight`) no longer reaches the
   main pass; id-0 geometry keys (`<hash>/…`) are not freed by `destroyGeometryById(0)`.
 - **AUDIT-60 — report at `186e979`; PASS on the requested w231/w236/w237 behaviour
-  with 2 P1 + 6 P2 (WGSL). P1s in flight with w246.** P1-1: the WGSL context-sensitive
-  texture cache gate only covers the Texture node itself, so a cacheable
-  Operator/Math/Convert ancestor of a context-sensitive Texture is reused across
-  contexts (`context(expr, getUV)` over an expression containing a texture samples the
-  first context's UV); P1-2: matcap fragment graph needs the vertex root to emit
-  `v_positionViewDirection` / `v_normalViewGeometry` varyings (no production matcap
-  frame vertex root; other materials unaffected). P2s: w237 WGSL tests not committed
-  (w241 added 6), `graphKeyAppend` `.Context` ignores other context fields, no
-  `getTransformedUV`/`flipY` for implicit-UV textures, `forceUVContext`/gradientMap
-  context gaps.
+  with 2 P1 + 6 P2 (WGSL). P1s fixed by w246-a60fix (`1cef156`).** P1-1: the WGSL
+  context-sensitive texture cache gate only covered the Texture node itself, so a
+  cacheable Operator/Math/Convert ancestor of a context-sensitive Texture was reused
+  across contexts (`context(expr, getUV)` over an expression containing a texture
+  sampled the first context's UV) -> `graphBuildContextNode` bumps `no_cache_depth`
+  when `get_uv_node` differs (PROBE K now emits both UVs). P1-2: matcap fragment
+  graph needed the vertex root to emit `v_positionViewDirection` /
+  `v_normalViewGeometry` varyings (no production matcap frame vertex root) ->
+  `VaryingNode` auto-flows to the vertex stage for plain-clip roots, so the matcap
+  full graph assigns both varyings; `NodeBuilder.assign_ids` assigns ids to context
+  `get_uv_node`. Checksums unchanged; webgpu/nodes 86/86, nodes 553/553 reported.
+  **Remaining P2s**: `graphKeyAppend` `.Context` ignores context fields other than
+  child + `get_uv_node`; no `getTransformedUV`/`flipY` for implicit-UV textures;
+  `forceUVContext`/gradientMap context gaps (w237 WGSL tests were added by w241).
 - Older AUDIT-32..45 reports were lost with the session temp dir and survive only as
   summaries in `docs/PORTING.md` / the session audit ledger.
 
@@ -563,8 +568,9 @@ original baseline at the start of the effort.)*
     callback (nodes doc); three.js `forceUVContext` is **not ported** (the
     `context.get_uv_node` override is only consumed by `TextureNode` / matcap);
     gradientMap (`ToonLightingModel`) and envMap (`NodeMaterial.setup_environment`)
-    `.context({getUV, getTextureLevel})` overrides are not modelled — audit-60 is
-    checking those contexts (pending).
+    `.context({getUV, getTextureLevel})` overrides are not modelled — audit-60
+    checked them; envMap cube path was fixed by w243, gradientMap context is still
+    open (see "Audit-58 P2 notes" below).
 - **w230-a57fix (audit-57 P1/P2)**:
   - `WebGLLights.setup` truncates all per-type state arrays (`directional`,
     `directionalShadow`, `directionalShadowMap`, `directionalShadowMatrix`, `spot`,
@@ -643,8 +649,19 @@ original baseline at the start of the effort.)*
   environments **8/8**, `InstancedMesh` **8/8**, math 250. With w249 this resolves
   all 3 sweep-v5 failures (no new full sweep run — sweep v5 at `f034115` remains
   the latest full sweep).
-- **Pmrem stale tests — w254-testa59 (pending)**: w248's audit-59 fixes revealed 2
-  stale `Pmrem` tests from w243's `pmremVersion` reset; w254 is updating them.
+- **w254-testa59 — audit-59 regression tests landed, 2 stale `Pmrem` tests still
+  pending**: +7 blocks in `WebGLRendererPipeline_tests` (+2: `copyMaterialInto`
+  version tracking / needsUpdate recompile), `WebGLLights_tests`, `WebGLUniforms_tests`
+  and `WebGLGeometries_tests` (committed in `1cef156`; webgl 290 → **294** blocks,
+  renderers recursive **1,002** blocks). w248's audit-59 fixes revealed 2 stale
+  `Pmrem` tests from w243's `pmremVersion` reset; those 2 are still being updated.
+- **w246-a60fix (`1cef156`) — audit-60 P1s fixed** (see the AUDIT-60 bullet above):
+  WGSL context cache gate ancestors + matcap vertex-root varyings; checksums
+  unchanged; webgpu/nodes 86/86, nodes 553/553 reported.
+- **w252-testcity — new test file (untracked at this snapshot)**:
+  `src/examples/jsm/generators/city/CityGeneratorF32Contract_tests.blood`
+  (10 blocks, 744 lines) — city generator F32 contract tests; generators area 8
+  files / 46 blocks.
 - **w253-sanity** bench compile check: pending (no result in repo).
 
 ## Known language-level gaps (clone fidelity)

@@ -220,7 +220,7 @@ Requirements / known blockers, all reported by the script with a message:
   (`web/build.sh` rewrites the `ffi` block to `ld_flags` in a temp copy for the
   wasm build).
 
-## Current status (docs refresh round 7, HEAD `0dca39d`, 2026-12-26)
+## Current status (docs refresh round 7, HEAD `7d97eed`, 2026-12-26)
 
 - Done: the wasm entry exists (`src/web/WebDemo.blood`, `@export("three_webgl_demo")`),
   `package.blood` carries the `ffi` block + `caps: [.Stdio]`, and the 173/173

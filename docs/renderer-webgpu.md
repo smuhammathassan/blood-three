@@ -296,7 +296,7 @@ What runs, in order:
    - note: backend records are keyed by `RenderContext.id`, not the contexts-array
      index; `backend_draw` receives the resolved `RenderContext.id`.
 
-## Remaining gaps (updated at HEAD `4e72a93`; WGSL round 3 w120, w151, w147, w194, w209, w227, w231/w237 matcap context; docs refresh round 6)
+## Remaining gaps (updated at HEAD `7d97eed`; WGSL round 3 w120, w151, w147, w194, w209, w227, w231/w237 matcap context, w241 tests, w243 audit-58 P2s, w246 audit-60 P1s, w248 audit-59; docs refresh round 7)
 
 The former "Not ported" list (`beginRender`/`finishRender`/`draw`, compute, and the
 attribute/binding/pipeline/texture/pass/timestamp managers) is implemented in
@@ -323,9 +323,10 @@ WGSL texture identity dedupe (single binding) and suffixed colliding texture nam
 delegate to the embedded common `Renderer`; the animation-loop test expectation was
 corrected to frame 3; `WGSLNodeGraph` O(n²) clone removal cut its test from 75 s to
 1.5 s). **Sweep v4 (w173, `3c106ec`)** was clean for the WebGPU area; current blocks
-at `4e72a93`: webgpu **259** (259/259 at w227), webgpu/nodes **86** (86/86 at
-w236/w237; the earlier "76" was stale), common **183** (183/183 at w223). No full
-sweep v5 has been run. **Perf rounds 16 / 19 / 21**
+at `7d97eed`: webgpu **265** blocks (w241 added 6), webgpu/nodes **92** (92/92 at
+w241; 86/86 at w236/w237 and w246; the earlier "76" was stale), common **183**
+(183/183 at w223). Sweep v5 at `f034115` covered webgpu 259/259 and webgpu/nodes 86/86 (clean
+for both); no full sweep has been run since v5. **Perf rounds 16 / 19 / 21**
 (`bench/webgpu_bench.blood`, w166 / w180 / w180-perf21):
 - Round 16 (w166): `NodeBuilder` clone removal from the traversal hot path,
   `graphCountUsage` rewrite and a top-level structural key cache cut the
@@ -349,9 +350,10 @@ assignment-as-expression in WGSL (statement emission, lighting-model stack
 semantics; physical-all WGSL 169 KB → ~51 KB class); **w209** boxed `NodeKind`
 (Phase C); **w227-varid** fixed audit-56 P1 (unnamed `VarNode` identity via
 `std.sync.next_unique_id()` token, `var_ids` keyed by token, structural hash
-removed). **w237-wgsluv** fixed the WGSL matcap context path (below). Audits 46–58
-landed (reports in [audits/](audits/); AUDIT-58 = PASS, 5 P2), **audit-59/60 in
-flight**.
+removed). **w237-wgsluv** fixed the WGSL matcap context path (below). Audits 46–60
+landed (reports in [audits/](audits/); AUDIT-58 = PASS, 5 P2 fixed by w243/w247;
+AUDIT-59 fixed by w248-a59fix; AUDIT-60 = PASS on w231/w236/w237 with 2 P1 + 6 P2,
+P1s fixed by w246-a60fix (`1cef156`)).
 
 ### w231/w236/w237 — matcap `get_uv_node` context in GLSL and WGSL
 
@@ -372,14 +374,32 @@ flight**.
   The WGSL probe emits `textureSample(matcap, ..., matcapUV formula)` (was `uv`).
   WGSL checksums unchanged (basic 2302142040, standard 2190910860, physical
   1461277740, physical-all 730560930, cached frame 1020); `WGSLNodeBuilder` 29/29.
-- **Tests (w236)**: `src/materials/nodes` **77/77**, `TextureNode_tests` **9/9**,
-  `src/renderers/webgpu/nodes` **86/86** (86 blocks; the earlier "76" was stale).
-  `w241` is adding further webgpu/nodes tests (in flight).
+- **Tests (w236/w241)**: `src/materials/nodes` 77/77 at w236 (78 blocks now),
+  `TextureNode_tests` **9/9**, `src/renderers/webgpu/nodes` **86/86** at w236/w237
+  (the earlier "76" was stale) and **92/92** at w241 (6 new independent WGSL
+  matcap/context tests in `WGSLNodeGraph_tests`: exact matcapUV `textureSample` not
+  `v_uv`, fallback gradient, context materialReference, `get_uv_node` usage/
+  let-binding, distinct context keys/no cache collisions, no leak to explicit
+  uvNode/outside/plain; mutation sanity breaks 5/6).
+- **AUDIT-60 (report at `186e979`) — PASS on w231/w236/w237, 2 P1 + 6 P2 (WGSL);
+  P1s fixed by w246-a60fix (`1cef156`)**: P1-1 the context-sensitive cache gate only
+  covered the Texture node itself, so a cacheable Operator/Math/Convert ancestor of
+  a context-sensitive Texture was reused across contexts (`context(expr, getUV)` over
+  an expression containing a texture sampled the first context's UV) ->
+  `graphBuildContextNode` bumps `no_cache_depth` when `get_uv_node` differs (both
+  UVs emit); P1-2 the matcap fragment graph needed the vertex root to emit
+  `v_positionViewDirection` / `v_normalViewGeometry` varyings (no production matcap
+  frame vertex root) -> `VaryingNode` auto-flows to the vertex stage for plain-clip
+  roots, so the matcap full graph assigns both; `NodeBuilder.assign_ids` assigns ids
+  to context `get_uv_node`. Checksums unchanged; webgpu/nodes 86/86, nodes 553/553
+  reported. P2s still open: `graphKeyAppend` `.Context` ignores context fields other
+  than child + `get_uv_node`; no `getTransformedUV`/`flipY` for implicit-UV textures;
+  `forceUVContext`; `UVUtils.replaceDefaultUV`.
 - **Remaining gaps**: `UVUtils.replaceDefaultUV` legacy callback is not ported as a
   callback; three.js `forceUVContext` is **not ported** (only `TextureNode` /
-  matcap consumes `context.get_uv_node`); gradientMap (`ToonLightingModel`) and
-  envMap (`NodeMaterial.setup_environment`) `.context({getUV, getTextureLevel})`
-  overrides are unmodelled — audit-60 is checking those contexts (pending).
+  matcap consumes `context.get_uv_node`); gradientMap (`ToonLightingModel`)
+  `.context({getUV, getTextureLevel})` is unmodelled (envMap cube path fixed by
+  w243); `getTransformedUV`/`flipY` for implicit-UV textures (audit-60 P2).
 
 ### Current WGSL checksums / allocs / bytes (`bench_webgpu`, measured at `545372a`)
 
@@ -491,9 +511,10 @@ What actually remains:
   - **Clones (audit-56 P2)**: `MaterialReferenceNode` / `graphBuildFunctionCall`
     extra Material/`Node` clones after boxing (correctness unaffected);
   - **Context overrides (w231/w237, audit-58/60)**: matcapUV `get_uv_node` closed in
-    GLSL and WGSL; `forceUVContext` not ported; gradientMap / envMap contexts
-    unmodelled (audit-60 pending); `UVUtils.replaceDefaultUV` legacy callback not
-    ported;
+    GLSL and WGSL; `forceUVContext` not ported; gradientMap context unmodelled
+    (envMap cube path fixed by w243); `UVUtils.replaceDefaultUV` legacy callback not
+    ported; `getTransformedUV`/`flipY` for implicit-UV textures; AUDIT-60 P1s (cache
+    gate ancestors, matcap vertex-root varyings) fixed by w246-a60fix;
   - **Material graph bridging**: `WebGPUFrame.buildMaterialGraph` (the descriptor
     path used when `use_tsl_graph == false` for `MeshBasicMaterial` /
     `MeshStandardMaterial`) is kept for the hand-built descriptor output asserted by
@@ -551,8 +572,9 @@ What actually remains:
   order, Denoise tap ids, `tr_uniform` 1,289→20 uniforms; glslc 0 errors), w167
   (audit-45: `ConditionalNode` statement branches emitted as real statements, real
   Denoise accumulations, resolve 434→297 KB); details in
-  [renderer-webgl.md](renderer-webgl.md). Audits 46–58 landed (see
-  [audits/](audits/); AUDIT-58 = PASS, 5 P2); **audit-59/60 in flight**.
+  [renderer-webgl.md](renderer-webgl.md). Audits 46–60 landed (see
+  [audits/](audits/); AUDIT-58 P2s fixed by w243/w247, AUDIT-59 fixed by
+  w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix).
 - **Known failing test** — none in the WebGPU area: the last sweep-v3 failure
   (`WebGPURenderer API surface`, `WebGPUBackend_tests.blood`, `3 != 1` frame counter
   after one tick) was fixed by **w147 `webgpufix`**; `WebGPURenderer.blood` has

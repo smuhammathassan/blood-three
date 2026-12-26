@@ -111,36 +111,53 @@ full sweep has been run since (numbers above are NOT rewritten):
 | `RoomEnvironment new: instanced boxes` (environments) | stale f64 tolerance in the test — `InstancedMesh.instanceMatrix` is F32 (`Float32Array`); root cause confirmed by **w250**, test updated to exact f32 values (box0/box5 pos/scale, count 6 / itemSize 16, matrix elements) | w250 (root cause) + **w251-testroom** (`b1ee756`) | environments **8/8**, `InstancedMesh` **8/8**, math 250 |
 | `CarGenerator body and full geometry` + `PersonGenerator walk and stand geometry` (generators) | city generator parts now build F32: `CityGeneratorUtils` partId, Car/Person/Skyscraper custom attributes + instanced `paintColor`/`personSeed` — `mergeGeometriesDefault` no longer returns `.None` on the F32/F64 tag mismatch | **w249-cityfix** (landed in checkpoint `f118022`) | `VehicleAndPeople` **6/6**, generators **36/36** |
 
-Other post-v5 notes:
+Other post-v5 notes (snapshot HEAD `7d97eed` + untracked `CityGeneratorF32Contract_tests.blood`):
 - **w248-a59fix** (`0dca39d`, audit-59 fixes: `copyMaterialInto`/`copyMaterial`
   `c.version = m.version`; `setupView` sorts lights like `setup`; `V1fArray` 1-element
   `F64Vec`; `destroyGeometryById` memory decrement guarded; fullframe allocs
   962/1798, checksums unchanged) introduced **no new failures** in the reported runs
   (webgl 293 incl. probes, common 183) but **revealed 2 stale `Pmrem` tests** left by
   w243's `pmremVersion` reset (`Texture.to_copy` now resets `pmremVersion` to 0 like
-  three.js `clone()`). **w254-testa59 is updating them — pending** at this docs refresh.
+  three.js `clone()`). **w254-testa59** has landed its audit-59 regression tests
+  (`WebGLRendererPipeline_tests`, `WebGLLights_tests`, `WebGLUniforms_tests`,
+  `WebGLGeometries_tests`: +7 blocks, committed in `1cef156`; webgl now **294**
+  blocks) — **the 2 stale `Pmrem` tests are still pending** at this refresh.
+- **w246-a60fix** (`1cef156`, audit-60 P1 fixes): `graphBuildContextNode` bumps
+  `no_cache_depth` when `get_uv_node` differs (both context UVs emit); `VaryingNode`
+  auto-flows to the vertex stage for plain-clip roots (matcap full graph assigns
+  `v_positionViewDirection` / `v_normalViewGeometry`); `NodeBuilder.assign_ids`
+  assigns ids to context `get_uv_node`. Checksums unchanged; webgpu/nodes 86/86,
+  nodes 553/553 reported.
 - **w253-sanity** bench compile check: **pending** (no result in the repo at this
   refresh).
-- Tree at current HEAD (post-v5 fixes): **1,123** source + **908** `*_tests.blood` =
-  **2,031** `.blood` files, **439,277** lines (310,539 source + 128,738 tests),
-  **4,826** `test "..." { }` blocks (sweep v5 recorded 4,823 at `d3bbde3`; `4e72a93`
-  had 4,817). No new test files since sweep v5 — the delta is added tests in existing
-  files: `WGSLNodeGraph_tests` 34 → 40 blocks (w241, 6 new matcap/context tests;
-  webgpu/nodes **92/92**), `NodeMaterials_tests` 21 → 22 and `MaterialReferenceNode_tests`
-  6 → 8 (w243), plus expectation edits in `RoomEnvironment_tests` (w251) and
-  `TextureDuplicate_tests` (w243 pmremVersion reset).
+- **w252-testcity** added a new test file (untracked at this snapshot):
+  `src/examples/jsm/generators/city/CityGeneratorF32Contract_tests.blood`
+  (**10** blocks, 744 lines; generators area 8 files / **46** blocks).
+- Tree at snapshot: **1,123** source + **909** `*_tests.blood` = **2,032** `.blood`
+  files, **440,558** lines (310,639 source + 129,919 tests), **4,843**
+  `test "..." { }` blocks (sweep v5 recorded 4,823 at `d3bbde3`; `4e72a93` had
+  4,817; `c40c1c9` had 4,826 / 439,277 lines). New test files since sweep v5: 1
+  (w252 city F32 contract, above); the other added blocks are in existing files:
+  `WGSLNodeGraph_tests` 34 → 40 blocks (w241, 6 new matcap/context tests;
+  webgpu/nodes **92** blocks), `NodeMaterials_tests` 21 → 22 and
+  `MaterialReferenceNode_tests` 6 → 8 (w243), w254's audit-59 regression tests
+  (+7, webgl 290 → 294 blocks; renderers recursive **1,002** blocks), plus
+  expectation edits in `RoomEnvironment_tests` (w251) and `TextureDuplicate_tests`
+  (w243 pmremVersion reset).
 - Not re-verified after the fixes: `src/nodes` **555** blocks, `materials/nodes` **78**
   blocks, `webgpu` **265** blocks, `webgpu/nodes` **92** blocks are the current tree
-  counts (w241/w243/w247 test edits); the numbers reported by those agents are
-  webgpu/nodes 92/92 (w241), materials/nodes 77/77 at w236 (now 78 blocks, w243/w247
-  updated expectations).
-
+  counts (w241/w243/w246/w247 test edits); reported numbers: webgpu/nodes 92/92
+  (w241) and 86/86 (w246 subset), nodes 553/553 (w246), materials/nodes 77/77 at w236
+  (now 78 blocks, w243/w247 updated expectations).
 
 ## Post-sweep-v4 status (docs refresh round 6, HEAD `4e72a93`, 2026-12-26)
 
-**No full sweep v5 has been run yet — sweep v4 at `3c106ec` is the latest verified
-full sweep.** This block records what changed after it (per-area runs reported in
-commit messages, not a whole-package run):
+> **Superseded by sweep v5 (HEAD `f034115`, above) and its "Post-sweep-v5 fixes"
+> note. Kept as historical record of the round-6 refresh.**
+
+**No full sweep v5 had been run at that time — sweep v4 at `3c106ec` was the latest
+verified full sweep.** This block records what changed after it (per-area runs
+reported in commit messages, not a whole-package run):
 
 - Tree at `4e72a93`: **1,123** source `.blood` files + **908** `*_tests.blood` files =
   2,031 files; **438,718** lines (310,456 source + 128,262 tests); **4,817**

@@ -220,7 +220,7 @@ assert struct defaults and that `provide { Gl }` wires the extern provider.
 wildcard admits the `@export("three_webgl_demo")` wasm entry); without the
 `gl_*` wildcard the compiler rejects the `extern service`.
 
-## Renderer status and remaining gaps (HEAD `4e72a93`, docs refresh round 6)
+## Renderer status and remaining gaps (HEAD `7d97eed`, docs refresh round 7)
 
 This file documents the FFI contract; the Blood-side implementation status of the
 WebGL renderer layer is (Phase A/B/C/D/E status summary is at the end of this
@@ -381,8 +381,8 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   `WebGLUniforms.upload` 2.4× faster (allocs 18.6× fewer, bytes 13× fewer),
   `EffectComposer.render_dt` ~13% faster; `WebGLRendererFramePath_tests` and related
   suites 147/147.
-- **Audits 46–58** — landed (reports in [audits/](audits/); AUDIT-58 = PASS with 5 P2;
-  audit-59/60 in flight):
+- **Audits 46–60** — landed (reports in [audits/](audits/); AUDIT-58 = PASS with 5 P2
+  fixed by w243/w247; AUDIT-59 fixed by w248-a59fix; AUDIT-60 P1s fixed by w246-a60fix):
   - AUDIT-46 (perf 17-era) → fixes in w176/w182/w184/w188 (perf round 20/21,
     `setProgram` write-back, BindingStates duplicate-id first-wins, RenderList rank,
     `key_cache` fingerprint poison).
@@ -417,9 +417,29 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
     (only `material_props` snapshot resolves); `NodeMaterial.setup_environment` always
     `'texture'` for envMap (stale comment); wrapper `get_node_type` returns
     `'texture'`/`'cubeTexture'` not `vec4`; matcapUV/gradientMap `.context(...)` gaps.
-    w231 (GLSL) + w237 (WGSL) closed the matcapUV context; the rest are documented in
-    [PORT_DEBT.md](PORT_DEBT.md) "Audit-58 P2 notes" (no fix wave yet; audit-60 is
-    checking gradientMap/envMap contexts).
+    w231 (GLSL) + w237 (WGSL) closed the matcapUV context. **Fixed by w243-a58fix
+    (`f6f67a9`) / w247**: `Texture.to_copy` resets `pmremVersion` to 0;
+    `MaterialReferenceNode` resolves an explicit-material texture ref from the context
+    material; `setup_environment` uses the `cubeTexture` path for a cube-flagged
+    envMap; wrapper `get_node_type` returns the setup node type (`vec4`/`float`/`color`).
+    Remaining (see [PORT_DEBT.md](PORT_DEBT.md) "Audit-58 P2 notes"): gradientMap
+    `.context` unmodelled, explicit standard-material texture refs unrepresentable,
+    `TextureNode` type always `vec4`.
+  - **AUDIT-59 (report at `d3bbde3`) — P1s + P2s FIXED by w248-a59fix (`0dca39d`)**:
+    P1-1 `copyMaterialInto` restored the scratch material version and dropped the source
+    `material.version` (so `needsUpdate`/`setAlphaTest` never recompiled) -> `c.version =
+    m.version` in `copyMaterialInto`/`copyMaterial`; P1-2 `WebGLLights.setupView`
+    indexed lights in traversal order while `setup` sorted them -> `setupView` now
+    sorts lights like `setup`; P2-1 `V1fArray` 1-element `F64Vec` uploaded nothing ->
+    uploads; P2-2 `destroyGeometryById` decremented `info.memory.geometries` on
+    untracked/double dispose -> decrement guarded. Fullframe allocs **962 / 1798**
+    (off/on), bytes 1.03 / 1.16 MB, checksums unchanged; webgl **293** incl. audit
+    probes, common 183. Remaining notes: `setupView` `lights.clone()` allocation per
+    frame; `spotLightMatrix` can grow past the layout count when spots have neither
+    shadow nor map (mirrors three.js); shadow-only registration
+    (`registerShadowLight` without `registerLight`) no longer reaches the main pass;
+    id-0 geometry keys not freed by `destroyGeometryById(0)`. See
+    [audits/AUDIT-59.md](audits/AUDIT-59.md).
   - **w238-geodispose — GL buffer leak fixed**: `WebGLAttributes.removeByPrefix(ctx,
     "<id>/")` deletes every fingerprinted key under a geometry id (not just one) and
     `WebGLGeometries` calls it + `WebGLAttributes.invalidateGeometryMemo(id)` on
@@ -504,8 +524,8 @@ section and in the "Phase B" / "Round 25/26/27" sections below):
   6.98; baseline 640x360 3.94 / 6.58, 256x256 3.22, 1280x720 7.14, checksums
   71072807 / 70669021 / 22809252 / 284376423).
 
-**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `4e72a93`; see the
-audit list above for the w230/w238 fixes and audit-58 P2 notes):**
+**Remaining gaps (after w110 + w111 + audit-36 fixes; updated at `7d97eed`; see the
+audit list above for the w230/w238/w243/w248 fixes):**
 
 - **Plain `registerMesh` still drops material maps** — `WebGLRendererPipeline.registerMesh`
   only stores `materialParamsForBase(material)` (opacity / side / alphaTest) when the
@@ -671,9 +691,12 @@ audit list above for the w230/w238 fixes and audit-58 P2 notes):**
   (`gl_rec_reset`), while the native EGL/llvmpipe backend (`gl_backend.c`, Phase B)
   is real and exercised by `GlEgl_tests`/`GlEglBackend_tests` and the four real-EGL
   benches; AUDIT-43/44/45 are fixed (w148/w153/w156/w167), audits 46–57 landed and
-  fixed (audit-57 P1s/P2 by w230-a57fix), AUDIT-58 is PASS with 5 P2 documented in
-  PORT_DEBT, audit-59/60 in flight. `src/renderers/webgl` has 290 blocks (w239/w240
-  report 287/290+ passing).
+  fixed (audit-57 P1s/P2 by w230-a57fix), AUDIT-58 P2s fixed by w243/w247, AUDIT-59
+  fixed by w248-a59fix, AUDIT-60 P1s fixed by w246-a60fix. `src/renderers/webgl` has
+  **294** blocks (w248 reported 293 incl. audit probes; w254-testa59 added 7 audit-59
+  regression test blocks in `WebGLRendererPipeline_tests`, `WebGLLights_tests`,
+  `WebGLUniforms_tests`, `WebGLGeometries_tests`, committed in `1cef156`; renderers
+  recursive 1,002 blocks).
 
 ### `scene.environment` / PMREM — implemented (w111)
 
